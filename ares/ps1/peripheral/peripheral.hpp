@@ -2,7 +2,9 @@ struct PeripheralDevice {
   Node::Peripheral node;
 
   virtual ~PeripheralDevice() = default;
+  const u32* timer = nullptr;
   virtual auto save() -> void {}
+  virtual auto power(bool reset) -> void {}
   virtual auto reset() -> void {}
   virtual auto acknowledge() -> u32 { return 0; }
   virtual auto active() -> bool { return 0; }
@@ -13,6 +15,10 @@ struct PeripheralDevice {
   // Serve a queued response byte without requiring a host byte first (some
   // games read the full pad response from SIO RX). Returns -1 if none queued.
   virtual auto popResponse() -> s32 { return -1; }
+  virtual auto serialize(serializer&) -> void {}
+  virtual auto selectChanged(bool) -> void {}
+  virtual auto step(u32) -> void {}
+  virtual auto nextEvent() const -> u32 { return 0; }
 };
 
 struct Peripheral : Memory::Interface {
