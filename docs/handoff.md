@@ -2,8 +2,8 @@
 
 ## N64 diorama refined against the reference photos — 2026-11-25
 
-Uncommitted work on `feature/system-dioramas-n64` (PR #357), at the owner's choice to improve the model and
-previews before merging.
+Committed locally on `feature/system-dioramas-n64-refined` (`9e97657c6`), on top of PR #357's `f595d4d6`, at
+the owner's choice to improve the model and previews before merging.
 
 - **Why**: the owner called the first N64 diorama a rough approximation. Against the Wikimedia hero and top-down
   photos the console read as a flat slab (52 mm deck under a plateau hump) and the controller's three prongs were
@@ -14,14 +14,48 @@ previews before merging.
   `PREVIEW_CAMERAS`, and the registry plus `make_console.py` pass them through when present, so the front and
   three-quarter previews frame the console's lockup and the controller; other systems keep the shared rig.
 - **Checks**: two no-preview rebuilds with Blender 5.2.3 produced the same sha256
-  (`7182711f…ff8874`, 2,969,372 B), and the SNES/NES rebuilds still match their committed hashes
-  (`63a34016…f0640c`, `3b3bd5e6…df905cee7`). The three previews were regenerated at 1000 x 765, Cycles 48 samples,
+  (`7182711f…ff8874`, 2,969,372 B), and at the PR commit the SNES/NES rebuilds matched their committed files
+  (`63a34016…f0640c`, `3b3bd5e6…df905cee7`). The later master merge replaced `nes.glb` with master's
+  `ef71cfc1…b058766c`, which is the asset this merged tree carries. The three previews were regenerated at
+  1000 x 765, Cycles 48 samples,
   and inspected. Independent review PASS on the frozen snapshot; the review's two doc nits and one dead constant
   were corrected after it. Note: Blender 5.3.0 produced the same geometry/byte size but a different hash during the
   MCP iteration (`.phobos-scratch/n64-refs/{rebuild-baseline,v2}.glb`, sha256 `a1703879…` and `505c47ab…`), so
   determinism remains pinned to 5.2.3 built 2026-10-22.
 - **Limits**: still a stylised approximation, still seven materials, still a facsimile screen until the owner's
-  `refs/screens/n64.png` capture lands. No push and no merge.
+  `refs/screens/n64.png` capture lands. No push; PR #357 is still open.
+
+## Coordinator docs: bounded waits for delegated workers — 2026-11-25
+
+Uncommitted docs-only change on master `21f81becb`.
+
+- **Why**: during local Android verification a delegated worker sat in a bare
+  `adb wait-for-device` with no emulator process alive, so the wait could never
+  return; earlier it had also reported progress instead of a result and detoured
+  into an unused loop device after a GPU failure. The owner asked that the
+  workflow docs prevent a repeat.
+- **What**: `docs/coordinator-prompt.md` now tells workers in the prompt text to
+  bound every device/process wait, confirm the process exists before waiting,
+  and stop with the verbatim error on repeated failure (the fixed retry limit
+  is in the new section). A new section gives the concrete patterns (timeout or counted retry, cleanup of
+  leftover PIDs/loop devices before a retry, deliverable-only final messages,
+  coordinator-side `ps`/`adb devices`/`file`/`losetup` checks, and keeping
+  important artifacts outside `/tmp`). `docs/development-process.md` points to it.
+- **Checks**: PASS — independent docs-only review of the exact snapshot (whitespace,
+  fences, links/anchors and claim verification against the session record), then a
+  delta re-review after three small wording fixes; the six Cartridge code files were
+  confirmed byte-identical to the earlier PASS. No APK rebuild is relevant doc evidence.
+- **Limits**: these are workflow rules, not an installed hook. Nothing enforces
+  them automatically; the coordinator still has to verify a worker's waits.
+
+## Cartridge controller fixes: held A, the Switcher hint and the fallback eyebrow — 2026-11-25
+
+Uncommitted work on master `21f81becb`, the PR #359 merge. Three small defects found in the Cartridge UI audit:
+
+- **Why**: the home's hints advertised Y for the system switcher while the handler uses Select/TAB; a held A did not open a focused game's menu with `openedByHeldA = true`, so the menu's `HeldKeyGuard` could not swallow that same key's repeats and release; and a system missing from the facts table showed `Phobos · 0` in its eyebrow.
+- **What**: `CartridgeHome` and `CartridgeSystem` now time A's press with `LocalViewConfiguration.longPressTimeoutMillis`: a short press accepts what is focused, a held press opens the focused game's menu with the guard armed. The Y/START shortcut and a touch long press still open it unarmed. On the home, only the Continue Playing row has a game menu; the system and action rows still accept on A's down. `CartridgeHold` keeps the press/timeout/release rule as a plain class reusing the app's `KeyHold`, with five JVM tests. The home hint now reads Select, and `SystemFacts.eyebrow` omits a missing year (two new tests; a known row still prints maker, year and the handheld mark).
+- **Checks**: code PASS on the exact snapshot — the first review found two defects (a missing `launch` import and a re-read target), both were fixed and the delta review passed; the six code files are byte-identical to that reviewed snapshot. A local build from the space-free bind mount (`bash scripts/build-replit.sh :app:assembleModernDebug`) ended `BUILD SUCCESSFUL in 4m44s` (41 tasks) and produced the signed debug APK `com.phobos.emulator` (48,055,054 B, sha256 `d98d5a9f…b6e197`) at `android/app/build/outputs/apk/modern/debug/app-modern-debug.apk`; the first attempt failed because FFmpeg's configure splits the space in the repo path. Neither flavour's unit tests were run for this entry. Emulator screenshot verification was attempted and then stopped under the bounded-wait rule: the arm64 AVD cannot boot on this x86_64 host (`QEMU2 emulator does not support arm64 CPU architecture` in emulator 37.3.10), while the x86_64 API-37 Play AVD booted but system_server crash-looped and `screencap` aborted with `Assertion failed: !rcEnc->featureInfo()->hasReadColorBufferDma` under the GPU modes tried (`swiftshader_indirect` and `off`). No valid PNG was produced and the app was never seen running.
+- **Limits**: an RP6/phone check of the physical A hold and Select key is still needed; this host produced no usable screenshot, so the emulator run is not a device check.
 
 ## Carts: the Nintendo 64 + cartridge + three-prong controller diorama — 2026-11-07
 
@@ -58,6 +92,155 @@ Branch `feature/system-dioramas-n64`, from master `a6260752e` (the merged dioram
   is used unchanged except that its trim material is given `shell` for this palette so the TV stays silver and
   `metal` stays the N64's yellow C-button plastic.
 
+## Cartridge's room: the Library, a system's pages and settings — 2026-11-07
+
+Branch `feature/cartridge-ui`, from master `8efe6952e`. Its first commit is PR #354's cart work (`61378a04e`,
+cherry-picked from `d5b511924`); the rest is the room. This entry describes the working tree under review; the
+commit follows it.
+
+- **Why**: the owner asked for Cartridge's UI to become Phobos's UI, with its 3D system media and game carts.
+  Phobos had the cart renderer and the pipeline, but no Cartridge home, system pages or settings hub.
+- **What**: `UiEffects.CARTRIDGE`, now the default style, is a dark room with the selected system's blurred art,
+  the wordmark, artwork count, clock and battery, a collapsible Continue Playing strip, a 3D system-media
+  carousel with the selected system's name, maker, year and chips, the action pills and controller hints. A
+  system page has Carousel, Grid, Shelf and Tower views, the A–Z/recent index chip, a folder picker, the game
+  title, metadata, resume chip and the same game menu. Settings is a sidebar hub with Library, System, Controls
+  and About groups, including the emulator's Console log. The old style effects remain selectable. Q toggles the
+  A–Z/recent sort. L1/R1 switch the system page's four views; the Cartridge pages do not use the dock's shoulder
+  tab stepping.
+- **Renderer**: the offscreen cards were opaque black because Filament's OPAQUE post-processing writes alpha 255;
+  `CartThumbnailer` now sets `View.BlendMode.TRANSLUCENT`. Labels are upright (the bitmap rows are flipped for the
+  baked v), unlit (`KHR_materials_unlit` in the label patch) and uploaded as sRGB; the fallback PNG is a real 1×1
+  white RGBA; the shell shapes, including the GBA badge/line engravings, have their own plastic colour
+  (`CartShellPalette`); the studio light is 30k/15k so the labels read; the live view keeps its studio skybox for
+  the old styles; the card cache version is 16; the offscreen cards frame 10% tighter (`CARD_ZOOM 0.9`).
+- **Evidence**: `:app:testLegacyDebugUnitTest :app:testModernDebugUnitTest` — 712 tests, 0 failures, both flavours;
+  `:app:assembleModernRelease` passes. The side-by-side `com.phobos.emulator.gst` on the RP6 opened the room, the
+  four system views, the settings hub and started Chrono Trigger (SNES) from the folder grant; the Continue strip
+  then showed the game and its resume chip. Screenshots in `/home/garyb/Mounts/NVME/OpenChamber/phobos/tmp/`
+  (`ui-home-rebased.png`, `ui-home-continue-fixed.png`, `ui-system-carousel5.png`, `ui-view-grid-final.png`,
+  `ui-view-shelf-final.png`, `ui-view-tower-final.png`, `ui-settings-final2.png`, `ui-system-q.png`,
+  `ui-system-r1.png`, `ui-system-l1.png`, `ui-overlay-switcher.png`, `ui-home-live3.png`, `ui-system-live3.png`,
+  `ui-tower-live2.png`).
+- **Live carts (owner follow-up)**: the home's selected system plate, the system page's Carousel and its Tower show
+  the focused cart live, at 150 dp on the home, 210 dp in the Carousel and 0.82 of the Tower's height. The right
+  stick (AXIS_Z/AXIS_RZ on the RP6, AXIS_RX/AXIS_RY fallback) turns it; the first turn starts from the angle on
+  screen and stops the idle spin, a new cart starts front-facing (`autoSpin = false` in the room). The Cartridge
+  live views clear to the room's dark purple without the studio skybox; the old styles keep the studio and also
+  respond to the stick. Grid and Shelf stay static. The live framing is 0.9 (closer than the old 1.12 margin) and
+  the offscreen cards are 10% tighter; the cache is 16.
+- **Review**: the independent review found three blocking UI defects: the expanded Continue strip let the
+  system carousel overflow over the heading and pills; Grid/Shelf/Tower did not scroll with the D-pad; and the
+  home overlays were not modal, so a covered tile could take A. Fixed: the strip hides the system stage while it
+  is open and Down closes it; each view owns its lazy state and the system page steps one item; the overlays are
+  full-screen dialogs with their own focus, and Search focuses its field. Also fixed from the review: the
+  carousel respects the stored cart looks and the Carts switch; the home respects Real labels; Q really toggles
+  the sort; the shelf rule draws; the GBA engravings have the indigo shell; the live studio skybox is restored
+  for the old styles; Console is reachable from the settings hub; a malformed GLB is returned unchanged.
+- **Delta review**: a second review found two controller defects in the fixed snapshot: L1/R1 on the system page
+  were consumed by the activity's dock tab stepper (so the advertised L/R view switch opened Settings/Console),
+  and the expanded Continue strip never scrolled to its selected card. Cartridge pages now leave L1/R1 to the page:
+  the system page switches views, the other Cartridge pages have no shoulder action. The Continue row scrolls to
+  `recentIndex`, the overlay holds the screensaver while open, and the strip closes if the Continue list empties.
+- **Limits**: the in-game pause menu and HUD are still the old UI; the carousel's titles are in the info line, not
+  on the cards; the expanded Continue strip deliberately hides the system stage; Cartridge pages
+  do not shoulder-step the old dock tabs (the system page uses L1/R1 for its views); Grid and Shelf use static
+  cards (the Carousel, Tower and the home's selected plate are live); the live cart is an opaque surface on the
+  room's dark clear, not a transparent composite; `ConsoleTreatment.CARTRIDGE` reuses the XMB finish. PR #354's original head still lacks the renderer fixes;
+  this branch carries them, so #354 should be closed or updated.
+- **Build**: the wrapper `scripts/build-replit.sh` still wants `.local/android-sdk`; the checks used
+  `ANDROID_HOME=/opt/android-sdk ANDROID_SDK_ROOT=/opt/android-sdk ./gradlew ... --offline`. The RP6 side-by-side
+  build `com.phobos.emulator.gst` is temporary (`tmp/build-gst.sh`); the installed `com.phobos.emulator` was not
+  touched.
+## Carts: the NES-001 diorama revised against the reference photos — 2026-11-07
+
+Branch `feature/system-dioramas-nes-rev`, from master `c2d853087` (the Mega Drive #356 merge; the work started
+from `a6260752e`, the generator split of PR #355).
+- **Why**: the owner's bar for the diorama family rose after the first NES; he called the old one "clearly made up".
+  Eight eXretro photos of a real NES-001 (`refs/nes/nes-01..08.jpg`, scratch, not committed) were read for the
+  second pass. The old shell was too shallow/wedge-shaped, one pale colour, had no real lid, a floating wordmark,
+  vague vents and a red D-pad controller.
+- **What**: the NES module is rebuilt as a 256 x 203 x 76 mm slab (not 256 x 202 x 64), with a warm ivory upper
+  housing and a warm taupe-grey lower chassis (sRGB ~0.53/0.50/0.48) split by a crisp seam at 27 mm; the whole
+  upper front is the flip lid, with a thin seam from the left body edge to the port tower, a top hinge line, side
+  seams, a lower lip and thumb notch, and the red "Nintendo / ENTERTAINMENT SYSTEM" printed straight onto the lid
+  (with ® and a letter-spaced smaller second line) rather than on a raised plaque. The top-right vent has 14 cream
+  slats between flat black end caps; the flush black front-right tower has two tall oval 7-pin sockets and red
+  "1"/"2"; the lower front panel is a recessed taupe outline with a square red LED left of flat mid-grey
+  POWER/RESET; the left side has the AUDIO/VIDEO RCA recess; the rear has the label recess, RF switch, antenna and
+  power connector; there are four recessed feet and a 120 x 56 x 20 mm NES-004 controller with a dark-grey D-pad
+  and Start/Select, dark-red A/B and a black centre-top cable.
+  Two values were then measured rather than eye-matched: the taupe lower chassis sits 0.63 luminance below the
+  shell in the front render (the reference's coplanar faces read 75/165 = 0.46; it was 0.70), and the port tower
+  is 43 mm wide with its left edge pinned at X 54, from 330 px = 42.6 mm at 7.75 px/mm in nes-03 (the sockets
+  came in with it: 22 mm centres, 19.6 x 28.4 mm rims).
+- **Evidence**: `nes.glb` sha256 `ef71cfc1bb00ed612cbfb8ac7b375cb9619ed18533ba5322e76846bbb058766c`,
+  4,414,624 B, 191,772 triangles, 100,897 Blender mesh vertices, 136,479 GLB POSITION entries; one `nes_diorama`
+  root, 204 nodes / 203 meshes, seven single-sided materials (`shell`, `dark`, `accent`, `accent_light`, `metal`,
+  `glass`, `screen`), no textures/images/cameras/lights, and TEXCOORD_0 only on `tv_screen` with u/v 0..1. Two
+  no-preview rebuilds and the committed file compare equal. The SNES path is untouched:
+  `snes.glb` still rebuilds to `63a34016613490bb877ae57696e504f38b7d93eb4766d4072d07afcb99f0640c`
+  (2,659,776 B). The three `nes-*.png` previews are 880 x 660 at 40 samples. `tools/carts/console/reference/nes.md`
+  is the text-only reference note (sources, dimensions, feature checklist, measured-vs-stylised); no photo is
+  committed.
+- **Preview screen**: `--screen <png>` is preview-only (the shared flag from the generator split; the screen art is
+  wired in after the GLB, so the asset is byte-identical with and without it) and centre-crops a real 4:3 capture.
+  The committed `nes-*` previews are documentation only: they show the generated facsimile frame while the owner's
+  real NES capture is not in hand, the source capture file stays outside git when it lands, and no game art is in
+  the GLB.
+- **Limits**: the 76 mm height is the brief's working figure while dimensions.com lists 88.9 mm overall; the
+  gallery is ambiguous about which side carries the RCA outputs (the brief says left, the gallery's caption calls
+  the plain side the left one); Bfont is not the licensed Nintendo logo; the POWER/RESET legends are solid red,
+  not outlined; the flap is closed (no tray/cartridge); the VIDEO jack is warm metal rather than a separate yellow
+  material, keeping the seven-material contract. Determinism is still proven only on Blender 5.2.3 built
+  2026-10-22. The model remains a recognisable stylised recreation, not a measured replica.
+
+## Sega Mega Drive / Genesis Model 1 diorama — 2026-11-07
+
+Branch `feature/system-dioramas-md`, from master `a6260752e` (the PR #355 split/registry/screen merge); reviewer
+PASS on that merge. The independent review of this change returned two docs-only points; both are fixed in the
+revision commit. Clean room: our code; no copied model, texture, photo, font file or logo asset. Save states:
+unchanged.
+- **Why**: the console-diorama family needs a Sega Mega Drive/Genesis Model 1. The owner's quality bar is
+  reference-accurate, not invented; the previous NES "looks clearly made up" line is the standard to beat.
+- **What**: one new auto-discovered module, `tools/carts/console/phobos_console/systems/megadrive.py` (own palette,
+  console, cartridge, three-button controller, cable and `build(mats, stage)`); one emitted asset
+  `android/app/src/main/assets/carts/consoles/megadrive.glb`; the three `megadrive-*` preview renders; a reference
+  record `tools/carts/console/reference/megadrive.md`; this handoff and the README section. No shared module,
+  registry row, `systems/__init__.py` or `palette.py` edit; SNES `63a34016…f0640c` and NES `3b3bd5e6…d905cee7`
+  are byte-identical.
+- **Model**: 280 x 212 x 79 mm Model 1 wedge, charcoal ABS with a low front/high rear sloping crown; large oval
+  cartridge door and raised SEGA/16-BIT badge; rear-top ridged cartridge; front POWER/RESET/VOLUME/headphone
+  panel and two recessed DB9 ports; top/side/rear vents, rear AV/RF/channel switch and four feet; the actual
+  SEGA / MEGA DRIVE / 16-BIT / POWER / RESET / VOLUME / START / TRIGGER / A-B-C / CONTROLLER lettering is our own
+  extruded type modelled from the reference photos (not a downloaded image or font). Controller: rounded black
+  three-button body, D-pad, blue START, red A/B/C diagonal row, ribbed cable plug into port 1.
+- **Palette/materials**: module-local palette; seven single-sided materials - `shell`, `dark`, `accent` (red),
+  `accent_light` (blue), `metal`, `glass`, `screen` - with varied roughness, not one default-grey plastic. No
+  baked texture or image.
+- **Contract/evidence**: one root `megadrive_diorama`; exactly 7 single-sided materials; only `tv_screen` has
+  `TEXCOORD_0`; 0 images/textures/cameras/lights; 100,949 mesh vertices and 184,484 triangles; GLB 5,445,984 B,
+  sha256 `663b0b97bc0488e1023720d10fbf9f87b788b306e96b40713efea634ec1f67a6`; bounds 665.0 x 680.5 x 352.2 mm,
+  base Z=0, centred X=Y=0. Two no-preview runs from Blender 5.2.3 (2026-10-22 build) and the committed file are
+  byte-identical; the three previews are `megadrive-front.png` (`bcc2925f…`), `megadrive-three-quarter.png`
+  (`0e1f8ff5…`) and `megadrive-angle-120.png` (`7f404b36…`), 1000 x 765.
+- **Preview screen**: `--screen refs/screens/megadrive.png` is preview-only (wired after the GLB; the asset is
+  identical with and without it) and centre-crops a real 4:3 capture. The committed `megadrive-*` previews are
+  documentation only: they show one real frame from a Phobos desktop *Golden Axe Plus* run and therefore contain
+  that frame, while the source capture file stays outside git and no game art is in the GLB. The capture is a
+  desktop Phobos frame, not the RP6 (the RP6 lock was held for another agent's device pass); the device can be
+  swapped later without touching the asset.
+- **Reference/limits**: photos from Wikimedia Commons (Evan-Amos public-domain Model 1 and 3-button controller;
+  Sintegrity CC BY-SA top/side views) were inspected in scratch and are not committed. Dimensions are the
+  documented 280 x 212 x 79 mm cross-checked against photo ratios; no calipers, and no dedicated rear close-up
+  was retained (rear layout from front/side/top and public Model 1 layout). The three-button controller is a
+  simplified, slightly oversized interpretation of the Sega pad, not a per-part reconstruction. One game frame;
+  stylised diorama, not manufacturing CAD; determinism only on Blender 5.2.3 built 2026-10-22.
+- **Checks**: exact build command recorded in the README; two-run byte comparison; GLB contract parse; SNES/NES
+  hashes verified; previews rendered and read against the reference photos; no Android/UI/emulator files touched.
+- **Review**: independent review of the snapshot: asset, pipeline and previews PASS; two documentation points
+  raised (an explicit simplified-controller limit and the preview-capture wording) and both fixed in the revision
+  commit before merge.
 ## Carts: the diorama generator split into per-system modules — 2026-11-07
 
 Branch `feature/diorama-generator-modules`, from master `dd8ea116a` (the NES merge).
