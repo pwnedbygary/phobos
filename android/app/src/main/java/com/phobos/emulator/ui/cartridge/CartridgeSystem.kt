@@ -49,6 +49,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -62,6 +64,7 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -86,6 +89,9 @@ import com.phobos.emulator.ui.gameMenuItems
 import com.phobos.emulator.ui.theme.LocalPhobosTheme
 import com.phobos.emulator.util.displayTitle
 import com.phobos.emulator.util.romTitle
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.io.File
 
 /** The four ways Cartridge shows a system's games. */
@@ -187,16 +193,65 @@ fun CartridgeSystemScreen(
         val modes = CartridgeView.entries
         chooseView = modes[(modes.indexOf(view) + step + modes.size) % modes.size].name
     }
+
+    // Same A contract as the home: short press starts the focused game, held press opens its menu with the guard
+    // armed. The Y/START shortcut and a touch long press still open it unarmed.
+    val scope = rememberCoroutineScope()
+    val holdTimeoutMs = LocalViewConfiguration.current.longPressTimeoutMillis
+    val aHold = remember { CartridgeHold() }
+    var aHoldJob by remember { mutableStateOf<Job?>(null) }
+    var heldRom by remember { mutableStateOf<RomFile?>(null) }
+    val acceptFocused = rememberUpdatedState { sorted.getOrNull(focused)?.let(start) }
+    fun cancelAHold() {
+        aHoldJob?.cancel()
+        aHoldJob = null
+        heldRom = null
+        aHold.cancel()
+    }
+    DisposableEffect(Unit) { onDispose { aHoldJob?.cancel() } }
+
     Box(
         Modifier
             .fillMaxSize()
             .focusRequester(root)
             .focusable()
             .onPreviewKeyEvent { event ->
+                val native = event.nativeKeyEvent
+                val key = native.keyCode
+                if (menuFor != null || cartOptionsFor != null || choosingDisc != null || notFound != null) {
+                    cancelAHold()
+                    return@onPreviewKeyEvent false
+                }
+                if (key == android.view.KeyEvent.KEYCODE_BUTTON_A) {
+                    when (native.action) {
+                        android.view.KeyEvent.ACTION_DOWN -> {
+                            heldRom = sorted.getOrNull(focused)
+                            if (aHold.down(native.repeatCount)) {
+                                aHoldJob?.cancel()
+                                aHoldJob = scope.launch {
+                                    delay(holdTimeoutMs)
+                                    if (aHold.timeout()) {
+                                        aHoldJob = null
+                                        heldRom?.let { menuFor = it to true }
+                                        heldRom = null
+                                    }
+                                }
+                            }
+                            return@onPreviewKeyEvent true
+                        }
+                        android.view.KeyEvent.ACTION_UP -> {
+                            aHoldJob?.cancel()
+                            aHoldJob = null
+                            val clicked = aHold.up(native.isCanceled)
+                            heldRom = null
+                            if (clicked) acceptFocused.value()
+                            return@onPreviewKeyEvent true
+                        }
+                    }
+                    return@onPreviewKeyEvent true
+                }
                 if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
-                val key = event.nativeKeyEvent.keyCode
-                val accept = key == android.view.KeyEvent.KEYCODE_BUTTON_A ||
-                    key == android.view.KeyEvent.KEYCODE_ENTER ||
+                val accept = key == android.view.KeyEvent.KEYCODE_ENTER ||
                     key == android.view.KeyEvent.KEYCODE_NUMPAD_ENTER ||
                     key == android.view.KeyEvent.KEYCODE_DPAD_CENTER
                 when (key) {
@@ -208,8 +263,8 @@ fun CartridgeSystemScreen(
                     android.view.KeyEvent.KEYCODE_BUTTON_R1 -> cycle(1)
                     android.view.KeyEvent.KEYCODE_BUTTON_X -> {
                         sorted.getOrNull(focused)?.let { rom ->
-                            val key = GameKey(systemName, rom.name)
-                            viewModel.setFavourite(key, !(recorded[rom.name]?.favourite == true), rom)
+                            val gameKey = GameKey(systemName, rom.name)
+                            viewModel.setFavourite(gameKey, !(recorded[rom.name]?.favourite == true), rom)
                         }
                     }
                     android.view.KeyEvent.KEYCODE_BUTTON_Y,
@@ -217,11 +272,7 @@ fun CartridgeSystemScreen(
                     android.view.KeyEvent.KEYCODE_MENU -> sorted.getOrNull(focused)?.let { menuFor = it to false }
                     android.view.KeyEvent.KEYCODE_Q -> alphabetical = !alphabetical
                     else -> {
-                        if (accept) {
-                            sorted.getOrNull(focused)?.let(start)
-                        } else {
-                            return@onPreviewKeyEvent false
-                        }
+                        if (accept) acceptFocused.value() else return@onPreviewKeyEvent false
                     }
                 }
                 true

@@ -54,6 +54,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -70,6 +71,7 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -101,6 +103,8 @@ import com.phobos.emulator.ui.carts.CartsEngine
 import com.phobos.emulator.util.gameTitle
 import com.phobos.emulator.util.romTitle
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -225,6 +229,27 @@ fun CartridgeLibraryScreen(
         }
     }
 
+    // A: a short press accepts the focused row, a held press opens its game menu. The timer lives here; the
+    // CartridgeHold state is plain so its press/timeout/release rule has a JVM test.
+    val holdTimeoutMs = LocalViewConfiguration.current.longPressTimeoutMillis
+    val aHold = remember { CartridgeHold() }
+    var aHoldJob by remember { mutableStateOf<Job?>(null) }
+    var heldRecord by remember { mutableStateOf<GameRecord?>(null) }
+    val acceptFocused = rememberUpdatedState {
+        when {
+            row == 0 && recents.isNotEmpty() -> start(recents[recentIndex.coerceIn(recents.indices)])
+            row == 1 && selectedSystem != null -> onSystemClick(Uri.encode(selectedSystem))
+            row == 2 && actions.isNotEmpty() -> act(actions[actionIndex.coerceIn(actions.indices)])
+        }
+    }
+    fun cancelAHold() {
+        aHoldJob?.cancel()
+        aHoldJob = null
+        heldRecord = null
+        aHold.cancel()
+    }
+    DisposableEffect(Unit) { onDispose { aHoldJob?.cancel() } }
+
     val rootFocus = remember { FocusRequester() }
     LaunchedEffect(Unit) { runCatching { rootFocus.requestFocus() } }
 
@@ -236,25 +261,61 @@ fun CartridgeLibraryScreen(
             .focusRequester(rootFocus)
             .focusable()
             .onPreviewKeyEvent { event ->
+                val native = event.nativeKeyEvent
+                val key = native.keyCode
+                val back = key == android.view.KeyEvent.KEYCODE_BUTTON_B || key == android.view.KeyEvent.KEYCODE_ESCAPE
+                if (overlay != null) {
+                    if (event.type == KeyEventType.KeyDown && back) overlay = null
+                    return@onPreviewKeyEvent event.type == KeyEventType.KeyDown && back
+                }
+                if (menu != null || cartOptionsFor != null || choosingDisc != null || notFound != null) {
+                    cancelAHold()
+                    return@onPreviewKeyEvent false
+                }
+                if (key == android.view.KeyEvent.KEYCODE_BUTTON_A) {
+                    // Only a game in Continue Playing has a menu; the other rows accept on down as before.
+                    if (row != 0 || recents.isEmpty()) {
+                        if (event.type == KeyEventType.KeyDown) acceptFocused.value()
+                        return@onPreviewKeyEvent true
+                    }
+                    when (native.action) {
+                        android.view.KeyEvent.ACTION_DOWN -> {
+                            heldRecord = recents.getOrNull(recentIndex)
+                            if (aHold.down(native.repeatCount)) {
+                                aHoldJob?.cancel()
+                                aHoldJob = scope.launch {
+                                    delay(holdTimeoutMs)
+                                    if (aHold.timeout()) {
+                                        aHoldJob = null
+                                        heldRecord?.let { menu = MenuState(it, heldA = true) }
+                                        heldRecord = null
+                                    }
+                                }
+                            }
+                            return@onPreviewKeyEvent true
+                        }
+                        android.view.KeyEvent.ACTION_UP -> {
+                            aHoldJob?.cancel()
+                            aHoldJob = null
+                            val clicked = aHold.up(native.isCanceled)
+                            heldRecord = null
+                            if (clicked) acceptFocused.value()
+                            return@onPreviewKeyEvent true
+                        }
+                    }
+                    return@onPreviewKeyEvent true
+                }
                 if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
-                val key = event.nativeKeyEvent.keyCode
                 val down = key == android.view.KeyEvent.KEYCODE_DPAD_DOWN
                 val up = key == android.view.KeyEvent.KEYCODE_DPAD_UP
                 val left = key == android.view.KeyEvent.KEYCODE_DPAD_LEFT
                 val right = key == android.view.KeyEvent.KEYCODE_DPAD_RIGHT
-                val accept = key == android.view.KeyEvent.KEYCODE_BUTTON_A ||
-                    key == android.view.KeyEvent.KEYCODE_ENTER ||
+                val accept = key == android.view.KeyEvent.KEYCODE_ENTER ||
                     key == android.view.KeyEvent.KEYCODE_NUMPAD_ENTER ||
                     key == android.view.KeyEvent.KEYCODE_DPAD_CENTER
-                val back = key == android.view.KeyEvent.KEYCODE_BUTTON_B || key == android.view.KeyEvent.KEYCODE_ESCAPE
-                val start = key == android.view.KeyEvent.KEYCODE_BUTTON_START || key == android.view.KeyEvent.KEYCODE_MENU
+                val startKey = key == android.view.KeyEvent.KEYCODE_BUTTON_START || key == android.view.KeyEvent.KEYCODE_MENU
                 val select = key == android.view.KeyEvent.KEYCODE_BUTTON_SELECT || key == android.view.KeyEvent.KEYCODE_TAB
                 val search = key == android.view.KeyEvent.KEYCODE_SEARCH || key == android.view.KeyEvent.KEYCODE_SLASH
-                if (overlay != null) {
-                    if (back) overlay = null
-                    return@onPreviewKeyEvent back
-                }
-                if (menu != null || cartOptionsFor != null || choosingDisc != null || notFound != null) return@onPreviewKeyEvent false
                 when {
                     up && row == 1 && recents.isNotEmpty() && !recentsExpanded -> {
                         recentsExpanded = true
@@ -272,11 +333,9 @@ fun CartridgeLibraryScreen(
                     right && row == 1 && systems.isNotEmpty() -> systemIndex = (systemIndex + 1).coerceAtMost(systems.lastIndex)
                     left && row == 2 && actions.isNotEmpty() -> actionIndex = (actionIndex - 1).coerceAtLeast(0)
                     right && row == 2 && actions.isNotEmpty() -> actionIndex = (actionIndex + 1).coerceAtMost(actions.lastIndex)
-                    accept && row == 0 && recents.isNotEmpty() -> start(recents[recentIndex.coerceIn(recents.indices)])
-                    accept && row == 1 && selectedSystem != null -> onSystemClick(Uri.encode(selectedSystem))
-                    accept && row == 2 && actions.isNotEmpty() -> act(actions[actionIndex.coerceIn(actions.indices)])
+                    accept -> acceptFocused.value()
                     back && row != 1 -> row = 1
-                    start -> viewModel.navigateTo("settings")
+                    startKey -> viewModel.navigateTo("settings")
                     select -> overlay = Overlay.Switcher
                     search -> overlay = Overlay.Search
                     else -> return@onPreviewKeyEvent false
@@ -418,7 +477,7 @@ fun CartridgeLibraryScreen(
                     add("←→" to "Browse")
                     add("A" to if (row == 0) "Resume" else if (row == 1) "Open" else "Select")
                     add("B" to "Back")
-                    add("Y" to "Switcher")
+                    add("Select" to "Switcher")
                     add("/" to "Search")
                     add("≡" to "Settings")
                     add("R" to "Stick · Rotate")
@@ -464,7 +523,7 @@ fun CartridgeLibraryScreen(
                 artwork = settings.artDownload && hasArt(record.key.system),
                 carts = settings.carts && CartShapes.cartShape(record.key.system) != null,
             ),
-            openedByHeldA = false,
+            openedByHeldA = state.heldA,
             fullScreen = settings.fullScreenMode,
             onPick = { item ->
                 menu = null
@@ -524,7 +583,7 @@ fun CartridgeLibraryScreen(
     }
 }
 
-private data class MenuState(val record: GameRecord)
+private data class MenuState(val record: GameRecord, val heldA: Boolean = false)
 
 private enum class Overlay { Favorites, Switcher, Search }
 

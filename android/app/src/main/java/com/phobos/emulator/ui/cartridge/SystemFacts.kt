@@ -18,11 +18,13 @@ data class SystemFacts(
     val handheld: Boolean,
     val color: Color,
 ) {
-    /** "Nintendo · 1990 · Handheld", the line above the selected system's name. */
+    /** "Nintendo · 1990 · Handheld", the line above the selected system's name. A missing year is not printed. */
     val eyebrow: String get() = buildString {
         append(maker)
-        append(" · ")
-        append(year)
+        if (year > 0) {
+            append(" · ")
+            append(year)
+        }
         if (handheld) append(" · Handheld")
     }
 

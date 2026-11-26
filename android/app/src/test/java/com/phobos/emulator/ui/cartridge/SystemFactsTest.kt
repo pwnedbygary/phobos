@@ -35,4 +35,15 @@ class SystemFactsTest {
         assertTrue(facts.short.isNotBlank())
         assertEquals(0xFF7B6CF0.toInt(), facts.color.toArgb())
     }
+
+    @Test
+    fun fallbackEyebrowDoesNotPrintAnUnknownYear() {
+        assertEquals("Phobos", factsFor("A System With No Row").eyebrow)
+    }
+
+    @Test
+    fun knownEyebrowKeepsItsYearAndHandheldMark() {
+        assertEquals("Nintendo · 1990", factsFor("Super Famicom").eyebrow)
+        assertEquals("Nintendo · 1989 · Handheld", factsFor("Game Boy").eyebrow)
+    }
 }

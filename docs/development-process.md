@@ -52,6 +52,9 @@ are excluded; copying the portable template elsewhere requires explicit adoption
 
 - Documentation-only changes: whitespace/diff checks, link/path checks and
   independent citation/claim review; an APK rebuild provides no extra doc evidence.
+- Delegated shell workers follow [coordinator prompt](coordinator-prompt.md#bounded-waits-for-delegated-workers):
+  bounded waits, prerequisite checks, an explicit failure exit, deliverable-only
+  final reports, and coordinator-side verification of hangs.
 - Android builds: `bash scripts/build-replit.sh assembleLegacyDebug` (or the exact
   requested flavor). The wrapper currently pins Gradle 9.6.0, AGP 9.3.2, JDK 17,
   CMake 3.22.1; SDK setup requests NDK 28.2.13676358. Verify actual versions each run.

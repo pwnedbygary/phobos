@@ -1,5 +1,37 @@
 # Phobos — Android Multi-System Emulator (ares fork) — HANDOFF
 
+## Coordinator docs: bounded waits for delegated workers — 2026-11-25
+
+Uncommitted docs-only change on master `21f81becb`.
+
+- **Why**: during local Android verification a delegated worker sat in a bare
+  `adb wait-for-device` with no emulator process alive, so the wait could never
+  return; earlier it had also reported progress instead of a result and detoured
+  into an unused loop device after a GPU failure. The owner asked that the
+  workflow docs prevent a repeat.
+- **What**: `docs/coordinator-prompt.md` now tells workers in the prompt text to
+  bound every device/process wait, confirm the process exists before waiting,
+  and stop with the verbatim error on repeated failure (the fixed retry limit
+  is in the new section). A new section gives the concrete patterns (timeout or counted retry, cleanup of
+  leftover PIDs/loop devices before a retry, deliverable-only final messages,
+  coordinator-side `ps`/`adb devices`/`file`/`losetup` checks, and keeping
+  important artifacts outside `/tmp`). `docs/development-process.md` points to it.
+- **Checks**: PASS — independent docs-only review of the exact snapshot (whitespace,
+  fences, links/anchors and claim verification against the session record), then a
+  delta re-review after three small wording fixes; the six Cartridge code files were
+  confirmed byte-identical to the earlier PASS. No APK rebuild is relevant doc evidence.
+- **Limits**: these are workflow rules, not an installed hook. Nothing enforces
+  them automatically; the coordinator still has to verify a worker's waits.
+
+## Cartridge controller fixes: held A, the Switcher hint and the fallback eyebrow — 2026-11-25
+
+Uncommitted work on master `21f81becb`, the PR #359 merge. Three small defects found in the Cartridge UI audit:
+
+- **Why**: the home's hints advertised Y for the system switcher while the handler uses Select/TAB; a held A did not open a focused game's menu with `openedByHeldA = true`, so the menu's `HeldKeyGuard` could not swallow that same key's repeats and release; and a system missing from the facts table showed `Phobos · 0` in its eyebrow.
+- **What**: `CartridgeHome` and `CartridgeSystem` now time A's press with `LocalViewConfiguration.longPressTimeoutMillis`: a short press accepts what is focused, a held press opens the focused game's menu with the guard armed. The Y/START shortcut and a touch long press still open it unarmed. On the home, only the Continue Playing row has a game menu; the system and action rows still accept on A's down. `CartridgeHold` keeps the press/timeout/release rule as a plain class reusing the app's `KeyHold`, with five JVM tests. The home hint now reads Select, and `SystemFacts.eyebrow` omits a missing year (two new tests; a known row still prints maker, year and the handheld mark).
+- **Checks**: code PASS on the exact snapshot — the first review found two defects (a missing `launch` import and a re-read target), both were fixed and the delta review passed; the six code files are byte-identical to that reviewed snapshot. A local build from the space-free bind mount (`bash scripts/build-replit.sh :app:assembleModernDebug`) ended `BUILD SUCCESSFUL in 4m44s` (41 tasks) and produced the signed debug APK `com.phobos.emulator` (48,055,054 B, sha256 `d98d5a9f…b6e197`) at `android/app/build/outputs/apk/modern/debug/app-modern-debug.apk`; the first attempt failed because FFmpeg's configure splits the space in the repo path. Neither flavour's unit tests were run for this entry. Emulator screenshot verification was attempted and then stopped under the bounded-wait rule: the arm64 AVD cannot boot on this x86_64 host (`QEMU2 emulator does not support arm64 CPU architecture` in emulator 37.3.10), while the x86_64 API-37 Play AVD booted but system_server crash-looped and `screencap` aborted with `Assertion failed: !rcEnc->featureInfo()->hasReadColorBufferDma` under the GPU modes tried (`swiftshader_indirect` and `off`). No valid PNG was produced and the app was never seen running.
+- **Limits**: an RP6/phone check of the physical A hold and Select key is still needed; this host produced no usable screenshot, so the emulator run is not a device check.
+
 ## Cartridge's room: the Library, a system's pages and settings — 2026-11-07
 
 Branch `feature/cartridge-ui`, from master `8efe6952e`. Its first commit is PR #354's cart work (`61378a04e`,
