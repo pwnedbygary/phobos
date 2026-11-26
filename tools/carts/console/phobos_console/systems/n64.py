@@ -2,24 +2,32 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """The Nintendo 64 (NUS-001) diorama: console, cartridge, controller and cable.
 
-Reference-driven, from the photos and figures recorded in
-``tools/carts/console/reference/n64.md``: a bulbous charcoal shell with a low
-front deck and a high rear hump, the black front panel with the NINTENDO 64
-wordmark and four-colour N logo (typed and extruded here, not a copied image),
-four oval controller ports, the top cartridge slot with a light-grey flap and a
-ridged cartridge, the POWER/RESET controls, the top vent grille and the
-three-prong controller.
+The console is a single continuous quad-topology shell. Its details - the
+black front fascia, the four controller sockets, the cartridge bay, the vent
+grille and the POWER/RESET wells - are cut into the shell with bmesh
+``inset_region`` plus ``bmesh.ops.translate`` and per-face ``material_index``,
+instead of separate boxes and rings pasted on the surface; the memory-expansion
+cover is a separate lid seated inside an inset border. The controller is one
+shell cut with real edge loops: the part-line seam is a groove, the D-pad,
+stick, Start and face buttons each sit on the floor of a circular well whose
+mouth is snapped to a true circle, and no detail floats on the deck. The cable
+is a smooth draped cord that leaves the top of the pad through a moulded boot,
+arcs in front of the console and plugs into port 4 (px = +78), the nearest
+socket, without cutting through the controller shell or the console chassis.
 
-The shared CRT TV is placed by the stage callable passed to :func:`build`; this
-module is the whole registration (the registry discovers it by its file name).
+The module contract is unchanged: ``ROOT``/``OUTPUT``/``PREVIEW_*`` names,
+``build(mats, stage)``, one ``n64_diorama`` root, seven single-sided materials,
+no images/cameras/lights in the GLB, and the shared CRT from ``stage(tv_mats)``.
 """
 import math
 
+import bpy
 import bmesh
 from mathutils import Matrix, Vector
 
-from ..common import (bake_place, cylinder, dome, new_obj, place, ring_solid,
-                      rounded_box, rounded_solid, rr_loop, spline, text_mesh, tube)
+from ..common import (bake_place, bake_matrix, cylinder, dome, new_obj, place,
+                      ring_solid, rounded_box, rounded_solid, rr_loop, spline,
+                      text_mesh, tube)
 from ..palette import SCREEN, SCREEN_GLOW
 
 ROOT = "n64_diorama"
@@ -29,11 +37,12 @@ PREVIEW_RES = (1000, 765)
 # The shared rig's default angles put the CRT between the camera and the
 # console's front panel. This set frames the hardware like the reference hero
 # shot: low front-left for the lockup and ports, then the full set.
-PREVIEW_TARGET = (-70.0, -110.0, 155.0)
+PREVIEW_TARGET = (-70.0, -110.0, 150.0)
 PREVIEW_CAMERAS = (
-    ("front", (-170.0, -1420.0, 400.0)),
-    ("three-quarter", (-880.0, -1080.0, 610.0)),
-    ("angle-120", (-1330.0, 790.0, 690.0)),
+    ("front", (-160.0, -1290.0, 370.0)),
+    ("three-quarter", (-820.0, -1010.0, 530.0)),
+    ("angle-120", (-1230.0, 740.0, 650.0)),
+    ("close-up-front", (-190.0, -620.0, 150.0), (-190.0, -126.0, 45.0)),
 )
 STAGE = "diorama"
 
@@ -65,14 +74,22 @@ PALETTE = {
 # ---------------------------------------------------------------------------
 N64_W, N64_D = 260.0, 190.0
 N64_AT = (-225.0, -200.0, 0.0)
-N64_CTRL_AT = (0.0, -330.0, 0.0)
-N64_CTRL_ROT = -8.0
+N64_CTRL_AT = (-35.0, -335.0, 0.0)
+N64_CTRL_ROT = -26.0
 
 CTRL_W, CTRL_D, CTRL_H = 156.0, 158.0, 40.0  # depth matches CTRL_OUTLINE and the top-down photo
 
+# material slot indices on the multi-material shell / controller meshes
+MAT_SHELL = 0
+MAT_DARK = 1
+MAT_ACCENT = 2
+MAT_ACCENT_LIGHT = 3
+MAT_METAL = 4
+MAT_GLASS = 5
+
 
 # ---------------------------------------------------------------------------
-# console shell profile and helpers
+# helpers
 # ---------------------------------------------------------------------------
 def _clamp(v, lo=0.0, hi=1.0):
     return max(lo, min(hi, v))
@@ -84,16 +101,18 @@ def _smooth(t):
 
 
 def n64_top(x, y):
-    """The bulbous top: low front deck, high domed hump, falling rear deck.
-
-    The first pass read as a flat slab next to the reference photos. The rise is
-    now spread over 135 mm and the rear falls away by 18 mm, so the hump reads as
-    a dome around the cartridge slot instead of a plateau.
-    """
+    """The photographed top: domed deck with a recessed slot-and-vent bay."""
     s = _smooth((y + 90.0) / 135.0)
     h = 46.0 + 30.0 * s
     h += 3.0 * (1.0 - (x / 130.0) ** 2) * s
     h -= 18.0 * _smooth((y - 55.0) / 40.0)
+    # The cartridge slot and vent grille sit in a shallow well, not on the
+    # crown: both sides and the front of the well step down from the deck.
+    bay_x = max(0.0, 1.0 - (abs(x) / 96.0) ** 4)
+    bay_y = max(0.0, 1.0 - ((y - 26.0) / 68.0) ** 4)
+    h -= 12.0 * bay_x * bay_y
+    # The front corner lobes are a little lower than the deck between them.
+    h -= 4.0 * _smooth((abs(x) - 92.0) / 26.0) * (1.0 - _smooth((y + 20.0) / 70.0))
     h += 0.3 * math.cos(math.pi * x / 260.0) * math.cos(math.pi * y / 190.0) ** 2
     return h
 
@@ -107,54 +126,165 @@ def _ellipse_loop(rx, ry, seg):
              ry * math.sin(2.0 * math.pi * i / seg)) for i in range(seg)]
 
 
-def _outline_prism(name, pts, z0, z1, mat, bevel=0.0, bevel_seg=3, smooth=True):
-    """A closed prism over a top-view outline, optionally edge-bevelled.
-
-    The controller body uses the coarse outline plus one bevel pass: it rounds
-    the plan-view corners and the top/bottom rims at once, which is the shape the
-    three-prong reference photo has.
-    """
-    bm = bmesh.new()
-    top = [bm.verts.new((x, y, z1)) for x, y in pts]
-    bot = [bm.verts.new((x, y, z0)) for x, y in pts]
-    face_top = bm.faces.new(top)
-    bm.faces.new(list(reversed(bot)))
-    n = len(pts)
-    for i in range(n):
-        j = (i + 1) % n
-        bm.faces.new((bot[i], bot[j], top[j], top[i]))
-    bmesh.ops.recalc_face_normals(bm, faces=list(bm.faces))
-    if bevel > 0.0:
-        bmesh.ops.bevel(
-            bm, geom=list(bm.verts) + list(bm.edges) + list(bm.faces),
-            offset=bevel, segments=bevel_seg, affect='EDGES', clamp_overlap=True)
-    return new_obj(name, bm, mat, smooth=smooth)
-
-
-def _scaled_outline(pts, s):
-    cx = sum(p[0] for p in pts) / len(pts)
-    cy = sum(p[1] for p in pts) / len(pts)
-    return [(cx + (x - cx) * s, cy + (y - cy) * s) for x, y in pts]
-
-
-def _triangle(name, size, depth, mat, location, rot_z=0.0):
-    bm = bmesh.new()
-    pts = [(0.0, size), (-size * 0.9, -size * 0.55), (size * 0.9, -size * 0.55)]
-    lower = [bm.verts.new((x, y, 0.0)) for x, y in pts]
-    upper = [bm.verts.new((x, y, depth)) for x, y in pts]
-    bm.faces.new(upper)
-    bm.faces.new(list(reversed(lower)))
-    for i in range(3):
-        j = (i + 1) % 3
-        bm.faces.new((lower[i], lower[j], upper[j], upper[i]))
-    bmesh.ops.recalc_face_normals(bm, faces=list(bm.faces))
-    ob = new_obj(name, bm, mat, smooth=False)
-    bake_place(ob, location, rot_z=rot_z)
+def _ob_from_bm(name, bm, materials, smooth=True):
+    """Create one object carrying several material slots; faces keep
+    ``material_index`` so a single mesh can hold several material regions."""
+    for f in bm.faces:
+        f.smooth = smooth
+    me = bpy.data.meshes.new(name)
+    bm.to_mesh(me)
+    bm.free()
+    for m in materials:
+        me.materials.append(m)
+    ob = bpy.data.objects.new(name, me)
+    bpy.context.scene.collection.objects.link(ob)
     return ob
 
 
+def _face_center(f):
+    c = Vector((0.0, 0.0, 0.0))
+    for v in f.verts:
+        c += v.co
+    return c / len(f.verts)
+
+
+def _inset_recess(bm, faces, thickness, center_idx, rim_idx, inward, label):
+    """Inset ``faces``, colour the inset *centres* ``center_idx`` and the new
+    border ring ``rim_idx``, then translate the centres by ``inward`` to cut a
+    real recess. Returns the number of centre faces carved (logged so a silent
+    skip is impossible)."""
+    if not faces:
+        print(f"[n64] {label}: 0 faces matched - selection too tight")
+        return 0
+    res = bmesh.ops.inset_region(bm, faces=faces, thickness=thickness,
+                                 depth=0.0, use_even_offset=True)
+    for f in faces:          # input faces persist as the inset centres
+        f.material_index = center_idx
+    for f in res["faces"]:   # newly appended border ring
+        f.material_index = rim_idx
+    if inward.length > 0.0:
+        seen = set()
+        verts = []
+        for f in faces:
+            for v in f.verts:
+                if v.index not in seen:
+                    seen.add(v.index)
+                    verts.append(v)
+        bmesh.ops.translate(bm, verts=verts, vec=inward)
+    print(f"[n64] {label}: {len(faces)} faces carved")
+    return len(faces)
+
+
 # ---------------------------------------------------------------------------
-# front panel: wordmark, N64 logo, ports, POWER/RESET, memory cover
+# console shell: ONE continuous quad-topology mesh with details carved in
+# ---------------------------------------------------------------------------
+def _build_console_shell(mats):
+    shell, dark = mats["shell"], mats["dark"]
+
+    # Single domed shell for the whole console body (no lower/upper split).
+    ob = rounded_solid(
+        "n64_console_shell", N64_W, N64_D, 40.0, n64_top, 0.0, shell,
+        top_edge=6.0, bottom_edge=4.0, seg=48, rings=24, edge_rings=6,
+        bottom_rings=6)
+    bm = bmesh.new()
+    bm.from_mesh(ob.data)
+    # rounded_solid already linked a single-material object; drop it so only
+    # the multi-material shell below reaches the scene.
+    me = ob.data
+    bpy.data.objects.remove(ob, do_unlink=True)
+    bpy.data.meshes.remove(me)
+    bm.faces.ensure_lookup_table()
+    for f in bm.faces:
+        f.material_index = MAT_SHELL
+
+    # ---- front wall: subdivide into a grid so each controller socket can be
+    # carved as a local inset recess instead of relying on one big face ----
+    panel_faces = [f for f in bm.faces
+                   if f.normal.y < -0.75 and _face_center(f).y < -86.0
+                   and 4.0 < _face_center(f).z < 50.0]
+    pedges = set()
+    for f in panel_faces:
+        pedges.update(f.edges)
+    bmesh.ops.subdivide_edges(bm, edges=list(pedges), cuts=8, use_grid_fill=True)
+    bm.faces.ensure_lookup_table()
+    panel_faces = [f for f in bm.faces
+                   if f.normal.y < -0.75 and _face_center(f).y < -86.0
+                   and 4.0 < _face_center(f).z < 50.0]
+    carved = _inset_recess(bm, panel_faces, thickness=0.8,
+                           center_idx=MAT_DARK, rim_idx=MAT_SHELL,
+                           inward=Vector((0.0, -3.0, 0.0)),
+                           label="front fascia")
+
+    # ---- four controller sockets carved into the fascia (shell rim, dark well) ----
+    port_centers = []
+    for px in (-78.0, -42.0, 42.0, 78.0):
+        py, pz = -94.0, 28.0
+        port_centers.append((px, pz))
+        # socket mouth: circular set of (subdivided) panel faces centred on each port
+        mouth = [f for f in panel_faces
+                 if (_face_center(f).x - px) ** 2 + (_face_center(f).z - pz) ** 2 <= (11.0) ** 2]
+        carved += _inset_recess(bm, mouth, thickness=1.1,
+                                center_idx=MAT_DARK, rim_idx=MAT_SHELL,
+                                inward=Vector((0.0, -2.6, 0.0)),
+                                label=f"socket px={px}")
+
+    # ---- POWER / RESET wells recessed into the front below the fascia ----
+    for px, pw, pd in ((-84.0, 30.0, 18.0), (84.0, 24.0, 16.0)):
+        well_faces = [f for f in bm.faces
+                      if f.normal.y < -0.7
+                      and _face_center(f).y < -82.0 and _face_center(f).y > -100.0
+                      and abs(_face_center(f).z - 10.0) < 9.0
+                      and abs(_face_center(f).x - px) < pw * 0.5 + 2.0]
+        carved += _inset_recess(bm, well_faces, thickness=0.6,
+                                center_idx=MAT_DARK, rim_idx=MAT_SHELL,
+                                inward=Vector((0.0, -2.2, 0.0)),
+                                label=f"well px={px}")
+
+    # ---- top deck: inset border around the memory-expansion cover ----
+    top_faces = [f for f in bm.faces if f.normal.z > 0.7]
+    mem_faces = [f for f in top_faces
+                 if abs(_face_center(f).x - 0.0) < 30.0 and abs(_face_center(f).y + 30.0) < 24.0
+                 and _face_center(f).z > 40.0]
+    carved += _inset_recess(bm, mem_faces, thickness=0.6,
+                            center_idx=MAT_DARK, rim_idx=MAT_SHELL,
+                            inward=Vector((0.0, 0.0, 0.0)),
+                            label="memory cover")
+
+    # ---- cartridge bay: recessed slot well in the top rear deck ----
+    bay_faces = [f for f in top_faces
+                 if abs(_face_center(f).x) < 82.0 and 28.0 < _face_center(f).y < 56.0
+                 and _face_center(f).z > 44.0]
+    carved += _inset_recess(bm, bay_faces, thickness=0.8,
+                            center_idx=MAT_DARK, rim_idx=MAT_SHELL,
+                            inward=Vector((0.0, 0.0, -3.0)),
+                            label="cartridge bay")
+
+    # ---- vent grille: recessed band behind the cartridge slot ----
+    vent_faces = [f for f in top_faces
+                  if abs(_face_center(f).x) < 74.0 and -20.0 < _face_center(f).y < 10.0
+                  and _face_center(f).z > 44.0]
+    carved += _inset_recess(bm, vent_faces, thickness=0.6,
+                            center_idx=MAT_DARK, rim_idx=MAT_SHELL,
+                            inward=Vector((0.0, 0.0, -1.6)),
+                            label="vent grille")
+
+    print(f"[n64] console shell carved faces total: {carved}")
+    bmesh.ops.recalc_face_normals(bm, faces=list(bm.faces))
+    ob = _ob_from_bm("n64_console_shell", bm, [shell, dark], smooth=True)
+
+    world = Matrix.Translation(Vector(N64_AT))
+    bake_matrix(ob, world)
+    return {
+        "ob": ob,
+        "bm_face_count": len(ob.data.polygons),
+        "ports": [world @ Vector((x, -95.0, 16.0)) for x in (-78.0, -42.0, 42.0, 78.0)],
+    }
+
+
+# ---------------------------------------------------------------------------
+# front lockup, cartridge, rear/bottom details (separate small objects seated
+# flush on the carved shell - typography and removable parts, not floating
+# geometry boxes)
 # ---------------------------------------------------------------------------
 def _build_n64_logo(objs, mats, cx, cy, cz, scale=1.0):
     """The four-colour N, hand-built from four prisms (our reproduction)."""
@@ -163,7 +293,6 @@ def _build_n64_logo(objs, mats, cx, cy, cz, scale=1.0):
     leg_w = 3.8 * scale
     leg_h = 15.0 * scale
     depth = 1.4
-    # left leg (blue) and the two right-leg segments (yellow over red)
     objs.append(rounded_box("n64_logo_left", leg_w, depth, leg_h, 0.5, 2, accent,
                             center=(cx - 6.5 * scale, cy, cz)))
     objs.append(rounded_box("n64_logo_upper", leg_w, depth, leg_h * 0.52, 0.5, 2,
@@ -175,88 +304,71 @@ def _build_n64_logo(objs, mats, cx, cy, cz, scale=1.0):
     objs.append(diag)
 
 
-def _build_front(mats, objs):
+def _build_front_detail(mats, objs, n64_top):
     shell, dark = mats["shell"], mats["dark"]
 
-    # Black control panel; its 18 mm height carries the two-line lockup.
-    objs.append(rounded_box("n64_front_panel", 190.0, 4.0, 22.0, 4.5, 4, dark,
-                            center=(0.0, -96.7, 33.0)))
-    word = text_mesh("n64_wordmark", "NINTENDO 64", 6.8, 0.5, 0.12, shell,
+    # wordmark above the four-colour N, seated flush on the dark fascia
+    word = text_mesh("n64_wordmark", "NINTENDO 64", 7.2, 0.5, 0.12, shell,
                      resolution_u=8, bevel_resolution=2)
-    bake_place(word, (0.0, -98.8, 40.5), rot_x=math.radians(90.0))
+    bake_place(word, (0.0, -98.8, 45.5), rot_x=math.radians(90.0))
     objs.append(word)
-    _build_n64_logo(objs, mats, 0.0, -98.7, 30.5, scale=0.95)
+    _build_n64_logo(objs, mats, 0.0, -98.7, 31.0, scale=1.15)
 
-    # four oval controller ports, two either side of the wordmark
+    # port numerals below each socket (light shell ink on the dark panel)
     for idx, px in enumerate((-78.0, -42.0, 42.0, 78.0)):
-        objs.append(rounded_box("n64_port_rim", 30.0, 3.0, 14.0, 6.5, 7, shell,
-                                center=(px, -96.4, 16.0)))
-        objs.append(rounded_box("n64_port_recess", 22.0, 2.2, 9.0, 4.0, 4, dark,
-                                center=(px, -97.5, 16.0)))
-        for k in (-5.5, 0.0, 5.5):
-            objs.append(cylinder("n64_port_pin", 2.0, 1.4, 20, dark,
-                                 center=(px + k, -98.2, 16.0), axis='Y'))
-        num = text_mesh("n64_port_number", str(idx + 1), 4.2, 0.3, 0.06, shell,
+        num = text_mesh("n64_port_number", str(idx + 1), 3.2, 0.3, 0.06, shell,
                         resolution_u=4, bevel_resolution=1)
-        bake_place(num, (px, -96.8, 5.5), rot_x=math.radians(90.0))
+        bake_place(num, (px, -97.6, 6.5), rot_x=math.radians(90.0))
         objs.append(num)
 
     # red POWER LED lens in a dark recess, below the panel on the left
-    objs.append(rounded_box("n64_led_recess", 14.0, 1.5, 5.0, 2.2, 3, dark,
-                            center=(-26.0, -96.2, 6.8)))
     objs.append(rounded_box("n64_led", 8.0, 1.3, 3.0, 1.3, 3, mats["glass"],
-                            center=(-26.0, -96.8, 6.8)))
+                            center=(-26.0, -97.4, 7.0)))
 
 
-def _build_top(mats, objs):
+def _build_top_detail(mats, objs):
     shell, dark = mats["shell"], mats["dark"]
 
-    # POWER slider and RESET button in their recessed ovals.
-    for name, px, well_w, well_d, cap_w, cap_d in (
-            ("power", -84.0, 30.0, 18.0, 20.0, 9.0),
-            ("reset", 84.0, 24.0, 16.0, 13.0, 9.0)):
+    # POWER slider and RESET button: dark caps seated on the top deck.
+    for name, px, cap_w, cap_d in (
+            ("power", -84.0, 20.0, 9.0), ("reset", 84.0, 13.0, 9.0)):
         top = n64_top(px, -58.0)
         slope = _top_slope(px, -58.0)
-        well = rounded_box("n64_" + name + "_well", well_w, well_d, 2.6, 6.0, 4, dark)
-        bake_place(well, (px, -58.0, top + 0.7), rot_x=slope)
-        objs.append(well)
         cap = rounded_box("n64_" + name + "_switch", cap_w, cap_d, 5.0, 2.2, 4, dark)
-        bake_place(cap, (px, -58.0, top + 2.6), rot_x=slope)
+        bake_place(cap, (px, -58.0, top + 0.9), rot_x=slope)
         objs.append(cap)
         label = text_mesh("n64_" + name + "_label", name.upper(), 3.2, 0.35, 0.06,
                           shell, resolution_u=4, bevel_resolution=1)
-        bake_place(label, (px, -68.5, n64_top(px, -68.5) + 0.2), rot_x=slope)
+        bake_place(label, (px, -69.0, n64_top(px, -69.0) + 0.2), rot_x=slope)
         objs.append(label)
 
-    # memory-expansion cover and its little latch, on the front centre deck.
+    # memory-expansion cover and its little latch, seated in the inset border.
     mx, my = 0.0, -30.0
     mtop = n64_top(mx, my)
     mslope = _top_slope(mx, my)
-    cover = rounded_box("n64_memory_cover", 56.0, 44.0, 2.2, 6.0, 4, dark)
-    bake_place(cover, (mx, my, mtop + 0.6), rot_x=mslope)
+    cover = rounded_box("n64_memory_cover", 56.0, 44.0, 2.2, 6.0, 4, dark,
+                        center=(mx, my, mtop + 1.0))
+    bake_place(cover, (mx, my, mtop + 1.0), rot_x=mslope)
     objs.append(cover)
     lid = rounded_box("n64_memory_lid", 26.0, 18.0, 1.4, 3.0, 3, dark)
-    bake_place(lid, (mx, my - 6.0, mtop + 1.6), rot_x=mslope)
+    bake_place(lid, (mx, my - 6.0, mtop + 2.0), rot_x=mslope)
     objs.append(lid)
     latch = rounded_box("n64_memory_latch", 9.0, 5.0, 2.0, 1.2, 3, shell)
-    bake_place(latch, (mx, my + 17.0, mtop + 1.7), rot_x=mslope)
+    bake_place(latch, (mx, my + 17.0, mtop + 2.1), rot_x=mslope)
     objs.append(latch)
     label = text_mesh("n64_memory_label", "MEMORY EXPANSION", 2.5, 0.3, 0.04, shell,
                       resolution_u=4, bevel_resolution=1)
-    bake_place(label, (mx, my - 20.0, n64_top(mx, my - 20.0) + 1.5), rot_x=mslope)
+    bake_place(label, (mx, my - 21.0, n64_top(mx, my - 21.0) + 1.5), rot_x=mslope)
     objs.append(label)
 
-    # top vent grille: twenty angled fins on a recessed dark base plate.
+    # top vent grille: twenty angled fins set in the recessed vent band.
     vy = -6.0
     vtop = n64_top(0.0, vy)
     vslope = _top_slope(0.0, vy)
-    base = rounded_box("n64_vent_base", 148.0, 40.0, 1.6, 2.0, 3, dark)
-    bake_place(base, (0.0, vy, vtop - 0.2), rot_x=vslope)
-    objs.append(base)
     for i in range(20):
         vx = -70.0 + 7.35 * i
-        z = n64_top(vx, vy) + 0.7
-        fin = rounded_box("n64_vent_fin", 3.0, 29.0, 1.4, 0.35, 2, dark)
+        z = n64_top(vx, vy) + 0.55
+        fin = rounded_box("n64_vent_fin", 4.0, 29.0, 0.8, 0.3, 2, dark)
         bake_place(fin, (vx, vy, z), rot_x=vslope, rot_z=math.radians(9.0))
         objs.append(fin)
 
@@ -280,7 +392,7 @@ def _build_top(mats, objs):
                 "n64_side_vent", 0.9, 13.0, 3.2, 0.9, 3, dark,
                 center=(side * 130.2, 42.0 + k * 9.0, 48.0)))
 
-    # ---- cartridge slot, flap, cartridge ---------------------------------
+    # ---- cartridge slot, flap, cartridge ----
     sy = 42.0
     stop = n64_top(0.0, sy)
     objs.append(ring_solid(
@@ -359,24 +471,14 @@ def _build_rear_bottom(mats, objs):
 # console assembly
 # ---------------------------------------------------------------------------
 def build_console(mats, location):
-    dark = mats["dark"]
-    objs = []
-
-    # two shells with a slight step at the moulded part line
-    objs.append(rounded_solid(
-        "n64_lower_shell", 256.0, 186.0, 35.0, lambda x, y: 20.0, 5.0, dark,
-        top_edge=2.5, bottom_edge=5.0, seg=52, rings=10, edge_rings=3,
-        bottom_rings=8))
-    objs.append(rounded_solid(
-        "n64_upper_shell", 260.0, 190.0, 35.0, n64_top, 18.0, dark,
-        top_edge=7.0, bottom_edge=2.5, seg=54, rings=42, edge_rings=8,
-        bottom_rings=8))
-
-    _build_front(mats, objs)
-    _build_top(mats, objs)
-    _build_rear_bottom(mats, objs)
-
-    place(objs, location)
+    shell_detail = []
+    shell_info = _build_console_shell(mats)
+    objs = [shell_info["ob"]]
+    _build_front_detail(mats, shell_detail, n64_top)
+    _build_top_detail(mats, shell_detail)
+    _build_rear_bottom(mats, shell_detail)
+    place(shell_detail, location)
+    objs.extend(shell_detail)
     world = Matrix.Translation(Vector(location))
     return {
         "objs": objs,
@@ -385,11 +487,8 @@ def build_console(mats, location):
 
 
 # ---------------------------------------------------------------------------
-# three-prong controller
+# three-prong controller: one shell, loop-cut, with the controls in wells
 # ---------------------------------------------------------------------------
-# The top-down reference photo is almost square (roughly 1220 x 1200 px). The
-# first pass was 156 x 117 mm, which read as three stub lobes; the prongs below
-# bring the depth to 158 mm and match the photographed silhouette.
 CTRL_OUTLINE = [
     (-58.0, 48.0), (58.0, 48.0),                    # top edge
     (70.0, 44.0), (76.0, 34.0), (78.0, 20.0), (78.0, 4.0), (76.0, -14.0),
@@ -404,17 +503,241 @@ CTRL_OUTLINE = [
 ]
 
 
+# Recesses cut into the controller deck: (centre, mouth radius, depth). Every
+# control sits on the floor of its own well, so nothing floats on the surface.
+CTRL_WELLS = {
+    "dpad": ((-48.0, 6.0), 14.8, 1.6),
+    "stick": ((0.0, -28.0), 12.0, 2.4),
+    "start": ((-4.0, 24.0), 8.4, 1.2),
+    "b": ((16.0, 4.0), 9.2, 1.2),
+    "a": ((32.0, -6.0), 9.2, 1.2),
+    "c_up": ((42.0, 34.0), 7.6, 1.0),
+    "c_left": ((28.0, 22.0), 7.6, 1.0),
+    "c_right": ((56.0, 22.0), 7.6, 1.0),
+    "c_down": ((42.0, 10.0), 7.6, 1.0),
+}
+
+
+def ctrl_floor(name):
+    """Deck height of a well floor (0.35 mm below it seats the part)."""
+    return CTRL_H - CTRL_WELLS[name][2] - 0.35
+
+
+def _loop_cut(bm, axis, value):
+    """Slice the whole shell with one axis-aligned plane (a real edge loop)."""
+    if axis == "x":
+        co, no = (value, 0.0, 0.0), (1.0, 0.0, 0.0)
+    elif axis == "y":
+        co, no = (0.0, value, 0.0), (0.0, 1.0, 0.0)
+    else:
+        co, no = (0.0, 0.0, value), (0.0, 0.0, 1.0)
+    bmesh.ops.bisect_plane(
+        bm, geom=list(bm.verts) + list(bm.edges) + list(bm.faces),
+        plane_co=co, plane_no=no,
+        clear_outer=False, clear_inner=False, dist=0.002)
+
+
+def _deck_faces(bm):
+    bm.faces.ensure_lookup_table()
+    return [f for f in bm.faces
+            if f.normal.z > 0.85 and _face_center(f).z > CTRL_H - 0.6]
+
+
+def _well_region(bm, cx, cy, radius, tol=0.0):
+    """Connected deck faces lying wholly inside the well circle.
+
+    Fully-inside faces keep every vertex at or within the radius, so pulling
+    the boundary out onto the circle cannot leave an interior vertex bulging
+    through the mouth.  ``tol`` lets a caller re-select the region after the
+    boundary has been snapped onto the circle, where float error puts those
+    vertices a hair outside ``radius``.
+    """
+    r2 = (radius + tol) ** 2
+    deck = [f for f in _deck_faces(bm)
+            if all((v.co.x - cx) ** 2 + (v.co.y - cy) ** 2 <= r2
+                   for v in f.verts)]
+    if not deck:
+        return []
+    seed = min(deck, key=lambda f: (_face_center(f).x - cx) ** 2
+               + (_face_center(f).y - cy) ** 2)
+    deck_set = set(deck)
+    region = {seed}
+    stack = [seed]
+    while stack:
+        f = stack.pop()
+        for e in f.edges:
+            for lf in e.link_faces:
+                if lf in deck_set and lf not in region:
+                    region.add(lf)
+                    stack.append(lf)
+    return list(region)
+
+
+def _round_mouth(bm, cx, cy, radius, max_chord=3.9):
+    """Split boundary chords so the snapped mouth has no flat spot."""
+    sel = _well_region(bm, cx, cy, radius)
+    for _ in range(3):
+        if not sel:
+            return sel
+        sel_set = set(sel)
+        long_edges = {e for f in sel for e in f.edges
+                      if sum(1 for lf in e.link_faces if lf in sel_set) == 1
+                      and e.calc_length() > max_chord}
+        if not long_edges:
+            break
+        bmesh.ops.subdivide_edges(bm, edges=list(long_edges), cuts=1,
+                                  use_grid_fill=False)
+        bm.faces.ensure_lookup_table()
+        sel = _well_region(bm, cx, cy, radius)
+    return sel
+
+
+def _carve_well(bm, name):
+    """Cut one circular recess into the loop-cut deck.
+
+    The quad grid gives a ragged stair-step mouth, so the boundary ring is
+    pulled onto the true circle first; the inset ring then becomes the dark
+    well wall and the centre faces are translated down to the floor.
+    """
+    (cx, cy), radius, depth = CTRL_WELLS[name]
+    sel = _round_mouth(bm, cx, cy, radius)
+    if not sel:
+        print(f"[n64] well {name}: 0 faces matched - selection too tight")
+        return 0
+    sel_set = set(sel)
+    mouth = set()
+    for f in sel:
+        for e in f.edges:
+            for lf in e.link_faces:
+                if lf not in sel_set:
+                    mouth.update(e.verts)
+    for v in mouth:
+        dx, dy = v.co.x - cx, v.co.y - cy
+        r = math.hypot(dx, dy)
+        if r > 1e-6:
+            v.co.x = cx + dx / r * radius
+            v.co.y = cy + dy / r * radius
+    # Two boundary verts can land on the same point of the circle (sometimes
+    # on an existing deck vertex); welding the whole mesh at 0.1 um merges
+    # only exact duplicates and keeps the mouth a simple loop, so the inset
+    # below cannot leave a zero-length edge in the finished shell.
+    bmesh.ops.remove_doubles(bm, verts=list(bm.verts), dist=1e-4)
+    bm.verts.ensure_lookup_table()
+    bm.faces.ensure_lookup_table()
+    sel = _well_region(bm, cx, cy, radius, tol=1e-3)
+    if not sel:
+        print(f"[n64] well {name}: lost its faces when welding the mouth")
+        return 0
+    sel_set = set(sel)
+    for f in sel:
+        for e in f.edges:
+            for lf in e.link_faces:
+                if lf not in sel_set:
+                    for v in e.verts:
+                        dx, dy = v.co.x - cx, v.co.y - cy
+                        r = math.hypot(dx, dy)
+                        if r > 1e-6:
+                            v.co.x = cx + dx / r * radius
+                            v.co.y = cy + dy / r * radius
+    ring = bmesh.ops.inset_region(bm, faces=sel, thickness=1.15,
+                                  depth=0.0, use_even_offset=True)
+    for f in sel:
+        f.material_index = MAT_SHELL
+    for f in ring["faces"]:
+        f.material_index = MAT_DARK
+    floor = set()
+    for f in sel:
+        floor.update(f.verts)
+    bmesh.ops.translate(bm, verts=list(floor), vec=(0.0, 0.0, -depth))
+    print(f"[n64] well {name}: {len(sel)} faces carved "
+          f"(r={radius:.1f}, d={depth:.1f}, floor z={CTRL_H - depth:.1f})")
+    return len(sel)
+
+
+def _build_controller_shell(mats):
+    shell, dark = mats["shell"], mats["dark"]
+
+    ob = _outline_prism_local("n64_controller", CTRL_OUTLINE, 0.0, CTRL_H,
+                              shell, bevel=4.5, bevel_seg=5)
+    bm = bmesh.new()
+    bm.from_mesh(ob.data)
+    # drop the single-material object so only the multi-material shell remains
+    me = ob.data
+    bpy.data.objects.remove(ob, do_unlink=True)
+    bpy.data.meshes.remove(me)
+    bm.faces.ensure_lookup_table()
+    for f in bm.faces:
+        f.material_index = MAT_SHELL
+
+    # Real edge loops across the whole shell: the deck stops being one n-gon
+    # and every detail below is cut into the same continuous quad grid.
+    step = 3.2
+    x = -78.4
+    while x < 78.4:
+        _loop_cut(bm, "x", round(x, 4))
+        x += step
+    y = -110.4
+    while y < 48.4:
+        _loop_cut(bm, "y", round(y, 4))
+        y += step
+    for z in (16.4, 18.2):
+        _loop_cut(bm, "z", z)
+
+    # moulded part line: a real groove cut round the seam (dark floor)
+    seam = [f for f in bm.faces
+            if 16.5 < _face_center(f).z < 18.1 and abs(f.normal.z) < 0.35]
+    if seam:
+        ring = bmesh.ops.inset_region(bm, faces=seam, thickness=0.5,
+                                      depth=-0.55, use_even_offset=True)
+        for f in seam:
+            f.material_index = MAT_DARK
+        for f in ring["faces"]:
+            f.material_index = MAT_DARK
+        print(f"[n64] controller seam: {len(seam)} faces grooved")
+    else:
+        print("[n64] controller seam: 0 faces matched - selection too tight")
+
+    carved = sum(_carve_well(bm, name) for name in CTRL_WELLS)
+    print(f"[n64] controller wells: {carved} faces carved "
+          f"over {len(CTRL_WELLS)} wells")
+
+    bmesh.ops.recalc_face_normals(bm, faces=list(bm.faces))
+    ob = _ob_from_bm("n64_controller", bm, [shell, dark], smooth=True)
+    return ob
+
+
+def _outline_prism_local(name, pts, z0, z1, mat, bevel=0.0, bevel_seg=3,
+                         smooth=True):
+    """Closed prism over a top-view outline (local coords, no placement)."""
+    bm = bmesh.new()
+    top = [bm.verts.new((x, y, z1)) for x, y in pts]
+    bot = [bm.verts.new((x, y, z0)) for x, y in pts]
+    bm.faces.new(top)
+    bm.faces.new(list(reversed(bot)))
+    n = len(pts)
+    for i in range(n):
+        j = (i + 1) % n
+        bm.faces.new((bot[i], bot[j], top[j], top[i]))
+    bmesh.ops.recalc_face_normals(bm, faces=list(bm.faces))
+    if bevel > 0.0:
+        # profile=0.5 is a true circular fillet: without it bmesh's default
+        # profile collapses the ring onto the edge and the "round" becomes a
+        # raised plateau with a sheer 4.5 mm step.
+        bmesh.ops.bevel(
+            bm, geom=list(bm.verts) + list(bm.edges) + list(bm.faces),
+            offset=bevel, segments=bevel_seg, affect='EDGES',
+            clamp_overlap=True, profile=0.5)
+    return _ob_from_bm(name, bm, [mat], smooth=smooth)
+
+
 def _controller_logo(mats, objs):
-    # the moulded NINTENDO oval on the top face; our own typography, dark like
-    # the recessed lettering on the grey controller
     dark = mats["dark"]
-    ring = ring_solid("n64_ctrl_badge_oval", _ellipse_loop(19.0, 5.6, 40),
-                      _ellipse_loop(17.0, 3.9, 40), CTRL_H + 0.05,
-                      CTRL_H + 0.55, dark)
-    objs.append(ring)
-    word = text_mesh("n64_ctrl_wordmark", "NINTENDO", 3.0, 0.3, 0.05, dark,
+    zb = CTRL_H
+    # Wordmark on the clear deck below the cord boot; the old oval badge sat on
+    # top of the B well, so it is gone rather than floating over a recess.
+    word = text_mesh("n64_ctrl_wordmark", "NINTENDO", 2.4, 0.3, 0.05, dark,
                      resolution_u=5, bevel_resolution=1)
-    bake_place(word, (0.0, 34.0, CTRL_H + 0.25))
+    bake_place(word, (0.0, 34.8, zb + 0.25))
     objs.append(word)
 
 
@@ -423,113 +746,136 @@ def build_controller(mats, location, rot_z):
     green, yellow, red = (mats["accent_light"], mats["metal"], mats["glass"])
     objs = []
 
-    objs.append(_outline_prism("n64_controller", CTRL_OUTLINE, 0.0, CTRL_H,
-                               shell, bevel=1.8, bevel_seg=3))
-    # moulded part line: a 0.15 mm-proud dark band around the seam
-    objs.append(_outline_prism("n64_ctrl_seam",
-                               _scaled_outline(CTRL_OUTLINE, 1.004),
-                               16.6, 17.4, dark, bevel=0.0, bevel_seg=1,
-                               smooth=False))
+    # One shell: the part-line groove and every control well are cut into it.
+    objs.append(_build_controller_shell(mats))
 
-    # D-pad well and cross
-    objs.append(cylinder("n64_dpad_well", 21.0, 2.2, 64, dark,
-                         center=(-48.0, 6.0, CTRL_H - 0.5)))
-    objs.append(rounded_box("n64_dpad_h", 30.0, 10.0, 3.6, 2.2, 5, dark,
-                            center=(-48.0, 6.0, CTRL_H + 1.4)))
-    objs.append(rounded_box("n64_dpad_v", 10.0, 30.0, 3.62, 2.2, 5, dark,
-                            center=(-48.0, 6.0, CTRL_H + 1.4)))
+    # ---- D-pad cross seated on the floor of its well ----
+    zf = ctrl_floor("dpad")
+    objs.append(rounded_box("n64_dpad_h", 26.0, 9.0, 3.6, 2.0, 5, dark,
+                            center=(-48.0, 6.0, zf + 1.5), profile=0.5))
+    objs.append(rounded_box("n64_dpad_v", 9.0, 26.0, 3.62, 2.0, 5, dark,
+                            center=(-48.0, 6.0, zf + 1.52), profile=0.5))
     objs.append(cylinder("n64_dpad_dimple", 3.0, 0.7, 24, dark,
-                         center=(-48.0, 6.0, CTRL_H + 3.2)))
+                         center=(-48.0, 6.0, zf + 3.3)))
 
-    # analog stick: dark well, grey shaft and ribbed cap
-    objs.append(cylinder("n64_stick_well", 20.0, 2.4, 72, dark,
-                         center=(0.0, -28.0, CTRL_H - 0.6)))
-    objs.append(cylinder("n64_stick_base", 10.0, 6.0, 48, dark,
-                         center=(0.0, -28.0, CTRL_H + 2.2)))
+    # ---- analog stick: base sits in the deep well, shaft rises to the cap ----
+    zs = CTRL_H
+    objs.append(cylinder("n64_stick_base", 10.0, 10.0, 48, dark,
+                         center=(0.0, -28.0, zs + 1.95)))
     objs.append(cylinder("n64_stick_shaft", 8.0, 8.0, 48, shell,
-                         center=(0.0, -28.0, CTRL_H + 8.0)))
+                         center=(0.0, -28.0, zs + 10.4)))
     objs.append(cylinder("n64_stick_cap", 11.0, 3.2, 48, shell,
-                         center=(0.0, -28.0, CTRL_H + 13.0), bevel=1.2,
-                         bevel_seg=3))
+                         center=(0.0, -28.0, zs + 13.5), bevel=1.2,
+                         bevel_seg=3, profile=0.5))
     for r in (8.0, 6.2, 4.4):
         objs.append(cylinder("n64_stick_ring", r, 0.35, 40, dark,
-                             center=(0.0, -28.0, CTRL_H + 14.75)))
+                             center=(0.0, -28.0, zs + 15.2)))
 
-    # Start (red) and A/B/C face buttons
-    def face_button(name, x, y, radius, height, mat, glyph):
-        objs.append(cylinder(name + "_bezel", radius + 1.8, 1.0, 48, dark,
-                             center=(x, y, CTRL_H + 0.2)))
+    # ---- Start (red) and A/B/C face buttons, each on its well floor ----
+    def face_button(name, x, y, radius, height, mat, glyph, floor):
+        objs.append(cylinder(name + "_bezel", radius + 1.2, 1.0, 48, dark,
+                             center=(x, y, floor + 0.25)))
         objs.append(dome(name, radius, height, 40, 18, mat,
-                         center=(x, y, CTRL_H + 0.6)))
+                         center=(x, y, floor + 0.65)))
         if glyph:
             size = radius * 0.72 if len(glyph) == 1 else 2.5
             t = text_mesh(name + "_glyph", glyph, size, 0.22, 0.03,
                           shell if mat is not red else dark, resolution_u=3,
                           bevel_resolution=1)
-            bake_place(t, (x, y, CTRL_H + 0.6 + radius * height + 0.12))
+            bake_place(t, (x, y, floor + 0.65 + radius * height + 0.12))
             objs.append(t)
 
-    face_button("n64_start", -4.0, 24.0, 6.0, 0.52, red, "START")
-    face_button("n64_b", 16.0, 4.0, 7.0, 0.52, green, "B")
-    face_button("n64_a", 32.0, -6.0, 7.0, 0.52, accent, "A")
+    face_button("n64_start", -4.0, 24.0, 6.0, 0.52, red, "START",
+                ctrl_floor("start"))
+    face_button("n64_b", 16.0, 4.0, 7.0, 0.52, green, "B", ctrl_floor("b"))
+    face_button("n64_a", 32.0, -6.0, 7.0, 0.52, accent, "A", ctrl_floor("a"))
     c_positions = {
-        "up": ((38.0, 32.0), 0.0),
-        "left": ((26.0, 20.0), -90.0),
-        "right": ((50.0, 20.0), 90.0),
-        "down": ((38.0, 8.0), 180.0),
+        "up": ((42.0, 34.0), 0.0),
+        "left": ((28.0, 22.0), -90.0),
+        "right": ((56.0, 22.0), 90.0),
+        "down": ((42.0, 10.0), 180.0),
     }
     for name, ((x, y), rot) in c_positions.items():
-        objs.append(cylinder("n64_c_" + name + "_bezel", 6.6, 0.9, 40, dark,
-                             center=(x, y, CTRL_H + 0.2)))
+        floor = ctrl_floor("c_" + name)
+        objs.append(cylinder("n64_c_" + name + "_bezel", 6.4, 0.9, 40, dark,
+                             center=(x, y, floor + 0.25)))
         objs.append(dome("n64_c_" + name, 5.2, 0.48, 36, 16, yellow,
-                         center=(x, y, CTRL_H + 0.6)))
+                         center=(x, y, floor + 0.65)))
         tri = _triangle("n64_c_" + name + "_glyph", 1.7, 0.25, dark,
-                        (x, y, CTRL_H + 3.9), rot_z=math.radians(rot))
+                        (x, y, floor + 3.35), rot_z=math.radians(rot))
         objs.append(tri)
 
     _controller_logo(mats, objs)
 
-    # shoulder buttons on the top-left/top-right edge
+    # shoulder buttons on the top-left/top-right edge, seated on the rim
     for sx, name, rot in ((-56.0, "L", 12.0), (56.0, "R", -12.0)):
+        zsh = CTRL_H - 2.2
         objs.append(rounded_box("n64_shoulder_" + name, 28.0, 10.0, 5.0, 2.6, 5,
-                                shell, center=(sx, 46.0, CTRL_H - 2.2)))
-        # a dark shadow gap where it meets the shell
+                                shell, center=(sx, 46.0, zsh), profile=0.5))
         objs.append(rounded_box("n64_shoulder_gap_" + name, 26.0, 2.0, 1.0, 0.5,
-                                2, dark, center=(sx, 49.0, CTRL_H - 3.6)))
+                                2, dark, center=(sx, 49.0, zsh - 1.4), profile=0.5))
 
     # Z trigger under the centre prong (visible from the front/below)
-    z = rounded_box("n64_z_trigger", 28.0, 20.0, 10.0, 5.0, 5, dark)
+    z = rounded_box("n64_z_trigger", 28.0, 20.0, 10.0, 5.0, 5, dark,
+                    profile=0.5)
     bake_place(z, (0.0, -68.0, 7.0), rot_x=math.radians(-18.0))
     objs.append(z)
 
+    # cord boot moulded into the rear of the deck: the cord leaves the top of
+    # the pad here, above the shell, so the tube can never cut through it
+    objs.append(cylinder("n64_cable_boot", 4.8, 8.0, 32, dark,
+                         center=(0.0, 42.0, CTRL_H + 2.5), bevel=1.4,
+                         bevel_seg=3, profile=0.5))
+
     m = place(objs, location, rot_z)
-    return {"objs": objs, "cable_anchor": m @ Vector((0.0, 46.0, 27.0))}
+    return {"objs": objs,
+            "cable_exit": m @ Vector((0.0, 43.0, CTRL_H + 6.0))}
 
 
+def _triangle(name, size, depth, mat, location, rot_z=0.0):
+    bm = bmesh.new()
+    pts = [(0.0, size), (-size * 0.9, -size * 0.55), (size * 0.9, -size * 0.55)]
+    lower = [bm.verts.new((x, y, 0.0)) for x, y in pts]
+    upper = [bm.verts.new((x, y, depth)) for x, y in pts]
+    bm.faces.new(upper)
+    bm.faces.new(list(reversed(lower)))
+    for i in range(3):
+        j = (i + 1) % 3
+        bm.faces.new((lower[i], lower[j], upper[j], upper[i]))
+    bmesh.ops.recalc_face_normals(bm, faces=list(bm.faces))
+    ob = new_obj(name, bm, mat, smooth=False)
+    bake_place(ob, location, rot_z=rot_z)
+    return ob
+
+
+# ---------------------------------------------------------------------------
+# cable: smooth draped cord from the pad's cord boot to port 4 (px = +78)
+# ---------------------------------------------------------------------------
 def build_cable(mats, start, end):
     shell, dark = mats["shell"], mats["dark"]
-    pts = [
-        start,
-        Vector((-20.0, -290.0, 32.0)),
-        Vector((-70.0, -289.0, 30.0)),
-        Vector((-130.0, -297.0, 28.0)),
-        Vector((-200.0, -298.0, 25.0)),
-        Vector((-260.0, -299.0, 22.0)),
-        Vector((-290.0, -298.0, 19.0)),
-        end + Vector((3.0, -2.0, 2.0)),
-        end,
-    ]
-    path = spline(pts, 88)
-    objs = [tube("n64_cable", path, 2.3, 14, dark)]
-    objs.append(rounded_box("n64_cable_strain", 11.0, 13.0, 9.0, 3.0, 5, dark,
-                            center=tuple(start + Vector((0.0, 4.0, 0.0)))))
-    objs.append(rounded_box("n64_plug", 26.0, 20.0, 15.0, 4.0, 5, shell,
-                            center=tuple(end + Vector((0.0, -4.0, 0.0)))))
-    objs.append(rounded_box("n64_plug_grip", 18.0, 2.0, 8.0, 0.8, 2, dark,
-                            center=tuple(end + Vector((0.0, -13.0, 0.0)))))
+
+    # A smooth draped arc: it starts above the deck inside the cord boot, arcs
+    # out in front of the console, and ends inside the connector plug. The
+    # plug (a separate part) is what seats in port 4, so the cord itself never
+    # reaches the console's stepped front fascia and cannot clip it.
+    p1 = start + Vector((-25.0, -25.0, 15.0))
+    p2 = Vector((end.x + 30.0, end.y - 40.0, 60.0))
+    p3 = Vector((end.x, end.y - 32.0, 40.0))
+    p4 = Vector((end.x, end.y - 20.0, 20.0))
+    cord_end = end + Vector((0.0, -8.0, 0.0))
+    path = spline([start, p1, p2, p3, p4, cord_end], 128)
+    objs = [tube("n64_cable", path, 2.4, 16, dark)]
+
+    # real connector plug seated in port 4
+    objs.append(rounded_box("n64_plug", 22.0, 16.0, 13.0, 3.0, 5, shell,
+                            center=tuple(end + Vector((0.0, -3.0, 0.0))),
+                            profile=0.5))
+    objs.append(rounded_box("n64_plug_grip", 16.0, 2.2, 8.0, 0.8, 2, dark,
+                            center=tuple(end + Vector((0.0, -11.0, 0.0))),
+                            profile=0.5))
     for k in range(3):
-        objs.append(cylinder("n64_plug_pin", 1.7, 1.0, 16, dark,
-                             center=tuple(end + Vector((-6.0 + k * 6.0, 4.5, 0.0))),
+        objs.append(cylinder("n64_plug_pin", 1.6, 1.0, 16, dark,
+                             center=tuple(end + Vector((-5.5 + k * 5.5, 4.0, 0.0))),
                              axis='Y'))
     return objs
 
@@ -549,5 +895,5 @@ def build(mats, stage):
         stage(tv_mats)
     console = build_console(mats, N64_AT)
     controller = build_controller(mats, N64_CTRL_AT, math.radians(N64_CTRL_ROT))
-    build_cable(mats, controller["cable_anchor"], console["ports"][0])
+    build_cable(mats, controller["cable_exit"], console["ports"][3])
     return ROOT

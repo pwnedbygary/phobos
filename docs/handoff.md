@@ -1,29 +1,65 @@
 # Phobos — Android Multi-System Emulator (ares fork) — HANDOFF
 
-## N64 diorama refined against the reference photos — 2026-11-25
+## N64 diorama remodel: molded-in shell details, controller wells, rerouted cord — 2026-11-25
 
-Committed locally on `feature/system-dioramas-n64-refined` (`9e97657c6`), on top of PR #357's `f595d4d6`, at
-the owner's choice to improve the model and previews before merging.
+Uncommitted work on `feature/system-dioramas-n64-refined`, HEAD e506ef8e3 (on top of PR #357's `f595d4d6`).
+The owner rejected the previous geometry: details floating off the console, the cord clipping through and not
+reading as a cord, and details pasted on as separate boxes/rings instead of modeled into the shell with loop
+cuts. None of this is committed, pushed, or touched against PR #357.
 
-- **Why**: the owner called the first N64 diorama a rough approximation. Against the Wikimedia hero and top-down
-  photos the console read as a flat slab (52 mm deck under a plateau hump) and the controller's three prongs were
-  only 119 mm deep on a 156 mm body, so they looked like stub lobes.
-- **What**: `n64_top` now rises from a 46 mm front deck to a 79 mm dome and falls 18 mm at the rear; the controller
-  outline is 156 x 158 mm with side tips at y=-84, a centre tip at y=-110 and notches at y=-26, with the stick,
-  Z trigger, shoulders, badge and cable anchor moved to match. `systems/n64.py` adds `PREVIEW_TARGET` and
-  `PREVIEW_CAMERAS`, and the registry plus `make_console.py` pass them through when present, so the front and
-  three-quarter previews frame the console's lockup and the controller; other systems keep the shared rig.
-- **Checks**: two no-preview rebuilds with Blender 5.2.3 produced the same sha256
-  (`7182711f…ff8874`, 2,969,372 B), and at the PR commit the SNES/NES rebuilds matched their committed files
-  (`63a34016…f0640c`, `3b3bd5e6…df905cee7`). The later master merge replaced `nes.glb` with master's
-  `ef71cfc1…b058766c`, which is the asset this merged tree carries. The three previews were regenerated at
-  1000 x 765, Cycles 48 samples,
-  and inspected. Independent review PASS on the frozen snapshot; the review's two doc nits and one dead constant
-  were corrected after it. Note: Blender 5.3.0 produced the same geometry/byte size but a different hash during the
-  MCP iteration (`.phobos-scratch/n64-refs/{rebuild-baseline,v2}.glb`, sha256 `a1703879…` and `505c47ab…`), so
-  determinism remains pinned to 5.2.3 built 2026-10-22.
-- **Limits**: still a stylised approximation, still seven materials, still a facsimile screen until the owner's
-  `refs/screens/n64.png` capture lands. No push; PR #357 is still open.
+- **Why**: rebuild the console and controller so details genuinely read as carved into one continuous quad-topology
+  shell, and reroute the cable as a real draped cord into the nearest socket (port 4, px = +78).
+- **What**: `tools/carts/console/phobos_console/systems/n64.py` now builds the console as a single multi-material
+  shell mesh whose black front fascia, four controller sockets, cartridge bay, vent grille and POWER/RESET wells are
+  cut in with bmesh ``inset_region`` plus ``bmesh.ops.translate`` and per-face ``material_index`` (seven-material
+  contract, shell/dark/accent/accent_light/metal/glass/screen); the memory-expansion cover is a separate lid
+  seated in an inset border rather than a carved recess. The controller is one shell cut
+  with real edge loops - axis-aligned bisect planes every 3.2 mm across X and Y plus two loops round the seam - so
+  the part line is a 1.3 mm groove inset into the shell, and the D-pad, analog stick, Start and the six face
+  buttons each sit on the floor of one of nine circular wells. A well starts from the deck faces that lie wholly
+  inside its radius, then the boundary ring is snapped onto the exact circle, inset 1.15 mm (dark wall) and
+  translated down to the floor, so the mouth is a true circle (max radial error 2 um, chord sag 0.14-0.45 mm) and
+  every control is seated below the deck instead of floating on it. The snapped boundary is welded before the
+  inset (two verts can land on the same point, sometimes an existing deck vertex), so every mouth stays one simple
+  loop with no duplicate vertex or zero-length edge. The cable is a smooth
+  Catmull-Rom draped arc that leaves the top of the pad through a moulded boot and ends inside the connector plug;
+  the plug (a separate part) seats in port 4, so the cord itself never reaches the console's stepped front fascia.
+  Module contract unchanged: ``ROOT``/``OUTPUT``/``PREVIEW_*`` names,
+  ``build(mats, stage)``, one ``n64_diorama`` root, seven single-sided materials, no images/cameras/lights in the
+  GLB, shared CRT from ``stage(tv_mats)``. ``PREVIEW_TARGET``/``PREVIEW_CAMERAS`` still frame the lockup and
+  controller; other systems keep the shared rig.
+- **Fillet fix**: while rebuilding the controller shell it turned out every shared helper's ``bmesh.ops.bevel``
+  call omitted ``profile``, and bmesh's default profile collapses the ring onto the edge - the 4.5 mm "round" on
+  the controller was really a raised plateau with a sheer 4.5 mm step (the console shell uses a loft, which is why
+  only the controller showed it). ``common.py`` now takes an explicit ``profile`` on ``rounded_box``,
+  ``cylinder`` and ``ring_solid``, defaulting to 0.0 so existing output is unchanged, and the N64 controller passes
+  0.5 for a true circular fillet. ``--system snes`` and ``--system nes`` were rebuilt after the change and still
+  match their committed files byte for byte.
+- **Checks**: two rebuilds with Blender 5.2.3 (built 2026-10-22) via
+  ``blender --background --python tools/carts/console/make_console.py -- --system n64 --output <glb> --previews
+  <dir> --samples 48`` produced the same sha256
+  ``23f30e23f91da8ac50f8db6fbd863e79b8de1d229032e8ac446a2f2608968a19`` (3,407,480 B), and the committed
+  asset matches both runs byte for byte. Stats: 77,498 Blender mesh verts, 147,526 triangles, 104,790 GLB
+  POSITION entries, bbox 640.6 x 717.7 x 361.1 mm (x -320.3..320.3, y -358.9..358.9, z 0.0..361.1), base on Z=0,
+  footprint centred on X=Y=0. One root ``n64_diorama``; exactly 7 single-sided materials; no images, textures,
+  cameras or lights; only ``tv_screen`` carries TEXCOORD_0; every node has an identity transform. The controller
+  mesh itself is watertight: 0 non-manifold edges, 0 zero-area faces, 0 zero-length edges, 0 duplicate-coordinate
+  vertices, 1 island, and all nine well mouths are single closed loops (every mouth vertex has exactly two mouth
+  neighbours; radial error <= 2 um). A BVH overlap test of the cord against the finished pair measured 0
+  overlapping triangle pairs against the controller shell and 0 against the console shell - the cord ends inside
+  the connector plug before reaching the console. An orthographic top render sampled
+  round each well measured the dark wall at 0.40-0.44 of the surrounding deck luminance, so all nine recesses read
+  all the way round. The final GLB was copied to
+  ``android/app/src/main/assets/carts/consoles/n64.glb`` and four previews (front, three-quarter,
+  angle-120 and close-up-front; 1000 x 765, Cycles 48 samples) to ``tools/carts/console/previews/``. SNES and NES rebuilds were
+  re-verified byte-identical to their committed files and are untouched. Previews were regenerated but not
+  inspected by eye in this environment; the geometry, seating, mouths and cable clearance were checked
+  numerically, so the look still needs the owner's eyes. Independent review of this snapshot is pending - do not
+  claim a review PASS.
+- **Limits**: still a stylised approximation against the documented photos/dimensions, still seven materials, still
+  a facsimile screen until the owner's ``refs/screens/n64.png`` capture lands, no baked textures or images in the
+  GLB, and the parts stay separate named meshes so the screen remains a clean target. No push; PR #357 is still
+  open.
 
 ## Coordinator docs: bounded waits for delegated workers — 2026-11-25
 
@@ -64,7 +100,8 @@ Branch `feature/system-dioramas-n64`, from master `a6260752e` (the merged dioram
   reference-accurate bar: the real hardware's shape, labels and button colours, not a made-up box. This is the
   first system authored on the merged one-file-per-system generator.
 - **What**: `tools/carts/console/phobos_console/systems/n64.py` (one discovered module; the only shared edits are
-  optional preview-camera overrides that other systems ignore) builds
+  optional preview-camera overrides plus a backward-compatible per-camera target option in `common.py`, which
+  other systems ignore) builds
   the NUS-001 beside the shared 14-inch CRT: bulbous charcoal shell with a low front deck and domed rear hump,
   the front black panel with the NINTENDO 64 wordmark and four-colour N logo (our own typed/extruded
   reproduction), four oval ports with pins and numerals, the top cartridge slot with a light-grey flap and the
@@ -72,13 +109,10 @@ Branch `feature/system-dioramas-n64`, from master `a6260752e` (the merged dioram
   expansion cover, side/rear vents and feet; the grey three-prong controller with D-pad, analog stick, red Start,
   blue A, green B, yellow C cluster, L/R, Z and a cable to port 1. `reference/n64.md` holds the sources,
   documented dimensions and checklist.
-- **Evidence**: `blender --background --python tools/carts/console/make_console.py -- --system n64` reproduces
-  the committed `android/app/src/main/assets/carts/consoles/n64.glb` byte for byte from two no-preview runs
-  (sha256 `7182711f605b887ba81e444dd0a181d75a84d43b1c967bb4d6feb5e142ff8874`, 2,969,372 B); 125,904 triangles,
-  66,745 mesh vertices, 91,598 GLB POSITION entries, one `n64_diorama` root, seven single-sided materials, only
-  `tv_screen` carrying TEXCOORD_0, no images/lights/cameras. The three committed previews are
-  `tools/carts/console/previews/n64-{front,three-quarter,angle-120}.png` (1000 x 765, Cycles, 48 samples).
-  `--system snes` and `--system nes` still rebuild their committed files byte for byte (`63a34016...`,
+- **Evidence (historical, superseded by the remodel entry above)**: an earlier revision verified that rebuilding
+  `android/app/src/main/assets/carts/consoles/n64.glb` reproduced the then-committed file byte for byte; the exact
+  figures from that earlier revision are not carried forward here. The current asset is verified in the remodel
+  entry above. `--system snes` and `--system nes` still rebuild their committed files byte for byte (`63a34016...`,
   `3b3bd5e6...`).
 - **Screen**: the preview rig supports `--screen <png>` (landed on master); the owner's real N64 capture at
   `refs/screens/n64.png` did not exist while the geometry was authored, so the committed previews show the

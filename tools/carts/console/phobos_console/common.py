@@ -194,7 +194,7 @@ def rounded_solid(name, w, dep, r, top_fn, bottom_z, mat,
 
 
 def rounded_box(name, w, dep, h, bevel, segments, mat, center=(0.0, 0.0, 0.0),
-                smooth=True):
+                smooth=True, profile=0.0):
     bm = bmesh.new()
     bmesh.ops.create_cube(bm, size=1.0)
     for v in bm.verts:
@@ -208,13 +208,14 @@ def rounded_box(name, w, dep, h, bevel, segments, mat, center=(0.0, 0.0, 0.0),
         segments=segments,
         affect='EDGES',
         clamp_overlap=True,
+        profile=profile,
     )
     bmesh.ops.translate(bm, verts=list(bm.verts), vec=Vector(center))
     return new_obj(name, bm, mat, smooth=smooth)
 
 
 def cylinder(name, radius, depth, seg, mat, center=(0.0, 0.0, 0.0),
-             axis='Z', bevel=0.0, bevel_seg=3, smooth=True):
+             axis='Z', bevel=0.0, bevel_seg=3, smooth=True, profile=0.0):
     bm = bmesh.new()
     bmesh.ops.create_cone(
         bm, cap_ends=True, cap_tris=False, segments=seg,
@@ -224,7 +225,7 @@ def cylinder(name, radius, depth, seg, mat, center=(0.0, 0.0, 0.0),
                if len(e.link_faces) == 2 and any(len(f.verts) > 4 for f in e.link_faces)]
         bmesh.ops.bevel(
             bm, geom=list(bm.verts) + rim, offset=bevel, segments=bevel_seg,
-            affect='EDGES', clamp_overlap=True)
+            affect='EDGES', clamp_overlap=True, profile=profile)
     if axis == 'Y':
         bmesh.ops.rotate(bm, verts=list(bm.verts), cent=(0.0, 0.0, 0.0),
                          matrix=Matrix.Rotation(math.pi * 0.5, 3, 'X'))
@@ -288,7 +289,7 @@ def loft_smooth(name, controls, samples, seg, mat, bottom_z=0.0, smooth=True):
 
 
 def ring_solid(name, outer_loop, inner_loop, z0, z1, mat, bevel=0.0,
-               bevel_seg=3, smooth=True):
+               bevel_seg=3, smooth=True, profile=0.0):
     """A picture-frame solid from two matching XY loops, extruded from z0 to z1."""
     bm = bmesh.new()
     n = len(outer_loop)
@@ -307,7 +308,8 @@ def ring_solid(name, outer_loop, inner_loop, z0, z1, mat, bevel=0.0,
     if bevel > 0.0:
         bmesh.ops.bevel(
             bm, geom=list(bm.verts) + list(bm.edges) + list(bm.faces),
-            offset=bevel, segments=bevel_seg, affect='EDGES', clamp_overlap=True)
+            offset=bevel, segments=bevel_seg, affect='EDGES', clamp_overlap=True,
+            profile=profile)
     return new_obj(name, bm, mat, smooth=smooth)
 
 
@@ -743,10 +745,14 @@ def render_previews(directory, samples=48, res=(1000, 765), prefix="",
 
     scene.view_settings.exposure = 0.55
     look_at = Vector(target)
-    for name, loc in cameras:
+    for entry in cameras:
+        # A camera may carry its own target as a third element; otherwise it
+        # uses the shared preview target. Older two-element entries are unchanged.
+        name, loc = entry[0], entry[1]
+        aim = Vector(entry[2]) if len(entry) > 2 else look_at
         loc = Vector(loc)
         cam.location = loc
-        cam.rotation_euler = (look_at - loc).normalized() \
+        cam.rotation_euler = (aim - loc).normalized() \
             .to_track_quat('-Z', 'Y').to_euler()
         scene.render.filepath = os.path.join(os.path.abspath(directory),
                                              prefix + name + ".png")

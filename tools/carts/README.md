@@ -255,8 +255,24 @@ Virtual-Console-style scene of the Nintendo 64 (NUS-001) beside the same 14-inch
 with the cartridge inserted and the grey three-prong controller and its cable in front. Like those files it is not
 a `bake-carts.mjs` output and not a cart shell; the CRT cabinet, screen target, material contract, studio lighting
 and preview rig are shared, so the family matches. The hardware is one discovered module,
-`phobos_console/systems/n64.py`; the only shared edits let a module supply its own preview framing
-(`PREVIEW_TARGET` / `PREVIEW_CAMERAS`), which every other system ignores.
+`phobos_console/systems/n64.py`; the other shared edits are backwards-compatible: an explicit bevel `profile`
+argument on the rounded helpers (default 0.0, so every other system's output is unchanged) and per-camera aiming in
+the preview rig, which a module opts into with `PREVIEW_TARGET` / `PREVIEW_CAMERAS`.
+
+The console was remodeled as ONE continuous quad-topology shell mesh whose details are cut into the shell with
+bmesh ``inset_region`` plus ``bmesh.ops.translate`` and per-face ``material_index`` regions — the black front
+fascia, the four controller sockets, the cartridge bay, the vent grille and the POWER/RESET wells are recesses in
+the shell with clean even edge loops, instead of separate boxes, rings or cylinders pasted on the surface. The
+memory-expansion cover is the one top-deck part that stays a separate lid, seated in an inset border. The
+controller was remodeled the same way: one shell cut with real edge loops
+(axis-aligned bisect planes every 3.2 mm plus two loops round the seam), so the part line is a groove inset into
+the plastic and the D-pad, analog stick, Start and six face buttons each sit on the floor of a circular well
+carved into the deck; the well mouth is snapped onto a true circle and the controls are lowered to the floor, so
+nothing floats on the surface. The snapped boundary is welded before the inset, so each mouth is one simple loop
+(no duplicate vertex or zero-length edge). The three-prong outline is unchanged. The cable is a
+smooth draped arc that leaves the top of the pad through a moulded boot and ends inside the connector plug, which
+seats in port 4 (px = +78, the nearest socket); a BVH test measures no overlap between the cord and the controller
+shell or the console chassis, so it does not clip through either.
 
 The model is reference-driven: `tools/carts/console/reference/n64.md` records the free photo sources, the
 documented 260 x 190 x 73 mm console and 116 x 76.6 x 18.5 mm Game Pak, the measured proportions and the feature
@@ -266,19 +282,26 @@ numbers and the cartridge label are reproduced as our own typed text and extrude
 photos; no image or font file is copied, and the reference photos stay in scratch.
 
 Units are millimetres: width on X, depth on Y, up on Z, with the console and TV facing -Y and the base on Z=0.
-The 640.6 x 723.5 x 361.1 mm bounding box is centred on X=Y=0, so a turntable about +Z spins the scene in place;
+The 640.6 x 717.7 x 361.1 mm bounding box is centred on X=Y=0, so a turntable about +Z spins the scene in place;
 `export_yup=True` gives the glTF convention (up +Y, the TV screen toward +Z, footprint centred on X=Z=0, base on
-Y=0). One root node `n64_diorama` carries 258 mesh parts: the Blender mesh has 66,745 vertices and 125,904
-triangles, and the GLB is 2,969,372 B with 91,598 POSITION entries after the exporter's normal splits.
+Y=0). One root node `n64_diorama` carries the mesh parts: the Blender mesh has 77,498 vertices and 147,526
+triangles, and the GLB is 3,407,480 B with 104,790 POSITION entries after the exporter's normal splits.
 
-The console is the bulbous charcoal shell: a 46 mm front deck rising to a 79 mm domed hump around the cartridge
-slot and light-grey flap, the front black panel carrying the NINTENDO 64 lockup, four oval controller ports with
-three pins each and 1-4 numerals, the top vent grille, POWER/RESET in recessed wells, the red POWER LED, the
-memory-expansion cover, side/rear vents and four feet. The 116 x 76.6 mm cartridge sits in the slot with its
-label panel. The controller is the grey three-prong pad, 156 x 158 mm like the near-square top-down photo: D-pad,
-grey analog stick, red Start, blue A, green B, yellow C cluster, tucked L/R shoulders, Z trigger below and the
-cable into console port 1. The first pass was 119 mm deep and 52 mm at the front deck; against the reference
-photos it read as three stub lobes on a flat slab, so the prongs and the dome were deepened.
+The console keeps the family's clean quad-loop shells over concentric rounded rectangles (no booleans or voxel
+remesh): a 46 mm front deck rising to a 79 mm pre-bay crown (about 77 mm after the bay), with a 12 mm recessed bay
+for the cartridge slot, light-grey flap and vent grille. The front black panel carries the NINTENDO 64 lockup and
+four-colour logo, with four controller sockets and port numerals below it; POWER/RESET sit in recessed wells with
+the red POWER LED, plus the memory-expansion cover, side/rear vents and four feet. The 116 x 76.6 mm cartridge sits
+in the slot with its label panel. The controller is a loop-cut shell over the 156 x 158 mm photographed outline,
+rotated -26 degrees like the hero shot: a quarter-round 4.5 mm fillet, a part-line groove round the seam, and nine
+circular wells for the D-pad, grey analog stick, red Start, blue A, green B and yellow C cluster, each control
+seated on its well floor; tucked L/R shoulders, Z trigger below and the cable into console port 4. The result is a
+stylised approximation, not a hand-sculpted replica or photogrammetric scan.
+
+The rounded helpers in `common.py` take an explicit bevel `profile` (default 0.0, which keeps the other systems'
+output unchanged); the N64 controller passes 0.5 for a true circular fillet. Without it bmesh's default profile
+collapses the bevel ring onto the edge, which turned the controller's 4.5 mm "round" into a raised plateau with a
+sheer 4.5 mm step. The console shell is lofted rather than bevelled, which is why only the controller showed it.
 
 Materials (seven, authored N64 colours): `shell` (controller, cartridge, port rims and label ink), `dark`
 (charcoal console and shared CRT cabinet, front panel, D-pad, stick well, cable, vents and feet), `accent` (N64
@@ -297,33 +320,33 @@ blender --background --python tools/carts/console/make_console.py -- \
     --system n64 --output android/app/src/main/assets/carts/consoles/n64.glb
 ```
 
-Add `--previews tools/carts/console/previews` to render `n64-front.png`, `n64-three-quarter.png` and
-`n64-angle-120.png` (1000 x 765, Cycles, 48 samples); they are illustrative renders, not assets, and re-running
+Add `--previews tools/carts/console/previews` to render `n64-front.png`, `n64-three-quarter.png`,
+`n64-angle-120.png` and `n64-close-up-front.png` (1000 x 765, Cycles, 48 samples); they are illustrative renders, not assets, and re-running
 the command regenerates them in place. This module supplies `PREVIEW_TARGET` and `PREVIEW_CAMERAS`, so the
 front and three-quarter views frame the console's lockup and the controller instead of putting the CRT between
 the camera and the hardware; the shared rig's default angles are unchanged for the other systems. The shared
-preview rig also takes `--screen <png>` for a real gameplay
-capture; the owner's `refs/screens/n64.png` did not exist while this asset was authored, so the committed
-previews show the shared facsimile frame. When the capture lands, re-run with
-`--screen refs/screens/n64.png`; the capture is preview-only, is never committed, and is never written into the
-GLB.
+preview rig also takes `--screen <png>` for a real gameplay capture; the owner's `refs/screens/n64.png` did not
+exist while this asset was authored, so the committed previews show the shared facsimile frame. When the capture
+lands, re-run with `--screen refs/screens/n64.png`; the capture is preview-only, is never committed, and is never
+written into the GLB.
 
-Two no-preview rebuilds and the committed file compare equal (sha256
-`7182711f605b887ba81e444dd0a181d75a84d43b1c967bb4d6feb5e142ff8874`, 2,969,372 B); determinism is proven only on
-Blender 5.2.3 built 2026-10-22, the build used here. `--system snes` still reproduces its committed file byte for
-byte (`63a34016...f0640c`); the PR branch's NES rebuild hash was `3b3bd5e6...df905cee7`, but the master merge in
-this branch carries master's `nes.glb` (`ef71cfc1...bb058766c`). `bake-carts.mjs --check` regenerates
-and compares the whole `assets/carts` tree, so it reports this authored file (like `snes.glb`, `nes.glb` and
-`carts/tape.glb`) as missing from its regeneration; no CI runs it, and this asset is verified by its own rebuild.
+Two rebuilds with Blender 5.2.3 (built 2026-10-22) produce the same sha256
+`23f30e23f91da8ac50f8db6fbd863e79b8de1d229032e8ac446a2f2608968a19` (3,407,480 B), and the committed file
+matches both runs byte for byte; determinism is proven only on Blender 5.2.3 built 2026-10-22, the build used here.
+`--system snes` still reproduces its committed file byte for byte (`63a34016...f0640c`); `--system nes` likewise
+(`ef71cfc1...bb058766c`). `bake-carts.mjs --check` regenerates and compares the whole `assets/carts` tree, so it
+reports this authored file (like `snes.glb`, `nes.glb` and `carts/tape.glb`) as missing from its regeneration; no
+CI runs it, and this asset is verified by its own rebuild.
 
 Limits and caveats: the model is a recognisable stylised approximation against the documented dimensions and the
-photos, not a photogrammetric replica. The seven-material contract cannot carry the console's two dark greys or
-the controller's four button colours separately: the console body and front panel share `dark`, C uses the
-satin-yellow `metal`, and Start uses the red `glass`; `reference/n64.md` lists those deviations. The cartridge is
-inserted with the flap retracted, the preview screen is facsimile until the owner's capture lands, and there are
-no baked textures or images in the GLB. The 258 parts stay separate so the screen remains a clean target and the
-parts remain editable; merging by material is a consumer-side optimisation. The CRT rig is shared, so changing it
-changes all three systems.
+photos, not a photogrammetric replica or hand sculpt. The seven-material contract cannot carry the console's two
+dark greys or the controller's four button colours separately: the console body and front panel share `dark`, C
+uses the satin-yellow `metal`, and Start uses the red `glass`; `reference/n64.md` lists those deviations. The
+cartridge is inserted with the flap retracted, the preview screen is facsimile until the owner's capture lands,
+and there are no baked textures or images in the GLB. The parts stay separate so the screen remains a clean target
+and the parts remain editable; merging by material is a consumer-side optimisation. The CRT rig is shared, so
+changing it changes all three systems. Details now read as molded into the shell and the cord reads as a cord,
+but remain stylised; independent review of this snapshot is pending — do not claim a review PASS.
 
 ## The diorama generator's layout (and how to add a system)
 
