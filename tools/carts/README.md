@@ -238,8 +238,9 @@ TV there.
 Virtual-Console-style scene of the Nintendo 64 (NUS-001) beside the same 14-inch 4:3 CRT TV as the SNES and NES,
 with the cartridge inserted and the grey three-prong controller and its cable in front. Like those files it is not
 a `bake-carts.mjs` output and not a cart shell; the CRT cabinet, screen target, material contract, studio lighting
-and preview rig are shared, so the family matches. It is one discovered module,
-`phobos_console/systems/n64.py`; no shared file was edited.
+and preview rig are shared, so the family matches. The hardware is one discovered module,
+`phobos_console/systems/n64.py`; the only shared edits let a module supply its own preview framing
+(`PREVIEW_TARGET` / `PREVIEW_CAMERAS`), which every other system ignores.
 
 The model is reference-driven: `tools/carts/console/reference/n64.md` records the free photo sources, the
 documented 260 x 190 x 73 mm console and 116 x 76.6 x 18.5 mm Game Pak, the measured proportions and the feature
@@ -249,17 +250,19 @@ numbers and the cartridge label are reproduced as our own typed text and extrude
 photos; no image or font file is copied, and the reference photos stay in scratch.
 
 Units are millimetres: width on X, depth on Y, up on Z, with the console and TV facing -Y and the base on Z=0.
-The 640.6 x 684.8 x 361.1 mm bounding box is centred on X=Y=0, so a turntable about +Z spins the scene in place;
+The 640.6 x 723.5 x 361.1 mm bounding box is centred on X=Y=0, so a turntable about +Z spins the scene in place;
 `export_yup=True` gives the glTF convention (up +Y, the TV screen toward +Z, footprint centred on X=Z=0, base on
-Y=0). One root node `n64_diorama` carries 258 mesh parts: the Blender mesh has 66,757 vertices and 125,928
-triangles, and the GLB is 2,966,960 B with 91,488 POSITION entries after the exporter's normal splits.
+Y=0). One root node `n64_diorama` carries 258 mesh parts: the Blender mesh has 66,745 vertices and 125,904
+triangles, and the GLB is 2,969,372 B with 91,598 POSITION entries after the exporter's normal splits.
 
-The console is the bulbous charcoal shell: a low front deck and a domed rear hump with the cartridge slot and
-light-grey flap, the front black panel carrying the NINTENDO 64 lockup, four oval controller ports with three pins
-each and 1-4 numerals, the top vent grille, POWER/RESET in recessed wells, the red POWER LED, the memory-expansion
-cover, side/rear vents and four feet. The 116 x 76.6 mm cartridge sits in the slot with its label panel. The
-controller is the grey three-prong pad: D-pad, grey analog stick, red Start, blue A, green B, yellow C cluster,
-tucked L/R shoulders, Z trigger below and the cable into console port 1.
+The console is the bulbous charcoal shell: a 46 mm front deck rising to a 79 mm domed hump around the cartridge
+slot and light-grey flap, the front black panel carrying the NINTENDO 64 lockup, four oval controller ports with
+three pins each and 1-4 numerals, the top vent grille, POWER/RESET in recessed wells, the red POWER LED, the
+memory-expansion cover, side/rear vents and four feet. The 116 x 76.6 mm cartridge sits in the slot with its
+label panel. The controller is the grey three-prong pad, 156 x 158 mm like the near-square top-down photo: D-pad,
+grey analog stick, red Start, blue A, green B, yellow C cluster, tucked L/R shoulders, Z trigger below and the
+cable into console port 1. The first pass was 119 mm deep and 52 mm at the front deck; against the reference
+photos it read as three stub lobes on a flat slab, so the prongs and the dome were deepened.
 
 Materials (seven, authored N64 colours): `shell` (controller, cartridge, port rims and label ink), `dark`
 (charcoal console and shared CRT cabinet, front panel, D-pad, stick well, cable, vents and feet), `accent` (N64
@@ -280,16 +283,19 @@ blender --background --python tools/carts/console/make_console.py -- \
 
 Add `--previews tools/carts/console/previews` to render `n64-front.png`, `n64-three-quarter.png` and
 `n64-angle-120.png` (1000 x 765, Cycles, 48 samples); they are illustrative renders, not assets, and re-running
-the command regenerates them in place. The shared preview rig also takes `--screen <png>` for a real gameplay
+the command regenerates them in place. This module supplies `PREVIEW_TARGET` and `PREVIEW_CAMERAS`, so the
+front and three-quarter views frame the console's lockup and the controller instead of putting the CRT between
+the camera and the hardware; the shared rig's default angles are unchanged for the other systems. The shared
+preview rig also takes `--screen <png>` for a real gameplay
 capture; the owner's `refs/screens/n64.png` did not exist while this asset was authored, so the committed
 previews show the shared facsimile frame. When the capture lands, re-run with
 `--screen refs/screens/n64.png`; the capture is preview-only, is never committed, and is never written into the
 GLB.
 
 Two no-preview rebuilds and the committed file compare equal (sha256
-`11f04276381fd49ebc44df5f333f885dcdc1b47e101d9becf369c0659516990e`, 2,966,960 B); determinism is proven only on
+`7182711f605b887ba81e444dd0a181d75a84d43b1c967bb4d6feb5e142ff8874`, 2,969,372 B); determinism is proven only on
 Blender 5.2.3 built 2026-10-22, the build used here. `--system snes` and `--system nes` still reproduce their
-committed files byte for byte (`63a34016...f0640c`, `3b3bd5e6...d905cee7`). `bake-carts.mjs --check` regenerates
+committed files byte for byte (`63a34016...f0640c`, `3b3bd5e6...df905cee7`). `bake-carts.mjs --check` regenerates
 and compares the whole `assets/carts` tree, so it reports this authored file (like `snes.glb`, `nes.glb` and
 `carts/tape.glb`) as missing from its regeneration; no CI runs it, and this asset is verified by its own rebuild.
 
@@ -314,12 +320,13 @@ changes all three systems.
 | `tools/carts/console/phobos_console/crt.py` | the shared 14-inch 4:3 CRT TV (`build_tv`, `TV_AT`, `add_crt`) |
 | `tools/carts/console/phobos_console/palette.py` | only the colours every stage draws the same (`SCREEN`, `SCREEN_GLOW`); each system owns its own palette |
 | `tools/carts/console/phobos_console/systems/__init__.py` | the registry: it discovers the modules beside it, validates them and builds `SYSTEMS`, plus the `STAGES` kinds |
-| `tools/carts/console/phobos_console/systems/<name>.py` | one module per system and its whole registration: `ROOT`, `OUTPUT`, `PALETTE`, `PREVIEW_PREFIX`, `PREVIEW_RES`, `STAGE`, `build(mats, stage)`, plus the console, controller and cable |
+| `tools/carts/console/phobos_console/systems/<name>.py` | one module per system and its whole registration: `ROOT`, `OUTPUT`, `PALETTE`, `PREVIEW_PREFIX`, `PREVIEW_RES`, `STAGE`, `build(mats, stage)`, plus the console, controller and cable; optional `PREVIEW_TARGET` / `PREVIEW_CAMERAS` override the shared preview framing |
 
 `systems/__init__.py` imports every non-underscore module in `systems/`, checks that it has the metadata above,
 that it has a `build(mats, stage)` callable and that its `STAGE` is a known kind, then builds the `SYSTEMS` row
 from it - keyed by the module name, so `--system n64` means `systems/n64.py`. Each row is `root` (the exported root
-node), `output` (the committed GLB path), `palette`, `builder`, `preview_prefix`, `preview_res` and `stage`. The
+node), `output` (the committed GLB path), `palette`, `builder`, `preview_prefix`, `preview_res` and `stage`, plus
+`preview_target` and `preview_cameras` when the module defines them. The
 stage kind selects a shared set piece: `diorama` places the CRT TV between the console and the controller, and
 `handheld` is `None`, so a handheld system can omit the CRT. The system module's `build(mats, stage)` places the
 console, calls `stage(mats)` (if any), then places the controller and cable, and returns its `ROOT` name;

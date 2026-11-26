@@ -131,8 +131,14 @@ def main():
 
     if args.previews:
         wire_screen_art(mats, screen=args.screen)
+        preview_opts = {}
+        if "preview_target" in cfg:
+            preview_opts["target"] = cfg["preview_target"]
+        if "preview_cameras" in cfg:
+            preview_opts["cameras"] = cfg["preview_cameras"]
         render_previews(args.previews, samples=args.samples,
-                        prefix=cfg["preview_prefix"], res=cfg["preview_res"])
+                        prefix=cfg["preview_prefix"], res=cfg["preview_res"],
+                        **preview_opts)
     print(f"DONE sha256={digest} bytes={size} verts={verts} tris={tris}")
 
 

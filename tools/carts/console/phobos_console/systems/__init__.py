@@ -74,6 +74,12 @@ def discover():
             "preview_res": module.PREVIEW_RES,
             "stage": module.STAGE,
         }
+        # Optional: a system may supply its own preview framing. Modules that
+        # do not define these keep the shared rig's defaults.
+        for attr, key in (("PREVIEW_TARGET", "preview_target"),
+                          ("PREVIEW_CAMERAS", "preview_cameras")):
+            if hasattr(module, attr):
+                systems[info.name][key] = getattr(module, attr)
     if not systems:
         raise RuntimeError(f"{__name__}: no system modules found")
     return systems, modules

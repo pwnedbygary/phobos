@@ -1,12 +1,36 @@
 # Phobos — Android Multi-System Emulator (ares fork) — HANDOFF
 
+## N64 diorama refined against the reference photos — 2026-11-25
+
+Uncommitted work on `feature/system-dioramas-n64` (PR #357), at the owner's choice to improve the model and
+previews before merging.
+
+- **Why**: the owner called the first N64 diorama a rough approximation. Against the Wikimedia hero and top-down
+  photos the console read as a flat slab (52 mm deck under a plateau hump) and the controller's three prongs were
+  only 119 mm deep on a 156 mm body, so they looked like stub lobes.
+- **What**: `n64_top` now rises from a 46 mm front deck to a 79 mm dome and falls 18 mm at the rear; the controller
+  outline is 156 x 158 mm with side tips at y=-84, a centre tip at y=-110 and notches at y=-26, with the stick,
+  Z trigger, shoulders, badge and cable anchor moved to match. `systems/n64.py` adds `PREVIEW_TARGET` and
+  `PREVIEW_CAMERAS`, and the registry plus `make_console.py` pass them through when present, so the front and
+  three-quarter previews frame the console's lockup and the controller; other systems keep the shared rig.
+- **Checks**: two no-preview rebuilds with Blender 5.2.3 produced the same sha256
+  (`7182711f…ff8874`, 2,969,372 B), and the SNES/NES rebuilds still match their committed hashes
+  (`63a34016…f0640c`, `3b3bd5e6…df905cee7`). The three previews were regenerated at 1000 x 765, Cycles 48 samples,
+  and inspected. Independent review PASS on the frozen snapshot; the review's two doc nits and one dead constant
+  were corrected after it. Note: Blender 5.3.0 produced the same geometry/byte size but a different hash during the
+  MCP iteration (`.phobos-scratch/n64-refs/{rebuild-baseline,v2}.glb`, sha256 `a1703879…` and `505c47ab…`), so
+  determinism remains pinned to 5.2.3 built 2026-10-22.
+- **Limits**: still a stylised approximation, still seven materials, still a facsimile screen until the owner's
+  `refs/screens/n64.png` capture lands. No push and no merge.
+
 ## Carts: the Nintendo 64 + cartridge + three-prong controller diorama — 2026-11-07
 
 Branch `feature/system-dioramas-n64`, from master `a6260752e` (the merged diorama generator).
 - **Why**: after the SNES and NES, the owner's 3D-console reference set needs the N64, held to the new
   reference-accurate bar: the real hardware's shape, labels and button colours, not a made-up box. This is the
   first system authored on the merged one-file-per-system generator.
-- **What**: `tools/carts/console/phobos_console/systems/n64.py` (one discovered module, no shared edits) builds
+- **What**: `tools/carts/console/phobos_console/systems/n64.py` (one discovered module; the only shared edits are
+  optional preview-camera overrides that other systems ignore) builds
   the NUS-001 beside the shared 14-inch CRT: bulbous charcoal shell with a low front deck and domed rear hump,
   the front black panel with the NINTENDO 64 wordmark and four-colour N logo (our own typed/extruded
   reproduction), four oval ports with pins and numerals, the top cartridge slot with a light-grey flap and the
@@ -16,8 +40,8 @@ Branch `feature/system-dioramas-n64`, from master `a6260752e` (the merged dioram
   documented dimensions and checklist.
 - **Evidence**: `blender --background --python tools/carts/console/make_console.py -- --system n64` reproduces
   the committed `android/app/src/main/assets/carts/consoles/n64.glb` byte for byte from two no-preview runs
-  (sha256 `11f04276381fd49ebc44df5f333f885dcdc1b47e101d9becf369c0659516990e`, 2,966,960 B); 125,928 triangles,
-  66,757 mesh vertices, 91,488 GLB POSITION entries, one `n64_diorama` root, seven single-sided materials, only
+  (sha256 `7182711f605b887ba81e444dd0a181d75a84d43b1c967bb4d6feb5e142ff8874`, 2,969,372 B); 125,904 triangles,
+  66,745 mesh vertices, 91,598 GLB POSITION entries, one `n64_diorama` root, seven single-sided materials, only
   `tv_screen` carrying TEXCOORD_0, no images/lights/cameras. The three committed previews are
   `tools/carts/console/previews/n64-{front,three-quarter,angle-120}.png` (1000 x 765, Cycles, 48 samples).
   `--system snes` and `--system nes` still rebuild their committed files byte for byte (`63a34016...`,

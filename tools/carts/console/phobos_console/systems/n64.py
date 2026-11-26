@@ -26,6 +26,15 @@ ROOT = "n64_diorama"
 OUTPUT = "android/app/src/main/assets/carts/consoles/n64.glb"
 PREVIEW_PREFIX = "n64-"
 PREVIEW_RES = (1000, 765)
+# The shared rig's default angles put the CRT between the camera and the
+# console's front panel. This set frames the hardware like the reference hero
+# shot: low front-left for the lockup and ports, then the full set.
+PREVIEW_TARGET = (-70.0, -110.0, 155.0)
+PREVIEW_CAMERAS = (
+    ("front", (-170.0, -1420.0, 400.0)),
+    ("three-quarter", (-880.0, -1080.0, 610.0)),
+    ("angle-120", (-1330.0, 790.0, 690.0)),
+)
 STAGE = "diorama"
 
 # ---------------------------------------------------------------------------
@@ -59,7 +68,7 @@ N64_AT = (-225.0, -200.0, 0.0)
 N64_CTRL_AT = (0.0, -330.0, 0.0)
 N64_CTRL_ROT = -8.0
 
-CTRL_W, CTRL_D, CTRL_H = 156.0, 119.0, 40.0
+CTRL_W, CTRL_D, CTRL_H = 156.0, 158.0, 40.0  # depth matches CTRL_OUTLINE and the top-down photo
 
 
 # ---------------------------------------------------------------------------
@@ -75,11 +84,16 @@ def _smooth(t):
 
 
 def n64_top(x, y):
-    """The bulbous top: low front deck, high domed hump, falling rear deck."""
-    s = _smooth((y + 90.0) / 120.0)
-    h = 52.0 + 20.0 * s
-    h += 4.0 * (1.0 - (x / 130.0) ** 2) * s
-    h -= 7.0 * _smooth((y - 45.0) / 50.0)
+    """The bulbous top: low front deck, high domed hump, falling rear deck.
+
+    The first pass read as a flat slab next to the reference photos. The rise is
+    now spread over 135 mm and the rear falls away by 18 mm, so the hump reads as
+    a dome around the cartridge slot instead of a plateau.
+    """
+    s = _smooth((y + 90.0) / 135.0)
+    h = 46.0 + 30.0 * s
+    h += 3.0 * (1.0 - (x / 130.0) ** 2) * s
+    h -= 18.0 * _smooth((y - 55.0) / 40.0)
     h += 0.3 * math.cos(math.pi * x / 260.0) * math.cos(math.pi * y / 190.0) ** 2
     return h
 
@@ -373,17 +387,20 @@ def build_console(mats, location):
 # ---------------------------------------------------------------------------
 # three-prong controller
 # ---------------------------------------------------------------------------
+# The top-down reference photo is almost square (roughly 1220 x 1200 px). The
+# first pass was 156 x 117 mm, which read as three stub lobes; the prongs below
+# bring the depth to 158 mm and match the photographed silhouette.
 CTRL_OUTLINE = [
-    (-58.0, 46.0), (58.0, 46.0),                    # top edge
-    (70.0, 42.0), (76.0, 32.0), (78.0, 18.0), (78.0, 2.0), (76.0, -14.0),
-    (72.0, -30.0), (66.0, -44.0), (58.0, -55.0), (48.0, -62.0), (40.0, -58.0),
-    (44.0, -46.0), (43.0, -18.0),                   # right notch
-    (19.0, -24.0), (18.0, -54.0), (14.0, -64.0), (7.0, -69.0), (0.0, -71.0),
-    (-7.0, -69.0), (-14.0, -64.0), (-18.0, -54.0), (-19.0, -24.0),
-    (-43.0, -18.0), (-44.0, -46.0),                 # left notch
-    (-40.0, -58.0), (-48.0, -62.0), (-58.0, -55.0), (-66.0, -44.0),
-    (-72.0, -30.0), (-76.0, -14.0), (-78.0, 2.0), (-78.0, 18.0),
-    (-76.0, 32.0), (-70.0, 42.0),
+    (-58.0, 48.0), (58.0, 48.0),                    # top edge
+    (70.0, 44.0), (76.0, 34.0), (78.0, 20.0), (78.0, 4.0), (76.0, -14.0),
+    (72.0, -36.0), (66.0, -58.0), (58.0, -74.0), (48.0, -84.0), (40.0, -79.0),
+    (44.0, -62.0), (43.0, -26.0),                   # right notch
+    (20.0, -34.0), (19.0, -72.0), (15.0, -90.0), (8.0, -105.0), (0.0, -110.0),
+    (-8.0, -105.0), (-15.0, -90.0), (-19.0, -72.0), (-20.0, -34.0),
+    (-43.0, -26.0), (-44.0, -62.0),                 # left notch
+    (-40.0, -79.0), (-48.0, -84.0), (-58.0, -74.0), (-66.0, -58.0),
+    (-72.0, -36.0), (-76.0, -14.0), (-78.0, 4.0), (-78.0, 20.0),
+    (-76.0, 34.0), (-70.0, 44.0),
 ]
 
 
@@ -397,7 +414,7 @@ def _controller_logo(mats, objs):
     objs.append(ring)
     word = text_mesh("n64_ctrl_wordmark", "NINTENDO", 3.0, 0.3, 0.05, dark,
                      resolution_u=5, bevel_resolution=1)
-    bake_place(word, (0.0, 32.0, CTRL_H + 0.25))
+    bake_place(word, (0.0, 34.0, CTRL_H + 0.25))
     objs.append(word)
 
 
@@ -426,17 +443,17 @@ def build_controller(mats, location, rot_z):
 
     # analog stick: dark well, grey shaft and ribbed cap
     objs.append(cylinder("n64_stick_well", 20.0, 2.4, 72, dark,
-                         center=(0.0, -10.0, CTRL_H - 0.6)))
+                         center=(0.0, -28.0, CTRL_H - 0.6)))
     objs.append(cylinder("n64_stick_base", 10.0, 6.0, 48, dark,
-                         center=(0.0, -10.0, CTRL_H + 2.2)))
+                         center=(0.0, -28.0, CTRL_H + 2.2)))
     objs.append(cylinder("n64_stick_shaft", 8.0, 8.0, 48, shell,
-                         center=(0.0, -10.0, CTRL_H + 8.0)))
+                         center=(0.0, -28.0, CTRL_H + 8.0)))
     objs.append(cylinder("n64_stick_cap", 11.0, 3.2, 48, shell,
-                         center=(0.0, -10.0, CTRL_H + 13.0), bevel=1.2,
+                         center=(0.0, -28.0, CTRL_H + 13.0), bevel=1.2,
                          bevel_seg=3))
     for r in (8.0, 6.2, 4.4):
         objs.append(cylinder("n64_stick_ring", r, 0.35, 40, dark,
-                             center=(0.0, -10.0, CTRL_H + 14.75)))
+                             center=(0.0, -28.0, CTRL_H + 14.75)))
 
     # Start (red) and A/B/C face buttons
     def face_button(name, x, y, radius, height, mat, glyph):
@@ -475,18 +492,18 @@ def build_controller(mats, location, rot_z):
     # shoulder buttons on the top-left/top-right edge
     for sx, name, rot in ((-56.0, "L", 12.0), (56.0, "R", -12.0)):
         objs.append(rounded_box("n64_shoulder_" + name, 28.0, 10.0, 5.0, 2.6, 5,
-                                shell, center=(sx, 44.0, CTRL_H - 2.2)))
+                                shell, center=(sx, 46.0, CTRL_H - 2.2)))
         # a dark shadow gap where it meets the shell
         objs.append(rounded_box("n64_shoulder_gap_" + name, 26.0, 2.0, 1.0, 0.5,
-                                2, dark, center=(sx, 47.0, CTRL_H - 3.6)))
+                                2, dark, center=(sx, 49.0, CTRL_H - 3.6)))
 
     # Z trigger under the centre prong (visible from the front/below)
     z = rounded_box("n64_z_trigger", 28.0, 20.0, 10.0, 5.0, 5, dark)
-    bake_place(z, (0.0, -52.0, 7.0), rot_x=math.radians(-18.0))
+    bake_place(z, (0.0, -68.0, 7.0), rot_x=math.radians(-18.0))
     objs.append(z)
 
     m = place(objs, location, rot_z)
-    return {"objs": objs, "cable_anchor": m @ Vector((0.0, 44.0, 27.0))}
+    return {"objs": objs, "cable_anchor": m @ Vector((0.0, 46.0, 27.0))}
 
 
 def build_cable(mats, start, end):
