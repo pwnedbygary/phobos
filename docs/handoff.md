@@ -54,8 +54,13 @@ cuts. None of this is committed, pushed, or touched against PR #357.
   angle-120 and close-up-front; 1000 x 765, Cycles 48 samples) to ``tools/carts/console/previews/``. SNES and NES rebuilds were
   re-verified byte-identical to their committed files and are untouched. Previews were regenerated but not
   inspected by eye in this environment; the geometry, seating, mouths and cable clearance were checked
-  numerically, so the look still needs the owner's eyes. Independent review of this snapshot is pending - do not
-  claim a review PASS.
+  numerically, so the look still needs the owner's eyes. Independent review of this exact snapshot returned PASS
+  with everything recomputed: the committed GLB rebuilds byte for byte from Blender 5.2.3, SNES/NES stay
+  byte-identical, the GLB contract holds, and the reviewer re-measured the watertight counters, all nine simple
+  mouth loops, seating, the profile-0.5 fillet and the cable BVH itself. The reviewer's only remarks were
+  nonblocking: the cord does overlap its own separate ``n64_cable_boot`` mesh (the boot is not part of the
+  controller shell), the optical-luminance script lives outside the tree, and preview PNGs are pixel-identical
+  but not byte-identical because Blender stamps render-time metadata. Local commit only; nothing pushed.
 - **Limits**: still a stylised approximation against the documented photos/dimensions, still seven materials, still
   a facsimile screen until the owner's ``refs/screens/n64.png`` capture lands, no baked textures or images in the
   GLB, and the parts stay separate named meshes so the screen remains a clean target. No push; PR #357 is still
