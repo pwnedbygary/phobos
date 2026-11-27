@@ -1,0 +1,284 @@
+{
+  "upstream_repo": "https://github.com/Hakimba/cartouche",
+  "upstream_commit": "6698c1314353d6d210e36b278a7344ad2ac665a2",
+  "max_texture_dim": 512,
+  "imported_consoles": [
+    {
+      "id": "nes",
+      "source": "Hakimba/cartouche@6698c1314353d6d210e36b278a7344ad2ac665a2:app/carousel/consoles/nes/nes.glb",
+      "output": "android/app/src/main/assets/carts/consoles/nes.glb",
+      "bytes": 1142884,
+      "triangles": 6564,
+      "textures": [
+        "512x512",
+        "512x512",
+        "512x512"
+      ],
+      "sha256": "a1d58b5c035da78d94ce011defbaab21db40501f47a85548c26adb6c4132db45",
+      "credit": "This work is based on \"NES Console and Controller\" (https://sketchfab.com/3d-models/nes-console-and-controller-ffd427134d5e44b4850628030aa66236) by Daz (https://sketchfab.com/Darren.Hogan) licensed under CC-BY-4.0 (http://creativecommons.org/licenses/by/4.0/)"
+    },
+    {
+      "id": "snes",
+      "source": "Hakimba/cartouche@6698c1314353d6d210e36b278a7344ad2ac665a2:app/carousel/consoles/snes/snes.glb",
+      "output": "android/app/src/main/assets/carts/consoles/snes.glb",
+      "bytes": 1036252,
+      "triangles": 5994,
+      "textures": [
+        "512x512",
+        "512x512",
+        "512x512"
+      ],
+      "sha256": "ee02d3c7f460a26a6c0ca9d997d0c5405921471ff874c4c93d861f0f0ff5c289",
+      "credit": "This work is based on \"Super Retro Game Console\" (https://sketchfab.com/3d-models/super-retro-game-console-d672d0ac1d6a4d238314d6675f8f92b2) by ELIZION (https://sketchfab.com/ELIZION) licensed under CC-BY-4.0 (http://creativecommons.org/licenses/by/4.0/)"
+    },
+    {
+      "id": "megadrive",
+      "source": "Hakimba/cartouche@6698c1314353d6d210e36b278a7344ad2ac665a2:app/carousel/consoles/megadrive/megadrive.glb",
+      "output": "android/app/src/main/assets/carts/consoles/megadrive.glb",
+      "bytes": 944612,
+      "triangles": 9489,
+      "textures": [
+        "512x512",
+        "512x512",
+        "512x512"
+      ],
+      "sha256": "85ee46520015b882b8e020ae2be5b4a6e86d66fa09bfa5d26ed0e4fc3727c64a",
+      "credit": "This work is based on \"Sega_Genesis\" (https://sketchfab.com/3d-models/sega-genesis-d1487aa8b216490ba7c414b95531479e) by kaveshkoli3 (https://sketchfab.com/kaveshkoli3) licensed under CC-BY-4.0 (http://creativecommons.org/licenses/by/4.0/)"
+    },
+    {
+      "id": "mastersystem",
+      "source": "Hakimba/cartouche@6698c1314353d6d210e36b278a7344ad2ac665a2:app/carousel/consoles/mastersystem/mastersystem.glb",
+      "output": "android/app/src/main/assets/carts/consoles/mastersystem.glb",
+      "bytes": 1245756,
+      "triangles": 9481,
+      "textures": [
+        "512x512",
+        "512x512",
+        "512x512"
+      ],
+      "sha256": "0a911a32fc8252a64ca0e417cbbe48ea162885cc64a0378783415518c9b676a4",
+      "credit": "This work is based on \"Sega Master System\" (https://sketchfab.com/3d-models/sega-master-system-0ec998c9b9de4e7f956cab56bbca3c0f) by dark_igorek (https://sketchfab.com/dark_igorek) licensed under CC-BY-4.0 (http://creativecommons.org/licenses/by/4.0/)"
+    },
+    {
+      "id": "gbc",
+      "source": "Hakimba/cartouche@6698c1314353d6d210e36b278a7344ad2ac665a2:app/carousel/consoles/gbc/gbc.glb",
+      "output": "android/app/src/main/assets/carts/consoles/gbc.glb",
+      "bytes": 1356968,
+      "triangles": 9426,
+      "textures": [
+        "512x512",
+        "512x512",
+        "512x512"
+      ],
+      "sha256": "d3618b226971a05f561abf4aad300609209f8a21b5fb3a801dc5435989749a70",
+      "credit": "This work is based on \"Game Boy Color\" (https://sketchfab.com/3d-models/game-boy-color-03c6fe28d45244d2acd55486e3cfee19) by Wikiti (https://sketchfab.com/wikiti) licensed under CC-BY-4.0 (http://creativecommons.org/licenses/by/4.0/)"
+    },
+    {
+      "id": "gba_sp",
+      "source": "Hakimba/cartouche@6698c1314353d6d210e36b278a7344ad2ac665a2:app/carousel/consoles/gba_sp/gba_sp.glb",
+      "output": "android/app/src/main/assets/carts/consoles/gba_sp.glb",
+      "bytes": 1233584,
+      "triangles": 10902,
+      "textures": [
+        "512x512",
+        "512x512",
+        "512x512"
+      ],
+      "sha256": "2856152bbb34b62e3978b2ab37d1a79dd51e50a59e045253543596a1cae5b203",
+      "credit": "This work is based on \"Gameboy Advance SP\" (https://sketchfab.com/3d-models/gameboy-advance-sp-18c9688eaa8f4903a940c105242df15f) by thegraphicsgeek (https://sketchfab.com/thegraphicsgeek) licensed under CC-BY-4.0 (http://creativecommons.org/licenses/by/4.0/)"
+    },
+    {
+      "id": "psp",
+      "source": "Hakimba/cartouche@6698c1314353d6d210e36b278a7344ad2ac665a2:app/carousel/consoles/psp/psp.glb",
+      "output": "android/app/src/main/assets/carts/consoles/psp.glb",
+      "bytes": 1005692,
+      "triangles": 10436,
+      "textures": [
+        "512x512",
+        "512x512",
+        "512x512"
+      ],
+      "sha256": "f02ff1e6904c5d0808882d61ee6866e9434d876b49ae96ac337580ab926126e5",
+      "credit": "This work is based on \"Sony PSP\" (https://sketchfab.com/3d-models/sony-psp-dca89d10ec304d0cab76837750df7761) by Ilya Ostrovsky (https://sketchfab.com/strov) licensed under CC-BY-4.0 (http://creativecommons.org/licenses/by/4.0/)"
+    }
+  ],
+  "godot_exported_consoles": [
+    {
+      "id": "gb",
+      "source": "Hakimba/cartouche@6698c1314353d6d210e36b278a7344ad2ac665a2:app/carousel/consoles/gb/",
+      "output": "android/app/src/main/assets/carts/consoles/gb.glb",
+      "bytes": 618760,
+      "triangles": 9908,
+      "textures": [
+        "512x59",
+        "456x31",
+        "115x31",
+        "42x38",
+        "42x38",
+        "148x90",
+        "128x80",
+        "202x46",
+        "161x38",
+        "512x226"
+      ],
+      "sha256": "bb2c98e860ccb6dfdd1f95d468ce5f9ade2de9a32dc9e8525fff650334f0a29b"
+    },
+    {
+      "id": "gba",
+      "source": "Hakimba/cartouche@6698c1314353d6d210e36b278a7344ad2ac665a2:app/carousel/consoles/gba/",
+      "output": "android/app/src/main/assets/carts/consoles/gba.glb",
+      "bytes": 543020,
+      "triangles": 10202,
+      "textures": [
+        "512x101",
+        "504x58",
+        "206x31",
+        "113x36",
+        "138x51",
+        "138x51",
+        "50x50",
+        "50x50",
+        "432x89"
+      ],
+      "sha256": "9152a40c742e6ca84e5cbd073a3d89f1c3632e454860387883fa1f78a0b0111c"
+    },
+    {
+      "id": "n64",
+      "source": "Hakimba/cartouche@6698c1314353d6d210e36b278a7344ad2ac665a2:app/carousel/consoles/n64/",
+      "output": "android/app/src/main/assets/carts/consoles/n64.glb",
+      "bytes": 509680,
+      "triangles": 8824,
+      "textures": [
+        "156x54",
+        "156x54",
+        "512x268",
+        "422x74",
+        "440x400",
+        "60x84"
+      ],
+      "sha256": "81375f658aff0d132a61fcfc78d249bd3e883f4e77603d504ac6d725f51f7d80"
+    },
+    {
+      "id": "psx",
+      "source": "Hakimba/cartouche@6698c1314353d6d210e36b278a7344ad2ac665a2:app/carousel/consoles/psx/",
+      "output": "android/app/src/main/assets/carts/consoles/psx.glb",
+      "bytes": 530836,
+      "triangles": 10332,
+      "textures": [
+        "260x225",
+        "290x70",
+        "288x64",
+        "240x64",
+        "176x48",
+        "80x96",
+        "80x96",
+        "384x48"
+      ],
+      "sha256": "bc1f5b4508875b9f94128b2d166fc653e7609450cbea1402e7ff3db6b251307c"
+    }
+  ],
+  "godot_exported_media": [
+    {
+      "id": "carts/famicom",
+      "source": "Hakimba/cartouche@6698c1314353d6d210e36b278a7344ad2ac665a2:app/carousel/media/famicom_cart/",
+      "output": "android/app/src/main/assets/carts/carts/famicom.glb",
+      "bytes": 32832,
+      "triangles": 640,
+      "textures": [],
+      "sha256": "337125071f45e97b52f309626912593651515b99f0815094254ce6bb016db13e"
+    },
+    {
+      "id": "carts/sfc",
+      "source": "Hakimba/cartouche@6698c1314353d6d210e36b278a7344ad2ac665a2:app/carousel/media/snes_pal_cart/",
+      "output": "android/app/src/main/assets/carts/carts/sfc.glb",
+      "bytes": 258780,
+      "triangles": 3564,
+      "textures": [],
+      "sha256": "ee3ee40272e0bb437778b798e05e961acfbe356108ce60b7b97bc8e5d254a342"
+    },
+    {
+      "id": "carts/gb",
+      "source": "Hakimba/cartouche@6698c1314353d6d210e36b278a7344ad2ac665a2:app/carousel/media/gb_cart/",
+      "output": "android/app/src/main/assets/carts/carts/gb.glb",
+      "bytes": 183304,
+      "triangles": 3316,
+      "textures": [
+        "432x55",
+        "252x84"
+      ],
+      "sha256": "7d26ec5de807033c2767d0ed09c9879f869efde2d26e2104d60d26ddea4669a9"
+    },
+    {
+      "id": "carts/gbc",
+      "source": "Hakimba/cartouche@6698c1314353d6d210e36b278a7344ad2ac665a2:app/carousel/media/gbc_cart/",
+      "output": "android/app/src/main/assets/carts/carts/gbc.glb",
+      "bytes": 183304,
+      "triangles": 3316,
+      "textures": [
+        "432x55",
+        "252x84"
+      ],
+      "sha256": "7d26ec5de807033c2767d0ed09c9879f869efde2d26e2104d60d26ddea4669a9"
+    },
+    {
+      "id": "carts/gba",
+      "source": "Hakimba/cartouche@6698c1314353d6d210e36b278a7344ad2ac665a2:app/carousel/media/gba_cart/",
+      "output": "android/app/src/main/assets/carts/carts/gba.glb",
+      "bytes": 138224,
+      "triangles": 1914,
+      "textures": [
+        "264x31",
+        "240x101"
+      ],
+      "sha256": "a58705b14c59898aabcc2e44ec5315c22a4de647ceafca7fbfc9d1b794a97b08"
+    },
+    {
+      "id": "carts/n64",
+      "source": "Hakimba/cartouche@6698c1314353d6d210e36b278a7344ad2ac665a2:app/carousel/media/n64_cart/",
+      "output": "android/app/src/main/assets/carts/carts/n64.glb",
+      "bytes": 404532,
+      "triangles": 4864,
+      "textures": [
+        "512x245",
+        "290x46"
+      ],
+      "sha256": "6b5f5bdc7451fbf37baac8fbc7a6637bb20ce75803124973bafc10ded861bccd"
+    },
+    {
+      "id": "carts/sms",
+      "source": "Hakimba/cartouche@6698c1314353d6d210e36b278a7344ad2ac665a2:app/carousel/media/master_cart/",
+      "output": "android/app/src/main/assets/carts/carts/sms.glb",
+      "bytes": 26944,
+      "triangles": 472,
+      "textures": [],
+      "sha256": "538ecf14b6f4c4d4ca43fcaa928feeadfb20c2d3f23d1c1b2ac8894ac8a3f872"
+    },
+    {
+      "id": "carts/md",
+      "source": "Hakimba/cartouche@6698c1314353d6d210e36b278a7344ad2ac665a2:app/carousel/media/genesis_cart/",
+      "output": "android/app/src/main/assets/carts/carts/md.glb",
+      "bytes": 23260,
+      "triangles": 436,
+      "textures": [],
+      "sha256": "1517940b2a2ba644ec41a59e34a0fb6c6fe27ef31f252a01f73fd85bfb632f97"
+    },
+    {
+      "id": "discs/psx",
+      "source": "Hakimba/cartouche@6698c1314353d6d210e36b278a7344ad2ac665a2:app/carousel/media/ps1_cd/",
+      "output": "android/app/src/main/assets/carts/discs/psx.glb",
+      "bytes": 327232,
+      "triangles": 8960,
+      "textures": [],
+      "sha256": "3167d5285a8d64ce856b416f4969418262ecb8444eb243c603f5633a5c3ba9a5"
+    },
+    {
+      "id": "discs/cd",
+      "source": "Hakimba/cartouche@6698c1314353d6d210e36b278a7344ad2ac665a2:app/carousel/media/ps1_cd/",
+      "output": "android/app/src/main/assets/carts/discs/cd.glb",
+      "bytes": 327232,
+      "triangles": 8960,
+      "textures": [],
+      "sha256": "3167d5285a8d64ce856b416f4969418262ecb8444eb243c603f5633a5c3ba9a5"
+    }
+  ]
+}

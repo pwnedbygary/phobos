@@ -1,5 +1,32 @@
 # Phobos — Android Multi-System Emulator (ares fork) — HANDOFF
 
+## Cartouche 3D console & media launcher UI — 2026-11-27
+
+Uncommitted implementation integrating Cartouche (`Hakimba/cartouche`, commit `6698c1314353d6d210e36b278a7344ad2ac665a2`) as Phobos's de-facto 3D console/media launcher pipeline, verified live on the Retroid Pocket 6.
+
+- **Assets shipped (`android/app/src/main/assets/carts/`)**:
+  - **11 console/handheld GLBs (`consoles/`)**: 7 CC-BY-4.0 Sketchfab GLBs packed to max `512x512` embedded PNGs (`nes`, `snes`, `megadrive`, `mastersystem`, `gbc`, `gba_sp`, `psp`) via `tools/cartouche/import_cartouche_consoles.py`, plus 4 Godot 4.7.2-stable exported watertight consoles (`gb`, `gba`, `n64`, `psx`) via `tools/cartouche/export_cartouche_godot.py`. Consoles Phobos does not emulate (`dreamcast`, `ds_lite`, `gc`, `ps2_fat`, `ps2_slim`, `ps2_dvd`, `psvita`, `switch`, `wii`, `xbox`, `xbox360`, etc.) were excluded.
+  - **10 Cartouche media GLBs**: 8 cartridges (`carts/{famicom,sfc,gb,gbc,gba,n64,sms,md}.glb`) and 2 discs derived from `ps1_cd` (`discs/{psx,cd}.glb`), with normalized material names (`label`, `shell`/`hub`, `disc`) and flipped `label` UV V coordinates matching `CartMaterials.kt`. Existing Phobos shells (`aes`, `hucard`, `small`, `a26`, `pcb`, `tape`, `gba-badge`, `gba-lines`, `minidisc`) remain for other systems.
+  - **Manifest, docs, & drop-in importer**: `tools/cartouche/MANIFEST.json`, `tools/cartouche/import_console_glb.py`, `docs/third-party/cartouche.md`, and GPL-3.0-or-later + CC-BY-4.0 notices appended to `LICENSE`. Old programmatic Blender generator scripts were deleted.
+- **Launcher UI, Filament fixes, & screensaver preservation**:
+  - Renamed default `UiEffects.CARTRIDGE` → `UiEffects.CARTOUCHE` (with SettingsStore migration), upgrading the Filament pipeline (`ConsoleModels.kt`, `LiveConsole.kt`, `CartsEngine.kt`, `CartMaterials.kt`, `CartFraming.kt`, `CartStick.kt`, `CartBitmapCache.kt`, `CartRenderer.kt`, `CartThumbnailer.kt`, `LiveCart.kt`) and home/system screens (`CartridgeChrome.kt`, `CartridgeHome.kt`, `CartridgeSystem.kt`, `CartridgeSystemViews.kt`).
+  - **Transparent 3D viewport & decluttered home stage**: Switched live views from opaque `SurfaceView` to transparent `TextureView` (`SwapChainFlags.CONFIG_TRANSPARENT`, `View.BlendMode.TRANSLUCENT`) so 3D hardware floats cleanly over `CartoucheStudioBackdrop` with zero rectangular seam. Stripped the home stage down to the centered 3D console/media, `‹ System ›` title, and one sleek tappable bottom keycap prompt bar (`←→ Browse`, `A Open`, optional `▶ Resume`/`↑ Recent`, `Y Favorites`, `Sel Switcher`, `X Search`, `≡ Settings`, `R Rotate · Zoom`); preserved `CartridgeSystem` view modes.
+  - **Continuous right-stick control (`CartStick.kt`)**: Holding right stick left/right now rotates smoothly via per-frame `tick(dt)` integration until centered; pushing up/down zooms camera distance continuously in/out (`0.48x`–`1.65x`).
+  - **RP6 crash & texture fixes**: Added `CartMaterials.resetLabels`, `engine.flushAndWait()` prior to destroying Filament textures/targets/swapchains, unescaped `\/` → `/` in `CartGlbLabelPatch.kt`, and `pendingConsole` queueing across `TextureView` creation.
+  - Preserved all existing screensavers and all 5 Pixel Art backdrop scenes (`PIXEL_SAKURA`, `PIXEL_SAKURA_DAY`, `PIXEL_SAKURA_NIGHT`, `PIXEL_PLAINS`, `PIXEL_NIGHT_DRIVE`), resolving `UiEffects.CARTOUCHE` `MATCH_APP` backdrops to `settings.pixelBackdrop.toCatalog()` with an Appearance picker (`AppearanceSettingsScreen.kt`).
+- **Remaining platforms awaiting artist-modeled Blender GLBs**:
+  - 24 Library platforms (`25` entries including `ZX Spectrum 128`) currently have `modelId = null` in `ConsoleModels.kt` and render their 3D cart/disc/PCB/hardware plate fallback until watertight, artist-made Blender GLBs are imported with `python3 tools/cartouche/import_console_glb.py --input <model.glb> --id <model_id>`:
+    `Super Game Boy`, `SG-1000`, `Mega 32X`, `Game Gear`, `Mega CD`, `Mega CD 32X`, `Neo Geo`, `Neo Geo CD`, `Neo Geo Pocket`, `Neo Geo Pocket Color`, `PC Engine`, `PC Engine CD`, `SuperGrafx`, `WonderSwan`, `WonderSwan Color`, `Pocket Challenge V2`, `Atari 2600`, `ColecoVision`, `MSX`, `MSX2`, `ZX Spectrum`, `ZX Spectrum 128`, `Mega LD`, `PC Engine LD`, `Arcade`.
+- **Deferred roadmap (requested for later)**:
+  - Interactive Cartouche hardware animations (lid/tray opening, discs popping into consoles and spinning, cartridges slotting into ports, power LED/screen boot sequence).
+- **Checks**:
+  - Python GLB contract check: PASS across all `11` console, `16` cart, and `3` disc GLBs (valid glTF 2.0 binary headers, 0 external image URIs, required material slots present).
+  - Gradle JVM unit tests + Kotlin compilation: PASS (`testLegacyDebugUnitTest`: `729` tests, `0` failures, `0` errors, `0` skipped; `testModernDebugUnitTest`: `729` tests, `0` failures, `0` errors, `0` skipped — including `LicenseNoticesTest`, `ConsoleModelsTest`, `ConsoleAssetsTest`, `CartStickTest`, and `CartGlbLabelPatchTest`).
+  - Android APK assemble (`:app:assembleModernDebug`): PASS (`BUILD SUCCESSFUL`).
+  - **Verified on RP6 (`Retroid Pocket 6`, Adreno 740, ADB Wi-Fi `192.168.1.241:35671`)**: Installed and launched cleanly (`PID=6630`), stayed alive across D-pad system transitions with zero `SIGABRT`/`PostconditionPanic`/`Missing texture provider` errors in `logcat`, and visual screenshots confirmed transparent textured 3D `Super Famicom` and `Game Boy` consoles on the clean minimal home stage.
+- **Limits**:
+  - Live RP6 verification exercised D-pad system browsing and static screenshots of the home stage; physical right-stick continuous hold-to-rotate/zoom and tapping inside a configured ROM system page were verified by unit tests (`CartStickTest`) and code inspection rather than live controller telemetry capture.
+
 ## Coordinator docs: bounded waits for delegated workers — 2026-11-25
 
 Uncommitted docs-only change on master `21f81becb`.

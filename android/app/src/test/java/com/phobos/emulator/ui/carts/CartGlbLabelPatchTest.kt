@@ -55,6 +55,18 @@ class CartGlbLabelPatchTest {
     }
 
     @Test
+    fun patchedMimeTypeDoesNotEscapeSlashes() {
+        val patched = CartGlbLabelPatch.patch(glb(json))
+        val buffer = ByteBuffer.wrap(patched).order(ByteOrder.LITTLE_ENDIAN)
+        buffer.int; buffer.int; buffer.int
+        val jsonLength = buffer.int
+        assertEquals(0x4E4F534A, buffer.int)
+        val rawJson = String(ByteArray(jsonLength).also { buffer.get(it) }, StandardCharsets.UTF_8)
+        assertTrue("Expected unescaped image/png in GLB JSON", rawJson.contains("\"image/png\""))
+        assertTrue("Unexpected escaped image\\/png in GLB JSON", !rawJson.contains("image\\/png"))
+    }
+
+    @Test
     fun garbageIsReturnedUnchanged() {
         val bytes = ByteArray(32) { it.toByte() }
         assertTrue(CartGlbLabelPatch.patch(bytes).contentEquals(bytes))

@@ -4096,3 +4096,47 @@ of the input file used when generating it.  This code is not
 standalone and requires a support library to be linked with it.  This
 support library is itself covered by the above license.
 ----------------------------------------------------------------------
+
+----------------------------------------------------------------------
+Cartouche (portions & 3D models; GPL-3.0-or-later / CC-BY-4.0)
+
+Console, handheld, cartridge, and disc 3D models under
+android/app/src/main/assets/carts/ (consoles/ and exported media GLBs
+documented in docs/third-party/cartouche.md) are derived from
+Cartouche (https://github.com/Hakimba/cartouche, commit
+6698c1314353d6d210e36b278a7344ad2ac665a2), licensed under the GNU
+General Public License v3.0 or later (GPL-3.0-or-later).
+
+In addition, the seven pre-built console GLBs under
+android/app/src/main/assets/carts/consoles/ carry the following
+Creative Commons Attribution 4.0 (CC-BY-4.0) credits:
+
+- nes.glb: This work is based on "NES Console and Controller"
+  (https://sketchfab.com/3d-models/nes-console-and-controller-ffd427134d5e44b4850628030aa66236)
+  by Daz (https://sketchfab.com/Darren.Hogan) licensed under CC-BY-4.0
+  (http://creativecommons.org/licenses/by/4.0/)
+- snes.glb: This work is based on "Super Retro Game Console"
+  (https://sketchfab.com/3d-models/super-retro-game-console-d672d0ac1d6a4d238314d6675f8f92b2)
+  by ELIZION (https://sketchfab.com/ELIZION) licensed under CC-BY-4.0
+  (http://creativecommons.org/licenses/by/4.0/)
+- megadrive.glb: This work is based on "Sega_Genesis"
+  (https://sketchfab.com/3d-models/sega-genesis-d1487aa8b216490ba7c414b95531479e)
+  by kaveshkoli3 (https://sketchfab.com/kaveshkoli3) licensed under
+  CC-BY-4.0 (http://creativecommons.org/licenses/by/4.0/)
+- mastersystem.glb: This work is based on "Sega Master System"
+  (https://sketchfab.com/3d-models/sega-master-system-0ec998c9b9de4e7f956cab56bbca3c0f)
+  by dark_igorek (https://sketchfab.com/dark_igorek) licensed under
+  CC-BY-4.0 (http://creativecommons.org/licenses/by/4.0/)
+- gbc.glb: This work is based on "Game Boy Color"
+  (https://sketchfab.com/3d-models/game-boy-color-03c6fe28d45244d2acd55486e3cfee19)
+  by Wikiti (https://sketchfab.com/wikiti) licensed under CC-BY-4.0
+  (http://creativecommons.org/licenses/by/4.0/)
+- gba_sp.glb: This work is based on "Gameboy Advance SP"
+  (https://sketchfab.com/3d-models/gameboy-advance-sp-18c9688eaa8f4903a940c105242df15f)
+  by thegraphicsgeek (https://sketchfab.com/thegraphicsgeek) licensed
+  under CC-BY-4.0 (http://creativecommons.org/licenses/by/4.0/)
+- psp.glb: This work is based on "Sony PSP"
+  (https://sketchfab.com/3d-models/sony-psp-dca89d10ec304d0cab76837750df7761)
+  by Ilya Ostrovsky (https://sketchfab.com/strov) licensed under
+  CC-BY-4.0 (http://creativecommons.org/licenses/by/4.0/)
+----------------------------------------------------------------------

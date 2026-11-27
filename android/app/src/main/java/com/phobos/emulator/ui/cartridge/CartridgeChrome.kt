@@ -13,6 +13,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -28,6 +29,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -51,16 +54,34 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import com.phobos.emulator.ui.ConsoleArt
+import com.phobos.emulator.ui.ConsoleArtFetcher
+import com.phobos.emulator.ui.LibraryArt
+import com.phobos.emulator.ui.carts.CartShapes
+import com.phobos.emulator.ui.carts.ConsoleModels
+import com.phobos.emulator.ui.carts.ConsoleSpec
 import com.phobos.emulator.ui.carts.LiveCartView
+import com.phobos.emulator.ui.carts.LiveConsoleView
+import com.phobos.emulator.ui.consoleArtFor
+import com.phobos.emulator.ui.consoleArtRequest
+import com.phobos.emulator.ui.systemIconSlug
+import com.phobos.emulator.ui.theme.ConsoleArtPalette
+import com.phobos.emulator.ui.theme.ConsoleColors
+import com.phobos.emulator.ui.theme.ConsoleTreatment
 import com.phobos.emulator.ui.theme.LocalPhobosTheme
+import com.phobos.emulator.ui.theme.crtBloomColor
+import com.phobos.emulator.ui.theme.mix
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -234,38 +255,74 @@ fun CartridgePill(
     }
 }
 
+data class HintAction(
+    val key: String,
+    val label: String,
+    val onClick: (() -> Unit)? = null,
+)
+
 /** A keycap and its action, in the hints line at the bottom. */
 @Composable
-fun CartridgeHint(key: String, label: String, highlighted: Boolean = false) {
+fun CartridgeHint(
+    key: String,
+    label: String,
+    highlighted: Boolean = false,
+    onClick: (() -> Unit)? = null,
+) {
     val scheme = MaterialTheme.colorScheme
-    Row(verticalAlignment = Alignment.CenterVertically) {
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(8.dp))
+            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
+            .padding(horizontal = 4.dp, vertical = 3.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
         Box(
             Modifier
-                .size(width = 24.dp, height = 21.dp)
+                .height(21.dp)
+                .widthIn(min = 24.dp)
                 .clip(RoundedCornerShape(6.dp))
-                .background(if (highlighted) scheme.onBackground.copy(alpha = 0.18f) else scheme.onBackground.copy(alpha = 0.09f))
-                .border(1.dp, scheme.onBackground.copy(alpha = 0.12f), RoundedCornerShape(6.dp)),
+                .background(if (highlighted) scheme.onBackground.copy(alpha = 0.16f) else scheme.onBackground.copy(alpha = 0.08f))
+                .border(1.dp, scheme.onBackground.copy(alpha = 0.12f), RoundedCornerShape(6.dp))
+                .padding(horizontal = 5.dp),
             contentAlignment = Alignment.Center,
         ) {
             Text(key, style = MaterialTheme.typography.labelSmall, color = scheme.onBackground.copy(alpha = 0.85f), maxLines = 1)
         }
         Spacer(Modifier.width(6.dp))
-        Text(label, style = MaterialTheme.typography.labelMedium, color = scheme.onBackground.copy(alpha = 0.62f))
+        Text(label, style = MaterialTheme.typography.labelMedium, color = scheme.onBackground.copy(alpha = 0.62f), maxLines = 1)
+    }
+}
+
+/** Centered, optionally tappable key prompts at the bottom of Cartouche screens. */
+@Composable
+fun CartridgeActionHints(
+    items: List<HintAction>,
+    modifier: Modifier = Modifier,
+) {
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            items.forEach { item -> CartridgeHint(item.key, item.label, onClick = item.onClick) }
+        }
     }
 }
 
 /** The hints line: the controller's own names, as Cartridge's footer prints them. */
 @Composable
 fun CartridgeHints(modifier: Modifier = Modifier, items: List<Pair<String, String>>) {
-    Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .padding(horizontal = 20.dp, vertical = 9.dp),
-        horizontalArrangement = Arrangement.spacedBy(20.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        items.forEach { (key, label) -> CartridgeHint(key, label) }
-    }
+    CartridgeActionHints(
+        items = items.map { (key, label) -> HintAction(key, label) },
+        modifier = modifier,
+    )
 }
 
 /**
@@ -359,6 +416,242 @@ fun CartridgeGameTile(
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.fillMaxWidth(),
             textAlign = TextAlign.Center,
+        )
+    }
+}
+
+/** Computes the studio room clear color behind the 3D SurfaceView so the viewport blends seamlessly. */
+fun cartoucheClearColor(base: Color, accent: Color): Color =
+    base.mix(accent, 0.08f).mix(Color(0xFF0A0910), 0.35f)
+
+/** Cartouche's studio cyclorama wall: clean dark room tinted subtly by the selected platform's gel color. */
+@Composable
+fun CartoucheStudioBackdrop(
+    color: Color,
+    art: File? = null,
+    modifier: Modifier = Modifier,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val base = cartoucheClearColor(scheme.background, color)
+    Box(modifier.background(base)) {
+        Box(
+            Modifier
+                .fillMaxSize()
+                .background(
+                    Brush.radialGradient(
+                        colors = listOf(color.copy(alpha = 0.22f), Color.Transparent),
+                        radius = 1200f,
+                    ),
+                ),
+        )
+        if (art != null) {
+            AsyncImage(
+                model = art,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer { alpha = 0.14f },
+            )
+        }
+        CartridgeScrim(Modifier.fillMaxSize())
+    }
+}
+
+/** Soft floor shadow pool under a 3D console or game shell. */
+@Composable
+fun CartouchePlinthShadow(color: Color, modifier: Modifier = Modifier) {
+    Box(
+        modifier.background(
+            Brush.radialGradient(
+                colors = listOf(
+                    color.copy(alpha = 0.12f),
+                    Color.Black.copy(alpha = 0.28f),
+                    Color.Transparent,
+                ),
+            ),
+        ),
+    )
+}
+
+/** Hero 3D hardware showcase on Cartouche's home stage: live 3D console/handheld or media fallback. */
+@Composable
+fun CartoucheHeroStage(
+    system: String,
+    spec: ConsoleSpec?,
+    live: Boolean,
+    clearColor: Color,
+    consolePicture: File?,
+    cartPicture: File?,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    val facts = factsFor(system)
+    val context = LocalContext.current
+    val theme = LocalPhobosTheme.current
+    val scheme = MaterialTheme.colorScheme
+    val modelSpec = spec?.takeIf { it.modelId != null }
+    val hasMedia = CartShapes.cartShape(system) != null
+
+    Box(modifier = modifier, contentAlignment = Alignment.Center) {
+        CartouchePlinthShadow(
+            color = facts.color,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth(0.76f)
+                .height(34.dp),
+        )
+        when {
+            live && modelSpec != null -> {
+                LiveConsoleView(
+                    spec = modelSpec,
+                    clearColor = clearColor,
+                    onTap = onClick,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
+            live && hasMedia -> {
+                LiveCartView(
+                    system = system,
+                    rom = null,
+                    labels = emptyMap(),
+                    boxes = emptyMap(),
+                    themeKey = theme.theme.name,
+                    looks = emptyMap(),
+                    specialEditions = false,
+                    wearOn = false,
+                    engraving = "none",
+                    playtimeSeconds = { 0L },
+                    title = facts.short,
+                    zoom = 0.80f,
+                    studio = false,
+                    autoSpin = false,
+                    gentleSway = true,
+                    baseYawDeg = spec?.yawDeg ?: 18f,
+                    basePitchDeg = spec?.pitchDeg ?: 12f,
+                    clearColor = clearColor,
+                    onTap = onClick,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
+            consolePicture != null || cartPicture != null -> {
+                AsyncImage(
+                    model = consolePicture ?: cartPicture,
+                    contentDescription = system,
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .clickable(onClick = onClick)
+                        .padding(10.dp),
+                )
+            }
+            else -> {
+                val asset = systemIconSlug(system)?.let(::consoleArtFor)
+                if (asset != null) {
+                    val tile = scheme.surfaceContainer
+                    val palette = ConsoleArtPalette(scheme, theme.success, theme.warning, tile)
+                    val art = LibraryArt(
+                        ConsoleTreatment.CARTRIDGE,
+                        palette,
+                        ConsoleColors(palette, scheme, theme.isDark, tile, crtBloomColor(scheme, theme.crtBackdrop)),
+                    )
+                    val px = with(LocalDensity.current) { 180.dp.roundToPx() }
+                    AsyncImage(
+                        model = remember(asset, art, px) { consoleArtRequest(context, asset, art, px) },
+                        contentDescription = system,
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .size(180.dp)
+                            .clickable(onClick = onClick),
+                    )
+                } else {
+                    Box(
+                        Modifier
+                            .size(160.dp)
+                            .clip(RoundedCornerShape(18.dp))
+                            .background(facts.color.copy(alpha = 0.25f))
+                            .clickable(onClick = onClick),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(facts.short, style = MaterialTheme.typography.headlineMedium, color = scheme.onBackground)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** One tile on Cartouche's bottom console rail, showing the platform's icon inside a satin frame. */
+@Composable
+fun CartoucheConsoleRailTile(
+    system: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val facts = factsFor(system)
+    val theme = LocalPhobosTheme.current
+    val scheme = MaterialTheme.colorScheme
+    val context = LocalContext.current
+    val scale by animateFloatAsState(
+        if (selected) 1.10f else 0.94f,
+        spring(dampingRatio = 0.72f, stiffness = 420f),
+        label = "railTileScale",
+    )
+    val alpha by animateFloatAsState(if (selected) 1f else 0.60f, label = "railTileAlpha")
+    val asset = remember(system) { systemIconSlug(system)?.let(::consoleArtFor) }
+
+    Column(
+        modifier = modifier
+            .width(82.dp)
+            .graphicsLayer { scaleX = scale; scaleY = scale; this.alpha = alpha }
+            .clip(RoundedCornerShape(14.dp))
+            .background(
+                if (selected) facts.color.copy(alpha = 0.22f).compositeOver(scheme.surfaceContainer)
+                else scheme.onBackground.copy(alpha = 0.055f),
+            )
+            .border(
+                width = if (selected) 1.5.dp else 1.dp,
+                color = if (selected) facts.color.copy(alpha = 0.85f) else scheme.onBackground.copy(alpha = 0.10f),
+                shape = RoundedCornerShape(14.dp),
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 6.dp, vertical = 6.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+    ) {
+        if (asset != null) {
+            val tile = scheme.surfaceContainer
+            val palette = ConsoleArtPalette(scheme, theme.success, theme.warning, tile)
+            val art = remember(palette, scheme, theme.isDark) {
+                LibraryArt(
+                    ConsoleTreatment.CARTRIDGE,
+                    palette,
+                    ConsoleColors(palette, scheme, theme.isDark, tile, crtBloomColor(scheme, theme.crtBackdrop)),
+                )
+            }
+            val px = with(LocalDensity.current) { 40.dp.roundToPx() }
+            AsyncImage(
+                model = remember(asset, art, px) { consoleArtRequest(context, asset, art, px) },
+                contentDescription = system,
+                contentScale = ContentScale.Fit,
+                modifier = Modifier.size(width = 52.dp, height = 34.dp),
+            )
+        } else {
+            Text(
+                facts.short,
+                style = MaterialTheme.typography.labelLarge,
+                color = scheme.onBackground,
+                maxLines = 1,
+            )
+        }
+        Spacer(Modifier.height(3.dp))
+        Text(
+            facts.short,
+            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+            color = if (selected) scheme.onBackground else scheme.onBackground.copy(alpha = 0.65f),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }

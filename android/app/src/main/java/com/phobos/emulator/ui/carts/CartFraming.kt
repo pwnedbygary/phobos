@@ -131,7 +131,15 @@ internal object CartFraming {
      * vertical and the horizontal field of view are fitted: a portrait surface (aspect < 1) is tighter across than up,
      * so it needs the camera further away than the vertical-only fit would put it.
      */
-    fun distance(halfExtents: FloatArray, aspect: Double = 1.0): Double {
+    fun distance(halfExtents: FloatArray, aspect: Double = 1.0): Double =
+        distance(halfExtents, aspect, minDistance = 1.0)
+
+    /**
+     * Distance that fits [halfExtents] into the view at [aspect], clamped to at least [minDistance].
+     * Cartouche's metre-scale consoles and exported media (0.06–0.37 m) pass a small [minDistance]
+     * so they frame tightly instead of clamping at 1.0.
+     */
+    fun distance(halfExtents: FloatArray, aspect: Double = 1.0, minDistance: Double): Double {
         val radius = sqrt(
             halfExtents[0].toDouble() * halfExtents[0] + halfExtents[1].toDouble() * halfExtents[1] +
                 halfExtents[2].toDouble() * halfExtents[2],
@@ -140,7 +148,7 @@ internal object CartFraming {
         val horizontalHalf = atan(tan(verticalHalf) * aspect.coerceAtLeast(1e-3))
         val tightest = minOf(sin(verticalHalf), sin(horizontalHalf))
         // A degenerate (empty) box must not put the camera inside the shell.
-        return (radius / tightest * MARGIN).coerceAtLeast(1.0)
+        return (radius / tightest * MARGIN).coerceAtLeast(minDistance)
     }
 
     /** Near plane for a camera [distance] away: small enough for the nearest face, far out of the way. */
@@ -163,4 +171,14 @@ internal object CartFraming {
             center[1] + distance * elevation,
             center[2] + cos(angle) * distance,
         )
+
+    /** Spherical orbit eye around [center] at [distance], [yawRad] from +Z, and [pitchRad] above the XZ plane. */
+    fun orbitEyeSpherical(center: FloatArray, distance: Double, yawRad: Double, pitchRad: Double): DoubleArray {
+        val cosP = cos(pitchRad)
+        return doubleArrayOf(
+            center[0] + sin(yawRad) * cosP * distance,
+            center[1] + sin(pitchRad) * distance,
+            center[2] + cos(yawRad) * cosP * distance,
+        )
+    }
 }

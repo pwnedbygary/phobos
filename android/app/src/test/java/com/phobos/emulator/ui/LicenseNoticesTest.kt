@@ -30,7 +30,7 @@ class LicenseNoticesTest {
             "Vulkan-Headers", "font-rs", "puff", "Systematic console icons", "ZX Spectrum", "Android and Kotlin libraries", "C-BIOS",
             "FFmpeg", "MinGW-w64 runtime", "SDL 3.2.30 (", "MoltenVK", "AppImage runtime", "Cartridge (portions",
             "Artwork downloaded while Phobos runs", "Filament (Apache License 2.0", "three.js (MIT; build tools only",
-            "studio.hdr (origin unknown",
+            "studio.hdr (origin unknown", "Cartouche (portions",
         )
         for (name in expected) assertTrue("no notice for $name", titles.any { it.startsWith(name) })
     }
@@ -63,6 +63,17 @@ class LicenseNoticesTest {
         val art = notices.single { it.title.startsWith("Artwork downloaded while Phobos runs") }.text
         assertTrue("names the server", art.contains("https://thumbnails.libretro.com"))
         assertTrue("says no license is published", art.contains("publishes no license"))
+    }
+
+    @Test fun cartouchesNoticeCoversTheModelsAndDocs() {
+        val notices = parseLicenseNotices(File("../../LICENSE").readText())
+        val cartouche = notices.single { it.title.startsWith("Cartouche (portions") }.text.replace(Regex("\\s+"), " ")
+        assertTrue("references GPL-3.0-or-later", cartouche.contains("GPL-3.0-or-later"))
+        assertTrue("references upstream commit", cartouche.contains("6698c1314353d6d210e36b278a7344ad2ac665a2"))
+        for (glb in listOf("nes.glb", "snes.glb", "megadrive.glb", "mastersystem.glb", "gbc.glb", "gba_sp.glb", "psp.glb")) {
+            assertTrue("credits CC-BY-4.0 model $glb", cartouche.contains(glb))
+        }
+        assertTrue("the provenance file it names", File("../../docs/third-party/cartouche.md").exists())
     }
 
     @Test fun ffmpegsNoticeCarriesItsLicenseAndWhereItsSourceIs() {

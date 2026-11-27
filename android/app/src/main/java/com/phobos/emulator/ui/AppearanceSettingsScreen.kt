@@ -189,13 +189,21 @@ private fun BackdropDropdown(settings: EmulatorSettings, viewModel: MainViewMode
             label = { it.label },
             onSelect = { viewModel.setXmbBackdrop(it) },
         )
-        UiEffects.NONE, UiEffects.CARTRIDGE -> SettingsDropdownItem(
+        UiEffects.NONE -> SettingsDropdownItem(
             title = "Backdrop",
             description = settings.glassBackdrop.description,
             current = settings.glassBackdrop,
             options = GlassBackdropScene.entries,
             label = { it.label },
             onSelect = { viewModel.setGlassBackdrop(it) },
+        )
+        UiEffects.CARTOUCHE -> SettingsDropdownItem(
+            title = "Pixel screensaver scene",
+            description = "Default Pixel Art screensaver when 'Match app' is chosen: ${settings.pixelBackdrop.description}",
+            current = settings.pixelBackdrop,
+            options = PixelBackdropScene.entries,
+            label = { it.label },
+            onSelect = { viewModel.setPixelBackdrop(it) },
         )
     }
 }

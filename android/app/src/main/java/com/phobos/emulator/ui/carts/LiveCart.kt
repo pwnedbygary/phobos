@@ -1,15 +1,20 @@
 package com.phobos.emulator.ui.carts
 
-import android.graphics.BitmapFactory
-import android.view.SurfaceView
+import android.view.TextureView
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.Box
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
 import com.phobos.emulator.data.GameKey
@@ -17,9 +22,8 @@ import com.phobos.emulator.ui.RomFile
 import java.io.File
 
 /**
- * The one live cart: the focused game's shell, slowly turning, on its own surface. It is the only per-frame work in
- * a system's list, and it only exists while no game is loaded - the engine is released before a game starts and
- * created again after it closes (MainViewModel). Cards in the grid stay offscreen bitmaps.
+ * The one live cart/disc: the focused game's shell on its own surface, rotatable by right stick or touch drag.
+ * Only exists while no game is loaded — the engine is released before a game starts and created again after.
  */
 @Composable
 fun LiveCartView(
@@ -37,6 +41,11 @@ fun LiveCartView(
     zoom: Float = 1f,
     studio: Boolean = true,
     autoSpin: Boolean = true,
+    gentleSway: Boolean = false,
+    baseYawDeg: Float = 0f,
+    basePitchDeg: Float = 16.7f,
+    clearColor: Color? = null,
+    onTap: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -49,8 +58,10 @@ fun LiveCartView(
     val label = key?.let { labels[it] }
     val box = key?.let { boxes[it] }
     val shownTitle = title ?: rom?.let { com.phobos.emulator.util.displayTitle(it.name, it.title) } ?: ""
+    val clearRgb = remember(clearColor) { clearColor?.let { floatArrayOf(it.red, it.green, it.blue) } }
 
     var renderer by remember { mutableStateOf<CartRenderer?>(null) }
+    var surfaceReady by remember { mutableIntStateOf(0) }
     DisposableEffect(Unit) {
         CartStick.attach()
         onDispose {
@@ -59,22 +70,58 @@ fun LiveCartView(
             renderer = null
         }
     }
-    AndroidView(
-        factory = { ctx ->
-            SurfaceView(ctx).also { surface ->
-                renderer = CartRenderer(ctx, surface, zoom, studio, autoSpin).also { it.attach() }
+    Box(
+        modifier = modifier
+            .pointerInput(onTap) {
+                if (onTap != null) {
+                    detectTapGestures(onTap = { onTap() })
+                }
             }
-        },
-        // Keep the caller's size (the grid gives 180.dp): fillMaxSize overrode it and the surface covered the grid.
-        modifier = modifier,
-    )
-    LaunchedEffect(renderShape, disc, look, wear, label?.lastModified(), label?.length(), box?.lastModified(), box?.length(), shownTitle, themeKey, renderer) {
+            .pointerInput(Unit) {
+                detectDragGestures { change, dragAmount ->
+                    change.consume()
+                    CartStick.addDrag(dragAmount.x * 0.008, dragAmount.y * 0.006)
+                }
+            },
+    ) {
+        AndroidView(
+            factory = { ctx ->
+                TextureView(ctx).apply { isOpaque = studio }.also { texture ->
+                    renderer = CartRenderer(
+                        context = ctx,
+                        textureView = texture,
+                        zoom = zoom,
+                        studio = studio,
+                        autoSpin = autoSpin,
+                        gentleSway = gentleSway,
+                        clearColorRgb = clearRgb,
+                        onSurfaceReady = { surfaceReady++ },
+                    ).also { it.attach() }
+                }
+            },
+            modifier = Modifier.matchParentSize(),
+        )
+    }
+    LaunchedEffect(clearRgb, renderer) {
+        clearRgb?.let { renderer?.setClearColor(it[0], it[1], it[2]) }
+    }
+    LaunchedEffect(
+        renderShape, disc, look, wear, label?.lastModified(), label?.length(),
+        box?.lastModified(), box?.length(), shownTitle, themeKey, baseYawDeg, basePitchDeg, renderer, surfaceReady,
+    ) {
         val r = renderer ?: return@LaunchedEffect
         val bitmap = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
             CartLabelSource.label(context, system, shownTitle, box, label, themeKey)
         }
-        r.show(renderShape, disc, look, wear, bitmap)
-        // The material keeps the texture, not the bitmap; CartMaterials copied it into GPU memory.
+        r.show(
+            shape = renderShape,
+            disc = disc,
+            look = look,
+            wear = wear,
+            label = bitmap,
+            baseYawDeg = baseYawDeg,
+            basePitchDeg = basePitchDeg,
+        )
         bitmap?.recycle()
     }
 }

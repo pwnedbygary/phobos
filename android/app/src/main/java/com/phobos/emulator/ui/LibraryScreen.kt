@@ -75,7 +75,7 @@ import java.io.File
 @Composable
 fun LibraryScreen(viewModel: MainViewModel, onSystemClick: (String) -> Unit) {
     // Cartridge's room is a different page, not a reskin of this one; the styled Library stays for the other effects.
-    if (LocalPhobosTheme.current.effects == com.phobos.emulator.data.UiEffects.CARTRIDGE) {
+    if (LocalPhobosTheme.current.effects == com.phobos.emulator.data.UiEffects.CARTOUCHE) {
         com.phobos.emulator.ui.cartridge.CartridgeLibraryScreen(viewModel, onSystemClick)
         return
     }

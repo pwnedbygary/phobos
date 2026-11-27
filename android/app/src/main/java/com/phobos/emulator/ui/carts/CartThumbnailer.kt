@@ -123,7 +123,23 @@ class CartThumbnailer(
             val bytes = context.assets.open("carts/$key.glb").use { it.readBytes() }
             val buffer = ByteBuffer.allocateDirect(bytes.size).apply { put(bytes) }
             buffer.rewind()
-            owner.createAsset(buffer)?.also {
+            owner.createAsset(buffer, patchLabel = true)?.also {
+                it.releaseSourceData()
+                buffers[key] = buffer
+            }
+        }.getOrNull() ?: return null
+        loaded[key] = asset
+        return asset.entities
+    }
+
+    private fun consoleEntities(modelId: String): IntArray? {
+        val key = "consoles/$modelId"
+        loaded[key]?.let { return it.entities }
+        val asset = runCatching {
+            val bytes = context.assets.open("carts/$key.glb").use { it.readBytes() }
+            val buffer = ByteBuffer.allocateDirect(bytes.size).apply { put(bytes) }
+            buffer.rewind()
+            owner.createAsset(buffer, patchLabel = false)?.also {
                 it.releaseSourceData()
                 buffers[key] = buffer
             }
@@ -170,6 +186,20 @@ class CartThumbnailer(
         return finish(pending)
     }
 
+    /** Renders a standalone console/handheld GLB into a transparent bitmap for cache fallback. */
+    fun renderConsole(
+        modelId: String,
+        width: Int,
+        height: Int,
+        yawDeg: Float = 20f,
+        pitchDeg: Float = 22f,
+    ): Bitmap? {
+        val pending = onEngineThread {
+            owner.renderGate.render { renderConsoleOnEngineThread(modelId, width, height, yawDeg, pitchDeg) }
+        } ?: return null
+        return finish(pending)
+    }
+
     /** Runs [block] on the engine's thread and waits for it; inline when the caller is already there. */
     private fun onEngineThread(block: () -> Pending?): Pending? {
         val looper = engineLooper ?: return block()
@@ -211,7 +241,7 @@ class CartThumbnailer(
         // square card and a portrait surface both frame the shell.
         val b = CartFraming.bounds(engine, ents) ?: floatArrayOf(0f, 0f, 0f, 60f, 60f, 20f)
         val aspect = width.toDouble() / height.toDouble()
-        val d = CartFraming.distance(floatArrayOf(b[3], b[4], b[5]), aspect) * CARD_ZOOM
+        val d = CartFraming.distance(floatArrayOf(b[3], b[4], b[5]), aspect, minDistance = 0.05) * CARD_ZOOM
         camera.setProjection(
             CartFraming.FOV_DEGREES,
             aspect,
@@ -236,7 +266,7 @@ class CartThumbnailer(
         view.viewport = Viewport(0, 0, width, height)
 
         for (e in ents) runCatching { scene.addEntity(e) }
-        val lookTextures = CartMaterials.apply(engine, ents, look, wear, label, CartShellPalette.forShape(shape))
+        val lookTextures = CartMaterials.apply(engine, ents, look, wear, label, CartShellPalette.forShape(shape), shape = shape)
         // Transparent clear: the card is composited by Compose over the Library tile, so no studio backdrop leaks in.
         renderer.clearOptions = Renderer.ClearOptions().apply {
             clear = true
@@ -264,6 +294,53 @@ class CartThumbnailer(
         val assetKey = (if (disc) "discs/" else "carts/") + shape
         appliedTextures[assetKey]?.forEach { runCatching { engine.destroyTexture(it) } }
         appliedTextures[assetKey] = lookTextures
+        return Pending(width, height, buffer, descriptor, latch)
+    }
+
+    private fun renderConsoleOnEngineThread(
+        modelId: String,
+        width: Int,
+        height: Int,
+        yawDeg: Float,
+        pitchDeg: Float,
+    ): Pending? {
+        if (released || !CartsEngine.isRunning() || CartsEngine.currentEngineId() != engineId ||
+            width <= 0 || height <= 0
+        ) return null
+        val ents = consoleEntities(modelId) ?: return null
+        val t = target(width, height)
+        val b = CartFraming.bounds(engine, ents) ?: floatArrayOf(0f, 0f, 0f, 0.12f, 0.06f, 0.10f)
+        val aspect = width.toDouble() / height.toDouble()
+        val d = CartFraming.distance(floatArrayOf(b[3], b[4], b[5]), aspect, minDistance = 0.05) * CARD_ZOOM
+        camera.setProjection(
+            CartFraming.FOV_DEGREES,
+            aspect,
+            CartFraming.near(d),
+            CartFraming.far(d),
+        )
+        val eye = CartFraming.orbitEyeSpherical(
+            b,
+            d,
+            Math.toRadians(yawDeg.toDouble()),
+            Math.toRadians(pitchDeg.toDouble()),
+        )
+        camera.lookAt(eye[0], eye[1], eye[2], b[0].toDouble(), b[1].toDouble(), b[2].toDouble(), 0.0, 1.0, 0.0)
+        view.setRenderTarget(t.target)
+        view.viewport = Viewport(0, 0, width, height)
+        for (e in ents) runCatching { scene.addEntity(e) }
+        renderer.clearOptions = Renderer.ClearOptions().apply {
+            clear = true
+            clearColor = doubleArrayOf(0.0, 0.0, 0.0, 0.0)
+        }
+        renderer.renderStandaloneView(view)
+        val buffer = ByteBuffer.allocateDirect(width * height * 4).order(ByteOrder.nativeOrder())
+        val latch = CountDownLatch(1)
+        val descriptor = PixelBufferDescriptor(buffer, Texture.Format.RGBA, Texture.Type.UBYTE)
+        descriptor.setCallback(callbackHandler, Runnable { readbackArrived(latch) })
+        readbackIssued()
+        runCatching { renderer.readPixels(t.target, 0, 0, width, height, descriptor) }
+        runCatching { engine.flushAndWait() }
+        for (e in ents) runCatching { scene.remove(e) }
         return Pending(width, height, buffer, descriptor, latch)
     }
 
@@ -344,6 +421,15 @@ class CartThumbnailer(
             buffers.clear()
             return
         }
+        for ((key, asset) in loaded) {
+            if (!key.startsWith("consoles/")) {
+                runCatching { CartMaterials.resetLabels(engine, asset.entities) }
+            }
+        }
+        runCatching { scene.setIndirectLight(null) }
+        runCatching { scene.setSkybox(null) }
+        // Wait for any in-flight GPU work referencing our render targets, look textures, or environment maps before destroying them.
+        runCatching { engine.flushAndWait() }
         for (t in targets.values) {
             runCatching { engine.destroyRenderTarget(t.target) }
             runCatching { engine.destroyTexture(t.texture) }
@@ -351,8 +437,6 @@ class CartThumbnailer(
         targets.clear()
         for (list in appliedTextures.values) list.forEach { runCatching { engine.destroyTexture(it) } }
         appliedTextures.clear()
-        runCatching { scene.setIndirectLight(null) }
-        runCatching { scene.setSkybox(null) }
         indirectLight?.let { runCatching { engine.destroyIndirectLight(it) } }
         skybox?.let { runCatching { engine.destroySkybox(it) } }
         indirectTexture?.let { runCatching { engine.destroyTexture(it) } }

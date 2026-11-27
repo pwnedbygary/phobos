@@ -211,7 +211,7 @@ fun MainScaffold(viewModel: MainViewModel, introPlaying: () -> Boolean = { false
 
     val route = currentDestination?.route
     val theme = LocalPhobosTheme.current
-    val cartridge = theme.effects == com.phobos.emulator.data.UiEffects.CARTRIDGE
+    val cartridge = theme.effects == com.phobos.emulator.data.UiEffects.CARTOUCHE
     val retrowave = theme.retrowave
     // Cartridge's room owns the status bar: its pages are immersive; every other style keeps the old state.
     val cartridgeImmersive = cartridge && route !in NO_SCREENSAVER_ROUTES

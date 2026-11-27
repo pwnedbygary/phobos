@@ -2,12 +2,10 @@ package com.phobos.emulator.ui.cartridge
 
 import android.graphics.Bitmap
 import android.net.Uri
-import androidx.compose.animation.Crossfade
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -18,12 +16,9 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -35,12 +30,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.PlayArrow
-import androidx.compose.material.icons.rounded.Search
-import androidx.compose.material.icons.rounded.Settings
-import androidx.compose.material.icons.rounded.Star
-import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -59,28 +48,21 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalViewConfiguration
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
-import com.phobos.emulator.R
 import com.phobos.emulator.art.hasArt
 import com.phobos.emulator.data.GameKey
 import com.phobos.emulator.data.GameRecord
@@ -100,6 +82,8 @@ import com.phobos.emulator.ui.carts.CartLabelSource
 import com.phobos.emulator.ui.carts.CartShapes
 import com.phobos.emulator.ui.carts.CartThumbnailer
 import com.phobos.emulator.ui.carts.CartsEngine
+import com.phobos.emulator.ui.carts.ConsoleModels
+import com.phobos.emulator.ui.carts.ConsoleSpec
 import com.phobos.emulator.util.gameTitle
 import com.phobos.emulator.util.romTitle
 import kotlinx.coroutines.Dispatchers
@@ -155,7 +139,6 @@ fun CartridgeLibraryScreen(
     var recentIndex by rememberSaveable { mutableIntStateOf(0) }
     var recentsExpanded by rememberSaveable { mutableStateOf(false) }
     val recentsState = rememberLazyListState()
-    var actionIndex by rememberSaveable { mutableIntStateOf(0) }
     var overlay by remember { mutableStateOf<Overlay?>(null) }
     var menu by remember { mutableStateOf<MenuState?>(null) }
     var cartOptionsFor by remember { mutableStateOf<GameRecord?>(null) }
@@ -202,32 +185,14 @@ fun CartridgeLibraryScreen(
 
     val selectedSystem = systems.getOrNull(systemIndex) ?: systems.firstOrNull()
     val facts = selectedSystem?.let(::factsFor)
+    val selectedSpec = selectedSystem?.let(ConsoleModels::specFor)
     val selectedArt = remember(boxes, selectedSystem, recents) {
         val key = recents.firstOrNull { it.key.system == selectedSystem }?.key
             ?: allRecords.firstOrNull { it.key.system == selectedSystem && boxes[it.key] != null }?.key
         key?.let(boxes::get)
     }
-    val artworkCount = remember(boxes, labels) { boxes.size + labels.size }
-    val actions = remember(running) {
-        buildList {
-            if (running != null) add(Action.Resume)
-            add(Action.Favorites)
-            add(Action.Switcher)
-            add(Action.Search)
-            add(Action.Settings)
-        }
-    }
-    LaunchedEffect(actions.size) { if (actionIndex > actions.lastIndex) actionIndex = actions.lastIndex.coerceAtLeast(0) }
-
-    fun act(action: Action) {
-        when (action) {
-            Action.Resume -> viewModel.swapBackToGame()
-            Action.Favorites -> overlay = Overlay.Favorites
-            Action.Switcher -> overlay = Overlay.Switcher
-            Action.Search -> overlay = Overlay.Search
-            Action.Settings -> viewModel.navigateTo("settings")
-        }
-    }
+    val roomAccent = facts?.color ?: MaterialTheme.colorScheme.primary
+    val studioClear = cartoucheClearColor(MaterialTheme.colorScheme.background, roomAccent)
 
     // A: a short press accepts the focused row, a held press opens its game menu. The timer lives here; the
     // CartridgeHold state is plain so its press/timeout/release rule has a JVM test.
@@ -238,8 +203,7 @@ fun CartridgeLibraryScreen(
     val acceptFocused = rememberUpdatedState {
         when {
             row == 0 && recents.isNotEmpty() -> start(recents[recentIndex.coerceIn(recents.indices)])
-            row == 1 && selectedSystem != null -> onSystemClick(Uri.encode(selectedSystem))
-            row == 2 && actions.isNotEmpty() -> act(actions[actionIndex.coerceIn(actions.indices)])
+            selectedSystem != null -> onSystemClick(Uri.encode(selectedSystem))
         }
     }
     fun cancelAHold() {
@@ -315,26 +279,39 @@ fun CartridgeLibraryScreen(
                     key == android.view.KeyEvent.KEYCODE_DPAD_CENTER
                 val startKey = key == android.view.KeyEvent.KEYCODE_BUTTON_START || key == android.view.KeyEvent.KEYCODE_MENU
                 val select = key == android.view.KeyEvent.KEYCODE_BUTTON_SELECT || key == android.view.KeyEvent.KEYCODE_TAB
-                val search = key == android.view.KeyEvent.KEYCODE_SEARCH || key == android.view.KeyEvent.KEYCODE_SLASH
+                val favoritesKey = key == android.view.KeyEvent.KEYCODE_BUTTON_Y
+                val search = key == android.view.KeyEvent.KEYCODE_BUTTON_X ||
+                    key == android.view.KeyEvent.KEYCODE_SEARCH ||
+                    key == android.view.KeyEvent.KEYCODE_SLASH
+                val shoulderLeft = key == android.view.KeyEvent.KEYCODE_BUTTON_L1
+                val shoulderRight = key == android.view.KeyEvent.KEYCODE_BUTTON_R1
                 when {
                     up && row == 1 && recents.isNotEmpty() && !recentsExpanded -> {
                         recentsExpanded = true
                         row = 0
                     }
-                    up && row > (if (recents.isEmpty()) 1 else 0) -> row--
                     down && row == 0 && recentsExpanded -> {
                         recentsExpanded = false
                         row = 1
                     }
-                    down && row < 2 -> row++
                     left && row == 0 && recents.isNotEmpty() -> recentIndex = (recentIndex - 1).coerceAtLeast(0)
                     right && row == 0 && recents.isNotEmpty() -> recentIndex = (recentIndex + 1).coerceAtMost(recents.lastIndex)
-                    left && row == 1 && systems.isNotEmpty() -> systemIndex = (systemIndex - 1).coerceAtLeast(0)
-                    right && row == 1 && systems.isNotEmpty() -> systemIndex = (systemIndex + 1).coerceAtMost(systems.lastIndex)
-                    left && row == 2 && actions.isNotEmpty() -> actionIndex = (actionIndex - 1).coerceAtLeast(0)
-                    right && row == 2 && actions.isNotEmpty() -> actionIndex = (actionIndex + 1).coerceAtMost(actions.lastIndex)
+                    (left || shoulderLeft) && systems.isNotEmpty() -> {
+                        recentsExpanded = false
+                        row = 1
+                        systemIndex = (systemIndex - 1).mod(systems.size)
+                    }
+                    (right || shoulderRight) && systems.isNotEmpty() -> {
+                        recentsExpanded = false
+                        row = 1
+                        systemIndex = (systemIndex + 1).mod(systems.size)
+                    }
                     accept -> acceptFocused.value()
-                    back && row != 1 -> row = 1
+                    back && (row == 0 || recentsExpanded) -> {
+                        recentsExpanded = false
+                        row = 1
+                    }
+                    favoritesKey -> overlay = Overlay.Favorites
                     startKey -> viewModel.navigateTo("settings")
                     select -> overlay = Overlay.Switcher
                     search -> overlay = Overlay.Search
@@ -343,24 +320,18 @@ fun CartridgeLibraryScreen(
                 true
             },
     ) {
-        CartridgeRoom(selectedArt, facts?.color ?: MaterialTheme.colorScheme.primary)
+        CartoucheStudioBackdrop(roomAccent, selectedArt, Modifier.fillMaxSize())
         Column(Modifier.fillMaxSize()) {
-            CartridgeTopBar(artwork = if (settings.artDownload && artworkCount > 0) artworkCount else null)
             Column(
                 Modifier
                     .weight(1f)
                     .fillMaxWidth(),
             ) {
-                if (recents.isNotEmpty()) {
-                    CartridgeContinueHandle(expanded = recentsExpanded, count = recents.size) {
-                        recentsExpanded = !recentsExpanded
-                        row = if (recentsExpanded) 0 else 1
-                    }
-                    if (recentsExpanded) LazyRow(
+                if (recents.isNotEmpty() && recentsExpanded) {
+                    LazyRow(
                         state = recentsState,
-                        contentPadding = PaddingValues(horizontal = 20.dp),
+                        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 16.dp),
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        modifier = Modifier.padding(bottom = 10.dp),
                     ) {
                         items(recents, key = { "${it.key.system}\n${it.key.name}" }) { record ->
                             val cart = if (settings.carts) {
@@ -395,20 +366,10 @@ fun CartridgeLibraryScreen(
                             )
                         }
                     }
-                }
-                if (!recentsExpanded) {
-                if (facts != null) {
-                    SystemHeading(facts, systems.size, allRecords.count { it.key.system == selectedSystem })
-                }
-                BoxWithConstraints(
-                    Modifier
-                        .weight(1f)
-                        .fillMaxWidth(),
-                ) {
-                    val plate = (maxWidth / 9.8f).coerceIn(80.dp, 120.dp)
-                    val stageWidth = maxWidth
-                    if (systems.isEmpty()) {
-                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Spacer(Modifier.weight(1f))
+                } else {
+                    if (systems.isEmpty() || selectedSystem == null) {
+                        Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                             Text(
                                 "No systems found",
                                 style = MaterialTheme.typography.titleMedium,
@@ -416,71 +377,117 @@ fun CartridgeLibraryScreen(
                             )
                         }
                     } else {
-                        val listState = rememberLazyListState()
-                        LaunchedEffect(systemIndex, plate) {
-                            runCatching { listState.animateScrollToItem(systemIndex) }
+                        val liveHero = cartsOn && engine != null
+                        val consolePicture = selectedSpec?.modelId?.let {
+                            rememberConsolePlate(
+                                spec = selectedSpec,
+                                size = 384,
+                                thumbnailer = thumbnailer,
+                                cache = bitmapCache,
+                                enabled = settings.carts && !liveHero,
+                            )
                         }
-                        Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.Center) {
-                            LazyRow(
-                                state = listState,
-                                contentPadding = PaddingValues(horizontal = ((stageWidth - plate * 1.24f) / 2).coerceAtLeast(0.dp)),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                items(systems.size) { index ->
-                                    val system = systems[index]
-                                    val picture = rememberSystemPlate(
-                                        system = system,
-                                        size = 256,
-                                        themeKey = themeKey,
-                                        thumbnailer = thumbnailer,
-                                        cache = bitmapCache,
-                                        enabled = settings.carts,
-                                    )
-                                    CartridgeSystemPlate(
-                                        system = system,
-                                        picture = picture,
-                                        selected = index == systemIndex,
-                                        size = plate,
-                                        live = index == systemIndex && cartsOn && engine != null,
-                                        onClick = {
-                                            row = 1
-                                            if (index == systemIndex) onSystemClick(Uri.encode(system)) else systemIndex = index
-                                        },
-                                    )
-                                }
+                        val cartFallbackPicture = if (selectedSpec?.modelId == null) {
+                            rememberSystemPlate(
+                                system = selectedSystem,
+                                size = 320,
+                                themeKey = themeKey,
+                                thumbnailer = thumbnailer,
+                                cache = bitmapCache,
+                                enabled = settings.carts && !liveHero,
+                            )
+                        } else null
+
+                        BoxWithConstraints(
+                            Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                                .padding(top = 12.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            val heroWidth = (maxWidth * 0.78f).coerceIn(280.dp, 680.dp)
+                            val heroHeight = (maxHeight * 0.90f).coerceIn(200.dp, 420.dp)
+                            CartoucheHeroStage(
+                                system = selectedSystem,
+                                spec = selectedSpec,
+                                live = liveHero,
+                                clearColor = studioClear,
+                                consolePicture = consolePicture,
+                                cartPicture = cartFallbackPicture,
+                                modifier = Modifier.size(width = heroWidth, height = heroHeight),
+                                onClick = {
+                                    row = 1
+                                    onSystemClick(Uri.encode(selectedSystem))
+                                },
+                            )
+                        }
+
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(top = 2.dp, bottom = 6.dp),
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            val step: (Int) -> Unit = { delta ->
+                                row = 1
+                                systemIndex = (systemIndex + delta).mod(systems.size)
                             }
+                            Text(
+                                "‹",
+                                style = MaterialTheme.typography.headlineMedium,
+                                color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.42f),
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .clickable { step(-1) }
+                                    .padding(horizontal = 16.dp, vertical = 4.dp),
+                            )
+                            Text(
+                                facts?.system ?: selectedSystem,
+                                style = MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = MaterialTheme.colorScheme.onBackground,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable { onSystemClick(Uri.encode(selectedSystem)) }
+                                    .padding(horizontal = 12.dp, vertical = 4.dp),
+                            )
+                            Text(
+                                "›",
+                                style = MaterialTheme.typography.headlineMedium,
+                                color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.42f),
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .clickable { step(1) }
+                                    .padding(horizontal = 16.dp, vertical = 4.dp),
+                            )
                         }
                     }
                 }
-                }
             }
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 8.dp),
-                horizontalArrangement = Arrangement.Center,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                actions.forEachIndexed { index, action ->
-                    CartridgePill(
-                        icon = action.icon,
-                        label = action.label,
-                        selected = row == 2 && actionIndex == index,
-                        onClick = { row = 2; actionIndex = index; act(action) },
-                        modifier = Modifier.padding(horizontal = 4.dp),
-                    )
-                }
-            }
-            CartridgeHints(
+            CartridgeActionHints(
                 items = buildList {
-                    add("←→" to "Browse")
-                    add("A" to if (row == 0) "Resume" else if (row == 1) "Open" else "Select")
-                    add("B" to "Back")
-                    add("Select" to "Switcher")
-                    add("/" to "Search")
-                    add("≡" to "Settings")
-                    add("R" to "Stick · Rotate")
+                    add(HintAction("←→", "Browse"))
+                    if (selectedSystem != null) {
+                        add(HintAction("A", "Open") { onSystemClick(Uri.encode(selectedSystem)) })
+                    }
+                    if (running != null) {
+                        add(HintAction("▶", "Resume") { viewModel.swapBackToGame() })
+                    }
+                    if (recents.isNotEmpty()) {
+                        add(
+                            HintAction(if (recentsExpanded) "↓" else "↑", "Recent") {
+                                recentsExpanded = !recentsExpanded
+                                row = if (recentsExpanded) 0 else 1
+                            },
+                        )
+                    }
+                    add(HintAction("Y", "Favorites") { overlay = Overlay.Favorites })
+                    add(HintAction("Sel", "Switcher") { overlay = Overlay.Switcher })
+                    add(HintAction("X", "Search") { overlay = Overlay.Search })
+                    add(HintAction("≡", "Settings") { viewModel.navigateTo("settings") })
+                    add(HintAction("R", "Rotate · Zoom"))
                 },
             )
         }
@@ -587,96 +594,54 @@ private data class MenuState(val record: GameRecord, val heldA: Boolean = false)
 
 private enum class Overlay { Favorites, Switcher, Search }
 
-private enum class Action(val label: String, val icon: androidx.compose.ui.graphics.vector.ImageVector) {
-    Resume("Resume", Icons.Rounded.PlayArrow),
-    Favorites("Favorites", Icons.Rounded.Star),
-    Switcher("Game Switcher", Icons.Rounded.SwapHoriz),
-    Search("Search", Icons.Rounded.Search),
-    Settings("Settings", Icons.Rounded.Settings),
-}
-
-/** The room: the selected system's latest box art, blurred, over a tint of the system's colour. */
+/** One system's standalone 3D console/handheld rendered once and cached offscreen. */
 @Composable
-private fun CartridgeRoom(art: File?, color: Color) {
-    val scheme = MaterialTheme.colorScheme
-    Box(Modifier.fillMaxSize()) {
-        Box(
-            Modifier
-                .fillMaxSize()
-                .background(
-                    Brush.radialGradient(
-                        colors = listOf(color.copy(alpha = 0.34f), scheme.background),
-                        radius = 1400f,
-                    ),
-                ),
+private fun rememberConsolePlate(
+    spec: ConsoleSpec,
+    size: Int,
+    thumbnailer: CartThumbnailer?,
+    cache: CartBitmapCache?,
+    enabled: Boolean,
+): File? {
+    val modelId = spec.modelId ?: return null
+    if (!enabled || cache == null) return null
+    val key = remember(spec.system, modelId, spec.yawDeg, spec.pitchDeg, size) {
+        CartBitmapCache.Key(
+            gameId = ("console:" + spec.system).hashCode().toLong(),
+            kind = "console:$modelId",
+            theme = "cartouche",
+            face = "",
+            finish = "",
+            color = "",
+            special = false,
+            wear = 0,
+            width = size,
+            height = size,
+            label = "console:$modelId:${spec.yawDeg}:${spec.pitchDeg}",
         )
-        Crossfade(art, label = "cartridgeRoomArt", modifier = Modifier.fillMaxSize()) { picture ->
-            if (picture != null) {
-                AsyncImage(
-                    model = picture,
-                    contentDescription = null,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .blur(46.dp)
-                        .graphicsLayer { alpha = 0.42f },
-                )
-            }
-        }
-        CartridgeScrim(Modifier.fillMaxSize())
     }
-}
-
-@Composable
-private fun SystemHeading(facts: SystemFacts, systemCount: Int, playedCount: Int) {
-    val scheme = MaterialTheme.colorScheme
-    Column(
-        Modifier
-            .fillMaxWidth()
-            .padding(top = 6.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
-        Text(
-            facts.eyebrow.uppercase(),
-            style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 2.sp),
-            color = scheme.onBackground.copy(alpha = 0.58f),
-        )
-        Text(
-            facts.system,
-            style = MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.Bold),
-            color = scheme.onBackground,
-        )
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.padding(top = 6.dp),
-        ) {
-            Chip(if (facts.isDisc) "Disc" else if (facts.mediaShape == "tape") "Tape" else "Cartridge")
-            Chip(if (facts.handheld) "Handheld" else "Console")
-            if (playedCount > 0) Chip("$playedCount played")
+    var file by remember(key) { mutableStateOf<File?>(null) }
+    LaunchedEffect(key) {
+        file = withContext(Dispatchers.IO) {
+            val thumb = thumbnailer ?: return@withContext cache.cached(key)
+            runCatching {
+                cache.get(key) { target ->
+                    val bitmap = thumb.renderConsole(modelId, size, size, spec.yawDeg, spec.pitchDeg)
+                        ?: throw IllegalStateException("no console plate")
+                    try {
+                        FileOutputStream(target).use { out ->
+                            if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) {
+                                throw IllegalStateException("not written")
+                            }
+                        }
+                    } finally {
+                        bitmap.recycle()
+                    }
+                }
+            }.getOrNull()
         }
     }
-}
-
-@Composable
-private fun Chip(text: String) {
-    // A Box with an explicit minimum height: a Text whose own modifier draws the pill measured to zero height on
-    // this Compose version, leaving only the border lines.
-    Box(
-        Modifier
-            .clip(RoundedCornerShape(percent = 50))
-            .background(MaterialTheme.colorScheme.onBackground.copy(alpha = 0.07f))
-            .border(1.dp, MaterialTheme.colorScheme.onBackground.copy(alpha = 0.1f), RoundedCornerShape(percent = 50))
-            .heightIn(min = 24.dp)
-            .padding(horizontal = 10.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(
-            text,
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.82f),
-        )
-    }
+    return file
 }
 
 /** One system's media, rendered once and cached offscreen. */

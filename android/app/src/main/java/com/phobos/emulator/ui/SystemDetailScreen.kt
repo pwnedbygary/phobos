@@ -42,7 +42,7 @@ fun SystemDetailScreen(
     onBack: () -> Unit,
     onRomClick: (String, String) -> Unit
 ) {
-    if (LocalPhobosTheme.current.effects == com.phobos.emulator.data.UiEffects.CARTRIDGE) {
+    if (LocalPhobosTheme.current.effects == com.phobos.emulator.data.UiEffects.CARTOUCHE) {
         com.phobos.emulator.ui.cartridge.CartridgeSystemScreen(encodedSystemName, viewModel, onBack, onRomClick)
         return
     }

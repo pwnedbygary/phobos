@@ -1,9 +1,10 @@
 package com.phobos.emulator.ui.carts
 
 import android.content.Context
+import android.graphics.SurfaceTexture
 import android.view.Choreographer
-import android.view.SurfaceHolder
-import android.view.SurfaceView
+import android.view.Surface
+import android.view.TextureView
 import com.google.android.filament.Camera
 import com.google.android.filament.EntityManager
 import com.google.android.filament.IndirectLight
@@ -12,25 +13,38 @@ import com.google.android.filament.Renderer
 import com.google.android.filament.Scene
 import com.google.android.filament.Skybox
 import com.google.android.filament.SwapChain
-import com.google.android.filament.View
+import com.google.android.filament.SwapChainFlags
 import com.google.android.filament.Texture
+import com.google.android.filament.View
 import com.google.android.filament.Viewport
 import com.google.android.filament.utils.KTX1Loader
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.sin
 
 /**
- * The single live cart view: one SurfaceView, one Filament view, the focused game's shell turning slowly with the
- * studio environment (the 4a IBL and skybox). Cards and the grid use cached bitmaps; this surface is the only
- * per-frame work, and only while no game is loaded (see [CartsEngine]).
+ * The single live 3D view: one TextureView, one Filament view, rendering either a physical game
+ * cartridge/disc or a platform's standalone 3D console/handheld seamlessly over Cartouche's backdrop.
  */
 class CartRenderer(
     private val context: Context,
-    private val surfaceView: SurfaceView,
+    private val textureView: TextureView,
     private val zoom: Float = 1f,
     private val studio: Boolean = true,
     private val autoSpin: Boolean = true,
-) : SurfaceHolder.Callback, Choreographer.FrameCallback {
+    private val gentleSway: Boolean = false,
+    clearColorRgb: FloatArray? = null,
+    private val onSurfaceReady: () -> Unit = {},
+) : TextureView.SurfaceTextureListener, Choreographer.FrameCallback {
+
+    private data class PendingConsole(
+        val modelId: String?,
+        val baseYawDeg: Float,
+        val basePitchDeg: Float,
+        val modelZoom: Float,
+    )
 
     private var engineOwner: CartsEngine? = null
     private var engineId = 0L
@@ -39,116 +53,225 @@ class CartRenderer(
     private var camera: Camera? = null
     private var scene: Scene? = null
     private var swapChain: SwapChain? = null
+    private var nativeSurface: Surface? = null
     private var shown: CartsEngine.LoadedCart? = null
+    private var shownIsMedia = false
+    private var pendingConsole: PendingConsole? = null
     private val lookTextures = mutableListOf<Texture>()
     private var ibl: IndirectLight? = null
     private var iblCubemap: Texture? = null
     private var skybox: Skybox? = null
     private var skyboxCubemap: Texture? = null
     private var sun = 0
+    private var fillLight = 0
     private var running = false
     private var startNanos = 0L
-    /** Camera framing of the shown shell, from its world bounds (see [CartFraming]). */
+    private var lastFrameNanos = 0L
     private var fitDistance = 420.0
-    /** The shown shell's world half-extents; the fit distance depends on the surface's aspect, so it is recomputed. */
+    private var lastAppliedDistance = -1.0
     private var fitHalf = floatArrayOf(60f, 60f, 20f)
+    private var modelZoom = 1f
     private var centerX = 0.0
     private var centerY = 0.0
     private var centerZ = 0.0
     private var aspect = 1.0
     private var manualBaseApplied = false
+    private var baseYawRad = 0.0
+    private var basePitchRad = 0.29
+    @Volatile private var clearColorRgb: FloatArray? = clearColorRgb?.copyOf()
 
-    /** Starts the lifecycle; the surface itself drives creation and teardown. */
+    fun setClearColor(r: Float, g: Float, b: Float) {
+        clearColorRgb = floatArrayOf(r, g, b)
+    }
+
+    /** Starts the lifecycle; the TextureView drives creation and teardown. */
     fun attach() {
-        surfaceView.holder.addCallback(this)
+        textureView.isOpaque = studio
+        textureView.surfaceTextureListener = this
+        val st = textureView.surfaceTexture
+        if (textureView.isAvailable && st != null) {
+            onSurfaceTextureAvailable(st, textureView.width, textureView.height)
+        }
     }
 
     fun detach() {
-        surfaceView.holder.removeCallback(this)
+        textureView.surfaceTextureListener = null
         stopLoop()
         destroyFilament()
+        nativeSurface?.release()
+        nativeSurface = null
     }
 
     /** Shows [shape] (a cart GLB name) or, when [disc] is set, a disc GLB name; null clears the view. */
-    /** Shows [shape] with [look] and [wear], and the label picture when one is ready. */
     fun show(
         shape: String?,
         disc: Boolean = false,
         look: LookResolver.Look? = null,
         wear: Int = 0,
         label: android.graphics.Bitmap? = null,
+        baseYawDeg: Float = 0f,
+        basePitchDeg: Float = 16.7f,
     ) {
         val owner = engineOwner ?: return
         if (!CartsEngine.isRunning() || CartsEngine.currentEngineId() != engineId) {
-            // The engine went between focus and load: never touch its scene or materials.
             dropReferences()
             return
         }
         val scene = scene ?: return
+        pendingConsole = null
+        if (shown != null && shownIsMedia && lookTextures.isNotEmpty()) {
+            runCatching { CartMaterials.resetLabels(owner.engine, shown!!.entities) }
+        }
         shown?.let { scene.removeEntities(it.entities) }
         shown = null
+        shownIsMedia = false
         CartStick.reset()
         manualBaseApplied = false
-        if (shape == null) return
+        baseYawRad = Math.toRadians(baseYawDeg.toDouble())
+        basePitchRad = Math.toRadians(basePitchDeg.toDouble())
+        modelZoom = 1f
+        if (shape == null) {
+            if (lookTextures.isNotEmpty()) {
+                val previous = lookTextures.toList()
+                lookTextures.clear()
+                runCatching { owner.engine.flushAndWait() }
+                previous.forEach { runCatching { owner.engine.destroyTexture(it) } }
+            }
+            return
+        }
         val cart = if (disc) owner.disc(shape) else owner.cart(shape)
         if (cart != null) {
             scene.addEntities(cart.entities)
             val previous = lookTextures.toList()
             lookTextures.clear()
-            lookTextures += CartMaterials.apply(owner.engine, cart.entities, look, wear, label, CartShellPalette.forShape(shape))
-            // The new apply has set every map (the placeholder when there is no label), so the old textures are
-            // no longer sampled and can go now instead of accumulating one set per focused cart.
-            previous.forEach { runCatching { owner.engine.destroyTexture(it) } }
-            shown = cart
-            CartFraming.bounds(owner.engine, cart.entities)?.let { b ->
-                fitHalf = floatArrayOf(b[3], b[4], b[5])
-                fitDistance = CartFraming.distance(fitHalf, aspect) * zoom.coerceIn(0.5f, 2f)
-                centerX = b[0].toDouble()
-                centerY = b[1].toDouble()
-                centerZ = b[2].toDouble()
-                applyProjection()
+            lookTextures += CartMaterials.apply(
+                owner.engine,
+                cart.entities,
+                look,
+                wear,
+                label,
+                CartShellPalette.forShape(shape),
+                shape = shape,
+            )
+            if (previous.isNotEmpty()) {
+                runCatching { owner.engine.flushAndWait() }
+                previous.forEach { runCatching { owner.engine.destroyTexture(it) } }
             }
+            shown = cart
+            shownIsMedia = true
+            frameEntities(owner.engine, cart.entities)
         }
     }
 
-    override fun surfaceCreated(holder: SurfaceHolder) {
-        if (CartsEngine.gameResident) return
+    /** Shows a standalone 3D console/handheld GLB preserving its authored PBR materials and textures. */
+    fun showConsole(
+        modelId: String?,
+        baseYawDeg: Float = 20f,
+        basePitchDeg: Float = 22f,
+        modelZoom: Float = 1f,
+    ) {
+        val owner = engineOwner
+        val scene = scene
+        if (owner == null || scene == null) {
+            pendingConsole = PendingConsole(modelId, baseYawDeg, basePitchDeg, modelZoom)
+            return
+        }
+        if (!CartsEngine.isRunning() || CartsEngine.currentEngineId() != engineId) {
+            dropReferences()
+            return
+        }
+        pendingConsole = null
+        if (shown != null && shownIsMedia && lookTextures.isNotEmpty()) {
+            runCatching { CartMaterials.resetLabels(owner.engine, shown!!.entities) }
+        }
+        shown?.let { scene.removeEntities(it.entities) }
+        shown = null
+        shownIsMedia = false
+        if (lookTextures.isNotEmpty()) {
+            val previous = lookTextures.toList()
+            lookTextures.clear()
+            runCatching { owner.engine.flushAndWait() }
+            previous.forEach { runCatching { owner.engine.destroyTexture(it) } }
+        }
+        CartStick.reset()
+        manualBaseApplied = false
+        baseYawRad = Math.toRadians(baseYawDeg.toDouble())
+        basePitchRad = Math.toRadians(basePitchDeg.toDouble())
+        this.modelZoom = modelZoom
+        if (modelId == null) return
+        val console = owner.console(modelId) ?: return
+        scene.addEntities(console.entities)
+        shown = console
+        frameEntities(owner.engine, console.entities)
+    }
+
+    private fun frameEntities(engine: com.google.android.filament.Engine, entities: IntArray) {
+        CartFraming.bounds(engine, entities)?.let { b ->
+            fitHalf = floatArrayOf(b[3], b[4], b[5])
+            centerX = b[0].toDouble()
+            centerY = b[1].toDouble()
+            centerZ = b[2].toDouble()
+            applyProjection()
+        }
+    }
+
+    override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
+        if (CartsEngine.gameResident || renderer != null) return
         val owner = CartsEngine.get(context) ?: return
         engineOwner = owner
         engineId = owner.id
         val engine = owner.engine
         renderer = engine.createRenderer()
-        view = engine.createView()
+        view = engine.createView().apply {
+            blendMode = if (studio) View.BlendMode.OPAQUE else View.BlendMode.TRANSLUCENT
+        }
         camera = engine.createCamera(EntityManager.get().create())
         scene = runCatching { engine.createScene() }.getOrNull()
         setupEnvironment(engine)
         view?.scene = scene
         view?.camera = camera
-        // The swap chain waits for surfaceChanged: a surface's size is only known there, and a chain built on the
-        // zero-sized surface of surfaceCreated presents black frames.
+        pendingConsole?.let { p ->
+            pendingConsole = null
+            showConsole(p.modelId, p.baseYawDeg, p.basePitchDeg, p.modelZoom)
+        }
+        onSurfaceReady()
+        updateSurface(st, width, height)
     }
 
-    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+    override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {
         if (!CartsEngine.isRunning() || CartsEngine.currentEngineId() != engineId) return
+        updateSurface(st, width, height)
+    }
+
+    override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+        stopLoop()
+        destroyFilament()
+        nativeSurface?.release()
+        nativeSurface = null
+        return true
+    }
+
+    override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
+
+    private fun updateSurface(st: SurfaceTexture, width: Int, height: Int) {
         aspect = width.toDouble() / height.coerceAtLeast(1)
         applyProjection()
-        // Filament renders nothing (not even the clear) when the view's viewport is empty; it is not derived from the
-        // swap chain, so the viewport is stated with every surface size.
         view?.viewport = Viewport(0, 0, width.coerceAtLeast(1), height.coerceAtLeast(1))
         val engine = engineOwner?.engine ?: return
         if (width <= 0 || height <= 0) return
-        swapChain?.let { runCatching { engine.destroySwapChain(it) } }
-        swapChain = runCatching { engine.createSwapChain(holder.surface) }.getOrNull()
-        if (!running) {
+        swapChain?.let {
+            runCatching { engine.flushAndWait() }
+            runCatching { engine.destroySwapChain(it) }
+        }
+        val surface = nativeSurface ?: Surface(st).also { nativeSurface = it }
+        val flags = if (studio) SwapChainFlags.CONFIG_DEFAULT else SwapChainFlags.CONFIG_TRANSPARENT
+        swapChain = runCatching { engine.createSwapChain(surface, flags) }.getOrNull()
+        if (!running && swapChain != null) {
             running = true
             startNanos = System.nanoTime()
+            lastFrameNanos = 0L
             Choreographer.getInstance().postFrameCallback(this)
         }
-    }
-
-    override fun surfaceDestroyed(holder: SurfaceHolder) {
-        stopLoop()
-        destroyFilament()
     }
 
     override fun doFrame(frameTimeNanos: Long) {
@@ -158,22 +281,23 @@ class CartRenderer(
             dropReferences()
             return
         }
-        val engine = owner.engine
         if (!running) return
         val r = renderer ?: return
         val v = view ?: return
         val sc = swapChain ?: return
+        val dt = if (lastFrameNanos == 0L) 0.0 else (frameTimeNanos - lastFrameNanos) / 1_000_000_000.0
+        lastFrameNanos = frameTimeNanos
+        CartStick.tick(dt)
         val t = (frameTimeNanos - startNanos) / 1_000_000_000.0
         spin(t)
         if (r.beginFrame(sc, frameTimeNanos)) {
-            // The SurfaceView is opaque: with the studio skybox it fills the surface; in the room the clear is the
-            // dark purple the cards sit on, so the live cart reads as the same dark display.
+            val rgb = clearColorRgb
             r.clearOptions = Renderer.ClearOptions().apply {
                 clear = true
-                clearColor = if (studio) {
-                    doubleArrayOf(0.045, 0.04, 0.055, 1.0)
-                } else {
-                    doubleArrayOf(0.07, 0.05, 0.11, 1.0)
+                clearColor = when {
+                    !studio -> doubleArrayOf(0.0, 0.0, 0.0, 0.0)
+                    rgb != null && rgb.size >= 3 -> doubleArrayOf(rgb[0].toDouble(), rgb[1].toDouble(), rgb[2].toDouble(), 1.0)
+                    else -> doubleArrayOf(0.045, 0.04, 0.055, 1.0)
                 }
             }
             r.render(v)
@@ -182,54 +306,62 @@ class CartRenderer(
         Choreographer.getInstance().postFrameCallback(this)
     }
 
-    /** The camera projection for the current surface aspect and the shown shell's framed distance. */
     private fun applyProjection() {
-        fitDistance = CartFraming.distance(fitHalf, aspect) * zoom.coerceIn(0.5f, 2f)
+        fitDistance = CartFraming.distance(fitHalf, aspect, minDistance = 0.05) *
+            zoom.coerceIn(0.5f, 2f) * modelZoom.coerceIn(0.5f, 2f)
+        lastAppliedDistance = -1.0
+        updateDistanceProjection(fitDistance)
+    }
+
+    private fun updateDistanceProjection(distance: Double) {
+        if (abs(distance - lastAppliedDistance) <= 1e-4) return
+        lastAppliedDistance = distance
         camera?.setProjection(
             CartFraming.FOV_DEGREES,
             aspect,
-            CartFraming.near(fitDistance),
-            CartFraming.far(fitDistance),
+            CartFraming.near(distance),
+            CartFraming.far(distance),
         )
     }
 
-    /**
-     * The slow turn, or the right stick's angle once [CartStick] has been moved. The manual turn starts from
-     * whatever angle the automatic one had reached, so taking the stick does not snap the shell to the front.
-     */
     private fun spin(t: Double) {
         val stick = CartStick
         val auto = t * 0.5
-        val angle: Double
-        val elevation: Double
+        val yaw: Double
+        val pitch: Double
         if (stick.manual) {
             if (!manualBaseApplied) {
-                stick.addYaw(if (autoSpin) auto else 0.0)
+                stick.addYaw(if (autoSpin) auto else baseYawRad)
                 manualBaseApplied = true
             }
-            angle = stick.yaw
-            elevation = (CartFraming.ELEVATION + stick.pitch).coerceIn(0.02, 0.85)
+            yaw = stick.yaw
+            pitch = (basePitchRad + stick.pitch).coerceIn(-0.45, 1.15)
         } else {
             manualBaseApplied = false
-            angle = if (autoSpin) auto else 0.0
-            elevation = CartFraming.ELEVATION
+            yaw = when {
+                autoSpin -> auto
+                gentleSway -> baseYawRad + sin(t * 0.85) * 0.08
+                else -> baseYawRad
+            }
+            pitch = if (gentleSway) basePitchRad + cos(t * 0.65) * 0.025 else basePitchRad
         }
-        val eye = CartFraming.orbitEye(
+        val effectiveDistance = (fitDistance * stick.zoomScale).coerceAtLeast(0.02)
+        updateDistanceProjection(effectiveDistance)
+        val eye = CartFraming.orbitEyeSpherical(
             floatArrayOf(centerX.toFloat(), centerY.toFloat(), centerZ.toFloat()),
-            fitDistance,
-            angle,
-            elevation,
+            effectiveDistance,
+            yaw,
+            pitch,
         )
         camera?.lookAt(eye[0], eye[1], eye[2], centerX, centerY, centerZ, 0.0, 1.0, 0.0)
     }
 
     private fun setupEnvironment(engine: com.google.android.filament.Engine) {
-        val owner = engineOwner ?: return
         val scene = scene ?: return
         ibl = runCatching {
             val bundle = KTX1Loader.createIndirectLight(engine, readAsset("carts/ibl/ibl_ibl.ktx"))
             iblCubemap = bundle.cubemap
-            bundle.indirectLight
+            bundle.indirectLight?.also { it.intensity = 16_000f }
         }.getOrNull()
         skybox = runCatching {
             val bundle = KTX1Loader.createSkybox(engine, readAsset("carts/ibl/ibl_skybox.ktx"))
@@ -237,18 +369,25 @@ class CartRenderer(
             bundle.skybox
         }.getOrNull()
         scene.indirectLight = ibl
-        // The live cart is an opaque surface, so the studio skybox fills it. The offscreen cards use a transparent
-        // clear and no skybox, and composite over the Library.
         scene.skybox = if (studio) skybox else null
 
         sun = EntityManager.get().create()
         LightManager.Builder(LightManager.Type.DIRECTIONAL)
             .color(1.0f, 0.98f, 0.94f)
-            .intensity(30_000f)
+            .intensity(26_000f)
             .direction(-0.4f, -0.8f, -0.45f)
             .castShadows(false)
             .build(engine, sun)
         scene.addEntity(sun)
+
+        fillLight = EntityManager.get().create()
+        LightManager.Builder(LightManager.Type.DIRECTIONAL)
+            .color(0.84f, 0.90f, 1.0f)
+            .intensity(10_000f)
+            .direction(0.55f, -0.35f, 0.65f)
+            .castShadows(false)
+            .build(engine, fillLight)
+        scene.addEntity(fillLight)
     }
 
     private fun readAsset(path: String): ByteBuffer {
@@ -265,34 +404,45 @@ class CartRenderer(
     }
 
     private fun destroyFilament() {
+        pendingConsole = null
         val owner = engineOwner
         val engine = owner?.engine
         if (owner != null && engine != null && CartsEngine.isRunning() && CartsEngine.currentEngineId() == engineId) {
+            if (shown != null && shownIsMedia && lookTextures.isNotEmpty()) {
+                runCatching { CartMaterials.resetLabels(engine, shown!!.entities) }
+            }
             shown?.let { scene?.removeEntities(it.entities) }
             shown = null
-            runCatching { scene?.let { engine.destroyScene(it) } }
-            scene = null
+            shownIsMedia = false
+            if (sun != 0) runCatching { scene?.remove(sun) }
+            if (fillLight != 0) runCatching { scene?.remove(fillLight) }
+            runCatching { scene?.indirectLight = null }
+            runCatching { scene?.skybox = null }
+            // Drain any in-flight GPU work on FEngine::loop before destroying textures, IBL/skybox cubemaps, or swapchain.
+            runCatching { engine.flushAndWait() }
             runCatching { swapChain?.let { engine.destroySwapChain(it) } }
             runCatching { renderer?.let { engine.destroyRenderer(it) } }
             runCatching { view?.let { engine.destroyView(it) } }
-            runCatching { camera?.let { engine.destroyCameraComponent(it.entity) } }
+            runCatching { camera?.let { engine.destroyCameraComponent(it.entity); EntityManager.get().destroy(it.entity) } }
             runCatching { ibl?.let { engine.destroyIndirectLight(it) } }
             runCatching { skybox?.let { engine.destroySkybox(it) } }
             runCatching { iblCubemap?.let { engine.destroyTexture(it) } }
             runCatching { skyboxCubemap?.let { engine.destroyTexture(it) } }
             lookTextures.forEach { runCatching { engine.destroyTexture(it) } }
-            runCatching { EntityManager.get().destroy(sun) }
+            if (sun != 0) runCatching { engine.destroyEntity(sun); EntityManager.get().destroy(sun) }
+            if (fillLight != 0) runCatching { engine.destroyEntity(fillLight); EntityManager.get().destroy(fillLight) }
+            runCatching { scene?.let { engine.destroyScene(it) } }
+            scene = null
         }
-        // The look textures are destroyed when the next show() replaces them (CartMaterials always sets a live map,
-        // the placeholder when unlabelled); this path is the final teardown only.
         dropReferences()
     }
 
-    /** Drops our references when the engine they belong to is already gone (or was recreated): nothing to destroy. */
     private fun dropReferences() {
         engineOwner = null
         engineId = 0L
         shown = null
+        shownIsMedia = false
+        pendingConsole = null
         lookTextures.clear()
         scene = null
         swapChain = null
@@ -304,5 +454,6 @@ class CartRenderer(
         iblCubemap = null
         skyboxCubemap = null
         sun = 0
+        fillLight = 0
     }
 }

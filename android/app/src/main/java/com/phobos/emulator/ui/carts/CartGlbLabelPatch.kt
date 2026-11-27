@@ -88,7 +88,7 @@ internal object CartGlbLabelPatch {
         val bv = views.getJSONObject(views.length() - 1)
         bv.put("buffer", 0).put("byteOffset", pngOffset).put("byteLength", WHITE_PNG.size)
 
-        val jsonOut = json.toString().toByteArray(StandardCharsets.UTF_8)
+        val jsonOut = json.toString().replace("\\/", "/").toByteArray(StandardCharsets.UTF_8)
         val jsonPadded = jsonOut.copyOf((jsonOut.size + 3) and 3.inv())
         for (i in jsonOut.size until jsonPadded.size) jsonPadded[i] = ' '.code.toByte()
         val total = 12 + 8 + jsonPadded.size + 8 + newBinPadded.size

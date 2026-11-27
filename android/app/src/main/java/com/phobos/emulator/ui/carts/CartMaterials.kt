@@ -28,11 +28,13 @@ object CartMaterials {
         wear: Int,
         label: Bitmap?,
         defaultShell: String? = null,
+        shape: String? = null,
     ): List<Texture> {
         val created = mutableListOf<Texture>()
         val rm = engine.renderableManager
         // One texture per call, shared by every label primitive of the same shell.
         var labelTexture: Texture? = null
+        val isPsxDisc = shape == "psx"
         for (e in entities) {
             if (!rm.hasComponent(e)) continue
             val instance = rm.getInstance(e)
@@ -45,6 +47,30 @@ object CartMaterials {
                         applyColour(mi, look, defaultShell)
                         applyFinish(mi, look?.finish ?: "solid")
                         applyWear(mi, wear)
+                    }
+                    "disc" -> {
+                        if (isPsxDisc) {
+                            mi.setParameter("baseColorFactor", 0.045f, 0.045f, 0.06f, 1.0f)
+                            mi.setParameter("metallicFactor", 0.72f)
+                            mi.setParameter("roughnessFactor", 0.14f)
+                        } else {
+                            mi.setParameter("baseColorFactor", 0.82f, 0.85f, 0.90f, 1.0f)
+                            mi.setParameter("metallicFactor", 0.90f)
+                            mi.setParameter("roughnessFactor", 0.16f)
+                        }
+                    }
+                    "hub" -> {
+                        if (isPsxDisc || shape == "minidisc") {
+                            mi.setParameter("baseColorFactor", 0.14f, 0.14f, 0.16f, 1.0f)
+                        } else {
+                            mi.setParameter("baseColorFactor", 0.72f, 0.74f, 0.78f, 1.0f)
+                        }
+                        mi.setParameter("metallicFactor", 0.20f)
+                        mi.setParameter("roughnessFactor", 0.18f)
+                    }
+                    "stack" -> {
+                        mi.setParameter("metallicFactor", 0.45f)
+                        mi.setParameter("roughnessFactor", 0.25f)
                     }
                     "label" -> {
                         // Never leave the material without a map: a label texture is destroyed after the draw by the
@@ -61,6 +87,22 @@ object CartMaterials {
             }
         }
         return created
+    }
+
+    /** Rebinds every `label` primitive on [entities] to [placeholder] so callers can safely destroy label bitmaps after flushing. */
+    fun resetLabels(engine: Engine, entities: IntArray) {
+        val rm = engine.renderableManager
+        val fallback = placeholder(engine)
+        for (e in entities) {
+            if (!rm.hasComponent(e)) continue
+            val instance = rm.getInstance(e)
+            for (primitive in 0 until rm.getPrimitiveCount(instance)) {
+                val mi = rm.getMaterialInstanceAt(instance, primitive)
+                if (mi.name == "label") {
+                    mi.setParameter("baseColorMap", fallback, sampler())
+                }
+            }
+        }
     }
 
     /** A 1x1 white map so a label material always has a live texture; one per engine, freed with the engine. */

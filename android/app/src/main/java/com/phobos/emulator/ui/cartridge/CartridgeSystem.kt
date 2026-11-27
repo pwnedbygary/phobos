@@ -278,17 +278,8 @@ fun CartridgeSystemScreen(
                 true
             },
     ) {
-        Box(
-            Modifier
-                .fillMaxSize()
-                .background(
-                    androidx.compose.ui.graphics.Brush.radialGradient(
-                        colors = listOf(facts.color.copy(alpha = 0.30f), MaterialTheme.colorScheme.background),
-                        radius = 1500f,
-                    ),
-                ),
-        )
-        CartridgeScrim(Modifier.fillMaxSize())
+        val studioClear = cartoucheClearColor(MaterialTheme.colorScheme.background, facts.color)
+        CartoucheStudioBackdrop(facts.color, modifier = Modifier.fillMaxSize())
         Column(Modifier.fillMaxSize()) {
             SystemHeader(
                 system = systemName,
@@ -361,6 +352,7 @@ fun CartridgeSystemScreen(
                             boxes = boxes,
                             looks = focusedLooks,
                             liveCart = live,
+                            clearColor = studioClear,
                             looksJson = settings.cartsLooks,
                             cartsEnabled = settings.carts,
                             specialEditions = settings.cartsSpecialEditions,
@@ -416,6 +408,7 @@ fun CartridgeSystemScreen(
                             boxes = boxes,
                             looks = focusedLooks,
                             liveCart = live,
+                            clearColor = studioClear,
                             specialEditions = settings.cartsSpecialEditions,
                             wearOn = settings.cartsWear,
                             engraving = settings.cartsEngraving,
@@ -442,7 +435,7 @@ fun CartridgeSystemScreen(
                     "X" to "Favorite",
                     "Y" to "Options",
                     "L/R" to "View",
-                    "R" to "Stick · Rotate",
+                    "R" to "Rotate · Zoom",
                     "Q" to "A–Z",
                 ),
             )

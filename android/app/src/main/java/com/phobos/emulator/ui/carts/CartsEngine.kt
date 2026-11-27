@@ -62,13 +62,16 @@ class CartsEngine private constructor(private val context: Context) {
     /** The disc shell used for disc systems (minidisc carries PSP, as Cartridge has no UMD spec). */
     fun disc(shape: String): LoadedCart? = load("discs/$shape")
 
-    private fun load(key: String): LoadedCart? {
+    /** Standalone console/handheld GLB (`carts/consoles/<modelId>.glb`), preserving authored PBR materials. */
+    fun console(modelId: String): LoadedCart? = load("consoles/$modelId", patchLabel = false)
+
+    private fun load(key: String, patchLabel: Boolean = true): LoadedCart? {
         loaded[key]?.let { return it }
         val asset = try {
             val bytes = context.assets.open("carts/$key.glb").use { it.readBytes() }
             val buffer = ByteBuffer.allocateDirect(bytes.size).apply { put(bytes) }
             buffer.rewind()
-            createAsset(buffer)?.also { it.releaseSourceData() }
+            createAsset(buffer, patchLabel = patchLabel)?.also { it.releaseSourceData() }
         } catch (e: Exception) {
             null
         } ?: return null
@@ -80,10 +83,10 @@ class CartsEngine private constructor(private val context: Context) {
      * (background thread) and the live view (main thread) both load shells. Every asset is registered for release.
      */
     @Synchronized
-    internal fun createAsset(buffer: ByteBuffer): FilamentAsset? = runCatching {
+    internal fun createAsset(buffer: ByteBuffer, patchLabel: Boolean = true): FilamentAsset? = runCatching {
         // Direct buffers (assets are loaded into allocateDirect) have no array: copy, then patch in memory.
         val bytes = ByteArray(buffer.remaining()).also { buffer.duplicate().get(it) }
-        val patched = CartGlbLabelPatch.patch(bytes)
+        val patched = if (patchLabel) CartGlbLabelPatch.patch(bytes) else bytes
         assets.createAsset(ByteBuffer.wrap(patched).order(java.nio.ByteOrder.nativeOrder()))?.also { asset ->
             // Register before the (fallible) resource load: a load that throws must not leak the asset.
             createdAssets.add(asset)

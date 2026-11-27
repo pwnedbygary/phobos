@@ -6,20 +6,21 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 
 /**
- * The right stick's share of the live cart: while a live cart is on screen, the activity forwards joystick motion
- * here and the renderer orbits the shell. The app's right stick is AXIS_Z/AXIS_RZ on the RP6; AXIS_RX/AXIS_RY is
- * the fallback for pads that report it there. A manual turn stops the slow automatic orbit until another cart is
- * shown, so the user's angle stays put.
+ * The right stick's share of the live cart/console: while a live 3D view is on screen, the activity forwards
+ * joystick motion here. Pushing left/right latches horizontal angular velocity so holding the stick spins
+ * continuously; pushing up/down zooms the camera continuously in and out. Releasing to center stops motion.
  */
 object CartStick {
 
     private const val DEADZONE = 0.15f
-    private const val YAW_PER_EVENT = 0.035
-    private const val PITCH_PER_EVENT = 0.025
+    private const val YAW_PER_SECOND = 2.4
+    private const val ZOOM_PER_SECOND = 1.15
+    private const val MIN_ZOOM = 0.48
+    private const val MAX_ZOOM = 1.65
 
     private val views = AtomicInteger(0)
 
-    /** At least one live cart is composed; only then does the activity consume the stick. */
+    /** At least one live cart or console is composed; only then does the activity consume the stick. */
     val attached: Boolean get() = views.get() > 0
 
     @Volatile
@@ -34,19 +35,35 @@ object CartStick {
     var pitch = 0.0
         private set
 
+    @Volatile
+    var zoomScale = 1.0
+        private set
+
+    @Volatile
+    private var axisX = 0f
+
+    @Volatile
+    private var axisY = 0f
+
     fun attach() {
         views.incrementAndGet()
     }
 
     fun detach() {
-        views.updateAndGet { (it - 1).coerceAtLeast(0) }
+        if (views.updateAndGet { (it - 1).coerceAtLeast(0) } == 0) {
+            axisX = 0f
+            axisY = 0f
+        }
     }
 
-    /** A new shell starts at its front and turns by itself again. */
+    /** A new shell starts at its default pose and zoom, turning gently again. */
     fun reset() {
         manual = false
         yaw = 0.0
         pitch = 0.0
+        zoomScale = 1.0
+        axisX = 0f
+        axisY = 0f
     }
 
     /** The renderer's current automatic angle, added once when the user first takes the stick. */
@@ -54,9 +71,49 @@ object CartStick {
         yaw += angle
     }
 
+    /** Applies a touchscreen drag delta (radians) to the live 3D inspection angle. */
+    fun addDrag(deltaYaw: Double, deltaPitch: Double) {
+        manual = true
+        yaw += deltaYaw
+        pitch = (pitch + deltaPitch).coerceIn(-0.55, 0.75)
+    }
+
+    private fun rescale(value: Float): Float {
+        val mag = abs(value)
+        if (mag < DEADZONE) return 0f
+        val normalized = ((mag - DEADZONE) / (1f - DEADZONE)).coerceIn(0f, 1f)
+        return if (value < 0f) -normalized else normalized
+    }
+
+    /** Latches normalized stick deflection; returns true when either axis is actively deflected. */
+    internal fun applyAxes(rawX: Float, rawY: Float): Boolean {
+        val sx = rescale(rawX)
+        val sy = rescale(rawY)
+        axisX = sx
+        axisY = sy
+        if (sx == 0f && sy == 0f) return false
+        if (sx != 0f) manual = true
+        return true
+    }
+
+    /** Advances hold-to-rotate yaw and hold-to-zoom scale for [dtSeconds] using the latched stick state. */
+    fun tick(dtSeconds: Double) {
+        val dt = dtSeconds.coerceIn(0.0, 0.1)
+        if (dt <= 0.0) return
+        val x = axisX
+        val y = axisY
+        if (x != 0f) {
+            manual = true
+            yaw += x * YAW_PER_SECOND * dt
+        }
+        if (y != 0f) {
+            zoomScale = (zoomScale + y * ZOOM_PER_SECOND * dt).coerceIn(MIN_ZOOM, MAX_ZOOM)
+        }
+    }
+
     /**
-     * Applies one joystick event. Returns false for a centred stick or a non-joystick event, so the activity can
-     * leave it to the rest of the input path; a real turn is consumed and the renderer reads the new yaw/pitch.
+     * Updates stick state from one joystick event. Returns false for a centred stick or a non-joystick event, so the
+     * activity can leave it to the rest of the input path; active deflection stays latched for [tick].
      */
     fun onMotion(event: MotionEvent): Boolean {
         if ((event.source and InputDevice.SOURCE_JOYSTICK) == 0 || event.action != MotionEvent.ACTION_MOVE) return false
@@ -66,10 +123,6 @@ object CartStick {
         val ry = event.getAxisValue(MotionEvent.AXIS_RY)
         val x = if (abs(z) >= abs(rx)) z else rx
         val y = if (abs(rz) >= abs(ry)) rz else ry
-        if (abs(x) < DEADZONE && abs(y) < DEADZONE) return false
-        manual = true
-        yaw += x * YAW_PER_EVENT
-        pitch = (pitch + y * PITCH_PER_EVENT).coerceIn(-0.45, 0.55)
-        return true
+        return applyAxes(x, y)
     }
 }
