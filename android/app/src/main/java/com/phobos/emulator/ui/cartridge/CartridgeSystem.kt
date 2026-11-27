@@ -87,6 +87,9 @@ import com.phobos.emulator.ui.carts.CartsEngine
 import com.phobos.emulator.ui.carts.rememberCartCardFile
 import com.phobos.emulator.ui.gameMenuItems
 import com.phobos.emulator.ui.theme.LocalPhobosTheme
+import com.phobos.emulator.ui.theme.neonBloom
+import com.phobos.emulator.ui.theme.neonGlow
+import com.phobos.emulator.ui.theme.pillShape
 import com.phobos.emulator.util.displayTitle
 import com.phobos.emulator.util.romTitle
 import kotlinx.coroutines.Job
@@ -510,6 +513,8 @@ private fun SystemHeader(
     onFolder: () -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
+    val theme = LocalPhobosTheme.current
+    val solid = theme.solid
     Row(
         Modifier
             .fillMaxWidth()
@@ -531,21 +536,34 @@ private fun SystemHeader(
                 style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 1.8.sp),
                 color = scheme.onBackground.copy(alpha = 0.58f),
             )
+            val headerTitle = if (solid?.capitalHeaders == true) system.uppercase() else system
+            val baseHeader = MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.Bold)
             Text(
-                system,
-                style = MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.Bold),
+                headerTitle,
+                style = solid?.titleStyle(baseHeader) ?: baseHeader,
                 color = scheme.onBackground,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
+                modifier = if (theme.retrowave) Modifier.neonBloom(scheme.primary) else Modifier,
             )
         }
         IconButtonBox(Icons.Rounded.Folder, "ROM folder", onFolder)
         Spacer(Modifier.width(8.dp))
-        Box(
-            Modifier
-                .clip(RoundedCornerShape(percent = 50))
+        val sortShape = pillShape()
+        val sortFrame = when {
+            solid != null -> solid.panel(sortShape, facts.color.copy(alpha = 0.25f))
+            theme.retrowave -> Modifier
+                .neonGlow(facts.color, sortShape, intensity = 0.45f)
+                .clip(sortShape)
                 .background(facts.color.copy(alpha = 0.25f))
-                .border(1.dp, facts.color.copy(alpha = 0.5f), RoundedCornerShape(percent = 50))
+                .border(1.dp, facts.color.copy(alpha = 0.7f), sortShape)
+            else -> Modifier
+                .clip(sortShape)
+                .background(facts.color.copy(alpha = 0.25f))
+                .border(1.dp, facts.color.copy(alpha = 0.5f), sortShape)
+        }
+        Box(
+            sortFrame
                 .clickable(onClick = onSort)
                 .padding(horizontal = 11.dp, vertical = 6.dp),
         ) {
@@ -587,19 +605,33 @@ fun <T> CartridgeSegmented(
     modifier: Modifier = Modifier,
 ) {
     val scheme = MaterialTheme.colorScheme
+    val theme = LocalPhobosTheme.current
+    val solid = theme.solid
+    val segShape = pillShape()
+    val segFrame = when {
+        solid != null -> solid.panel(segShape, scheme.surfaceContainer)
+        theme.retrowave -> Modifier
+            .neonGlow(scheme.primary, segShape, intensity = 0.35f)
+            .clip(segShape)
+            .background(scheme.surface.copy(alpha = 0.65f))
+            .border(1.dp, scheme.primary.copy(alpha = 0.45f), segShape)
+        else -> Modifier
+            .clip(segShape)
+            .background(scheme.onBackground.copy(alpha = 0.06f))
+            .border(1.dp, scheme.onBackground.copy(alpha = 0.08f), segShape)
+    }
     Row(
         modifier
-            .clip(RoundedCornerShape(percent = 50))
-            .background(scheme.onBackground.copy(alpha = 0.06f))
-            .border(1.dp, scheme.onBackground.copy(alpha = 0.08f), RoundedCornerShape(percent = 50))
+            .then(segFrame)
             .padding(3.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         options.forEach { option ->
             val on = option == selected
+            val itemShape = solid?.dockTabShape ?: pillShape()
             Box(
                 Modifier
-                    .clip(RoundedCornerShape(percent = 50))
+                    .clip(itemShape)
                     .background(if (on) scheme.onBackground.copy(alpha = 0.16f) else Color.Transparent)
                     .clickable { onSelect(option) }
                     .padding(horizontal = 12.dp, vertical = 6.dp),
@@ -625,13 +657,26 @@ private fun EmptySystem(
     modifier: Modifier = Modifier,
 ) {
     val scheme = MaterialTheme.colorScheme
+    val theme = LocalPhobosTheme.current
+    val solid = theme.solid
+    val cardShape = MaterialTheme.shapes.large
+    val cardFrame = when {
+        solid != null -> solid.panel(cardShape, scheme.surfaceContainer)
+        theme.retrowave -> Modifier
+            .neonGlow(scheme.primary, cardShape, intensity = 0.45f)
+            .clip(cardShape)
+            .background(scheme.surface.copy(alpha = 0.72f))
+            .border(1.dp, scheme.primary.copy(alpha = 0.55f), cardShape)
+        else -> Modifier
+            .clip(cardShape)
+            .background(scheme.onBackground.copy(alpha = 0.05f))
+            .border(1.dp, scheme.onBackground.copy(alpha = 0.1f), cardShape)
+    }
     Box(modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
         Column(
             Modifier
                 .width(440.dp)
-                .clip(MaterialTheme.shapes.large)
-                .background(scheme.onBackground.copy(alpha = 0.05f))
-                .border(1.dp, scheme.onBackground.copy(alpha = 0.1f), MaterialTheme.shapes.large)
+                .then(cardFrame)
                 .padding(28.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
@@ -650,10 +695,12 @@ private fun EmptySystem(
             folders.forEach { path ->
                 Text(path, style = MaterialTheme.typography.labelSmall, color = scheme.onBackground.copy(alpha = 0.45f), modifier = Modifier.padding(top = 6.dp))
             }
+            val buttonShape = pillShape()
             Box(
                 Modifier
                     .padding(top = 18.dp)
-                    .clip(RoundedCornerShape(percent = 50))
+                    .then(if (theme.retrowave) Modifier.neonGlow(scheme.primary, buttonShape, intensity = 0.55f) else Modifier)
+                    .clip(buttonShape)
                     .background(scheme.primary.copy(alpha = 0.9f))
                     .clickable(onClick = onAdd)
                     .padding(horizontal = 22.dp, vertical = 12.dp),

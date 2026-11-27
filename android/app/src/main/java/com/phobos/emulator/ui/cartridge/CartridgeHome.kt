@@ -77,6 +77,9 @@ import com.phobos.emulator.ui.RunningGame
 import com.phobos.emulator.ui.gameMenuItems
 import com.phobos.emulator.ui.carts.rememberCartCardFile
 import com.phobos.emulator.ui.theme.LocalPhobosTheme
+import com.phobos.emulator.ui.theme.neonBloom
+import com.phobos.emulator.ui.theme.neonGlow
+import com.phobos.emulator.ui.theme.pillShape
 import com.phobos.emulator.ui.carts.CartBitmapCache
 import com.phobos.emulator.ui.carts.CartLabelSource
 import com.phobos.emulator.ui.carts.CartShapes
@@ -433,6 +436,11 @@ fun CartridgeLibraryScreen(
                                 row = 1
                                 systemIndex = (systemIndex + delta).mod(systems.size)
                             }
+                            val solid = theme.solid
+                            val rawTitle = facts?.system ?: selectedSystem
+                            val displayTitle = if (solid?.capitalHeaders == true) rawTitle.uppercase() else rawTitle
+                            val baseHeadline = MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.SemiBold)
+                            val titleStyle = solid?.titleStyle(baseHeadline) ?: baseHeadline
                             Text(
                                 "‹",
                                 style = MaterialTheme.typography.headlineMedium,
@@ -443,14 +451,16 @@ fun CartridgeLibraryScreen(
                                     .padding(horizontal = 16.dp, vertical = 4.dp),
                             )
                             Text(
-                                facts?.system ?: selectedSystem,
-                                style = MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.SemiBold),
-                                color = MaterialTheme.colorScheme.onBackground,
+                                displayTitle,
+                                style = titleStyle,
+                                color = solid?.titleColor(onPanel = false) ?: MaterialTheme.colorScheme.onBackground,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier
-                                    .clip(RoundedCornerShape(10.dp))
+                                    .then(solid?.plate() ?: Modifier)
+                                    .clip(MaterialTheme.shapes.small)
                                     .clickable { onSystemClick(Uri.encode(selectedSystem)) }
+                                    .then(if (theme.retrowave) Modifier.neonBloom(MaterialTheme.colorScheme.primary) else Modifier)
                                     .padding(horizontal = 12.dp, vertical = 4.dp),
                             )
                             Text(
@@ -719,6 +729,8 @@ private fun CartridgeOverlay(
     onMenu: (GameRecord) -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
+    val theme = LocalPhobosTheme.current
+    val solid = theme.solid
     var query by remember { mutableStateOf("") }
     val searchFocus = remember { FocusRequester() }
     LaunchedEffect(overlay) {
@@ -768,17 +780,33 @@ private fun CartridgeOverlay(
                     contentAlignment = Alignment.Center,
                 ) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back", tint = scheme.onBackground) }
                 Spacer(Modifier.width(14.dp))
+                val overlayTitle = when (overlay) {
+                    Overlay.Favorites -> "Favorites"
+                    Overlay.Switcher -> "Game Switcher"
+                    Overlay.Search -> "Search"
+                }
+                val baseOverlayHeadline = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold)
                 Text(
-                    when (overlay) {
-                        Overlay.Favorites -> "Favorites"
-                        Overlay.Switcher -> "Game Switcher"
-                        Overlay.Search -> "Search"
-                    },
-                    style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
+                    if (solid?.capitalHeaders == true) overlayTitle.uppercase() else overlayTitle,
+                    style = solid?.titleStyle(baseOverlayHeadline) ?: baseOverlayHeadline,
                     color = scheme.onBackground,
+                    modifier = if (theme.retrowave) Modifier.neonBloom(scheme.primary) else Modifier,
                 )
                 Spacer(Modifier.weight(1f))
                 if (overlay == Overlay.Search) {
+                    val searchShape = pillShape()
+                    val searchFrame = when {
+                        solid != null -> solid.panel(searchShape, scheme.surfaceContainerHigh)
+                        theme.retrowave -> Modifier
+                            .neonGlow(scheme.primary, searchShape, intensity = 0.45f)
+                            .clip(searchShape)
+                            .background(scheme.surface.copy(alpha = 0.85f))
+                            .border(1.dp, scheme.primary.copy(alpha = 0.65f), searchShape)
+                        else -> Modifier
+                            .clip(searchShape)
+                            .background(scheme.onBackground.copy(alpha = 0.07f))
+                            .border(1.dp, scheme.onBackground.copy(alpha = 0.12f), searchShape)
+                    }
                     BasicTextField(
                         value = query,
                         onValueChange = { query = it },
@@ -787,9 +815,7 @@ private fun CartridgeOverlay(
                         modifier = Modifier
                             .width(280.dp)
                             .focusRequester(searchFocus)
-                            .clip(RoundedCornerShape(percent = 50))
-                            .background(scheme.onBackground.copy(alpha = 0.07f))
-                            .border(1.dp, scheme.onBackground.copy(alpha = 0.12f), RoundedCornerShape(percent = 50))
+                            .then(searchFrame)
                             .padding(horizontal = 16.dp, vertical = 10.dp),
                         decorationBox = { inner ->
                             Box {

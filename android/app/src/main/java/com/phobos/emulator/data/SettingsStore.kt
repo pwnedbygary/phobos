@@ -34,16 +34,12 @@ enum class GlassEffects(val label: String, val description: String) {
     OFF("Off", "Solid cards and dock, with no glows, gloss or shading"),
 }
 
-/** A style layered over the chosen theme's colors, with its own backdrop, panels, type and shapes. */
+/** A style layered over the chosen theme's colors, modifying the Cartouche launcher's backdrop, panels, type and shapes. */
 enum class UiEffects(val label: String, val description: String) {
-    CARTOUCHE("Cartouche", "Cartouche studio: 3D consoles and handhelds on the main stage, with physical discs and cartridges for your games"),
-    NONE("None", "The theme on its own, with the glass effects below"),
-    RETROWAVE("Retrowave", "Synthwave sunset backdrop, neon glow on cards and selections, and glowing bars. Best with Synthwave '84"),
-    PIXEL_ART("Pixel art", "Pixel fonts, stepped corners, solid pixel panels and an animated pixel backdrop, like the app icon"),
-    CRT("CRT terminal", "Terminal type with a phosphor glow, scanlines, boxed windows and a blinking cursor"),
-    RPG("16-bit RPG", "Framed menu windows over a patterned backdrop, dot-matrix type and a pointing-hand cursor, like a classic console RPG"),
-    MANGA("Manga ink", "Ink-lined panels, comic lettering, caption boxes, screentone and impact bursts, like a page of a manga"),
-    XMB("XMB waves", "Glass panels over slowly flowing waves of light on a color gradient, like a game console's home menu"),
+    NONE("None", "Clean theme on its own, with subtle console lighting and glass effects"),
+    RETROWAVE("Retrowave", "Synthwave sunset backdrop, neon glow on titles, prompts and panels. Best with Synthwave '84"),
+    PIXEL_ART("Pixel art", "Pixel fonts, stepped corners, solid pixel panels and an animated pixel backdrop"),
+    XMB("XMB waves", "Glass panels over slowly flowing waves of light on a color gradient"),
 }
 
 /** The scene the Pixel art style draws behind the pages (Settings → Appearance → Backdrop). */
@@ -154,7 +150,7 @@ enum class AspectRatioMode(val label: String) {
 
 data class EmulatorSettings(
     val themeId: String = ThemeRegistry.DEFAULT_ID,
-    val uiEffects: UiEffects = UiEffects.CARTOUCHE,
+    val uiEffects: UiEffects = UiEffects.NONE,
     val pixelBackdrop: PixelBackdropScene = PixelBackdropScene.SAKURA_CYCLE,
     val mangaBackdrop: MangaBackdropScene = MangaBackdropScene.TONE,
     val rpgBackdrop: RpgBackdropScene = RpgBackdropScene.LATTICE,
@@ -570,10 +566,10 @@ class SettingsStore(private val dataStore: DataStore<Preferences>) {
             // System and the other themes since removed read as Phobos.
             themeId = ThemeRegistry.find(safeGetString(UI_THEME, ThemeRegistry.DEFAULT_ID)).id,
             uiEffects = when (val rawEffect = safeGetString(UI_EFFECTS, "")) {
-                "CARTRIDGE" -> UiEffects.CARTOUCHE
+                "CARTOUCHE", "CARTRIDGE", "CRT", "RPG", "MANGA" -> UiEffects.NONE
                 else -> enumOrDefault(
                     rawEffect,
-                    if (safeGet(RETROWAVE_EFFECTS, false)) UiEffects.RETROWAVE else UiEffects.CARTOUCHE,
+                    if (safeGet(RETROWAVE_EFFECTS, false)) UiEffects.RETROWAVE else UiEffects.NONE,
                 )
             },
             pixelBackdrop = pixelBackdropNamed(safeGetString(PIXEL_BACKDROP, "")),

@@ -55,6 +55,8 @@ import com.phobos.emulator.ui.MainViewModel
 import com.phobos.emulator.ui.SettingsCard
 import com.phobos.emulator.ui.SettingsClickableItem
 import com.phobos.emulator.ui.theme.LocalPhobosTheme
+import com.phobos.emulator.ui.theme.neonBloom
+import com.phobos.emulator.ui.theme.neonGlow
 
 /**
  * Settings in Cartridge's language: a narrow sidebar of groups and a pane of the group's rows. The sub-screens are
@@ -141,10 +143,13 @@ fun CartridgeSettingsScreen(
                         style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 2.sp),
                         color = scheme.onBackground.copy(alpha = 0.55f),
                     )
+                    val solid = theme.solid
+                    val baseSettingsHeadline = MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.Bold)
                     Text(
-                        "Phobos",
-                        style = MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.Bold),
+                        if (solid?.capitalHeaders == true) "PHOBOS" else "Phobos",
+                        style = solid?.titleStyle(baseSettingsHeadline) ?: baseSettingsHeadline,
                         color = scheme.onBackground,
+                        modifier = if (theme.retrowave) Modifier.neonBloom(scheme.primary) else Modifier,
                     )
                 }
                 Spacer(Modifier.weight(1f))
@@ -164,11 +169,21 @@ fun CartridgeSettingsScreen(
                 ) {
                     groups.forEachIndexed { index, item ->
                         val on = index == selected
+                        val solid = theme.solid
+                        val itemShape = MaterialTheme.shapes.small
+                        val tabModifier = when {
+                            on && solid != null -> solid.panel(itemShape, scheme.surfaceContainerHigh)
+                            on && theme.retrowave -> Modifier
+                                .neonGlow(scheme.primary, itemShape, intensity = 0.4f)
+                                .clip(itemShape)
+                                .background(scheme.onBackground.copy(alpha = 0.12f))
+                            on -> Modifier.clip(itemShape).background(scheme.onBackground.copy(alpha = 0.12f))
+                            else -> Modifier.clip(itemShape)
+                        }
                         Row(
                             Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(if (on) scheme.onBackground.copy(alpha = 0.12f) else Color.Transparent)
+                                .then(tabModifier)
                                 .clickable { selected = index }
                                 .padding(horizontal = 14.dp, vertical = 12.dp),
                             verticalAlignment = Alignment.CenterVertically,

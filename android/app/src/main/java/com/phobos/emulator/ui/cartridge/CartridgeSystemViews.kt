@@ -62,6 +62,7 @@ import com.phobos.emulator.ui.carts.LiveCartView
 import com.phobos.emulator.ui.carts.LookResolver
 import com.phobos.emulator.ui.carts.rememberCartCardFile
 import com.phobos.emulator.ui.theme.LocalPhobosTheme
+import com.phobos.emulator.ui.theme.neonGlow
 import com.phobos.emulator.util.romTitle
 import java.io.File
 
@@ -84,11 +85,31 @@ fun CartridgeMediaTile(
     onLongClick: () -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
+    val theme = LocalPhobosTheme.current
+    val solid = theme.solid
     val facts = factsFor(system)
+    val sourceTileShape = MaterialTheme.shapes.medium
+    val tileFrame = when {
+        bare -> Modifier.clip(sourceTileShape)
+        solid != null -> solid.panel(sourceTileShape, if (selected) scheme.surfaceContainerHigh else scheme.surfaceContainer)
+        selected && theme.retrowave -> Modifier
+            .neonGlow(facts.color, sourceTileShape, intensity = 0.55f)
+            .clip(sourceTileShape)
+            .background(scheme.onBackground.copy(alpha = 0.10f))
+            .border(1.dp, facts.color.copy(alpha = 0.85f), sourceTileShape)
+        else -> Modifier
+            .clip(sourceTileShape)
+            .background(scheme.onBackground.copy(alpha = if (selected) 0.10f else 0.045f))
+            .border(
+                1.dp,
+                if (selected) facts.color.copy(alpha = 0.8f) else scheme.onBackground.copy(alpha = 0.06f),
+                sourceTileShape,
+            )
+    }
     Column(
         modifier = modifier
             .then(if (width != null) Modifier.width(width) else Modifier.fillMaxWidth())
-            .clip(MaterialTheme.shapes.medium)
+            .clip(sourceTileShape)
             .combinedClickable(onClick = onClick, onLongClick = onLongClick)
             .padding(2.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -97,13 +118,7 @@ fun CartridgeMediaTile(
             Modifier
                 .fillMaxWidth()
                 .aspectRatio(1f)
-                .clip(MaterialTheme.shapes.medium)
-                .background(if (bare) Color.Transparent else scheme.onBackground.copy(alpha = if (selected) 0.10f else 0.045f))
-                .border(
-                    1.dp,
-                    if (bare) Color.Transparent else if (selected) facts.color.copy(alpha = 0.8f) else scheme.onBackground.copy(alpha = 0.06f),
-                    MaterialTheme.shapes.medium,
-                ),
+                .then(tileFrame),
             contentAlignment = Alignment.Center,
         ) {
             val image = picture ?: box
@@ -215,13 +230,25 @@ fun CarouselView(
                     )
                     if (index == focused && liveCart) {
                         val facts = factsFor(system)
+                        val theme = LocalPhobosTheme.current
+                        val solid = theme.solid
+                        val focusShape = MaterialTheme.shapes.medium
+                        val focusFrame = when {
+                            solid != null -> solid.panel(focusShape, scheme.surfaceContainer)
+                            theme.retrowave -> Modifier
+                                .neonGlow(facts.color, focusShape, intensity = 0.55f)
+                                .clip(focusShape)
+                                .border(1.dp, facts.color.copy(alpha = 0.85f), focusShape)
+                            else -> Modifier
+                                .clip(focusShape)
+                                .border(1.dp, facts.color.copy(alpha = 0.8f), focusShape)
+                        }
                         Box(
                             Modifier
                                 .width(thumb)
                                 .height(thumb)
                                 .graphicsLayer { scaleX = 1.06f; scaleY = 1.06f }
-                                .clip(MaterialTheme.shapes.medium)
-                                .border(1.dp, facts.color.copy(alpha = 0.8f), MaterialTheme.shapes.medium)
+                                .then(focusFrame)
                                 .combinedClickable(
                                     onClick = { onStart(rom) },
                                     onLongClick = { onMenu(rom) },
@@ -505,12 +532,24 @@ fun CartridgeTower(
         ) {
             val rom = focusedRom
             if (rom != null && liveCart) {
+                val theme = LocalPhobosTheme.current
+                val solid = theme.solid
+                val frameShape = MaterialTheme.shapes.medium
+                val towerFrame = when {
+                    solid != null -> solid.panel(frameShape, scheme.surfaceContainer)
+                    theme.retrowave -> Modifier
+                        .neonGlow(facts.color, frameShape, intensity = 0.5f)
+                        .clip(frameShape)
+                        .border(1.dp, facts.color.copy(alpha = 0.7f), frameShape)
+                    else -> Modifier
+                        .clip(frameShape)
+                        .border(1.dp, scheme.onBackground.copy(alpha = 0.16f), frameShape)
+                }
                 Box(
                     Modifier
                         .fillMaxHeight(0.82f)
                         .aspectRatio(1f)
-                        .clip(MaterialTheme.shapes.medium)
-                        .border(1.dp, scheme.onBackground.copy(alpha = 0.16f), MaterialTheme.shapes.medium),
+                        .then(towerFrame),
                 ) {
                     LiveCartView(
                         system = system,

@@ -149,22 +149,6 @@ private fun BackdropDropdown(settings: EmulatorSettings, viewModel: MainViewMode
             label = { it.label },
             onSelect = { viewModel.setPixelBackdrop(it) },
         )
-        UiEffects.MANGA -> SettingsDropdownItem(
-            title = "Backdrop",
-            description = settings.mangaBackdrop.description,
-            current = settings.mangaBackdrop,
-            options = MangaBackdropScene.entries,
-            label = { it.label },
-            onSelect = { viewModel.setMangaBackdrop(it) },
-        )
-        UiEffects.RPG -> SettingsDropdownItem(
-            title = "Backdrop",
-            description = settings.rpgBackdrop.description,
-            current = settings.rpgBackdrop,
-            options = RpgBackdropScene.entries,
-            label = { it.label },
-            onSelect = { viewModel.setRpgBackdrop(it) },
-        )
         UiEffects.RETROWAVE -> SettingsDropdownItem(
             title = "Backdrop",
             description = settings.retrowaveBackdrop.description,
@@ -172,14 +156,6 @@ private fun BackdropDropdown(settings: EmulatorSettings, viewModel: MainViewMode
             options = RetrowaveBackdropScene.entries,
             label = { it.label },
             onSelect = { viewModel.setRetrowaveBackdrop(it) },
-        )
-        UiEffects.CRT -> SettingsDropdownItem(
-            title = "Backdrop",
-            description = settings.crtBackdrop.description,
-            current = settings.crtBackdrop,
-            options = CrtBackdropScene.entries,
-            label = { it.label },
-            onSelect = { viewModel.setCrtBackdrop(it) },
         )
         UiEffects.XMB -> SettingsDropdownItem(
             title = "Backdrop",
@@ -196,14 +172,6 @@ private fun BackdropDropdown(settings: EmulatorSettings, viewModel: MainViewMode
             options = GlassBackdropScene.entries,
             label = { it.label },
             onSelect = { viewModel.setGlassBackdrop(it) },
-        )
-        UiEffects.CARTOUCHE -> SettingsDropdownItem(
-            title = "Pixel screensaver scene",
-            description = "Default Pixel Art screensaver when 'Match app' is chosen: ${settings.pixelBackdrop.description}",
-            current = settings.pixelBackdrop,
-            options = PixelBackdropScene.entries,
-            label = { it.label },
-            onSelect = { viewModel.setPixelBackdrop(it) },
         )
     }
 }

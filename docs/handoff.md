@@ -1,5 +1,21 @@
 # Phobos — Android Multi-System Emulator (ares fork) — HANDOFF
 
+## Cartouche as sole launcher UI with trimmed Style effects — 2026-11-27
+
+Follow-up commit on `master` after `4583aa84b`, making Cartouche Phobos's only launcher UI and wiring the kept Style effects (`None`, `Retrowave`, `Pixel art`, `XMB waves`) to restyle the Cartouche home, system, and settings screens.
+
+- **Sole UI & trimmed `UiEffects` (`SettingsStore.kt`, `LibraryScreen.kt`, `SystemDetailScreen.kt`, `MainScaffold.kt`)**:
+  - Removed `CARTOUCHE`, `CRT`, `RPG`, and `MANGA` from `UiEffects` (defaulting to `UiEffects.NONE` and migrating stored `"CARTOUCHE"`, `"CARTRIDGE"`, `"CRT"`, `"RPG"`, and `"MANGA"` values to `NONE` in `SettingsStore`), leaving `NONE`, `RETROWAVE`, `PIXEL_ART`, and `XMB` under Settings → Appearance → Style effects (`CRT terminal`, `16-bit RPG`, and `Manga ink` removed from the style menu; all existing screensavers and `CatalogBackdrop` scenes preserved).
+  - Unconditionally delegated `LibraryScreen` → `CartridgeLibraryScreen` and `SystemDetailScreen` → `CartridgeSystemScreen`, set `MainScaffold` `val cartridge = true`, and excluded transparent `TextureView` routes (`library`, `system/*`) from `CompositingStrategy.Offscreen` layering so animated backdrops render directly behind live 3D hardware.
+- **Style-reactive Cartouche screens (`CartridgeChrome.kt`, `CartridgeHome.kt`, `CartridgeSystem.kt`, `CartridgeSystemViews.kt`, `CartridgeSettingsScreen.kt`)**:
+  - Updated `CartoucheStudioBackdrop` to let the active style's backdrop (`Glass`, `Retrowave`, `Pixel art`, `XMB waves`) show behind transparent 3D hardware with a subtle platform-color radial halo and bottom legibility scrim, and styled `CartridgeHint` keycaps, titles, segmented controls, media tiles, and settings tabs via `theme.solid`, `pillShape()`, `neonBloom`, and `neonGlow`.
+- **Checks**:
+  - Gradle JVM unit tests + Kotlin compilation: PASS (`testLegacyDebugUnitTest`: `730` tests, `0` failures, `0` errors, `0` skipped; `testModernDebugUnitTest`: `730` tests, `0` failures, `0` errors, `0` skipped — including new `aRemovedUiEffectReadsAsNone()` in `AppearanceSettingsTest`).
+  - Android APK assemble (`:app:assembleModernDebug`): PASS (`BUILD SUCCESSFUL`).
+  - **Verified on RP6 (`192.168.1.241:35671`)**: Installed and launched cleanly (`PID=18753`) with zero `SIGABRT`/`PostconditionPanic`/`Missing texture provider` errors in `logcat`, and screenshot inspection (`rp6_styles_home.png`) confirmed the live glass backdrop glows shining behind the transparent 3D `Super Famicom` console on the clean home stage.
+- **Limits**:
+  - RP6 screenshot verified the default `NONE` style live on device; switching interactively through `Retrowave`, `Pixel art`, and `XMB waves` under Appearance settings was verified by Kotlin compilation, unit tests (`730` passing), and code inspection rather than separate per-style RP6 screenshots.
+
 ## Cartouche 3D console & media launcher UI — 2026-11-27
 
 Uncommitted implementation integrating Cartouche (`Hakimba/cartouche`, commit `6698c1314353d6d210e36b278a7344ad2ac665a2`) as Phobos's de-facto 3D console/media launcher pipeline, verified live on the Retroid Pocket 6.

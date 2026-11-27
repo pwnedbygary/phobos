@@ -76,12 +76,15 @@ import com.phobos.emulator.ui.carts.LiveConsoleView
 import com.phobos.emulator.ui.consoleArtFor
 import com.phobos.emulator.ui.consoleArtRequest
 import com.phobos.emulator.ui.systemIconSlug
+import com.phobos.emulator.data.UiEffects
 import com.phobos.emulator.ui.theme.ConsoleArtPalette
 import com.phobos.emulator.ui.theme.ConsoleColors
 import com.phobos.emulator.ui.theme.ConsoleTreatment
 import com.phobos.emulator.ui.theme.LocalPhobosTheme
+import com.phobos.emulator.ui.theme.consoleTreatment
 import com.phobos.emulator.ui.theme.crtBloomColor
 import com.phobos.emulator.ui.theme.mix
+import com.phobos.emulator.ui.theme.neonGlow
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -270,9 +273,24 @@ fun CartridgeHint(
     onClick: (() -> Unit)? = null,
 ) {
     val scheme = MaterialTheme.colorScheme
+    val theme = LocalPhobosTheme.current
+    val solid = theme.solid
+    val keyShape = MaterialTheme.shapes.extraSmall
+    val keyChrome = when {
+        solid != null -> solid.panel(keyShape, scheme.surfaceContainerHigh)
+        theme.retrowave -> Modifier
+            .neonGlow(scheme.primary, keyShape, intensity = 0.45f)
+            .clip(keyShape)
+            .background(scheme.surface.copy(alpha = 0.72f))
+            .border(1.dp, scheme.primary.copy(alpha = 0.65f), keyShape)
+        else -> Modifier
+            .clip(keyShape)
+            .background(if (highlighted) scheme.onBackground.copy(alpha = 0.16f) else scheme.onBackground.copy(alpha = 0.08f))
+            .border(1.dp, scheme.onBackground.copy(alpha = 0.14f), keyShape)
+    }
     Row(
         modifier = Modifier
-            .clip(RoundedCornerShape(8.dp))
+            .clip(MaterialTheme.shapes.small)
             .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
             .padding(horizontal = 4.dp, vertical = 3.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -281,16 +299,24 @@ fun CartridgeHint(
             Modifier
                 .height(21.dp)
                 .widthIn(min = 24.dp)
-                .clip(RoundedCornerShape(6.dp))
-                .background(if (highlighted) scheme.onBackground.copy(alpha = 0.16f) else scheme.onBackground.copy(alpha = 0.08f))
-                .border(1.dp, scheme.onBackground.copy(alpha = 0.12f), RoundedCornerShape(6.dp))
+                .then(keyChrome)
                 .padding(horizontal = 5.dp),
             contentAlignment = Alignment.Center,
         ) {
-            Text(key, style = MaterialTheme.typography.labelSmall, color = scheme.onBackground.copy(alpha = 0.85f), maxLines = 1)
+            Text(
+                key,
+                style = MaterialTheme.typography.labelSmall,
+                color = if (solid != null) scheme.onSurface else scheme.onBackground.copy(alpha = 0.88f),
+                maxLines = 1,
+            )
         }
         Spacer(Modifier.width(6.dp))
-        Text(label, style = MaterialTheme.typography.labelMedium, color = scheme.onBackground.copy(alpha = 0.62f), maxLines = 1)
+        Text(
+            label,
+            style = MaterialTheme.typography.labelMedium,
+            color = scheme.onBackground.copy(alpha = if (theme.retrowave) 0.78f else 0.68f),
+            maxLines = 1,
+        )
     }
 }
 
@@ -424,7 +450,7 @@ fun CartridgeGameTile(
 fun cartoucheClearColor(base: Color, accent: Color): Color =
     base.mix(accent, 0.08f).mix(Color(0xFF0A0910), 0.35f)
 
-/** Cartouche's studio cyclorama wall: clean dark room tinted subtly by the selected platform's gel color. */
+/** Cartouche's studio overlay: lets the active style backdrop shine behind 3D hardware while adding subtle depth and prompt legibility. */
 @Composable
 fun CartoucheStudioBackdrop(
     color: Color,
@@ -432,29 +458,41 @@ fun CartoucheStudioBackdrop(
     modifier: Modifier = Modifier,
 ) {
     val scheme = MaterialTheme.colorScheme
-    val base = cartoucheClearColor(scheme.background, color)
-    Box(modifier.background(base)) {
-        Box(
-            Modifier
-                .fillMaxSize()
-                .background(
-                    Brush.radialGradient(
-                        colors = listOf(color.copy(alpha = 0.22f), Color.Transparent),
-                        radius = 1200f,
-                    ),
-                ),
-        )
-        if (art != null) {
+    val theme = LocalPhobosTheme.current
+    val haloAlpha = if (theme.effects == UiEffects.NONE) 0.20f else 0.08f
+    val scrimColor = scheme.background.copy(alpha = if (theme.isDark) 0.72f else 0.56f)
+    Box(modifier) {
+        if (art != null && theme.effects == UiEffects.NONE) {
             AsyncImage(
                 model = art,
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier
                     .fillMaxSize()
-                    .graphicsLayer { alpha = 0.14f },
+                    .graphicsLayer { alpha = 0.10f },
             )
         }
-        CartridgeScrim(Modifier.fillMaxSize())
+        Box(
+            Modifier
+                .fillMaxSize()
+                .background(
+                    Brush.radialGradient(
+                        colors = listOf(color.copy(alpha = haloAlpha), Color.Transparent),
+                        radius = 1200f,
+                    ),
+                ),
+        )
+        Box(
+            Modifier
+                .fillMaxSize()
+                .background(
+                    Brush.verticalGradient(
+                        0f to Color.Transparent,
+                        0.68f to Color.Transparent,
+                        1f to scrimColor,
+                    ),
+                ),
+        )
     }
 }
 
@@ -551,7 +589,7 @@ fun CartoucheHeroStage(
                     val tile = scheme.surfaceContainer
                     val palette = ConsoleArtPalette(scheme, theme.success, theme.warning, tile)
                     val art = LibraryArt(
-                        ConsoleTreatment.CARTRIDGE,
+                        theme.effects.consoleTreatment,
                         palette,
                         ConsoleColors(palette, scheme, theme.isDark, tile, crtBloomColor(scheme, theme.crtBackdrop)),
                     )
@@ -625,7 +663,7 @@ fun CartoucheConsoleRailTile(
             val palette = ConsoleArtPalette(scheme, theme.success, theme.warning, tile)
             val art = remember(palette, scheme, theme.isDark) {
                 LibraryArt(
-                    ConsoleTreatment.CARTRIDGE,
+                    theme.effects.consoleTreatment,
                     palette,
                     ConsoleColors(palette, scheme, theme.isDark, tile, crtBloomColor(scheme, theme.crtBackdrop)),
                 )

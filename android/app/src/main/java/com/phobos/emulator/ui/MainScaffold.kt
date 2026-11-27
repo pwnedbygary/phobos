@@ -211,14 +211,12 @@ fun MainScaffold(viewModel: MainViewModel, introPlaying: () -> Boolean = { false
 
     val route = currentDestination?.route
     val theme = LocalPhobosTheme.current
-    val cartridge = theme.effects == com.phobos.emulator.data.UiEffects.CARTOUCHE
+    val cartridge = true
     val retrowave = theme.retrowave
-    // Cartridge's room owns the status bar: its pages are immersive; every other style keeps the old state.
-    val cartridgeImmersive = cartridge && route !in NO_SCREENSAVER_ROUTES
-    // Cartridge has no dock to step through; its system page uses L1/R1 for the view switcher, and its other
-    // pages have no shoulder action. The old styles keep the tab stepping.
+    val cartridgeImmersive = route !in NO_SCREENSAVER_ROUTES
+    // Cartouche has no bottom dock; system pages use L1/R1 for the view switcher.
     LaunchedEffect(cartridge) {
-        viewModel.setPageTabStepping(!cartridge)
+        viewModel.setPageTabStepping(false)
     }
     val style = theme.style
     val settings by viewModel.settings.collectAsState()
@@ -365,9 +363,10 @@ fun MainScaffold(viewModel: MainViewModel, introPlaying: () -> Boolean = { false
                 )
             }
         }
-        // While a moving backdrop shows, the pages and the dock keep a layer of their own, so a change in
-        // the backdrop doesn't draw them again. Never over the game: its surface shows through the window.
-        val layered = style.animatedBackdrop && route != EMULATOR_ROUTE && route != TOUCH_EDITOR_ROUTE
+        // While a moving backdrop shows, static pages keep a layer of their own, so a change in
+        // the backdrop doesn't draw them again. Keep transparent TextureView routes unlayered so 3D hardware composites cleanly over animated scenes.
+        val layered = style.animatedBackdrop && route != EMULATOR_ROUTE && route != TOUCH_EDITOR_ROUTE &&
+            route != "library" && route?.startsWith("system/") != true
         CompositionLocalProvider(LocalGlassCapture provides glassCapture, LocalScreensaverHold provides screensaverHold) {
             Scaffold(
                 modifier = if (layered) Modifier.graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen } else Modifier,

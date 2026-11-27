@@ -59,12 +59,8 @@ enum class CatalogBackdrop(
         /** Resolves the app's active style backdrop into a concrete catalog entry (never Match app). */
         fun fromAppSettings(settings: EmulatorSettings): CatalogBackdrop = when (settings.uiEffects) {
             UiEffects.PIXEL_ART -> settings.pixelBackdrop.toCatalog()
-            UiEffects.MANGA -> settings.mangaBackdrop.toCatalog()
-            UiEffects.RPG -> settings.rpgBackdrop.toCatalog()
             UiEffects.RETROWAVE -> settings.retrowaveBackdrop.toCatalog()
-            UiEffects.CRT -> settings.crtBackdrop.toCatalog()
             UiEffects.XMB -> settings.xmbBackdrop.toCatalog()
-            UiEffects.CARTOUCHE -> settings.pixelBackdrop.toCatalog()
             UiEffects.NONE -> settings.glassBackdrop.toCatalog()
         }
     }

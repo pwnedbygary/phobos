@@ -69,13 +69,9 @@ enum class ConsoleTreatment {
 val UiEffects.consoleTreatment: ConsoleTreatment
     get() = when (this) {
         UiEffects.NONE -> ConsoleTreatment.GLASS
-        UiEffects.CARTOUCHE -> ConsoleTreatment.CARTRIDGE
         UiEffects.RETROWAVE -> ConsoleTreatment.NEON
         UiEffects.PIXEL_ART -> ConsoleTreatment.PIXEL
-        UiEffects.RPG -> ConsoleTreatment.RPG
         UiEffects.XMB -> ConsoleTreatment.XMB
-        UiEffects.MANGA -> ConsoleTreatment.MANGA
-        UiEffects.CRT -> ConsoleTreatment.CRT
     }
 
 /**

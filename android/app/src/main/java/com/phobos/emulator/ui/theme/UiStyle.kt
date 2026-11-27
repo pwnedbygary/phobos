@@ -177,12 +177,8 @@ fun pillShape(): CornerBasedShape = LocalPhobosTheme.current.style.pill
 /** The look of these effects. */
 val UiEffects.style: UiStyle
     get() = when (this) {
-        UiEffects.CARTOUCHE -> CartridgeUi
         UiEffects.NONE, UiEffects.RETROWAVE -> GlassUi
         UiEffects.PIXEL_ART -> PixelUi
-        UiEffects.CRT -> CrtUi
-        UiEffects.RPG -> RpgUi
-        UiEffects.MANGA -> MangaUi
         UiEffects.XMB -> XmbUi
     }
 

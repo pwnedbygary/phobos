@@ -158,6 +158,28 @@ class AppearanceSettingsTest {
     }
 
     @Test
+    fun aRemovedUiEffectReadsAsNone() {
+        val removed = listOf("CARTOUCHE", "CARTRIDGE", "CRT", "RPG", "MANGA", "FUTURE_STYLE")
+        val kept = mapOf(
+            "NONE" to UiEffects.NONE,
+            "RETROWAVE" to UiEffects.RETROWAVE,
+            "PIXEL_ART" to UiEffects.PIXEL_ART,
+            "XMB" to UiEffects.XMB,
+        )
+        withStore { store, dataStore ->
+            assertEquals("the default", UiEffects.NONE, store.settings.first().uiEffects)
+            for (stored in removed) {
+                dataStore.edit { it[SettingsStore.UI_EFFECTS] = stored }
+                assertEquals(stored, UiEffects.NONE, store.settings.first().uiEffects)
+            }
+            for ((stored, effect) in kept) {
+                dataStore.edit { it[SettingsStore.UI_EFFECTS] = stored }
+                assertEquals(stored, effect, store.settings.first().uiEffects)
+            }
+        }
+    }
+
+    @Test
     fun theIntroPlaysUntilItsTurnedOffAndStaysOffAcrossStarts() {
         withStore { store, dataStore ->
             assertTrue("on by default", store.settings.first().introAnimation)
