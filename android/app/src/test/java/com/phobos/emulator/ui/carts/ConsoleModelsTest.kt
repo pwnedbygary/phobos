@@ -30,6 +30,8 @@ class ConsoleModelsTest {
             "Mega Drive" to "megadrive",
             "PlayStation" to "psx",
             "PlayStation Portable" to "psp",
+            "Atari 2600" to "atari2600",
+            "Game Gear" to "gamegear",
         )
         for ((system, modelId) in expected) {
             val spec = ConsoleModels.specFor(system)

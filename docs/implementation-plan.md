@@ -14,6 +14,9 @@ whose final non-operative appendix contains the complete original snapshot
 with former headings and task IDs intact. A historical report is not fresh
 verification, and an open task is not authorization to change code.
 
+- **2026-11-29:** `atari2600.glb` and `gamegear.glb` were imported via ConsoleForge into
+  `assets/carts/consoles/`, `MANIFEST.json`, `ConsoleModels.kt` and unit tests (12 modeled consoles total).
+
 ## How to use this plan
 
 1. Read [development-process.md](development-process.md) before any change.

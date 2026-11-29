@@ -46,7 +46,8 @@ class ConsoleAssetsTest {
 
     @Test fun allShippedConsoleGlbsAreSelfContainedAndValid() {
         val shippedIds = listOf(
-            "gb", "gba", "gba_sp", "gbc", "mastersystem", "megadrive", "n64", "nes", "psp", "psx", "snes"
+            "gb", "gba", "gba_sp", "gbc", "mastersystem", "megadrive", "n64", "nes", "psp", "psx", "snes",
+            "atari2600", "gamegear"
         )
         val consolesDir = File(assetsRoot(), "consoles")
         for (id in shippedIds) {

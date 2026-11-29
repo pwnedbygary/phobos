@@ -15,6 +15,8 @@ Follow-up commit on `master` after `4583aa84b`, making Cartouche Phobos's only l
   - **Verified on RP6 (`192.168.1.241:35671`)**: Installed and launched cleanly (`PID=18753`) with zero `SIGABRT`/`PostconditionPanic`/`Missing texture provider` errors in `logcat`, and screenshot inspection (`rp6_styles_home.png`) confirmed the live glass backdrop glows shining behind the transparent 3D `Super Famicom` console on the clean home stage.
 - **Limits**:
   - RP6 screenshot verified the default `NONE` style live on device; switching interactively through `Retrowave`, `Pixel art`, and `XMB waves` under Appearance settings was verified by Kotlin compilation, unit tests (`730` passing), and code inspection rather than separate per-style RP6 screenshots.
+- **ConsoleForge-generated consoles (`atari2600.glb`, `gamegear.glb`)**:
+  - `atari2600.glb` (629,580 B, 12,500 tris, 512x512) and `gamegear.glb` (515,896 B, 12,500 tris, 512x512) were generated via ConsoleForge, imported into `assets/carts/consoles/` + `MANIFEST.json`, and wired into `ConsoleModels.kt` + unit tests (12 modeled consoles total).
 
 ## Cartouche 3D console & media launcher UI — 2026-11-27
 
