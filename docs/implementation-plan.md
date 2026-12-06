@@ -14,6 +14,9 @@ whose final non-operative appendix contains the complete original snapshot
 with former headings and task IDs intact. A historical report is not fresh
 verification, and an open task is not authorization to change code.
 
+- **2026-12-06:** PBR re-import of `atari2600.glb` and `gamegear.glb` (vertex normals; roughness
+  0.48, metallic 0.0) based on `master` @ `215272b87` with `MANIFEST.json` refreshed in
+  lockstep; geometry, triangle counts and 512x512 textures unchanged. Review pending (uncommitted).
 - **2026-11-29:** `atari2600.glb` and `gamegear.glb` were imported via ConsoleForge into
   `assets/carts/consoles/`, `MANIFEST.json`, `ConsoleModels.kt` and unit tests (12 modeled consoles total).
 

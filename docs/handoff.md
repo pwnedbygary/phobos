@@ -1,5 +1,16 @@
 # Phobos — Android Multi-System Emulator (ares fork) — HANDOFF
 
+## ConsoleForge PBR re-import of the Atari 2600 / Game Gear console GLBs — 2026-12-06
+
+Uncommitted re-import on `master` after `215272b87`: `assets/carts/consoles/atari2600.glb` and `gamegear.glb` are replaced by PBR-normalled ConsoleForge re-imports, with `tools/cartouche/MANIFEST.json` refreshed in lockstep. Geometry, triangle counts (12,500 each) and the 512x512 embedded textures are unchanged from the previous commit.
+
+- **Assets**: `atari2600.glb` (762,328 B, sha256 `0fd99041…`) and `gamegear.glb` (619,956 B, sha256 `7fce3f8a…`). Versus the `215272b87` blobs the POSITION / TEXCOORD_0 / index payloads are byte-identical; the re-import adds a NORMAL attribute and moves the single material from roughness 0.9036 / metallic defaulting to 1.0 to roughness 0.48 / metallic 0.0. Base-color PNG bytes are unchanged.
+- **Manifest**: `tools/cartouche/MANIFEST.json` updates only the `bytes` and `sha256` of the two entries above; `triangles` (12,500 each) and `textures` (512x512) are unchanged and every other console entry is untouched.
+- **Provenance**: re-imported from the before/after pairs under `.mcp-scratch/3d-pipeline/pilot/pbr_compare/` (`atari2600_before.glb` / `gamegear_before.glb`, byte-identical to the HEAD blobs, and `atari2600_after.glb` / `gamegear_after.glb`, the importer-output sources that differ from the committed GLBs only by the importer's PNG re-encode) via `tools/cartouche/import_console_glb.py`; the exact ConsoleForge version and generate command were not recorded at re-import time.
+- **Verification**: Blender headless Cycles stills (front_34 / rear_34 / side / top) of HEAD vs working tree for both models, plus a structural glTF check, live in `/home/garyb/Mounts/Hot Stick/.phobos-scratch/reviews/pbr-atari2600-gamegear-2026-12-06-r3/` (review bundle with binary-capable diff, SHA-256 manifest and `visuals/verdict.md`); the earlier r1 (`…-2026-12-06/`) and r2 (`…-2026-12-06-r2/`) snapshots are preserved as superseded delta archives. No geometry, seam or silhouette regressions; the shading change is the intended PBR fix.
+- **Not run**: Gradle unit tests and APK assemble (no JDK/SDK on this machine; `ConsoleAssetsTest.allShippedConsoleGlbsAreSelfContainedAndValid()` would parse the shipped GLBs but could not be executed) and the RP6 device check; both are recorded as not-run in the review manifest.
+- **Next experiment**: build the APK with a JDK/SDK, then validate the Filament material path on the RP6 — device lighting/tonemapping/material behaviour is unverified, and the Cycles stills above are not the on-device path.
+
 ## Cartouche as sole launcher UI with trimmed Style effects — 2026-11-27
 
 Follow-up commit on `master` after `4583aa84b`, making Cartouche Phobos's only launcher UI and wiring the kept Style effects (`None`, `Retrowave`, `Pixel art`, `XMB waves`) to restyle the Cartouche home, system, and settings screens.

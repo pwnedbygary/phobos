@@ -285,23 +285,23 @@
     {
       "id": "atari2600",
       "output": "android/app/src/main/assets/carts/consoles/atari2600.glb",
-      "bytes": 629580,
+      "bytes": 762328,
       "triangles": 12500,
       "textures": [
         "512x512"
       ],
-      "sha256": "c4f81050e93a3d03c6cfac564ae3a49de34de5abc7baf9438fbdc441d771826b",
+      "sha256": "0fd99041274c73515172c23f5ba5d82d7040acac5b77be19d7e33002a3a2b731",
       "credit": "Generated locally via ConsoleForge (Hunyuan3D-2mv + Hunyuan3D-2 Paint + Blender)"
     },
     {
       "id": "gamegear",
       "output": "android/app/src/main/assets/carts/consoles/gamegear.glb",
-      "bytes": 515896,
+      "bytes": 619956,
       "triangles": 12500,
       "textures": [
         "512x512"
       ],
-      "sha256": "073f58c88443d37b5c1fad0c2d568ea8cead929e5f96f403e148b070b661e9ef",
+      "sha256": "7fce3f8ac86aa94d00feced7bc94da3dfe29b8bbf28118b382fedef4feb9e933",
       "credit": "Generated locally via ConsoleForge (Hunyuan3D-2mv + Hunyuan3D-2 Paint + Blender)"
     }
   ]
