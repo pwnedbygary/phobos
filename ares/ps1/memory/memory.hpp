@@ -12,6 +12,7 @@ struct BusConfiguration {
 };
 
 struct Bus {
+  static constexpr u32 ramReadAccessTime = 6;
   static constexpr u32 internalRegisterAccessTime = 4;
 
   static constexpr u32 devicePortAccessTime = 2;
@@ -19,6 +20,9 @@ struct Bus {
   //bus.hpp
   auto mmio(u32 address) -> Memory::Interface&;
   auto busConfiguration(u32 address) const -> BusConfiguration;
+  auto portId(u32 address) const -> u32;
+  auto isOnDie(u32 address) const -> bool;
+  auto portRecovery(u32 id) const -> u32;
   template<bool isWrite, bool isDMA> auto calcAccessTime(u32 address, u32 bytesCount = 0) -> u32 const;
   template<u32 Size> auto read(u32 address) -> u32;
   template<u32 Size> auto write(u32 address, u32 data) -> void;
@@ -49,6 +53,8 @@ struct MemoryControl : Memory::Interface {
     n32 value;
   } ram;
 
+  u32 ramLimit = 0x007f'ffff;
+
   struct ExpansionBase {
     n32 value;
   };
@@ -66,7 +72,7 @@ struct MemoryControl : Memory::Interface {
     n1  readPriority;       //not emulated
     n1  noWaitState;        //not emulated
     n1  busGrant;           //not emulated
-    n1  loadScheduling;     //not emulated
+    n1  loadScheduling;
     n1  noStreaming;        //not emulated
     n14 reserved;           //not used
   } cache;

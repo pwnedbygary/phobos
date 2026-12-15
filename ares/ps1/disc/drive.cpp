@@ -17,13 +17,28 @@ auto Disc::Drive::distance() const -> u32 {
 
 auto Disc::Drive::updateSubQ() -> void {
   u8 qbuf[12];
-  self.fd->seek(2448ull * (CD::LeadInSectors + CD::LBAtoABA(lba.current)) + 2352 + 12);
+  s32 target = lba.current + (self.ssr.reading && !seeking && !seekDelay ? 2 : 0);
+  self.fd->seek(2448ull * (CD::LeadInSectors + CD::LBAtoABA(target)) + 2352 + 12);
   self.fd->read({qbuf, 12});
 
   const u8 adr = qbuf[0] & 0x0f;
   const u16 crc = (u16)qbuf[10] << 8 | qbuf[11];
   if(adr != 0x01 || CD::CRC16({qbuf, 10}) != crc) return;
+  if(self.ssr.reading && self.ssr.playingCDDA && mode.autoPause && !seeking && !seekDelay
+  && sector.subq[1] && sector.subq[1] != qbuf[1]) {
+    self.ssr.reading = 0;
+    self.ssr.playingCDDA = 0;
+    self.fifo.deferred.ready = {};
+    self.queueResponse(ResponseType::End, {self.status()});
+    return;
+  }
   for(int i = 0; i < 10; i++) sector.subq[i] = qbuf[i];
+}
+
+auto Disc::Drive::updateHeader(s32 target) -> void {
+  target = max(target, -150);
+  self.fd->seek(2448ull * (CD::LeadInSectors + CD::LBAtoABA(target)));
+  self.fd->read({sector.data, 2448});
 }
 
 auto Disc::Drive::clockSector() -> void {
@@ -38,6 +53,7 @@ auto Disc::Drive::clockSector() -> void {
 
   if(seeking) {
     headerValid = 0;
+    headerLag = 0;
     if(--seeking) {
       //aim to arrive a little early, this can be as much as 1-50 sectors on hardware, we pick a happy middle
       auto distance = lba.request - lba.current - 25;
@@ -74,7 +90,11 @@ auto Disc::Drive::clockSector() -> void {
       const bool ok = (seekType == SeekType::SeekP) ? !beyondDisc : (!beyondDisc && inDataTrack);
 
       if(ok) {
-        if(seekType == SeekType::SeekL && inDataTrack) headerValid = 1;
+        if(seekType == SeekType::SeekL && inDataTrack) {
+          headerLag = pendingOperation == PendingOperation::None ? (self.counter.sector >> 4 ^ lba.request) & 3 : 0;
+          updateHeader(lba.current - headerLag);
+          headerValid = 1;
+        }
 
         //correct for imprecise seek
         if(pendingOperation == PendingOperation::Play) {
@@ -93,7 +113,6 @@ auto Disc::Drive::clockSector() -> void {
           self.ssr.reading = 1;
           self.ssr.playingCDDA = 1;
           cdda->playMode = CDDA::PlayMode::Normal;
-          self.counter.report = system.frequency() / 75;
         }
 
         if(pendingOperation == PendingOperation::None) {
@@ -130,9 +149,19 @@ auto Disc::Drive::clockSector() -> void {
   }
 
   if(self.ssr.reading) {
+    if(self.ssr.playingCDDA && lba.current >= session->leadOut.lba) {
+      self.ssr.reading = 0;
+      self.ssr.playingCDDA = 0;
+      self.fifo.deferred.ready = {};
+      self.queueResponse(ResponseType::End, {self.status()});
+      return;
+    }
+    headerLag = 0;
     self.debugger.read(lba.current);
     self.fd->seek(2448ull * (CD::LeadInSectors + CD::LBAtoABA(lba.current++)));
     self.fd->read({sector.data, 2448});
+    firstSectorPending = 0;
+    sectorsRead++;
 
     if(auto trackID = session->inTrack(lba.current)) {
       sector.track = *trackID;
@@ -187,6 +216,7 @@ auto Disc::Drive::clockSector() -> void {
     //any remaining FIFO data is lost if a new sector is clocked
     //before all data from the previous sector was read by the CPU
     self.fifo.data.flush();
+    self.io.sectorBufferLoaded = self.io.sectorBufferReadRequest;
 
     if(mode.sectorSize == 0) {
       for(u32 offset : range(2048)) {
@@ -201,5 +231,10 @@ auto Disc::Drive::clockSector() -> void {
     }
 
     self.queueResponse(ResponseType::Ready, {self.status()});
+  }
+  else if(headerLag) {
+    //the head settles onto the target: close the lag by one sector per sector period
+    headerLag--;
+    updateHeader(lba.current - headerLag);
   }
 }

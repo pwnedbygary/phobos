@@ -22,12 +22,14 @@ auto DMA::Channel::dmaRequest() const -> bool {
     case 2: return gpu.canReadDMA();
     case 3: return disc.canReadDMA();
     case 4: return spu.canReadDMA();
+    case 5: return expansion.canReadDMA();
     }
   } else {
     switch(id) {
     case 0: return mdec.canWriteDMA();
     case 2: return gpu.canWriteDMA();
     case 4: return spu.canWriteDMA();
+    case 5: return expansion.canWriteDMA();
     }
   }
   return false;
@@ -108,12 +110,19 @@ auto DMA::Channel::transferBlock() -> void {
   u32 clocks  = 0;
   u32 wordsTransferred = 0;
 
+  auto unmappedRAM = [&](u32 address) -> bool {
+    address &= 0x1fff'ffff;
+    return address > memory.ramLimit && address <= 0x007f'ffff;
+  };
+
   auto readWord = [&](u32 address) -> u32 {
+    if(unmappedRAM(address)) return 0xffff'ffff;
     if((address & 0x1fff'ffff) <= 0x007f'ffff) return cpu.ram.readWord(address);
     return bus.read<Word>(address);
   };
 
   auto writeWord = [&](u32 address, u32 data) -> void {
+    if(unmappedRAM(address)) return;
     if((address & 0x1fff'ffff) <= 0x007f'ffff) return cpu.ram.writeWord(address, data);
     bus.write<Word>(address, data);
   };
@@ -149,6 +158,13 @@ auto DMA::Channel::transferBlock() -> void {
         wordsTransferred++;
       } while(--length && --timeout);
       break;
+    case 5:
+      do {
+        writeWord(address, expansion.readDMA());
+        address += step;
+        wordsTransferred++;
+      } while(--length && --timeout);
+      break;
     case 6:
       do {
         u32 data = (address - 4) & 0xfffffc;
@@ -172,7 +188,8 @@ auto DMA::Channel::transferBlock() -> void {
       break;
     case 2:
       do {
-        gpu.writeDMA(readWord(address));
+        u32 data = readWord(address);
+        if(synchronization != 1 || gpu.io.dmaDirection != 0 || !(wordsTransferred & 1)) gpu.writeDMA(data);
         address += step;
         wordsTransferred++;
       } while(--length && --timeout);
@@ -180,6 +197,13 @@ auto DMA::Channel::transferBlock() -> void {
     case 4:
       do {
         spu.writeDMA(readWord(address));
+        address += step;
+        wordsTransferred++;
+      } while(--length && --timeout);
+      break;
+    case 5:
+      do {
+        expansion.writeDMA(readWord(address));
         address += step;
         wordsTransferred++;
       } while(--length && --timeout);
@@ -198,8 +222,7 @@ auto DMA::Channel::transferBlock() -> void {
       clocks += bus.calcAccessTime<false,true>(0x1f801820, bytes);
       break;
     case 2: // GPU
-      clocks += bus.calcAccessTime<true,true>(startingAddress, bytes);
-      clocks += bus.calcAccessTime<false,true>(0x1f801810, bytes);
+      clocks = max<u32>(bus.calcAccessTime<true,true>(startingAddress, bytes), (u32)(wordsTransferred * 1.56 + 2.8));
       break;
     case 3: // CDROM
       clocks += bus.calcAccessTime<true,true>(startingAddress, bytes);
@@ -223,6 +246,7 @@ auto DMA::Channel::transferBlock() -> void {
       clocks += max(bus.calcAccessTime<false,true>(startingAddress, bytes),
                     bus.calcAccessTime<true,true>(0x1f801810, bytes));
       clocks += bus.calcAccessTime<true,true>(0x1f801810, 4);
+      clocks = max<u32>(clocks, (u32)(wordsTransferred * 1.10 + 2.5));
       break;
     case 4: // SPU
       clocks += bus.calcAccessTime<false,true>(startingAddress, bytes);
@@ -277,8 +301,17 @@ auto DMA::Channel::transferChain() -> void {
                           + bus.calcAccessTime<true,true>(0x1f801c00, 4); break;
   }
 
+  bool busError = false;
+
   do {
-    n32 data = cpu.ram.readWord(address & 0xfffffc);
+    u32 source = address & 0xfffffc;
+    if(unlikely(source > memory.ramLimit && source <= 0x007f'ffff)) {
+      busError = true;
+      clocks += clocksPerWord;
+      break;
+    }
+
+    n32 data = cpu.ram.readWord(source);
     address += 4;
 
     if(!chain.length) {
@@ -308,7 +341,11 @@ auto DMA::Channel::transferChain() -> void {
   dma.step(clocks);
 
   this->address = address;
-  if(address & 0x800000) {
+  if(busError || address & 0x800000) {
+    if(busError || (address & 0xffffff) != 0xffffff) {
+      dma.irq.force = 1;
+      dma.irq.poll();
+    }
     enable = 0;
     trigger = 0;
     dma.enabledMask &= ~(1 << id);

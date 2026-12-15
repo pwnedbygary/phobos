@@ -13,7 +13,7 @@ auto GPU::serialize(serializer& s) -> void {
   s(display.previous.width);
   s(display.previous.height);
 
-  s((u32&)io.mode);
+  s(io.mode);
   s(io.field);
   s(io.displayField);
   s(io.hcounter);
@@ -45,6 +45,7 @@ auto GPU::serialize(serializer& s) -> void {
   s(io.dotcounter);
   s(io.timerDotcounter);
   s(io.hblankClock);
+  s(io.lineClocks);
   s(io.hblankFired);
   s(io.copy.x);
   s(io.copy.y);
@@ -52,6 +53,8 @@ auto GPU::serialize(serializer& s) -> void {
   s(io.copy.height);
   s(io.copy.px);
   s(io.copy.py);
+  s(io.copy.row);
+  s(io.copy.pendingHalf);
   s(io.texturePageBaseX);
   s(io.texturePageBaseY);
   s(io.semiTransparency);
@@ -128,6 +131,7 @@ auto GPU::serialize(serializer& s) -> void {
   s(scanout.hasPrevPixel);
   s(scanout.prevPixelStart);
   s(scanout.prevPixelColor);
+  s(refreshed);
   if(s.reading()) {
     pendingTextureTiming = false;
     scanout.accurate = pixelAccuracySetting->value();

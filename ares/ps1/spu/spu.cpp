@@ -57,6 +57,7 @@ auto SPU::main() -> void {
 auto SPU::sample() -> void {
   s32 lsum = 0, lreverb = 0;
   s32 rsum = 0, rreverb = 0;
+  disc.cdxa.pullSample();
   s16 lcdaudio = disc.cdda.sample.left  + disc.cdxa.sample.left;
   s16 rcdaudio = disc.cdda.sample.right + disc.cdxa.sample.right;
   s32 modulation = 0;
@@ -79,6 +80,7 @@ auto SPU::sample() -> void {
     rreverb = 0;
   }
   noise.update();
+  envelopeClock++;
   captureVolume(0, lcdaudio);
   captureVolume(1, rcdaudio);
   if(cdaudio.enable) {
@@ -99,7 +101,8 @@ auto SPU::sample() -> void {
   captureVolume(2, sclamp<16>(voice[1].adsr.lastVolume));
   captureVolume(3, sclamp<16>(voice[3].adsr.lastVolume));
   capture.address += 2;
-  stream->frame(lsum / 32768.0, rsum / 32768.0);
+  double gain = system.konamiGV() ? 5.0 : 1.0;
+  stream->frame(sclamp<16>(lsum * gain) / 32768.0, sclamp<16>(rsum * gain) / 32768.0);
 }
 
 auto SPU::step(u32 clocks) -> void {
@@ -114,6 +117,7 @@ auto SPU::power(bool reset) -> void {
   master = {};
   noise.step = 0;
   noise.shift = 0;
+  noise.enableUnused = 0;
   noise.level = 0;
   noise.count = 0;
   transfer = {};

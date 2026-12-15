@@ -175,13 +175,15 @@ auto Medium::manifestDatabaseArcade(string rom) -> string {
 auto Medium::arcadeRomAvailable(string location, Markup::Node info) -> bool {
   Media::Mame loader;
   auto resolver = [&](string parent) { return BML::unserialize(manifestDatabaseArcade(parent)); };
-  for(auto region : {"maincpu", "cslot1-maincpu", "prg", "user1"}) {
+  for(auto region : {"maincpu", "maincpu-rom", "cslot1-maincpu", "prg", "user1"}) {
     for(auto rom : info[{"game/", region}].find("rom")) {
       auto filename = rom["name"].string();
       if(!filename) continue;
       maybe<u32> checksum;
       if(rom["crc"]) checksum = (u32)rom["crc"].string().hex();
-      return bool(loader.loadRomFile(location, filename, region, info, resolver, checksum, false));
+      bool available = bool(loader.loadRomFile(location, filename, region, info, resolver, checksum, false));
+      if(available && !info["game"].find("disk").empty()) available = (bool)loader.locateDisk(location, info, resolver);
+      return available;
     }
   }
   return false;
@@ -270,7 +272,7 @@ auto CompactDisc::readDataSectorCUE(string filename, u32 sectorID) -> std::vecto
   if(!cuesheet.load(filename, nullptr, nullptr)) return {};
 
   for(auto& file : cuesheet.files) {
-    u64 offset = 0;
+    u64 offset = file.skipBytes();
     auto location = string{Location::path(filename), file.name};
 
     if(file.type == "binary") {
@@ -347,7 +349,7 @@ auto LaserDisc::readDataSector(string mmiPath, string cuePath, u32 sectorID) -> 
   if(!cuesheet.load(mmiPath, archive.get(), &archive->findFile(cuePath).get())) return {};
 
   for(auto& file : cuesheet.files) {
-    u64 offset = 0;
+    u64 offset = file.skipBytes();
     if(file.type == "binary") {
       auto filePathInArchive = file.archiveFolder;
       filePathInArchive.append(file.name);

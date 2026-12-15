@@ -31,17 +31,17 @@ auto GPU::Scanout::queue() -> void {
   u32 viewX2 = self.screen->overscan() ? activeX2 : 3168;
   u32 viewY1 = self.screen->overscan() ? activeY1 : (pal ? 31 : 24);
   u32 viewY2 = self.screen->overscan() ? activeY2 : (pal ? 295 : 248);
-  u32 activeWidth = (activeX2 - activeX1 + ClockScale - 1) / ClockScale;
+  u32 activeWidth = activeX2 - activeX1;
   u32 activeHeight = (activeY2 - activeY1) * LineScale;
-  u32 viewWidth = (viewX2 - viewX1 + ClockScale - 1) / ClockScale;
+  u32 viewWidth = viewX2 - viewX1;
   u32 viewHeight = (viewY2 - viewY1) * LineScale;
 
-  if(interleaved) self.screen->setInterlace(field);
+  if(interlace) self.screen->setInterlace(field);
   else self.screen->setProgressive(1);
-  self.screen->setScale(1.0, 1.0);
-  self.screen->setAspect(4.0 * activeHeight, 3.0 * activeWidth);
+  self.screen->setScale(0.25, 1.0);
+  self.screen->setAspect(16.0 * activeHeight, 3.0 * activeWidth);
   self.screen->setSize(viewWidth, viewHeight);
-  self.screen->setViewport((viewX1 - activeX1) / ClockScale, (viewY1 - activeY1) * LineScale, viewWidth, viewHeight);
+  self.screen->setViewport(viewX1 - activeX1, (viewY1 - activeY1) * LineScale, viewWidth, viewHeight);
   self.screen->frame();
   scheduler.exit(Event::Frame);
 }
@@ -60,7 +60,7 @@ auto GPU::Scanout::lineStart() -> void {
   u32 row = signalY - rangeY1;
 
   bool displayField = self.io.field;
-  targetY = (signalY - activeY1) * LineScale + (interleaved ? (u32)displayField : 0);
+  targetY = (signalY - activeY1) * LineScale + (interlace ? (u32)displayField : 0);
 
   bool sourceField = self.io.displayField;
   u32 lineStartY = self.io.displayStartY;
@@ -133,12 +133,12 @@ auto GPU::Scanout::renderLine() -> void {
   u32 last = pal ? 3300 : 3288;
   if(first >= last || !divider) return;
 
-  u32 firstX = (first - 488) / ClockScale;
-  u32 lastX = (last - 488) / ClockScale;
-  u32 hclock = 488 + firstX * ClockScale + ClockScale - 1;
+  u32 firstX = first - 488;
+  u32 lastX = last - 488;
+  u32 hclock = first;
   if(hclock < rangeX1) {
     firstX++;
-    hclock += ClockScale;
+    ++hclock;
   }
   if(firstX >= lastX) return;
 
@@ -148,20 +148,40 @@ auto GPU::Scanout::renderLine() -> void {
   u32 pixelBytes = depth == 0 ? 2 : 3;
   u32 sourceX = (sourceStartX * 2 + sourcePixel * pixelBytes) & 2047;
   u32 blank = depth == 0 ? 1u << 24 : 0u;
-  for(u32 x = firstX; x < lastX; x++) {
-    if(sourcePixel >= displayPixelsRemaining) break;
+  bool duplicate = !interlace && targetY + 1 < OutputHeight;
+  u32* row0 = outputPtr;
+  u32* row1 = outputPtr + OutputPitch;
+  u32 x = firstX;
+  while(x < lastX && sourcePixel < displayPixelsRemaining) {
     u32 color = disabled ? blank : depth == 0
       ? 1u << 24 | (self.vram2D[sourceBase >> 11][sourceX >> 1] & 0x7fff)
       : readRGB24(sourceX);
-    outputPtr[x] = color;
-    if(!interleaved && targetY + 1 < OutputHeight) outputPtr[OutputPitch + x] = color;
-    phase += ClockScale;
+    u32* out = row0 + x;
+    if(phase == 0 && x + divider <= lastX) {
+      switch(divider) {
+      case 4: for(u32 i = 0; i < 4; i++) out[i] = color; break;
+      case 5: for(u32 i = 0; i < 5; i++) out[i] = color; break;
+      case 7: for(u32 i = 0; i < 7; i++) out[i] = color; break;
+      case 8: for(u32 i = 0; i < 8; i++) out[i] = color; break;
+      case 10: for(u32 i = 0; i < 10; i++) out[i] = color; break;
+      default: for(u32 i = 0; i < divider; i++) out[i] = color; break;
+      }
+      x += divider;
+      sourcePixel++;
+      sourceX = (sourceX + pixelBytes) & 2047;
+      continue;
+    }
+    u32 run = min(divider - phase, lastX - x);
+    for(u32 i = 0; i < run; i++) out[i] = color;
+    x += run;
+    phase += run;
     if(phase >= divider) {
       phase -= divider;
       sourcePixel++;
       sourceX = (sourceX + pixelBytes) & 2047;
     }
   }
+  if(duplicate && x > firstX) memcpy(row1 + firstX, row0 + firstX, (x - firstX) * sizeof(u32));
 }
 
 alwaysinline auto GPU::Scanout::flushPixel(u32 hclock) -> void {
@@ -172,11 +192,11 @@ alwaysinline auto GPU::Scanout::flushPixel(u32 hclock) -> void {
   start = max(start, activeX1);
   u32 end = min(hclock, activeX2);
   if(end > start && targetY < OutputHeight) {
-    u32 first = (start - activeX1) / ClockScale;
-    u32 last = (end - activeX1) / ClockScale;
+    u32 first = start - activeX1;
+    u32 last = end - activeX1;
     u32 color = self.io.displayDisable ? (depth == 0 ? 1u << 24 : 0u) : prevPixelColor;
     if(last > first) {
-      if(!interleaved && targetY + 1 < OutputHeight) {
+      if(!interlace && targetY + 1 < OutputHeight) {
         for(u32 x = first; x < last; x++) {
           outputPtr[x] = color;
           outputPtr[OutputPitch + x] = color;

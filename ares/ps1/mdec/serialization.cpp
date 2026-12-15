@@ -2,9 +2,14 @@ auto MDEC::serialize(serializer& s) -> void {
   Thread::serialize(s);
 
   s(fifo.input);
+  s(fifo.inputBuffer);
   s(fifo.output);
+  s(fifo.pendingOutput);
+  s(fifo.blockOutput);
 
   s(status.remaining);
+  s(status.noOperation);
+  s(status.noOperationValue);
   s(status.currentBlock);
   s(status.outputMaskBit);
   s(status.outputSigned);
@@ -12,10 +17,19 @@ auto MDEC::serialize(serializer& s) -> void {
   s(status.outputRequest);
   s(status.inputRequest);
 
-  s((u32&)io.mode);
+  s(io.mode);
   s(io.resetPending);
   s(io.offset);
   s(io.outputWord);
+  s(io.remaining);
+  s(io.decodeBlock);
+  s(io.phase);
+  s(prefetch.coefficient);
+  s(prefetch.block);
+  s(prefetch.index);
+  s(prefetch.qfactor);
+  s(prefetch.started);
+  s(prefetch.ready);
 
   s(block.luma);
   s(block.chroma);

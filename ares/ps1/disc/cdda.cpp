@@ -46,6 +46,12 @@ auto Disc::CDDA::clockSample() -> void {
     right |= drive->sector.data[drive->sector.offset++] << 8;
   }
 
+  if(self.ssr.reading && self.ssr.playingCDDA && !isData) {
+    s32 absLeft = left < 0 ? -(s32)left : left;
+    s32 absRight = right < 0 ? -(s32)right : right;
+    peak = max(peak, max(absLeft, absRight));
+  }
+
   if(self.audio.mute) {
     sample.left  = 0;
     sample.right = 0;
@@ -53,10 +59,10 @@ auto Disc::CDDA::clockSample() -> void {
     //each channel is saturated; but the combination of each channel is not and may overflow
     s32 leftScaled  = sclamp<16>(left * self.audio.volume[0] >> 7) + sclamp<16>(right * self.audio.volume[2] >> 7);
     s32 rightScaled = sclamp<16>(left * self.audio.volume[1] >> 7) + sclamp<16>(right * self.audio.volume[3] >> 7);
-    
-    // Apply fade envelope to eliminate discontinuities
-    sample.left  = sclamp<16>(leftScaled * cddaGain);
-    sample.right = sclamp<16>(rightScaled * cddaGain);
+
+    // Apply fade envelope to eliminate discontinuities, then scale per hardware tests
+    sample.left  = (s16)std::clamp<s32>((sclamp<16>(leftScaled * cddaGain) * 30294) >> 15, -31900, 31900);
+    sample.right = (s16)std::clamp<s32>((sclamp<16>(rightScaled * cddaGain) * 30294) >> 15, -31900, 31900);
   }
 
 //stream->sample(sample.left / 32768.0, sample.right / 32768.0);

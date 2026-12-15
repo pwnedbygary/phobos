@@ -1,8 +1,7 @@
 //GPUSTAT
 auto GPU::readGP1() -> u32 {
   n32 data;
-  bool readReady = io.mode == Mode::CopyFromVRAM
-    && (io.vramReadWordValid || (u32)(cpu.cycleCount() - io.vramReadWord) >= 256);
+  bool readReady = io.mode == Mode::CopyFromVRAM;
   data.bit( 0, 3) = io.texturePageBaseX;
   data.bit( 4)    = io.texturePageBaseY;
   data.bit( 5, 6) = io.semiTransparency;
@@ -11,7 +10,7 @@ auto GPU::readGP1() -> u32 {
   data.bit(10)    = io.drawToDisplay;
   data.bit(11)    = io.forceMaskBit;
   data.bit(12)    = io.checkMaskBit;
-  data.bit(13)    = !io.interlace || !io.displayField;
+  data.bit(13)    = !io.field;
   data.bit(14)    = io.reverseFlag;
   data.bit(15)    = io.texturePageBaseY2;
   data.bit(16)    = io.horizontalResolution.bit(2);
@@ -28,7 +27,7 @@ auto GPU::readGP1() -> u32 {
   data.bit(27)    = readReady;
   data.bit(28)    = writeFifoEmpty();
   data.bit(29,30) = io.dmaDirection;
-  data.bit(31)    = interlace() ? ((io.displayStartY + (vblank() ? 0u : (u32)io.displayField)) & 1) : (!vblank() && (io.vcounter & 1));
+  data.bit(31) = displayLineLSB();
 
   return data;
 }
@@ -36,11 +35,14 @@ auto GPU::readGP1() -> u32 {
 auto GPU::writeGP1(u32 value) -> void {
 //thread.fifo.await_empty();
 
-  n8  command = value >> 24 & 0x3f;
+  n8  command = value >> 24;
   n24 data    = value >>  0;
+
+  if((command & 0x30) == 0x10) command &= 0x3f;
 
   //soft reset
   if(command == 0x00) {
+    bool wasHblank = io.hcounter < io.displayRangeX1 || io.hcounter >= io.displayRangeX2;
     //GP0(e1)
     io.texturePageBaseX = 0;
     io.texturePageBaseY = 0;
@@ -82,6 +84,7 @@ auto GPU::writeGP1(u32 value) -> void {
     io.polylineActive = 0;
     io.copy.px = 0;
     io.copy.py = 0;
+    io.copy.pendingHalf = false;
     io.readTransferFifoLength = 0;
     io.mode = Mode::Normal;
     if(fill.active) { fill.active = false; io.pcounter = 0; }
@@ -119,12 +122,29 @@ auto GPU::writeGP1(u32 value) -> void {
     io.interlace = 0;
     io.reverseFlag = 0;
 
+    io.hcounter = 0;
+    io.vcounter = 1023;
+    io.field = 0;
+    io.displayField = 0;
+    io.htotalRemainder = 0;
+    io.dotcounter = 0;
+    io.timerDotcounter = 0;
+    scanout.lineVisible = false;
+    if(!wasHblank) timer.hsync(1);
+    io.hblankFired = 1;
+    if(!interrupt.vblank.line) {
+      timer.vsync(1);
+      interrupt.raise(Interrupt::Vblank);
+    }
+
     queueCacheInvalidation();
     return;
   }
 
   //reset command buffer
   if(command == 0x01) {
+    if(io.mode == Mode::CopyToVRAM)
+      flushUploadRow((u32)io.copy.px - (io.copy.pendingHalf ? 1u : 0u));
     fifo.reset();
     ingress.reset();
     latch.reset();
@@ -132,6 +152,7 @@ auto GPU::writeGP1(u32 value) -> void {
     io.polylineActive = 0;
     io.copy.px = 0;
     io.copy.py = 0;
+    io.copy.pendingHalf = false;
     io.readTransferFifoLength = 0;
     io.mode = Mode::Normal;
     if(fill.active) { fill.active = false; io.pcounter = 0; }

@@ -108,6 +108,7 @@ auto Disc::disconnect() -> void {
   drive.seekRetries = 0;
   drive.headerValid = 0;
   drive.standby = 0;
+  drive.firstSectorPending = 0;
   drive.lba.pending = 0;
 
   ssr = {};
@@ -119,7 +120,9 @@ auto Disc::disconnect() -> void {
 
   fifo.parameter.flush();
   fifo.response.flush();
+  loadResponseRing(nullptr, 0);
   fifo.data.flush();
+  io.sectorBufferLoaded = 0;
   fifo.deferred = {};
 
   irq.ready.flag = 0;
@@ -140,13 +143,6 @@ auto Disc::step(u32 clocks) -> void {
   }
   flushDeferredResponse();
 
-  counter.sector += clocks;
-  u32 sectorPeriod = 451584 >> drive.mode.speed;
-  if(unlikely(counter.sector >= sectorPeriod)) {
-    counter.sector -= sectorPeriod;
-    drive.clockSector();
-  }
-
   counter.cdda += clocks;
   while(counter.cdda >= 768) {
     counter.cdda -= 768;
@@ -157,6 +153,13 @@ auto Disc::step(u32 clocks) -> void {
   while(counter.cdxa >= 896) {
     counter.cdxa -= 896;
     cdxa.clockSample();
+  }
+
+  counter.sector += clocks;
+  u32 sectorPeriod = 451584 >> drive.mode.speed;
+  if(unlikely(counter.sector >= sectorPeriod)) {
+    counter.sector -= sectorPeriod;
+    drive.clockSector();
   }
 
   if(unlikely(command.transfer.started) && !irq.pending()
@@ -180,10 +183,12 @@ auto Disc::step(u32 clocks) -> void {
     }
   }
 
-  if(unlikely(drive.mode.report && ssr.playingCDDA)) {
+  if(unlikely(ssr.playingCDDA)) {
     counter.report -= clocks;
     if(counter.report <= 0) {
       counter.report += system.frequency() / 75;
+      s32 reportPeak = cdda.peak;
+      cdda.peak = 0;
 
       s32 lba = drive.lba.current;
       s32 lbaTrack = 0;
@@ -202,7 +207,7 @@ auto Disc::step(u32 clocks) -> void {
       }
 
       auto amsf = CD::MSF::fromABA(CD::LBAtoABA(lba));
-      auto rmsf = CD::MSF::fromLBA(lba - lbaTrack);
+      auto rmsf = CD::MSF::fromABA(lba - lbaTrack);
       u8 aminute = amsf.minute, asecond = amsf.second, aframe = amsf.frame;
       u8 rminute = rmsf.minute, rsecond = rmsf.second, rframe = rmsf.frame;
 
@@ -210,7 +215,7 @@ auto Disc::step(u32 clocks) -> void {
       //sectors 10, 30, 50, 70 report relative time
       //note: bad sector reads report immediately; but bad sectors are not emulated
       u8 frameBCD = BCD::encode(aframe);
-      if((frameBCD & 15) == 0) {
+      if(drive.mode.report && (frameBCD & 15) == 0) {
         bool relative = frameBCD & 16;
 
         queueResponse(ResponseType::Ready, {
@@ -220,8 +225,8 @@ auto Disc::step(u32 clocks) -> void {
           BCD::encode(!relative ? aminute : rminute),
           u8(BCD::encode(!relative ? asecond : rsecond) | (relative << 7)),
           BCD::encode(!relative ? aframe  : rframe),
-          0xff,  //todo: peak lo
-          u8(0x7f | relative << 7),  //todo: peak hi + left/right channel
+          u8(min(reportPeak, 0x7fff) & 0xff),
+          u8((min(reportPeak, 0x7fff) >> 8) | relative << 7),
         });
       }
     }
@@ -237,7 +242,7 @@ auto Disc::nextEvent() const -> u32 {
   if(fifo.deferred.counter > 0) schedule(fifo.deferred.counter);
   if(command.transfer.started && command.transfer.counter > 0) schedule(command.transfer.counter);
   if(command.secondResponse.pending && command.secondResponse.counter > 0) schedule(command.secondResponse.counter);
-  if(ssr.reading || ssr.playingCDDA || drive.seeking || drive.seekDelay) {
+  if(ssr.reading || ssr.playingCDDA || drive.seeking || drive.seekDelay || drive.headerLag) {
     schedule((451584 >> drive.mode.speed) - counter.sector);
   }
   if(ssr.playingCDDA) schedule(768 - counter.cdda);
@@ -261,6 +266,8 @@ auto Disc::power(bool reset) -> void {
   drive.pendingOperation = Drive::PendingOperation::None;
   drive.headerValid = 0;
   drive.standby = 0;
+  drive.firstSectorPending = 0;
+  drive.sectorsRead = 0;
   audio = {};
   //configure for stereo sound at 100% volume level
   audio.volume[0] = audio.volumeLatch[0] = 0x80;
@@ -271,16 +278,14 @@ auto Disc::power(bool reset) -> void {
   cdda.sample.left = 0;
   cdda.sample.right = 0;
   cdxa.filter = {};
-  cdxa.sample.left = 0;
-  cdxa.sample.right = 0;
-  cdxa.monaural = 0;
-  cdxa.samples.flush();
-  for(auto& v : cdxa.previousSamples) v = 0;
+  cdxa.reset();
   command = {};
   irq = {};
   fifo.parameter.flush();
   fifo.response.flush();
+  loadResponseRing(nullptr, 0);
   fifo.data.flush();
+  io.sectorBufferLoaded = 0;
   fifo.deferred = {};
   psr = {};
   ssr = {};

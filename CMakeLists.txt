@@ -156,8 +156,11 @@ set(OTHER_SOURCES
     ares/component/audio/ym2612/ym2612.cpp
     ares/component/eeprom/m24c/m24c.cpp
     ares/component/eeprom/m93lcx6/m93lcx6.cpp
+    ares/component/flash/lh28f400/lh28f400.cpp
+    ares/component/flash/mbm29f016a/mbm29f016a.cpp
     ares/component/flash/sst39sf0x0/sst39sf0x0.cpp
     ares/component/io/i8255/i8255.cpp
+    ares/component/io/upd4701/upd4701.cpp
     ares/component/processor/gsu/gsu.cpp
     ares/component/processor/huc6280/huc6280.cpp
     ares/component/processor/i8080/i8080.cpp
@@ -168,6 +171,9 @@ set(OTHER_SOURCES
     ares/component/processor/upd96050/upd96050.cpp
     ares/component/processor/wdc65816/wdc65816.cpp
     ares/component/rtc/s3511a/s3511a.cpp
+    ares/component/scsi/cdrom/cdrom.cpp
+    ares/component/scsi/ncr53cf96/ncr53cf96.cpp
+    ares/component/scsi/scsi.cpp
     ares/component/video/tms9918/tms9918.cpp
     ares/component/video/v9938/v9938.cpp
     ares/pce/vdp-performance/vdp.cpp
@@ -293,8 +299,11 @@ set(ARES_ALL_SOURCES
     ares/component/audio/ym2612/ym2612.cpp
     ares/component/eeprom/m24c/m24c.cpp
     ares/component/eeprom/m93lcx6/m93lcx6.cpp
+    ares/component/flash/lh28f400/lh28f400.cpp
+    ares/component/flash/mbm29f016a/mbm29f016a.cpp
     ares/component/flash/sst39sf0x0/sst39sf0x0.cpp
     ares/component/io/i8255/i8255.cpp
+    ares/component/io/upd4701/upd4701.cpp
     ares/component/processor/gsu/gsu.cpp
     ares/component/processor/huc6280/huc6280.cpp
     ares/component/processor/i8080/i8080.cpp
@@ -305,6 +314,9 @@ set(ARES_ALL_SOURCES
     ares/component/processor/upd96050/upd96050.cpp
     ares/component/processor/wdc65816/wdc65816.cpp
     ares/component/rtc/s3511a/s3511a.cpp
+    ares/component/scsi/cdrom/cdrom.cpp
+    ares/component/scsi/ncr53cf96/ncr53cf96.cpp
+    ares/component/scsi/scsi.cpp
     ares/component/video/tms9918/tms9918.cpp
     ares/component/video/v9938/v9938.cpp
     ares/pce/vdp-performance/vdp.cpp

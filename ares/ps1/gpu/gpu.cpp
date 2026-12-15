@@ -63,10 +63,12 @@ auto GPU::main() -> void {
 
   io.dotcounter = 0;
   io.hblankClock = timerHblankClock;
+  io.lineClocks = htotal;
   io.hblankFired = timerHblankClock >= htotal;
   scanout.lineStart();
 
   step(htotal);
+  if(io.hcounter != htotal) return;
   io.hcounter = htotal;
   scanout.lineEnd();
   timer.hsync(0);
@@ -75,7 +77,7 @@ auto GPU::main() -> void {
   bool frameEnd = ++io.vcounter >= vtotal();
   if(frameEnd) {
     io.vcounter = 0;
-    io.field = !io.field;
+    if(io.interlace) io.field = !io.field;
     frame();
   }
 
@@ -121,7 +123,6 @@ auto GPU::frame() -> void {
 
 auto GPU::step(u32 clocks) -> void {
   static constexpr u32 SyncQuantum = 128;
-  const double clocksPerTime = 1.0 / (double)scalar();
   bool timerDotclock = timer.timers[0].clock == 1;
   bool needsPixelStepping = timerDotclock || scanout.lineVisible || io.dividerClocks;
 
@@ -163,10 +164,7 @@ auto GPU::step(u32 clocks) -> void {
             if(delta >= (u64)clocks * scalar()) {
               syncClocks = clocks;
             } else {
-              u32 ticks = (double)delta * clocksPerTime;
-              while((u64)ticks * scalar() > delta) --ticks;
-              while((u64)(ticks + 1) * scalar() <= delta) ++ticks;
-              syncClocks = ticks + 1;
+              syncClocks = (u32)(delta / scalar()) + 1;
             }
           }
         }
@@ -248,6 +246,7 @@ auto GPU::step(u32 clocks) -> void {
         stepFifo();
         if(scanout.lineVisible) syncClocks = stepClocks;
       }
+      u32 hcounter = io.hcounter;
       if(scanout.lineVisible) {
         syncClocks -= stepClocks;
         if(!syncClocks) {
@@ -256,6 +255,7 @@ auto GPU::step(u32 clocks) -> void {
       } else {
         Thread::synchronize();
       }
+      if(unlikely(io.hcounter != hcounter)) return;
     }
     return;
   }
@@ -286,7 +286,9 @@ auto GPU::step(u32 clocks) -> void {
     if(io.pcounter < 0) io.pcounter = 0;
     if(io.pcounter == 0) finishPendingRender();
     if(io.pcounter == 0 && (latch.ready || !fifo.empty())) stepFifo();
+    u32 hcounter = io.hcounter;
     Thread::synchronize();
+    if(unlikely(io.hcounter != hcounter)) return;
   }
 }
 

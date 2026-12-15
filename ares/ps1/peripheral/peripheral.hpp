@@ -2,7 +2,9 @@ struct PeripheralDevice {
   Node::Peripheral node;
 
   virtual ~PeripheralDevice() = default;
+  const u32* timer = nullptr;
   virtual auto save() -> void {}
+  virtual auto power(bool reset) -> void {}
   virtual auto reset() -> void {}
   virtual auto acknowledge() -> u32 { return 0; }
   virtual auto active() -> bool { return 0; }
@@ -13,6 +15,10 @@ struct PeripheralDevice {
   // Serve a queued response byte without requiring a host byte first (some
   // games read the full pad response from SIO RX). Returns -1 if none queued.
   virtual auto popResponse() -> s32 { return -1; }
+  virtual auto serialize(serializer&) -> void {}
+  virtual auto selectChanged(bool) -> void {}
+  virtual auto step(u32) -> void {}
+  virtual auto nextEvent() const -> u32 { return 0; }
 };
 
 struct Peripheral : Memory::Interface {
@@ -29,8 +35,12 @@ struct Peripheral : Memory::Interface {
   auto stepBaudrateTimer(u32 clocks) -> u32;
   auto startTransfer() -> void;
   auto pollInterrupt() -> void;
+  auto sioStatus() const -> u32;
+  auto sioBaudrateReload() const -> u32;
+  auto stepSioBaudrateTimer(u32 clocks) -> void;
+  auto pollSioInterrupt() -> void;
 
-  static constexpr s32 ackPulseWidth = 96;
+  static constexpr s32 ackPulseWidth = 68;
   auto power(bool reset) -> void;
 
   //io.cpp
@@ -84,6 +94,9 @@ struct Peripheral : Memory::Interface {
     n16 sioControl;
     n16 sioInternal;
     n16 sioBaudrateReloadValue;
+    n15 sioBaudrateTimer;
+    n1  sioTransmitPending;
+    n1  sioInterruptRequest;
 
     //internal
     n8 transmitData;

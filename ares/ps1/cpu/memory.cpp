@@ -1,9 +1,13 @@
 //read code from the bus
-inline auto CPU::fetch(u32 address) -> u32 {
+alwaysinline auto CPU::fetch(u32 address) -> u32 {
   if(likely((address & 0x7fff'ffff) <= 0x007f'ffff)) {
     return icache.fetch(address);
   }
 
+  return fetchSlow(address);
+}
+
+auto CPU::fetchSlow(u32 address) -> u32 {
   auto physicalAddress = address & 0x1fff'ffff;
   if((physicalAddress & 0xffff'fc00) == 0x1f80'0000
   || (physicalAddress & 0xffff'fff0) == 0x1f80'1070
@@ -24,14 +28,14 @@ inline auto CPU::fetch(u32 address) -> u32 {
 
   //uncached
   case 5: {//$a0000000-$bfffffff  KSEG1
-    if(likely(address <= 0xa07f'ffff)) {
-      beginBusTransaction(address, Word);
-      auto data = ram.read<Word>(address);
+    if(likely(address <= (0xa000'0000 | memory.ramLimit))) {
+      beginBusTransaction(address, Word, true);
+      auto data = bus.readLatch = ram.read<Word>(address);
       endBusTransaction();
       return data;
     }
     if(likely(address >= 0xbfc0'0000)) {
-      beginBusTransaction(address, Word);
+      beginBusTransaction(address, Word, true);
       auto data = bios.read<Word>(address);
       endBusTransaction();
       return data;
@@ -82,22 +86,26 @@ inline auto CPU::peek(u32 address) -> u32 {
 template<u32 Size>
 inline auto CPU::readIO(u32 address) -> u32 {
   beginBusTransaction(address, Size);
+  onDieHalf = Size == Half && bus.isOnDie(address);
   if(!bus.busConfiguration(address).width) {
     auto data = bus.read<Size>(address);
-    endBusTransaction();
+    endBusTransaction(true);
     return data;
   }
-  endBusTransaction();
+  endBusTransaction(true);
   return bus.read<Size>(address);
 }
 
 //read data from the bus
 template<u32 Size>
 inline auto CPU::readBus(u32 address) -> u32 {
-  if(likely(!scc.status.cache.isolate && (address & 0x7fff'ffff) <= 0x007f'ffff)) {
+  if(likely(!scc.status.cache.isolate && (address & 0x7fff'ffff) <= memory.ramLimit)) {
     beginBusTransaction(address, Size);
     auto data = ram.read<Size>(address);
-    endBusTransaction();
+    endBusTransaction(true);
+    if(unlikely(memory.cache.dataEnable & !memory.cache.scratchpadEnable)) {
+      scratchpad.write<Word>(address & 0x3fc, ram.read<Word>(address & ~3u));
+    }
     return data;
   }
 
@@ -109,6 +117,9 @@ inline auto CPU::readBus(u32 address) -> u32 {
   //cached
   case 0: {//KUSEG
     if(unlikely(scc.status.cache.isolate)) {
+      if(memory.cache.tagTest == 1 && memory.cache.codeEnable == 1) {
+        return icache.readTag(address);
+      }
       if(memory.cache.codeEnable == 1) {
         return icache.read(address);
       }
@@ -117,16 +128,16 @@ inline auto CPU::readBus(u32 address) -> u32 {
       }
       return 0;  //nop
     }
-    if(likely(address <= 0x007f'ffff)) {
+    if(likely(address <= memory.ramLimit)) {
       beginBusTransaction(address, Size);
       auto data = ram.read<Size>(address);
-      endBusTransaction();
+      endBusTransaction(true);
       return data;
     }
     if(likely(address >= 0x1fc0'0000)) {
       beginBusTransaction(address, Size);
       auto data = bios.read<Size>(address);
-      endBusTransaction();
+      endBusTransaction(true);
       return data;
     }
     if(likely(address >= 0x1f00'0000)) {
@@ -141,6 +152,9 @@ inline auto CPU::readBus(u32 address) -> u32 {
   //cached
   case 4: {//KSEG0
     if(unlikely(scc.status.cache.isolate)) {
+      if(memory.cache.tagTest == 1 && memory.cache.codeEnable == 1) {
+        return icache.readTag(address);
+      }
       if(memory.cache.codeEnable == 1) {
         return icache.read(address);
       }
@@ -149,16 +163,16 @@ inline auto CPU::readBus(u32 address) -> u32 {
       }
       return 0;  //nop
     }
-    if(likely(address <= 0x807f'ffff)) {
+    if(likely(address <= (0x8000'0000 | memory.ramLimit))) {
       beginBusTransaction(address, Size);
       auto data = ram.read<Size>(address);
-      endBusTransaction();
+      endBusTransaction(true);
       return data;
     }
     if(likely(address >= 0x9fc0'0000)) {
       beginBusTransaction(address, Size);
       auto data = bios.read<Size>(address);
-      endBusTransaction();
+      endBusTransaction(true);
       return data;
     }
     if(likely(address >= 0x9f00'0000)) {
@@ -172,16 +186,16 @@ inline auto CPU::readBus(u32 address) -> u32 {
 
   //uncached
   case 5: {//KSEG1
-    if(likely(address <= 0xa07f'ffff)) {
+    if(likely(address <= (0xa000'0000 | memory.ramLimit))) {
       beginBusTransaction(address, Size);
       auto data = ram.read<Size>(address);
-      endBusTransaction();
+      endBusTransaction(true);
       return data;
     }
     if(likely(address >= 0xbfc0'0000)) {
       beginBusTransaction(address, Size);
       auto data = bios.read<Size>(address);
-      endBusTransaction();
+      endBusTransaction(true);
       return data;
     }
     if(likely(address >= 0xbf00'0000)) {
@@ -231,7 +245,7 @@ inline auto CPU::writeWordPartial(u32 address, u32 data, u32 lanes) -> void {
   if constexpr(Accuracy::CPU::Breakpoints) {
     if(unlikely(breakpoint.active)) {
       u32 start = lanes & 1 ? address & ~3u : address;
-      if(breakpoint.testData<Write, Byte>(start)) return;
+      breakpoint.testData<Write, Byte>(start);
     }
   }
 
@@ -241,10 +255,10 @@ inline auto CPU::writeWordPartial(u32 address, u32 data, u32 lanes) -> void {
 
 inline auto CPU::readBusWordPartial(u32 address, u32 lanes) -> u32 {
   const u32 virtualAddress = address;
-  if(likely(!scc.status.cache.isolate && (address & 0x7fff'ffff) <= 0x007f'ffff)) {
+  if(likely(!scc.status.cache.isolate && (address & 0x7fff'ffff) <= memory.ramLimit)) {
     beginBusTransaction(virtualAddress, Word);
     auto data = ram.read<Word>(address);
-    endBusTransaction();
+    endBusTransaction(true);
     return data;
   }
 
@@ -261,6 +275,9 @@ inline auto CPU::readBusWordPartial(u32 address, u32 lanes) -> u32 {
   switch(address >> 29) {
   case 0: {
     if(unlikely(scc.status.cache.isolate)) {
+      if(memory.cache.tagTest == 1 && memory.cache.codeEnable == 1) {
+        return icache.readTag(address);
+      }
       if(memory.cache.codeEnable == 1) {
         return icache.read(address);
       }
@@ -269,16 +286,16 @@ inline auto CPU::readBusWordPartial(u32 address, u32 lanes) -> u32 {
       }
       return 0;
     }
-    if(likely(address <= 0x007f'ffff)) {
+    if(likely(address <= memory.ramLimit)) {
       beginBusTransaction(virtualAddress, Word);
       auto data = ram.read<Word>(address);
-      endBusTransaction();
+      endBusTransaction(true);
       return data;
     }
     if(likely(address >= 0x1fc0'0000)) {
       beginBusTransaction(virtualAddress, Word);
       auto data = bios.read<Word>(address);
-      endBusTransaction();
+      endBusTransaction(true);
       return data;
     }
     if(likely(address >= 0x1f00'0000)) {
@@ -298,6 +315,9 @@ inline auto CPU::readBusWordPartial(u32 address, u32 lanes) -> u32 {
 
   case 4: {
     if(unlikely(scc.status.cache.isolate)) {
+      if(memory.cache.tagTest == 1 && memory.cache.codeEnable == 1) {
+        return icache.readTag(address);
+      }
       if(memory.cache.codeEnable == 1) {
         return icache.read(address);
       }
@@ -306,16 +326,16 @@ inline auto CPU::readBusWordPartial(u32 address, u32 lanes) -> u32 {
       }
       return 0;
     }
-    if(likely(address <= 0x807f'ffff)) {
+    if(likely(address <= (0x8000'0000 | memory.ramLimit))) {
       beginBusTransaction(virtualAddress, Word);
       auto data = ram.read<Word>(address);
-      endBusTransaction();
+      endBusTransaction(true);
       return data;
     }
     if(likely(address >= 0x9fc0'0000)) {
       beginBusTransaction(virtualAddress, Word);
       auto data = bios.read<Word>(address);
-      endBusTransaction();
+      endBusTransaction(true);
       return data;
     }
     if(likely(address >= 0x9f00'0000)) {
@@ -334,16 +354,16 @@ inline auto CPU::readBusWordPartial(u32 address, u32 lanes) -> u32 {
   }
 
   case 5: {
-    if(likely(address <= 0xa07f'ffff)) {
+    if(likely(address <= (0xa000'0000 | memory.ramLimit))) {
       beginBusTransaction(virtualAddress, Word);
       auto data = ram.read<Word>(address);
-      endBusTransaction();
+      endBusTransaction(true);
       return data;
     }
     if(likely(address >= 0xbfc0'0000)) {
       beginBusTransaction(virtualAddress, Word);
       auto data = bios.read<Word>(address);
-      endBusTransaction();
+      endBusTransaction(true);
       return data;
     }
     if(likely(address >= 0xbf00'0000)) {
@@ -384,13 +404,8 @@ inline auto CPU::read(u32 address) -> u32 {
     if(unlikely(breakpoint.active) && breakpoint.testData<Read, Size>(address)) return 0;
   }
 
-  if constexpr(Accuracy::CPU::AddressErrors) {
-    if constexpr(Size == Half) {
-      if(unlikely(address & 1)) return exception.address<Read>(address), 0;
-    }
-    if constexpr(Size == Word) {
-      if(unlikely(address & 3)) return exception.address<Read>(address), 0;
-    }
+  if(Accuracy::CPU::AddressErrors && ((Size == Half && (address & 1)) || (Size == Word && (address & 3)))) {
+    return exception.address<Read>(address), 0;
   }
 
   return readBus<Size>(address);
@@ -398,7 +413,7 @@ inline auto CPU::read(u32 address) -> u32 {
 
 template<u32 Size>
 inline auto CPU::writeBus(u32 address, u32 data, u32 lanes) -> void {
-  if(likely(!scc.status.cache.isolate && (address & 0x7fff'ffff) <= 0x007f'ffff)) {
+  if(likely(!scc.status.cache.isolate && (address & 0x7fff'ffff) <= memory.ramLimit)) {
     return queueWrite(address, data, Size, lanes);
   }
 
@@ -430,7 +445,7 @@ inline auto CPU::writeBus(u32 address, u32 data, u32 lanes) -> void {
       }
       return;
     }
-    if(likely(address <= 0x007f'ffff)) {
+    if(likely(address <= memory.ramLimit)) {
       return queueWrite(address, data, Size, lanes);
     }
     if(likely(address >= 0x1fc0'0000)) {
@@ -462,7 +477,7 @@ inline auto CPU::writeBus(u32 address, u32 data, u32 lanes) -> void {
       }
       return;
     }
-    if(likely(address <= 0x807f'ffff)) {
+    if(likely(address <= (0x8000'0000 | memory.ramLimit))) {
       return queueWrite(address, data, Size, lanes);
     }
     if(likely(address >= 0x9fc0'0000)) {
@@ -479,7 +494,7 @@ inline auto CPU::writeBus(u32 address, u32 data, u32 lanes) -> void {
 
   //uncached
   case 5: {//KSEG1
-    if(likely(address <= 0xa07f'ffff)) {
+    if(likely(address <= (0xa000'0000 | memory.ramLimit))) {
       return queueWrite(address, data, Size, lanes);
     }
     if(likely(address >= 0xbfc0'0000)) {
@@ -512,17 +527,19 @@ inline auto CPU::writeBus(u32 address, u32 data, u32 lanes) -> void {
 template<u32 Size>
 inline auto CPU::write(u32 address, u32 data, u32 lanes) -> void {
   ioPoll = {};
+  bool misaligned = Accuracy::CPU::AddressErrors && ((Size == Half && (address & 1)) || (Size == Word && (address & 3)));
   if constexpr(Accuracy::CPU::Breakpoints) {
-    if(unlikely(breakpoint.active) && breakpoint.testData<Write, Size>(address)) return;
+    if(unlikely(breakpoint.active)) {
+      if(misaligned) {
+        if(breakpoint.testData<Write, Size>(address)) return;
+      } else {
+        breakpoint.testData<Write, Size>(address);
+      }
+    }
   }
 
-  if constexpr(Accuracy::CPU::AddressErrors) {
-    if constexpr(Size == Half) {
-      if(unlikely(address & 1)) return exception.address<Write>(address);
-    }
-    if constexpr(Size == Word) {
-      if(unlikely(address & 3)) return exception.address<Write>(address);
-    }
+  if(misaligned) {
+    return exception.address<Write>(address);
   }
 
   return writeBus<Size>(address, data, lanes);

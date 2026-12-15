@@ -25,7 +25,7 @@ auto SPU::writeRAM(u32 address, u16 data) -> void {
 }
 
 auto SPU::readDMA() -> u32 {
-  while(fifo.empty() && transfer.mode == 3) dma.step(16);
+  while(fifo.empty() && transfer.mode == 3 && !scheduler.synchronizing()) dma.step(16);
   if(fifo.empty()) fifoReadBlock();
   n32    data = fifo.read(0) <<  0;
   data |= fifo.read(0) << 16;
@@ -34,7 +34,7 @@ auto SPU::readDMA() -> u32 {
 }
 
 auto SPU::writeDMA(u32 data) -> void {
-  while(fifo.full() && transfer.mode == 2) dma.step(16);
+  while(fifo.full() && transfer.mode == 2 && !scheduler.synchronizing()) dma.step(16);
   if(fifo.full()) fifoWriteBlock();
   fifo.write(data >>  0);
   fifo.write(data >> 16);
@@ -172,6 +172,7 @@ auto SPU::readHalf(u32 address) -> u32 {
     return data;
   }
   if(address == 0x1f80'1d96) {
+    data.bit(8,15) = noise.enableUnused;
     for(u32 v : range( 8)) data.bit(v) = voice[v + 16].non;
     return data;
   }
@@ -608,7 +609,7 @@ auto SPU::writeHalf(u32 address, u32 value) -> void {
   //ADPCM repeat address
   if((address & 0x1fff'fe0f) == 0x1f80'1c0e && v < 24) {
     voice[v].adpcm.repeatAddress = data.bit(0,15) << 3;
-    voice[v].adpcm.ignoreLoopAddress = 1;
+    if(voice[v].keyOnDelay <= 1) voice[v].adpcm.ignoreLoopAddress = 1;
     return;
   }
 
@@ -656,21 +657,21 @@ auto SPU::writeHalf(u32 address, u32 value) -> void {
 
   //KON
   if(address == 0x1f80'1d88) {
-    for(u32 v : range(16)) voice[v].kon = data.bit(v);
+    for(u32 v : range(16)) if(data.bit(v)) voice[v].kon = 1;
     return;
   }
   if(address == 0x1f80'1d8a) {
-    for(u32 v : range( 8)) voice[v + 16].kon = data.bit(v);
+    for(u32 v : range( 8)) if(data.bit(v)) voice[v + 16].kon = 1;
     return;
   }
 
   //KOFF
   if(address == 0x1f80'1d8c) {
-    for(u32 v : range(16)) voice[v].koff = data.bit(v);
+    for(u32 v : range(16)) if(data.bit(v)) voice[v].koff = 1;
     return;
   }
   if(address == 0x1f80'1d8e) {
-    for(u32 v : range( 8)) voice[v + 16].koff = data.bit(v);
+    for(u32 v : range( 8)) if(data.bit(v)) voice[v + 16].koff = 1;
     return;
   }
 
@@ -690,6 +691,7 @@ auto SPU::writeHalf(u32 address, u32 value) -> void {
     return;
   }
   if(address == 0x1f80'1d96) {
+    noise.enableUnused = data.bit(8,15);
     for(u32 v : range( 8)) voice[v + 16].non = data.bit(v);
     return;
   }
@@ -752,6 +754,10 @@ auto SPU::writeHalf(u32 address, u32 value) -> void {
     external.enable = data.bit( 1);
     cdaudio.reverb  = data.bit( 2);
     external.reverb = data.bit( 3);
+    if(transfer.mode == 2 && data.bit(4,5) != 2) {
+      while(fifo.size() >= 8) fifoWriteBlock();
+      if(!fifo.empty() && transfer.type == 2) fifoWriteManual();
+    }
     if(transfer.mode != data.bit(4,5)) {
       transfer.request = data.bit(4,5) == 2 && fifo.empty();
     }

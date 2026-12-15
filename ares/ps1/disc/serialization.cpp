@@ -15,32 +15,45 @@ auto Disc::serialize(serializer& s) -> void {
   s(drive.mode.xaADPCM);
   s(drive.mode.speed);
   s(drive.headerValid);
+  s(drive.sectorsRead);
+  s(drive.headerLag);
   s(drive.seeking);
   s(drive.seekDelay);
   s(drive.seekRetries);
   s(drive.seekType);
   s(drive.pendingOperation);
+  s(drive.firstSectorPending);
 
   s(audio.mute);
   s(audio.muteADPCM);
   s(audio.volume);
   s(audio.volumeLatch);
 
-  s((u32&)cdda.playMode);
+  s(cdda.playMode);
   s(cdda.sample.left);
   s(cdda.sample.right);
 
   s(cdxa.filter.file);
   s(cdxa.filter.channel);
+  s(cdxa.current.file);
+  s(cdxa.current.channel);
+  s(cdxa.current.active);
   s(cdxa.sample.left);
   s(cdxa.sample.right);
   s(cdxa.monaural);
   s(cdxa.samples);
   s(cdxa.previousSamples);
+  s(cdxa.resampler.ring);
+  s(cdxa.resampler.frames);
+  s(cdxa.resampler.position);
+  s(cdxa.resampler.phase);
+  s(cdxa.resampler.head);
+  s(cdxa.resampler.count);
 
   s(command.secondResponse.command);
   s(command.secondResponse.pending);
   s(command.secondResponse.counter);
+  s(command.secondResponse.session);
   s(command.transfer.counter);
   s(command.transfer.started);
   s(drive.standby);
@@ -65,6 +78,9 @@ auto Disc::serialize(serializer& s) -> void {
 
   s(fifo.parameter);
   s(fifo.response);
+  s(fifo.responseRing);
+  s(fifo.responseReads);
+  s(fifo.responseLength);
   s(fifo.data);
   s(fifo.deferred.ready.type);
   s(fifo.deferred.ready.data);
@@ -85,6 +101,7 @@ auto Disc::serialize(serializer& s) -> void {
   s(io.index);
   s(io.soundMapEnable);
   s(io.sectorBufferReadRequest);
+  s(io.sectorBufferLoaded);
   s(io.sectorBufferWriteRequest);
 
   s(counter.sector);
