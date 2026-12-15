@@ -104,6 +104,46 @@ auto VI::unload() -> void {
 auto VI::main() -> void {
   while(Thread::clock < 0) {
     if(active()) {
+      // [Phobos] VI IRQ simultaneity fix (2026-12-14): on hardware the VI
+      // interrupt fires at the instant vcounter reaches the coincidence value,
+      // so any read of VI_V_CURRENT that observes the coincidence line also
+      // sees the IRQ already pending. Evaluate the coincidence against the
+      // upcoming counter (halfline wrap and field toggle included) and raise
+      // before committing ++io.vcounter, rather than raising after the commit.
+      // The firing line is unchanged; this narrows the delivery window for ROMs
+      // that spin on VI_V_CURRENT. Junkrunner 64's cfg_pending assert came from
+      // the IRQ lagging behind libdragon's spin exit — the primary fix for
+      // that lives in libdragon's vi_wait_vblank (manual apply + dedup guard).
+      u32 upcomingVcounter = (u32)io.vcounter + 1;
+      u32 upcomingField = io.field;
+      if(((upcomingVcounter << 1) | upcomingField) >= (u32)io.halfLinesPerField + 1) {
+        upcomingVcounter = 0;
+        upcomingField = (upcomingField + !io.halfLinesPerField.bit(0)) & 1;
+      }
+
+      if(io.halfLinesPerField.bit(0)) { // progressive
+        if(upcomingVcounter == io.coincidence >> 1) {
+          mi.raise(MI::IRQ::VI);
+        }
+      } else { // interlaced
+        if(io.coincidence.bit(0)) {
+          if(upcomingVcounter == io.coincidence >> 1)
+            mi.raise(MI::IRQ::VI);
+        }
+        if(!io.coincidence.bit(0)) {
+          // Fix: check coincidence against vcounter (field-agnostic) rather
+          // than halfline (field-aware). When coincidence==0, halfline
+          // on field 0 is always even, so halfline==coincidence is unreachable
+          // → VI interrupt never fires → Conker's BFD freezes at menu.
+          if(!upcomingField && upcomingVcounter == io.coincidence)
+            mi.raise(MI::IRQ::VI);
+          if(upcomingField && upcomingVcounter + 1 == io.coincidence)
+            mi.raise(MI::IRQ::VI);
+          if(!upcomingField && upcomingVcounter == io.halfLinesPerField && io.coincidence == 0)
+            mi.raise(MI::IRQ::VI);
+        }
+      }
+
       ++io.vcounter;
       int halfline = io.vcounter << 1 | io.field;
       if(halfline >= io.halfLinesPerField+1) {
@@ -148,29 +188,6 @@ auto VI::main() -> void {
         refreshed = true;
         screen->frame();
         ri.checkRefresh();
-      }
-
-      if(io.halfLinesPerField.bit(0)) { // progressive
-        if(io.vcounter == io.coincidence >> 1) {
-          mi.raise(MI::IRQ::VI);
-        }
-      } else { // interlaced
-        if(io.coincidence.bit(0)) {
-          if(io.vcounter == io.coincidence >> 1)
-            mi.raise(MI::IRQ::VI);
-        }
-        if(!io.coincidence.bit(0)) {
-          // Fix: check coincidence against vcounter (field-agnostic) rather
-          // than halfline (field-aware). When coincidence==0, halfline
-          // on field 0 is always even, so halfline==coincidence is unreachable
-          // → VI interrupt never fires → Conker's BFD freezes at menu.
-          if(!io.field && io.vcounter == io.coincidence)
-            mi.raise(MI::IRQ::VI);
-          if(io.field && io.vcounter+1 == io.coincidence)
-            mi.raise(MI::IRQ::VI);
-          if(!io.field && io.vcounter == io.halfLinesPerField && io.coincidence == 0)
-            mi.raise(MI::IRQ::VI);
-        }
       }
 
       u32 lineDuration = io.quarterLineDuration+1;
