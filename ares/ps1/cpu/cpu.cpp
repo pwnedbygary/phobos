@@ -3,6 +3,13 @@
 #include <bit>
 #include <array>
 
+// Phobos's resource.hpp includes nall.hpp, whose serial.hpp includes termios.h,
+// which defines NCCS as a macro. The ps1 unity translation unit includes
+// expansion.cpp — which the Konami GV board pulls resource.hpp into — before this
+// file, so the macro is live by the time the interpreters below declare and
+// define CPU::NCCS. Android's PhobosRunner.cpp carries the same undef.
+#undef NCCS
+
 namespace ares::PlayStation {
 
 CPU cpu;
