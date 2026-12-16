@@ -4107,7 +4107,7 @@ Cartouche (https://github.com/Hakimba/cartouche, commit
 6698c1314353d6d210e36b278a7344ad2ac665a2), licensed under the GNU
 General Public License v3.0 or later (GPL-3.0-or-later).
 
-In addition, the seven pre-built console GLBs under
+In addition, the six pre-built console GLBs under
 android/app/src/main/assets/carts/consoles/ carry the following
 Creative Commons Attribution 4.0 (CC-BY-4.0) credits:
 
@@ -4135,8 +4135,4 @@ Creative Commons Attribution 4.0 (CC-BY-4.0) credits:
   (https://sketchfab.com/3d-models/gameboy-advance-sp-18c9688eaa8f4903a940c105242df15f)
   by thegraphicsgeek (https://sketchfab.com/thegraphicsgeek) licensed
   under CC-BY-4.0 (http://creativecommons.org/licenses/by/4.0/)
-- psp.glb: This work is based on "Sony PSP"
-  (https://sketchfab.com/3d-models/sony-psp-dca89d10ec304d0cab76837750df7761)
-  by Ilya Ostrovsky (https://sketchfab.com/strov) licensed under
-  CC-BY-4.0 (http://creativecommons.org/licenses/by/4.0/)
 ----------------------------------------------------------------------
