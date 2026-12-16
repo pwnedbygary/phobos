@@ -13,7 +13,7 @@ Only platforms actually emulated by Phobos are imported. Systems Phobos does not
 
 ## Console & Handheld GLBs (`android/app/src/main/assets/carts/consoles/`)
 
-### 1. CC-BY-4.0 Sketchfab Models (7 consoles)
+### 1. CC-BY-4.0 Sketchfab Models (6 consoles)
 
 Imported and optimized via `tools/cartouche/import_cartouche_consoles.py` with all textures converted to PNG, downscaled to a maximum dimension of `512x512`, and packed directly into the GLB binary chunk (zero external URIs).
 
@@ -25,7 +25,6 @@ Imported and optimized via `tools/cartouche/import_cartouche_consoles.py` with a
 | `mastersystem` | Master System | 9,481 | 1,245,756 | This work is based on "Sega Master System" (<https://sketchfab.com/3d-models/sega-master-system-0ec998c9b9de4e7f956cab56bbca3c0f>) by dark_igorek (<https://sketchfab.com/dark_igorek>) licensed under CC-BY-4.0 (<http://creativecommons.org/licenses/by/4.0/>) |
 | `gbc` | Game Boy Color | 9,426 | 1,356,968 | This work is based on "Game Boy Color" (<https://sketchfab.com/3d-models/game-boy-color-03c6fe28d45244d2acd55486e3cfee19>) by Wikiti (<https://sketchfab.com/wikiti>) licensed under CC-BY-4.0 (<http://creativecommons.org/licenses/by/4.0/>) |
 | `gba_sp` | Game Boy Advance | 10,902 | 1,233,584 | This work is based on "Gameboy Advance SP" (<https://sketchfab.com/3d-models/gameboy-advance-sp-18c9688eaa8f4903a940c105242df15f>) by thegraphicsgeek (<https://sketchfab.com/thegraphicsgeek>) licensed under CC-BY-4.0 (<http://creativecommons.org/licenses/by/4.0/>) |
-| `psp` | PlayStation Portable | 10,436 | 1,005,692 | This work is based on "Sony PSP" (<https://sketchfab.com/3d-models/sony-psp-dca89d10ec304d0cab76837750df7761>) by Ilya Ostrovsky (<https://sketchfab.com/strov>) licensed under CC-BY-4.0 (<http://creativecommons.org/licenses/by/4.0/>) |
 
 ### 2. Godot-Exported Cartouche Consoles (4 consoles, GPL-3.0-or-later)
 

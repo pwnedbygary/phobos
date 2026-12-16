@@ -29,7 +29,7 @@ data class ConsoleSpec(
 object ConsoleModels {
 
     private val specs: Map<String, ConsoleSpec> = listOf(
-        // Authentic Cartouche platforms (7 CC-BY-4.0 GLBs + 4 Godot-exported watertight consoles)
+        // Authentic Cartouche platforms (6 CC-BY-4.0 GLBs + 4 Godot-exported watertight consoles)
         ConsoleSpec("Famicom", "nes", PlatformCategory.CONSOLE, yawDeg = 20f, pitchDeg = 22f),
         ConsoleSpec("Super Famicom", "snes", PlatformCategory.CONSOLE, yawDeg = 20f, pitchDeg = 22f),
         ConsoleSpec("Nintendo 64", "n64", PlatformCategory.CONSOLE, yawDeg = 20f, pitchDeg = 22f),

@@ -86,20 +86,6 @@
       ],
       "sha256": "2856152bbb34b62e3978b2ab37d1a79dd51e50a59e045253543596a1cae5b203",
       "credit": "This work is based on \"Gameboy Advance SP\" (https://sketchfab.com/3d-models/gameboy-advance-sp-18c9688eaa8f4903a940c105242df15f) by thegraphicsgeek (https://sketchfab.com/thegraphicsgeek) licensed under CC-BY-4.0 (http://creativecommons.org/licenses/by/4.0/)"
-    },
-    {
-      "id": "psp",
-      "source": "Hakimba/cartouche@6698c1314353d6d210e36b278a7344ad2ac665a2:app/carousel/consoles/psp/psp.glb",
-      "output": "android/app/src/main/assets/carts/consoles/psp.glb",
-      "bytes": 1005692,
-      "triangles": 10436,
-      "textures": [
-        "512x512",
-        "512x512",
-        "512x512"
-      ],
-      "sha256": "f02ff1e6904c5d0808882d61ee6866e9434d876b49ae96ac337580ab926126e5",
-      "credit": "This work is based on \"Sony PSP\" (https://sketchfab.com/3d-models/sony-psp-dca89d10ec304d0cab76837750df7761) by Ilya Ostrovsky (https://sketchfab.com/strov) licensed under CC-BY-4.0 (http://creativecommons.org/licenses/by/4.0/)"
     }
   ],
   "godot_exported_consoles": [
@@ -303,6 +289,15 @@
       ],
       "sha256": "7fce3f8ac86aa94d00feced7bc94da3dfe29b8bbf28118b382fedef4feb9e933",
       "credit": "Generated locally via ConsoleForge (Hunyuan3D-2mv + Hunyuan3D-2 Paint + Blender)"
+    },
+    {
+      "id": "psp",
+      "output": "android/app/src/main/assets/carts/consoles/psp.glb",
+      "bytes": 723028,
+      "triangles": 21550,
+      "textures": [],
+      "sha256": "95df21d9d09b7ee59cac2a4626498f116be7e37a0c159870d8c2af382d234147",
+      "credit": "Original PSP-1000 model created for Phobos"
     }
   ]
 }
