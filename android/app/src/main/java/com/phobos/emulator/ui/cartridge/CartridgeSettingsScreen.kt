@@ -23,13 +23,16 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.Gamepad
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Science
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.SportsEsports
+import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material.icons.rounded.Tv
 import androidx.compose.material.icons.rounded.ViewInAr
 import androidx.compose.material.icons.rounded.Visibility
@@ -37,6 +40,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -54,6 +58,7 @@ import com.phobos.emulator.BuildConfig
 import com.phobos.emulator.ui.MainViewModel
 import com.phobos.emulator.ui.SettingsCard
 import com.phobos.emulator.ui.SettingsClickableItem
+import com.phobos.emulator.ui.SettingsSwitchItem
 import com.phobos.emulator.ui.theme.LocalPhobosTheme
 import com.phobos.emulator.ui.theme.neonBloom
 import com.phobos.emulator.ui.theme.neonGlow
@@ -73,7 +78,9 @@ fun CartridgeSettingsScreen(
     onNavigateToAudio: () -> Unit,
     onNavigateToPerformance: () -> Unit,
     onNavigateToConsole: () -> Unit,
-    onNavigateToInputs: () -> Unit,
+    onNavigateToTouch: () -> Unit,
+    onNavigateToControllerMapping: () -> Unit,
+    onNavigateToHotkeys: () -> Unit,
     onNavigateToPaths: () -> Unit,
     onNavigateToVisibility: () -> Unit,
     onNavigateToArtwork: () -> Unit,
@@ -82,41 +89,48 @@ fun CartridgeSettingsScreen(
 ) {
     val theme = LocalPhobosTheme.current
     val scheme = MaterialTheme.colorScheme
-    data class Entry(val title: String, val description: String, val icon: ImageVector, val onClick: () -> Unit)
-    data class Group(val title: String, val entry: List<Entry>)
+    val settings by viewModel.settings.collectAsState()
 
     val groups = listOf(
-        Group(
+        CartridgeSettingGroup(
             "Library",
             listOf(
-                Entry("Appearance", "Theme: ${theme.theme.name} · colours, style effects", Icons.Rounded.Palette, onNavigateToAppearance),
-                Entry("Platform Visibility", "Choose which systems appear in the room", Icons.Rounded.Visibility, onNavigateToVisibility),
-                Entry("Artwork", "Box art downloads, and what they send", Icons.Rounded.Image, onNavigateToArtwork),
-                Entry("Carts & Boxes", "3D cartridges, labels, shells and wear", Icons.Rounded.ViewInAr, onNavigateToCarts),
+                CartridgeSettingItem.Entry("Appearance", "Theme: ${theme.theme.name} · colours, style effects", Icons.Rounded.Palette, onNavigateToAppearance),
+                CartridgeSettingItem.Entry("Platform Visibility", "Choose which systems appear in the room", Icons.Rounded.Visibility, onNavigateToVisibility),
+                CartridgeSettingItem.Entry("Artwork", "Box art downloads, and what they send", Icons.Rounded.Image, onNavigateToArtwork),
+                CartridgeSettingItem.Entry("Dioramas & Carts", "3D console dioramas, game cartridges, labels, shells and wear", Icons.Rounded.ViewInAr, onNavigateToCarts),
             ),
         ),
-        Group(
+        CartridgeSettingGroup(
             "System",
             listOf(
-                Entry("Emulation", "Region, firmware, GPU drivers, auto-save, CPU core", Icons.Rounded.Memory, onNavigateToEmulation),
-                Entry("Video", "Colour emulation, interframe blending, shaders", Icons.Rounded.Tv, onNavigateToVideo),
-                Entry("N64 Experimental", "Rendering, overclocking, debug logging", Icons.Rounded.Science, onNavigateToN64Experimental),
-                Entry("Audio", "Mute and audio options", Icons.AutoMirrored.Rounded.VolumeUp, onNavigateToAudio),
-                Entry("Performance Monitor", "In-game HUD: FPS, frame times, CPU/GPU, battery", Icons.Rounded.Speed, onNavigateToPerformance),
-                Entry("Console", "The emulator's log and core messages", Icons.Rounded.BugReport, onNavigateToConsole),
+                CartridgeSettingItem.Entry("Emulation", "Region, firmware, GPU drivers, auto-save, CPU core", Icons.Rounded.Memory, onNavigateToEmulation),
+                CartridgeSettingItem.Entry("Video", "Colour emulation, interframe blending, shaders", Icons.Rounded.Tv, onNavigateToVideo),
+                CartridgeSettingItem.Entry("N64 Experimental", "Rendering, overclocking, debug logging", Icons.Rounded.Science, onNavigateToN64Experimental),
+                CartridgeSettingItem.Entry("Audio", "Mute and audio options", Icons.AutoMirrored.Rounded.VolumeUp, onNavigateToAudio),
+                CartridgeSettingItem.Entry("Performance Monitor", "In-game HUD: FPS, frame times, CPU/GPU, battery", Icons.Rounded.Speed, onNavigateToPerformance),
+                CartridgeSettingItem.Entry("Paths", "Firmware and save directories", Icons.Rounded.Folder, onNavigateToPaths),
+                CartridgeSettingItem.Entry("Console", "The emulator's log and core messages", Icons.Rounded.BugReport, onNavigateToConsole),
             ),
         ),
-        Group(
+        CartridgeSettingGroup(
             "Controls",
             listOf(
-                Entry("Inputs & Hotkeys", "Touch controls, controller mapping, hotkeys", Icons.Rounded.SportsEsports, onNavigateToInputs),
-                Entry("Paths", "Firmware and save directories", Icons.Rounded.Folder, onNavigateToPaths),
+                CartridgeSettingItem.Toggle(
+                    "Show Touch Controls",
+                    "Display virtual on-screen buttons",
+                    Icons.Rounded.TouchApp,
+                    settings.showTouchControls,
+                ) { viewModel.setShowTouchControls(it) },
+                CartridgeSettingItem.Entry("Touch Controls", "Opacity, size, haptics, D-pad and stick feel, and per-system layouts", Icons.Rounded.Gamepad, onNavigateToTouch),
+                CartridgeSettingItem.Entry("Controller Mapping", "Configure physical or virtual controllers", Icons.Rounded.SportsEsports, onNavigateToControllerMapping),
+                CartridgeSettingItem.Entry("Hotkeys", "Map emulator functions to buttons", Icons.Rounded.Keyboard, onNavigateToHotkeys),
             ),
         ),
-        Group(
+        CartridgeSettingGroup(
             "About",
             listOf(
-                Entry("About Phobos", "Version, updates, credits and licences", Icons.Rounded.Info, onNavigateToAbout),
+                CartridgeSettingItem.Entry("About Phobos", "Version, updates, credits and licences", Icons.Rounded.Info, onNavigateToAbout),
             ),
         ),
     )
@@ -224,13 +238,22 @@ fun CartridgeSettingsScreen(
                     }
                     item {
                         SettingsCard {
-                            group.entry.forEach { entry ->
-                                SettingsClickableItem(
-                                    title = entry.title,
-                                    description = entry.description,
-                                    onClick = entry.onClick,
-                                    icon = entry.icon,
-                                )
+                            group.items.forEach { item ->
+                                when (item) {
+                                    is CartridgeSettingItem.Toggle -> SettingsSwitchItem(
+                                        title = item.title,
+                                        description = item.description,
+                                        checked = item.checked,
+                                        onCheckedChange = item.onCheckedChange,
+                                        icon = item.icon,
+                                    )
+                                    is CartridgeSettingItem.Entry -> SettingsClickableItem(
+                                        title = item.title,
+                                        description = item.description,
+                                        onClick = item.onClick,
+                                        icon = item.icon,
+                                    )
+                                }
                             }
                         }
                     }
@@ -239,3 +262,22 @@ fun CartridgeSettingsScreen(
         }
     }
 }
+
+private sealed interface CartridgeSettingItem {
+    data class Entry(
+        val title: String,
+        val description: String,
+        val icon: ImageVector,
+        val onClick: () -> Unit,
+    ) : CartridgeSettingItem
+
+    data class Toggle(
+        val title: String,
+        val description: String,
+        val icon: ImageVector,
+        val checked: Boolean,
+        val onCheckedChange: (Boolean) -> Unit,
+    ) : CartridgeSettingItem
+}
+
+private data class CartridgeSettingGroup(val title: String, val items: List<CartridgeSettingItem>)

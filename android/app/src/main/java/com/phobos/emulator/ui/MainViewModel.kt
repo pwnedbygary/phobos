@@ -1821,6 +1821,7 @@ class MainViewModel(
 
     fun setArtDownload(enabled: Boolean) = viewModelScope.launch { settingsStore.setArtDownload(enabled) }
     fun setArtExtras(enabled: Boolean) = viewModelScope.launch { settingsStore.setArtExtras(enabled) }
+    fun setConsoleDioramas(enabled: Boolean) = viewModelScope.launch { settingsStore.setConsoleDioramas(enabled) }
     fun setCarts(enabled: Boolean) = viewModelScope.launch { settingsStore.setCarts(enabled) }
     fun setRealLabels(enabled: Boolean) = viewModelScope.launch { settingsStore.setRealLabels(enabled) }
     fun setCartsSpecialEditions(enabled: Boolean) = viewModelScope.launch { settingsStore.setCartsSpecialEditions(enabled) }

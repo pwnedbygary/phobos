@@ -11,9 +11,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.phobos.emulator.art.BundledLabelIndex
 import com.phobos.emulator.art.LabelMatch
+import com.phobos.emulator.data.PlatformIconPack
 
 /**
- * Settings → Carts: whether a system's games show as cartridges or discs, whether real label scans are downloaded,
+ * Settings → Dioramas & Carts: whether Home shows 3D console dioramas or 2D platform icons, whether a system's games show as cartridges or discs, whether real label scans are downloaded,
  * the shell options, and what the label server receives. Every label the painter draws with is a bundled font;
  * a missing bundle is a build error, not a silent system font.
  */
@@ -26,7 +27,7 @@ fun CartsSettingsScreen(viewModel: MainViewModel, onBack: () -> Unit) {
         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { BundledLabelIndex.load(context) }
     }
 
-    PhobosScaffold(title = "Carts", onBack = onBack) { innerPadding ->
+    PhobosScaffold(title = "Dioramas & Carts", onBack = onBack) { innerPadding ->
         LazyColumn(
             modifier = Modifier
                 .padding(innerPadding)
@@ -35,12 +36,28 @@ fun CartsSettingsScreen(viewModel: MainViewModel, onBack: () -> Unit) {
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             item {
-                SettingsCategory("Carts") {
+                SettingsCategory("Home Consoles") {
                     SettingsSwitchItem(
-                        title = "Carts",
-                        description = "A system's games as their own cartridges (or discs), the focused one turning " +
-                            "slowly, and the Library's Continue Playing and Favorites cards as their carts. Off " +
-                            "keeps today's list and box art.",
+                        title = "3D Console Dioramas",
+                        description = "Show interactive 3D consoles on the Home screen. Off shows 2D platform icons instead.",
+                        checked = settings.consoleDioramas,
+                        onCheckedChange = { viewModel.setConsoleDioramas(it) }
+                    )
+                    SettingsDropdownItem(
+                        title = "Platform icons",
+                        description = settings.platformIconPack.description,
+                        current = settings.platformIconPack,
+                        options = PlatformIconPack.entries,
+                        label = { it.label },
+                        onSelect = { viewModel.setPlatformIconPack(it) },
+                    )
+                }
+            }
+            item {
+                SettingsCategory("Game Carts") {
+                    SettingsSwitchItem(
+                        title = "3D Game Carts",
+                        description = "A system's games as their own 3D cartridges (or discs), and Library cards as carts. Off shows box art.",
                         checked = settings.carts,
                         onCheckedChange = { viewModel.setCarts(it) }
                     )

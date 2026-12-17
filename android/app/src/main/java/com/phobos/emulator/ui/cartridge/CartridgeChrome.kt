@@ -17,6 +17,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -76,13 +77,16 @@ import com.phobos.emulator.ui.carts.LiveConsoleView
 import com.phobos.emulator.ui.consoleArtFor
 import com.phobos.emulator.ui.consoleArtRequest
 import com.phobos.emulator.ui.systemIconSlug
+import com.phobos.emulator.data.PlatformIconPack
 import com.phobos.emulator.data.UiEffects
 import com.phobos.emulator.ui.theme.ConsoleArtPalette
 import com.phobos.emulator.ui.theme.ConsoleColors
 import com.phobos.emulator.ui.theme.ConsoleTreatment
 import com.phobos.emulator.ui.theme.LocalPhobosTheme
+import com.phobos.emulator.ui.theme.PixelConsole
 import com.phobos.emulator.ui.theme.consoleTreatment
 import com.phobos.emulator.ui.theme.crtBloomColor
+import com.phobos.emulator.ui.theme.hasPixelConsole
 import com.phobos.emulator.ui.theme.mix
 import com.phobos.emulator.ui.theme.neonGlow
 import androidx.compose.ui.text.style.TextOverflow
@@ -512,6 +516,41 @@ fun CartouchePlinthShadow(color: Color, modifier: Modifier = Modifier) {
     )
 }
 
+/**
+ * Renders a 2D platform icon for [asset] in [art]'s treatment: pixel-art treatments with bundled pixel
+ * data use [PixelConsole], while SVG-based treatments (and any missing pixel-art asset) use Coil's
+ * [consoleArtRequest] with a safe [ConsoleTreatment.SYSTEMATIC] fallback.
+ */
+@Composable
+private fun ConsoleArtIcon(
+    asset: String,
+    art: LibraryArt,
+    boxPx: Int,
+    contentDescription: String,
+    modifier: Modifier = Modifier,
+) {
+    if (art.treatment.pixelated && hasPixelConsole(asset)) {
+        PixelConsole(
+            asset = asset,
+            treatment = art.treatment,
+            colors = art.colors,
+            contentDescription = contentDescription,
+            modifier = modifier,
+        )
+    } else {
+        val context = LocalContext.current
+        val safeTreatment = if (art.treatment.pixelated) ConsoleTreatment.SYSTEMATIC else art.treatment
+        AsyncImage(
+            model = remember(asset, safeTreatment, art.palette, art.colors, boxPx) {
+                consoleArtRequest(context, asset, LibraryArt(safeTreatment, art.palette, art.colors), boxPx)
+            },
+            contentDescription = contentDescription,
+            contentScale = ContentScale.Fit,
+            modifier = modifier,
+        )
+    }
+}
+
 /** Hero 3D hardware showcase on Cartouche's home stage: live 3D console/handheld or media fallback. */
 @Composable
 fun CartoucheHeroStage(
@@ -522,10 +561,10 @@ fun CartoucheHeroStage(
     consolePicture: File?,
     cartPicture: File?,
     modifier: Modifier = Modifier,
+    platformIconPack: PlatformIconPack = PlatformIconPack.SYSTEMATIC,
     onClick: () -> Unit,
 ) {
     val facts = factsFor(system)
-    val context = LocalContext.current
     val theme = LocalPhobosTheme.current
     val scheme = MaterialTheme.colorScheme
     val modelSpec = spec?.takeIf { it.modelId != null }
@@ -584,34 +623,42 @@ fun CartoucheHeroStage(
                 )
             }
             else -> {
-                val asset = systemIconSlug(system)?.let(::consoleArtFor)
-                if (asset != null) {
-                    val tile = scheme.surfaceContainer
-                    val palette = ConsoleArtPalette(scheme, theme.success, theme.warning, tile)
-                    val art = LibraryArt(
-                        theme.effects.consoleTreatment,
-                        palette,
-                        ConsoleColors(palette, scheme, theme.isDark, tile, crtBloomColor(scheme, theme.crtBackdrop)),
-                    )
-                    val px = with(LocalDensity.current) { 180.dp.roundToPx() }
-                    AsyncImage(
-                        model = remember(asset, art, px) { consoleArtRequest(context, asset, art, px) },
-                        contentDescription = system,
-                        contentScale = ContentScale.Fit,
-                        modifier = Modifier
-                            .size(180.dp)
-                            .clickable(onClick = onClick),
-                    )
-                } else {
-                    Box(
-                        Modifier
-                            .size(160.dp)
-                            .clip(RoundedCornerShape(18.dp))
-                            .background(facts.color.copy(alpha = 0.25f))
-                            .clickable(onClick = onClick),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(facts.short, style = MaterialTheme.typography.headlineMedium, color = scheme.onBackground)
+                BoxWithConstraints(
+                    modifier = Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    val iconSize = (minOf(maxWidth, maxHeight) * 0.82f).coerceIn(160.dp, 260.dp)
+                    val asset = systemIconSlug(system)?.let(::consoleArtFor)
+                    if (asset != null) {
+                        val tile = scheme.surfaceContainer
+                        val palette = ConsoleArtPalette(scheme, theme.success, theme.warning, tile)
+                        val art = LibraryArt(
+                            platformIconPack.consoleTreatment(theme.effects),
+                            palette,
+                            ConsoleColors(palette, scheme, theme.isDark, tile, crtBloomColor(scheme, theme.crtBackdrop)),
+                        )
+                        val px = with(LocalDensity.current) { iconSize.roundToPx() }
+                        ConsoleArtIcon(
+                            asset = asset,
+                            art = art,
+                            boxPx = px,
+                            contentDescription = system,
+                            modifier = Modifier
+                                .size(iconSize)
+                                .clip(RoundedCornerShape(18.dp))
+                                .clickable(onClick = onClick),
+                        )
+                    } else {
+                        Box(
+                            Modifier
+                                .size(iconSize.coerceAtMost(200.dp))
+                                .clip(RoundedCornerShape(18.dp))
+                                .background(facts.color.copy(alpha = 0.25f))
+                                .clickable(onClick = onClick),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(facts.short, style = MaterialTheme.typography.headlineMedium, color = scheme.onBackground)
+                        }
                     }
                 }
             }
@@ -626,11 +673,11 @@ fun CartoucheConsoleRailTile(
     selected: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    platformIconPack: PlatformIconPack = PlatformIconPack.SYSTEMATIC,
 ) {
     val facts = factsFor(system)
     val theme = LocalPhobosTheme.current
     val scheme = MaterialTheme.colorScheme
-    val context = LocalContext.current
     val scale by animateFloatAsState(
         if (selected) 1.10f else 0.94f,
         spring(dampingRatio = 0.72f, stiffness = 420f),
@@ -661,18 +708,19 @@ fun CartoucheConsoleRailTile(
         if (asset != null) {
             val tile = scheme.surfaceContainer
             val palette = ConsoleArtPalette(scheme, theme.success, theme.warning, tile)
-            val art = remember(palette, scheme, theme.isDark) {
+            val art = remember(platformIconPack, theme.effects, palette, scheme, theme.isDark) {
                 LibraryArt(
-                    theme.effects.consoleTreatment,
+                    platformIconPack.consoleTreatment(theme.effects),
                     palette,
                     ConsoleColors(palette, scheme, theme.isDark, tile, crtBloomColor(scheme, theme.crtBackdrop)),
                 )
             }
             val px = with(LocalDensity.current) { 40.dp.roundToPx() }
-            AsyncImage(
-                model = remember(asset, art, px) { consoleArtRequest(context, asset, art, px) },
+            ConsoleArtIcon(
+                asset = asset,
+                art = art,
+                boxPx = px,
                 contentDescription = system,
-                contentScale = ContentScale.Fit,
                 modifier = Modifier.size(width = 52.dp, height = 34.dp),
             )
         } else {

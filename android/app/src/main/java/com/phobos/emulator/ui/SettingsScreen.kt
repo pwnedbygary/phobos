@@ -5,13 +5,16 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.Gamepad
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Science
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.SportsEsports
+import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material.icons.rounded.Tv
 import androidx.compose.material.icons.rounded.ViewInAr
 import androidx.compose.material.icons.rounded.Visibility
@@ -34,7 +37,9 @@ fun SettingsScreen(
     onNavigateToN64Experimental: () -> Unit,
     onNavigateToAudio: () -> Unit,
     onNavigateToPerformance: () -> Unit,
-    onNavigateToInputs: () -> Unit,
+    onNavigateToTouch: () -> Unit,
+    onNavigateToControllerMapping: () -> Unit,
+    onNavigateToHotkeys: () -> Unit,
     onNavigateToPaths: () -> Unit,
     onNavigateToVisibility: () -> Unit,
     onNavigateToArtwork: () -> Unit,
@@ -43,6 +48,7 @@ fun SettingsScreen(
 ) {
     val themeName = LocalPhobosTheme.current.theme.name
     val appUpdate by viewModel.appUpdate.collectAsState()
+    val settings by viewModel.settings.collectAsState()
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = pageContentPadding(),
@@ -61,15 +67,24 @@ fun SettingsScreen(
                 SettingsClickableItem(title = "N64 Experimental", description = "Rendering, overclocking, debug logging", onClick = onNavigateToN64Experimental, icon = Icons.Rounded.Science)
                 SettingsClickableItem(title = "Audio", description = "Mute and audio options", onClick = onNavigateToAudio, icon = Icons.AutoMirrored.Rounded.VolumeUp)
                 SettingsClickableItem(title = "Performance Monitor", description = "In-game HUD: FPS, frame times, CPU/GPU, battery", onClick = onNavigateToPerformance, icon = Icons.Rounded.Speed)
+                SettingsClickableItem(title = "Paths", description = "Firmware and save directories", onClick = onNavigateToPaths, icon = Icons.Rounded.Folder)
             }
         }
         item {
             SettingsCategory("Controls & Library") {
-                SettingsClickableItem(title = "Inputs & Hotkeys", description = "Touch controls, controller mapping, hotkeys", onClick = onNavigateToInputs, icon = Icons.Rounded.SportsEsports)
-                SettingsClickableItem(title = "Paths", description = "Firmware and save directories", onClick = onNavigateToPaths, icon = Icons.Rounded.Folder)
+                SettingsSwitchItem(
+                    title = "Show Touch Controls",
+                    description = "Display virtual on-screen buttons",
+                    checked = settings.showTouchControls,
+                    onCheckedChange = { viewModel.setShowTouchControls(it) },
+                    icon = Icons.Rounded.TouchApp,
+                )
+                SettingsClickableItem(title = "Touch Controls", description = "Opacity, size, haptics, D-pad and stick feel, and per-system layouts", onClick = onNavigateToTouch, icon = Icons.Rounded.Gamepad)
+                SettingsClickableItem(title = "Controller Mapping", description = "Configure physical or virtual controllers", onClick = onNavigateToControllerMapping, icon = Icons.Rounded.SportsEsports)
+                SettingsClickableItem(title = "Hotkeys", description = "Map emulator functions to buttons", onClick = onNavigateToHotkeys, icon = Icons.Rounded.Keyboard)
                 SettingsClickableItem(title = "Platform Visibility", description = "Choose which systems to show in your library", onClick = onNavigateToVisibility, icon = Icons.Rounded.Visibility)
                 SettingsClickableItem(title = "Artwork", description = "Box art downloads, and what they send", onClick = onNavigateToArtwork, icon = Icons.Rounded.Image)
-                SettingsClickableItem(title = "Carts", description = "3D cartridges, labels, shells and wear", onClick = onNavigateToCarts, icon = Icons.Rounded.ViewInAr)
+                SettingsClickableItem(title = "Dioramas & Carts", description = "3D console dioramas, game cartridges, labels, shells and wear", onClick = onNavigateToCarts, icon = Icons.Rounded.ViewInAr)
             }
         }
         item {

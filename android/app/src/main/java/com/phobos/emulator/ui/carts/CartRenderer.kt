@@ -306,11 +306,25 @@ class CartRenderer(
         Choreographer.getInstance().postFrameCallback(this)
     }
 
+    private fun minUnclippedDistanceFor(yawRad: Double, pitchRad: Double): Double =
+        CartFraming.minUnclippedDistance(
+            halfExtents = fitHalf,
+            aspect = aspect,
+            yawRad = yawRad,
+            pitchRad = pitchRad,
+            minDistance = 0.05,
+        )
+
     private fun applyProjection() {
         fitDistance = CartFraming.distance(fitHalf, aspect, minDistance = 0.05) *
             zoom.coerceIn(0.5f, 2f) * modelZoom.coerceIn(0.5f, 2f)
+        val minUnclipped = minUnclippedDistanceFor(baseYawRad, basePitchRad)
+        if (CartStick.attached && fitDistance > 0.0) {
+            val minZoom = (minUnclipped / fitDistance).coerceIn(CartStick.MIN_ZOOM, CartStick.MAX_ZOOM)
+            CartStick.setMinZoom(minZoom)
+        }
         lastAppliedDistance = -1.0
-        updateDistanceProjection(fitDistance)
+        updateDistanceProjection(maxOf(fitDistance, minUnclipped))
     }
 
     private fun updateDistanceProjection(distance: Double) {
@@ -345,7 +359,16 @@ class CartRenderer(
             }
             pitch = if (gentleSway) basePitchRad + cos(t * 0.65) * 0.025 else basePitchRad
         }
-        val effectiveDistance = (fitDistance * stick.zoomScale).coerceAtLeast(0.02)
+        val minUnclipped = minUnclippedDistanceFor(yaw, pitch)
+        val minZoom = if (fitDistance > 0.0) {
+            (minUnclipped / fitDistance).coerceIn(CartStick.MIN_ZOOM, CartStick.MAX_ZOOM)
+        } else {
+            CartStick.MIN_ZOOM
+        }
+        if (stick.attached) {
+            stick.setMinZoom(minZoom)
+        }
+        val effectiveDistance = maxOf(fitDistance * stick.zoomScale, minUnclipped).coerceAtLeast(0.02)
         updateDistanceProjection(effectiveDistance)
         val eye = CartFraming.orbitEyeSpherical(
             floatArrayOf(centerX.toFloat(), centerY.toFloat(), centerZ.toFloat()),

@@ -60,6 +60,12 @@ fun AppearanceSettingsScreen(viewModel: MainViewModel, onBack: () -> Unit) {
                         onSelect = { viewModel.setUiEffects(it) },
                     )
                     BackdropDropdown(settings, viewModel)
+                    SettingsSwitchItem(
+                        title = "3D Console Dioramas",
+                        description = "Show interactive 3D consoles on the Home screen. Off shows 2D platform icons instead.",
+                        checked = settings.consoleDioramas,
+                        onCheckedChange = { viewModel.setConsoleDioramas(it) },
+                    )
                     SettingsDropdownItem(
                         title = "Platform icons",
                         description = settings.platformIconPack.description,

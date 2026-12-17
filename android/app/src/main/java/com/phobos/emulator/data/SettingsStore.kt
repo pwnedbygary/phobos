@@ -78,8 +78,8 @@ private fun screensaverBackdropNamed(name: String): CatalogBackdrop {
 
 /** How the Library draws its consoles (Settings → Appearance → Platform icons). */
 enum class PlatformIconPack(val label: String, val description: String) {
+    SYSTEMATIC("Systematic", "BAXY Square's top-down consoles (MIT) in their original colors, regardless of theme"),
     MATCH_STYLE("Match style", "The consoles in the style's own look: glass, neon, pixel art, 16-bit, glossy, ink or phosphor"),
-    SYSTEMATIC("Systematic", "BAXY Square's top-down consoles (MIT) as drawn, recolored to the theme"),
 }
 
 /** Manga ink backdrop variants. */
@@ -158,7 +158,7 @@ data class EmulatorSettings(
     val crtBackdrop: CrtBackdropScene = CrtBackdropScene.GREEN,
     val glassBackdrop: GlassBackdropScene = GlassBackdropScene.GLOWS,
     val xmbBackdrop: XmbBackdropScene = XmbBackdropScene.WAVES,
-    val platformIconPack: PlatformIconPack = PlatformIconPack.MATCH_STYLE,
+    val platformIconPack: PlatformIconPack = PlatformIconPack.SYSTEMATIC,
     val screensaverDelay: ScreensaverDelay = ScreensaverDelay.OFF,
     /** Independent of the app style: which catalog backdrop the idle screensaver shows. */
     val screensaverBackdrop: CatalogBackdrop = CatalogBackdrop.MATCH_APP,
@@ -226,6 +226,8 @@ data class EmulatorSettings(
     val artDownload: Boolean = true,
     /** With the box art, each game's screenshot and title logo, kept for later: nothing shows them yet. */
     val artExtras: Boolean = true,
+    /** Show interactive 3D consoles on the Home screen; off shows 2D platform icons instead. */
+    val consoleDioramas: Boolean = true,
     /** Show carts (or discs) in a system's list, and the Library's cards as their carts. */
     val carts: Boolean = true,
     /** With carts, download their real label scans from the LaunchBox Games Database. */
@@ -403,6 +405,7 @@ class SettingsStore(private val dataStore: DataStore<Preferences>) {
         val APP_UPDATE_CHECK_TIME = longPreferencesKey("app_update_check_time")
         val ART_DOWNLOAD = booleanPreferencesKey("art_download")
         val ART_EXTRAS = booleanPreferencesKey("art_extras")
+        val CONSOLE_DIORAMAS = booleanPreferencesKey("console_dioramas")
         val CARTS = booleanPreferencesKey("carts")
         val REAL_LABELS = booleanPreferencesKey("real_labels")
         val CARTS_SPECIAL_EDITIONS = booleanPreferencesKey("carts_special_editions")
@@ -579,8 +582,8 @@ class SettingsStore(private val dataStore: DataStore<Preferences>) {
             crtBackdrop = enumOrDefault(safeGetString(CRT_BACKDROP, ""), CrtBackdropScene.GREEN),
             glassBackdrop = enumOrDefault(safeGetString(GLASS_BACKDROP, ""), GlassBackdropScene.GLOWS),
             xmbBackdrop = enumOrDefault(safeGetString(XMB_BACKDROP, ""), XmbBackdropScene.WAVES),
-            // The Phobos, Pixel and Manga packs, since removed, read as Match style.
-            platformIconPack = enumOrDefault(safeGetString(PLATFORM_ICON_PACK, ""), PlatformIconPack.MATCH_STYLE),
+            // The Phobos, Pixel and Manga packs, since removed, read as Systematic.
+            platformIconPack = enumOrDefault(safeGetString(PLATFORM_ICON_PACK, ""), PlatformIconPack.SYSTEMATIC),
             screensaverDelay = enumOrDefault(safeGetString(SCREENSAVER_DELAY, ""), ScreensaverDelay.OFF),
             screensaverBackdrop = screensaverBackdropNamed(safeGetString(SCREENSAVER_BACKDROP, "")),
             glassEffects = enumOrDefault(safeGetString(GLASS_EFFECTS, GlassEffects.FULL.name), GlassEffects.FULL),
@@ -639,6 +642,7 @@ class SettingsStore(private val dataStore: DataStore<Preferences>) {
             appUpdateCheckTime = safeGet(APP_UPDATE_CHECK_TIME, 0L),
             artDownload = safeGet(ART_DOWNLOAD, true),
             artExtras = safeGet(ART_EXTRAS, true),
+            consoleDioramas = safeGet(CONSOLE_DIORAMAS, true),
             carts = safeGet(CARTS, true),
             realLabels = safeGet(REAL_LABELS, true),
             cartsSpecialEditions = safeGet(CARTS_SPECIAL_EDITIONS, true),
@@ -902,6 +906,7 @@ class SettingsStore(private val dataStore: DataStore<Preferences>) {
     suspend fun setAppUpdateCheckTime(time: Long) = dataStore.edit { it[APP_UPDATE_CHECK_TIME] = time }
     suspend fun setArtDownload(enabled: Boolean) = dataStore.edit { it[ART_DOWNLOAD] = enabled }
     suspend fun setArtExtras(enabled: Boolean) = dataStore.edit { it[ART_EXTRAS] = enabled }
+    suspend fun setConsoleDioramas(enabled: Boolean) = dataStore.edit { it[CONSOLE_DIORAMAS] = enabled }
     suspend fun setCarts(enabled: Boolean) = dataStore.edit { it[CARTS] = enabled }
     suspend fun setRealLabels(enabled: Boolean) = dataStore.edit { it[REAL_LABELS] = enabled }
     suspend fun setCartsSpecialEditions(enabled: Boolean) = dataStore.edit { it[CARTS_SPECIAL_EDITIONS] = enabled }

@@ -63,4 +63,28 @@ class CartStickTest {
         assertEquals(0.0, CartStick.pitch, 1e-6)
         assertEquals(1.0, CartStick.zoomScale, 1e-6)
     }
+
+    @Test
+    fun setMinZoomEnforcesDynamicFloorAndPullsBackWithoutDeadZone() {
+        // Dynamic floor prevents zooming in past 0.85.
+        CartStick.setMinZoom(0.85)
+        assertTrue(CartStick.applyAxes(0.0f, -1.0f))
+        repeat(20) { CartStick.tick(0.1) }
+        assertEquals(0.85, CartStick.zoomScale, 1e-6)
+
+        // Raising the floor (e.g. rotating to a wider face) immediately pulls zoomScale back.
+        CartStick.setMinZoom(1.10)
+        assertEquals(1.10, CartStick.zoomScale, 1e-6)
+
+        // Pulling back out starts immediately with zero dead zone.
+        assertTrue(CartStick.applyAxes(0.0f, 1.0f))
+        CartStick.tick(0.05)
+        assertTrue("Expected immediate zoom-out from dynamic floor", CartStick.zoomScale > 1.10)
+
+        // reset() restores MIN_ZOOM so zooming in can reach 0.48 again.
+        CartStick.reset()
+        assertTrue(CartStick.applyAxes(0.0f, -1.0f))
+        repeat(20) { CartStick.tick(0.1) }
+        assertEquals(CartStick.MIN_ZOOM, CartStick.zoomScale, 1e-6)
+    }
 }

@@ -73,20 +73,53 @@ class AppearanceSettingsTest {
     }
 
     @Test
-    fun aRemovedIconPackReadsAsMatchStyle() {
+    fun aRemovedIconPackReadsAsSystematic() {
         val expected = mapOf(
-            "PHOBOS" to PlatformIconPack.MATCH_STYLE,
-            "PIXEL" to PlatformIconPack.MATCH_STYLE,
-            "MANGA" to PlatformIconPack.MATCH_STYLE,
+            "PHOBOS" to PlatformIconPack.SYSTEMATIC,
+            "PIXEL" to PlatformIconPack.SYSTEMATIC,
+            "MANGA" to PlatformIconPack.SYSTEMATIC,
             "SYSTEMATIC" to PlatformIconPack.SYSTEMATIC,
             "MATCH_STYLE" to PlatformIconPack.MATCH_STYLE,
         )
         withStore { store, dataStore ->
-            assertEquals("the default", PlatformIconPack.MATCH_STYLE, store.settings.first().platformIconPack)
+            assertEquals("the default", PlatformIconPack.SYSTEMATIC, store.settings.first().platformIconPack)
             for ((stored, pack) in expected) {
                 dataStore.edit { it[SettingsStore.PLATFORM_ICON_PACK] = stored }
                 assertEquals(stored, pack, store.settings.first().platformIconPack)
             }
+            store.setPlatformIconPack(PlatformIconPack.MATCH_STYLE)
+            assertEquals(PlatformIconPack.MATCH_STYLE, store.settings.first().platformIconPack)
+            store.setPlatformIconPack(PlatformIconPack.SYSTEMATIC)
+            assertEquals(PlatformIconPack.SYSTEMATIC, store.settings.first().platformIconPack)
+        }
+        val desc = PlatformIconPack.SYSTEMATIC.description.lowercase()
+        assertTrue("Systematic description mentions original colors", "original colors" in desc)
+        assertTrue("Systematic description mentions regardless of theme", "regardless of theme" in desc)
+        assertFalse("Systematic description does not mention recoloring", "recolored" in desc)
+    }
+
+    @Test
+    fun consoleDioramasDefaultsTrueAndStaysIndependentOfCarts() {
+        withStore { store, _ ->
+            val initial = store.settings.first()
+            assertTrue("consoleDioramas defaults to true", initial.consoleDioramas)
+            assertTrue("carts defaults to true", initial.carts)
+
+            store.setConsoleDioramas(false)
+            val afterDioramaOff = store.settings.first()
+            assertFalse(afterDioramaOff.consoleDioramas)
+            assertTrue("disabling consoleDioramas leaves carts enabled", afterDioramaOff.carts)
+
+            store.setConsoleDioramas(true)
+            store.setCarts(false)
+            val afterCartsOff = store.settings.first()
+            assertTrue("disabling carts leaves consoleDioramas enabled", afterCartsOff.consoleDioramas)
+            assertFalse(afterCartsOff.carts)
+
+            store.setConsoleDioramas(false)
+            val afterBothOff = store.settings.first()
+            assertFalse(afterBothOff.consoleDioramas)
+            assertFalse(afterBothOff.carts)
         }
     }
 

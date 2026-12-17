@@ -1,6 +1,7 @@
 package com.phobos.emulator.ui.carts
 
 import com.google.android.filament.Engine
+import kotlin.math.abs
 import kotlin.math.atan
 import kotlin.math.cos
 import kotlin.math.sin
@@ -28,6 +29,9 @@ internal object CartFraming {
 
     /** A little air around the shell, so it never touches the frame's edge. */
     private const val MARGIN = 1.12
+
+    /** Breathing room when zooming in so all 8 AABB corners stay inside rounded-rect clips and rectangular viewports. */
+    const val ZOOM_MARGIN = 1.08
 
     /** How far above the shell's centre the camera sits, as a fraction of [distance]: a slight three-quarter view. */
     const val ELEVATION = 0.30
@@ -152,7 +156,57 @@ internal object CartFraming {
     }
 
     /** Near plane for a camera [distance] away: small enough for the nearest face, far out of the way. */
-    fun near(distance: Double): Double = (distance * 0.05).coerceAtLeast(0.01)
+    fun near(distance: Double): Double = (distance * 0.02).coerceAtLeast(0.002)
+
+    /**
+     * Closest camera distance at which every corner of the axis-aligned box with [halfExtents]
+     * stays inside the perspective viewport (with [margin] breathing room) and safely in front
+     * of the near plane for the spherical orbit view ([yawRad], [pitchRad]).
+     */
+    fun minUnclippedDistance(
+        halfExtents: FloatArray,
+        aspect: Double = 1.0,
+        yawRad: Double = 0.0,
+        pitchRad: Double = 0.0,
+        minDistance: Double = 0.05,
+        margin: Double = ZOOM_MARGIN,
+    ): Double {
+        val hx = abs(halfExtents[0].toDouble())
+        val hy = abs(halfExtents[1].toDouble())
+        val hz = abs(halfExtents[2].toDouble())
+        val cosY = cos(yawRad)
+        val sinY = sin(yawRad)
+        val cosP = cos(pitchRad)
+        val sinP = sin(pitchRad)
+        val dirX = sinY * cosP
+        val dirY = sinP
+        val dirZ = cosY * cosP
+        val rightX = cosY
+        val rightZ = -sinY
+        val upX = -sinY * sinP
+        val upY = cosP
+        val upZ = -cosY * sinP
+        val tanV = tan(Math.toRadians(FOV_DEGREES / 2.0))
+        val tanH = tanV * aspect.coerceAtLeast(1e-3)
+        var required = minDistance
+        for (sx in doubleArrayOf(-1.0, 1.0)) {
+            val vx = sx * hx
+            for (sy in doubleArrayOf(-1.0, 1.0)) {
+                val vy = sy * hy
+                for (sz in doubleArrayOf(-1.0, 1.0)) {
+                    val vz = sz * hz
+                    val x = vx * rightX + vz * rightZ
+                    val y = vx * upX + vy * upY + vz * upZ
+                    val zTowardCam = vx * dirX + vy * dirY + vz * dirZ
+                    val dVert = zTowardCam + (abs(y) * margin) / tanV
+                    val dHoriz = zTowardCam + (abs(x) * margin) / tanH
+                    val dNear = zTowardCam * 1.15 + 0.01
+                    required = maxOf(required, dVert, dHoriz, dNear)
+                }
+            }
+        }
+        return required.coerceAtLeast(minDistance)
+    }
 
     /** Far plane for a camera [distance] away: past the whole shell and its skybox. */
     fun far(distance: Double): Double = distance * 8.0 + 1000.0
