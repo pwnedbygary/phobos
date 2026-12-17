@@ -444,15 +444,6 @@ fun MainScaffold(viewModel: MainViewModel, introPlaying: () -> Boolean = { false
                         composable("settings/performance") {
                             PerformanceMonitorSettingsScreen(viewModel, onBack = { navController.popBackStack() })
                         }
-                        composable("settings/inputs") {
-                            InputsSettingsScreen(
-                                viewModel = viewModel,
-                                onBack = { navController.popBackStack() },
-                                onNavigateToInputs = { navController.navigate("settings/input-mapping") },
-                                onNavigateToHotkeys = { navController.navigate("settings/hotkeys") },
-                                onNavigateToTouch = { navController.navigate("settings/touch") }
-                            )
-                        }
                         composable("settings/touch") {
                             TouchSettingsScreen(
                                 viewModel = viewModel,
@@ -642,7 +633,9 @@ private fun SettingsDestination(
             onNavigateToAudio = { navController.navigate("settings/audio") },
             onNavigateToPerformance = { navController.navigate("settings/performance") },
             onNavigateToConsole = { navController.navigate("console") },
-            onNavigateToInputs = { navController.navigate("settings/inputs") },
+            onNavigateToTouch = { navController.navigate("settings/touch") },
+            onNavigateToControllerMapping = { navController.navigate("settings/input-mapping") },
+            onNavigateToHotkeys = { navController.navigate("settings/hotkeys") },
             onNavigateToPaths = { navController.navigate("settings/paths") },
             onNavigateToVisibility = { navController.navigate("settings/visibility") },
             onNavigateToArtwork = { navController.navigate("settings/artwork") },
@@ -658,7 +651,9 @@ private fun SettingsDestination(
             onNavigateToN64Experimental = { navController.navigate("settings/n64-experimental") },
             onNavigateToAudio = { navController.navigate("settings/audio") },
             onNavigateToPerformance = { navController.navigate("settings/performance") },
-            onNavigateToInputs = { navController.navigate("settings/inputs") },
+            onNavigateToTouch = { navController.navigate("settings/touch") },
+            onNavigateToControllerMapping = { navController.navigate("settings/input-mapping") },
+            onNavigateToHotkeys = { navController.navigate("settings/hotkeys") },
             onNavigateToPaths = { navController.navigate("settings/paths") },
             onNavigateToVisibility = { navController.navigate("settings/visibility") },
             onNavigateToArtwork = { navController.navigate("settings/artwork") },

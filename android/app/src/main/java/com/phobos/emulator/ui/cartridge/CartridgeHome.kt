@@ -118,8 +118,9 @@ fun CartridgeLibraryScreen(
     val gameLoaded by viewModel.gameLoaded.collectAsState()
     val theme = LocalPhobosTheme.current
     val themeKey = theme.theme.name
-    val cartsOn = settings.carts && !gameLoaded
-    val engine = remember(cartsOn) { if (cartsOn) CartsEngine.get(context) else null }
+    val consoleDioramasOn = settings.consoleDioramas && !gameLoaded
+    val engineNeeded = (settings.consoleDioramas || settings.carts) && !gameLoaded
+    val engine = remember(engineNeeded) { if (engineNeeded) CartsEngine.get(context) else null }
     val thumbnailer = remember(engine) { engine?.let { CartThumbnailer(context, it) } }
     val bitmapCache = remember { CartBitmapCache(File(context.cacheDir, "cart-render"), 64L * 1024 * 1024) }
     DisposableEffect(thumbnailer) { onDispose { thumbnailer?.release() } }
@@ -187,6 +188,8 @@ fun CartridgeLibraryScreen(
     }
 
     val selectedSystem = systems.getOrNull(systemIndex) ?: systems.firstOrNull()
+    val showHeroStage = !(recents.isNotEmpty() && recentsExpanded) && systems.isNotEmpty() && selectedSystem != null
+    val liveHero = consoleDioramasOn && engine != null && showHeroStage
     val facts = selectedSystem?.let(::factsFor)
     val selectedSpec = selectedSystem?.let(ConsoleModels::specFor)
     val selectedArt = remember(boxes, selectedSystem, recents) {
@@ -380,14 +383,13 @@ fun CartridgeLibraryScreen(
                             )
                         }
                     } else {
-                        val liveHero = cartsOn && engine != null
                         val consolePicture = selectedSpec?.modelId?.let {
                             rememberConsolePlate(
                                 spec = selectedSpec,
                                 size = 384,
                                 thumbnailer = thumbnailer,
                                 cache = bitmapCache,
-                                enabled = settings.carts && !liveHero,
+                                enabled = settings.consoleDioramas && !liveHero,
                             )
                         }
                         val cartFallbackPicture = if (selectedSpec?.modelId == null) {
@@ -397,7 +399,7 @@ fun CartridgeLibraryScreen(
                                 themeKey = themeKey,
                                 thumbnailer = thumbnailer,
                                 cache = bitmapCache,
-                                enabled = settings.carts && !liveHero,
+                                enabled = settings.consoleDioramas && !liveHero,
                             )
                         } else null
 
@@ -405,7 +407,7 @@ fun CartridgeLibraryScreen(
                             Modifier
                                 .weight(1f)
                                 .fillMaxWidth()
-                                .padding(top = 12.dp),
+                                .then(if (liveHero) Modifier else Modifier.padding(top = 12.dp)),
                             contentAlignment = Alignment.Center,
                         ) {
                             val heroWidth = (maxWidth * 0.78f).coerceIn(280.dp, 680.dp)
@@ -417,7 +419,8 @@ fun CartridgeLibraryScreen(
                                 clearColor = studioClear,
                                 consolePicture = consolePicture,
                                 cartPicture = cartFallbackPicture,
-                                modifier = Modifier.size(width = heroWidth, height = heroHeight),
+                                modifier = if (liveHero) Modifier.fillMaxSize() else Modifier.size(width = heroWidth, height = heroHeight),
+                                platformIconPack = settings.platformIconPack,
                                 onClick = {
                                     row = 1
                                     onSystemClick(Uri.encode(selectedSystem))
@@ -497,7 +500,9 @@ fun CartridgeLibraryScreen(
                     add(HintAction("Sel", "Switcher") { overlay = Overlay.Switcher })
                     add(HintAction("X", "Search") { overlay = Overlay.Search })
                     add(HintAction("≡", "Settings") { viewModel.navigateTo("settings") })
-                    add(HintAction("R", "Rotate · Zoom"))
+                    if (liveHero) {
+                        add(HintAction("R", "Rotate · Zoom"))
+                    }
                 },
             )
         }

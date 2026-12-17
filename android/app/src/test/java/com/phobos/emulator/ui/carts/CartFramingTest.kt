@@ -134,5 +134,68 @@ class CartFramingTest {
         val d = CartFraming.distance(floatArrayOf(0f, 0f, 0f))
         assertTrue("finite distance", d.isFinite())
         assertEquals("a floor keeps the camera off the shell", 1.0, d, 0.0)
+        val minD = CartFraming.minUnclippedDistance(floatArrayOf(0f, 0f, 0f), minDistance = 0.05)
+        assertTrue("minUnclippedDistance respects minDistance floor", minD >= 0.05 && minD.isFinite())
+    }
+
+    @Test
+    fun minUnclippedDistanceKeepsAllEightCornersInsideViewportAndInFrontOfNearPlane() {
+        val shapes = listOf(
+            "psp" to floatArrayOf(0.085f, 0.037f, 0.0115f),
+            "gb" to floatArrayOf(0.045f, 0.074f, 0.016f),
+            "console" to floatArrayOf(0.12f, 0.04f, 0.11f),
+            "cart" to floatArrayOf(60f, 60f, 12f),
+        )
+        val aspects = listOf(0.52, 1.0, 1.78, 2.5)
+        val poses = listOf(
+            0.0 to 0.0,
+            0.35 to 0.25,
+            Math.PI / 2 to 0.4,
+            -0.8 to -0.3,
+            Math.PI to 0.6,
+        )
+        val tanV = kotlin.math.tan(Math.toRadians(CartFraming.FOV_DEGREES / 2.0))
+        for ((name, half) in shapes) {
+            for (aspect in aspects) {
+                val tanH = tanV * aspect
+                for ((yaw, pitch) in poses) {
+                    val d = CartFraming.minUnclippedDistance(half, aspect = aspect, yawRad = yaw, pitchRad = pitch)
+                    val near = CartFraming.near(d)
+                    val cosY = kotlin.math.cos(yaw)
+                    val sinY = kotlin.math.sin(yaw)
+                    val cosP = kotlin.math.cos(pitch)
+                    val sinP = kotlin.math.sin(pitch)
+                    val dirX = sinY * cosP
+                    val dirY = sinP
+                    val dirZ = cosY * cosP
+                    val rightX = cosY
+                    val rightZ = -sinY
+                    val upX = -sinY * sinP
+                    val upY = cosP
+                    val upZ = -cosY * sinP
+                    for (sx in doubleArrayOf(-1.0, 1.0)) {
+                        for (sy in doubleArrayOf(-1.0, 1.0)) {
+                            for (sz in doubleArrayOf(-1.0, 1.0)) {
+                                val vx = sx * half[0]
+                                val vy = sy * half[1]
+                                val vz = sz * half[2]
+                                val x = vx * rightX + vz * rightZ
+                                val y = vx * upX + vy * upY + vz * upZ
+                                val z = d - (vx * dirX + vy * dirY + vz * dirZ)
+                                assertTrue("$name aspect=$aspect yaw=$yaw pitch=$pitch z=$z > near=$near", z > near)
+                                assertTrue(
+                                    "$name aspect=$aspect yaw=$yaw pitch=$pitch horiz ndc=${kotlin.math.abs(x) / (z * tanH)}",
+                                    kotlin.math.abs(x) / (z * tanH) < 1.0,
+                                )
+                                assertTrue(
+                                    "$name aspect=$aspect yaw=$yaw pitch=$pitch vert ndc=${kotlin.math.abs(y) / (z * tanV)}",
+                                    kotlin.math.abs(y) / (z * tanV) < 1.0,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

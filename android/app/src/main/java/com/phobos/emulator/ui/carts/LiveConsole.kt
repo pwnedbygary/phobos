@@ -62,7 +62,7 @@ fun LiveConsoleView(
                     renderer = CartRenderer(
                         context = ctx,
                         textureView = texture,
-                        zoom = 0.82f,
+                        zoom = 0.90f,
                         studio = false,
                         autoSpin = false,
                         gentleSway = true,

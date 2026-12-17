@@ -3,6 +3,7 @@ package com.phobos.emulator.ui.theme
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.compositeOver
 import com.phobos.emulator.data.CrtBackdropScene
+import com.phobos.emulator.data.PlatformIconPack
 import com.phobos.emulator.data.UiEffects
 import com.phobos.emulator.launch.LaunchSystems
 import com.phobos.emulator.ui.CONSOLE_ART
@@ -38,6 +39,42 @@ class ConsoleTreatmentTest {
         val looks = UiEffects.entries.map { it.consoleTreatment }
         assertEquals(looks.size, looks.toSet().size)
         assertTrue(ConsoleTreatment.SYSTEMATIC !in looks)
+    }
+
+    @Test fun platformIconPackMapsToExpectedConsoleTreatment() {
+        for (effects in UiEffects.entries) {
+            assertEquals(ConsoleTreatment.SYSTEMATIC, PlatformIconPack.SYSTEMATIC.consoleTreatment(effects))
+            assertEquals(effects.consoleTreatment, PlatformIconPack.MATCH_STYLE.consoleTreatment(effects))
+        }
+        val pixelMatch = PlatformIconPack.MATCH_STYLE.consoleTreatment(UiEffects.PIXEL_ART)
+        assertEquals(ConsoleTreatment.PIXEL, pixelMatch)
+        assertTrue(pixelMatch.pixelated)
+
+        val pixelSystematic = PlatformIconPack.SYSTEMATIC.consoleTreatment(UiEffects.PIXEL_ART)
+        assertEquals(ConsoleTreatment.SYSTEMATIC, pixelSystematic)
+        assertTrue(!pixelSystematic.pixelated)
+    }
+
+    @Test fun everyUiEffectsAndPlatformIconPackRendersEveryLaunchSystemWithoutThrowing() {
+        val colors = themes.first()
+        for (effects in UiEffects.entries) {
+            for (pack in PlatformIconPack.entries) {
+                val treatment = pack.consoleTreatment(effects)
+                for (system in LaunchSystems.systemNames) {
+                    val slug = systemIconSlug(system)
+                    val asset = slug?.let(::consoleArtFor)
+                    assertTrue("$system missing console asset", asset != null)
+                    if (treatment.pixelated && hasPixelConsole(asset!!)) {
+                        val sprite = ConsolePixelArt.sprite(ConsolePixels.pictures.getValue(asset), treatment, colors)
+                        assertTrue("$system in $effects/$pack produced empty sprite", sprite.pixels.any { it ushr 24 > 0 })
+                    } else if (treatment != ConsoleTreatment.SYSTEMATIC && !treatment.pixelated) {
+                        val picture = ConsolePixels.pictures.getValue(asset!!)
+                        val sprite = raster(picture).let { (pixels, w, h) -> ConsoleFinish.apply(treatment, pixels, w, h, colors) }
+                        assertTrue("$system in $effects/$pack produced empty finish", sprite.pixels.any { it ushr 24 > 0 })
+                    }
+                }
+            }
+        }
     }
 
     @Test fun everySystemPhobosRunsHasAConsoleToShow() {

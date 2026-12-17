@@ -18,6 +18,7 @@ import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
+import com.phobos.emulator.data.PlatformIconPack
 import com.phobos.emulator.data.UiEffects
 import kotlin.math.abs
 import kotlin.math.exp
@@ -29,11 +30,11 @@ import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 /**
- * How the Library draws its consoles: a look for each style, every one of them from the Systematic art
- * (BAXY Square's, MIT, and Phobos's PSP in its style; see LICENSE), in the theme's colors.
+ * How the Library draws its consoles: BAXY Square's Systematic art (MIT, and Phobos's PSP in its style;
+ * see LICENSE) in its original colors for [SYSTEMATIC], or finished in a look for each style.
  */
 enum class ConsoleTreatment {
-    /** The art recolored to the theme ([ConsoleArtPalette]), as drawn. */
+    /** BAXY Square's original SVG art in its own colors, regardless of theme. */
     SYSTEMATIC,
 
     /** Recolored, with a glass bevel: light along the top and left edges, a gloss across it, a soft shadow below. */
@@ -74,8 +75,15 @@ val UiEffects.consoleTreatment: ConsoleTreatment
         UiEffects.XMB -> ConsoleTreatment.XMB
     }
 
+/** The console treatment for [this] icon pack under [effects]. */
+fun PlatformIconPack.consoleTreatment(effects: UiEffects): ConsoleTreatment =
+    when (this) {
+        PlatformIconPack.SYSTEMATIC -> ConsoleTreatment.SYSTEMATIC
+        PlatformIconPack.MATCH_STYLE -> effects.consoleTreatment
+    }
+
 /**
- * The theme's colors as the treatments take them: [palette] recolors the art as Systematic does; [tile] is
+ * The theme's colors as the treatments take them: [palette] recolors the art for the finished looks; [tile] is
  * the card the console sits on; [ink] the text on it; the neon is the primary and secondary at a neon's
  * lightness; [phosphor] the CRT style's.
  */
@@ -378,7 +386,7 @@ private class Art(src: IntArray, width: Int, height: Int, val colors: ConsoleCol
     private fun at(x: Int, y: Int, field: FloatArray) = field[y.coerceIn(0, h - 1) * w + x.coerceIn(0, w - 1)]
 
     /**
-     * The art recolored as Systematic does, but with each grey moved first toward its place in the console's own
+     * The art recolored with [ConsoleArtPalette], with each grey moved first toward its place in the console's own
      * range of lightness (two thirds of the way), so a dark console's parts stay apart under the glass's light.
      */
     val spreadMapped: IntArray by lazy {
@@ -609,6 +617,9 @@ private class Art(src: IntArray, width: Int, height: Int, val colors: ConsoleCol
         const val BLACK = 0xFF000000.toInt()
     }
 }
+
+/** Whether [asset] has pixel-art data in [ConsolePixels] for [PixelConsole]. */
+fun hasPixelConsole(asset: String): Boolean = asset in ConsolePixels.pictures
 
 /**
  * The console [asset] as pixel art in [treatment] (PIXEL or RPG), centered in its box at the largest whole

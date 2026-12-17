@@ -21,21 +21,31 @@ import com.phobos.emulator.ui.theme.withoutHalo
 import okio.Buffer
 
 /**
- * A console illustration from `assets/platforms`: drawn in [palette]'s theme colors for [ConsoleTreatment.SYSTEMATIC],
- * or, for a treatment drawn from the SVG, in its own greys without its halo, for [ConsoleFinishing] to finish.
+ * A console illustration from `assets/platforms`: drawn in its original untinted SVG colors for
+ * [ConsoleTreatment.SYSTEMATIC], or, for a treatment drawn from the SVG, in its own greys without its halo,
+ * for [ConsoleFinishing] to finish.
  */
 data class ConsoleArt(val asset: String, val palette: ConsoleArtPalette, val treatment: ConsoleTreatment)
 
-/** Caches each illustration once per theme and treatment. */
+/** Caches each illustration once per theme and treatment (or once per asset for Systematic). */
+internal fun consoleArtCacheKey(data: ConsoleArt): String =
+    if (data.treatment == ConsoleTreatment.SYSTEMATIC) "${data.asset}:${data.treatment}"
+    else "${data.asset}:${data.palette.key}:${data.treatment}"
+
+/** Caches each illustration once per theme and treatment (or once per asset for Systematic). */
 class ConsoleArtKeyer : Keyer<ConsoleArt> {
-    override fun key(data: ConsoleArt, options: Options) = "${data.asset}:${data.palette.key}:${data.treatment}"
+    override fun key(data: ConsoleArt, options: Options) = consoleArtCacheKey(data)
 }
 
-/** Reads the illustration's SVG and recolors it, or takes its halo off, for Coil's SvgDecoder. */
+/** Returns the SVG text for [treatment]: original untinted SVG for Systematic, halo-stripped for finished styles. */
+internal fun consoleArtSvg(svg: String, treatment: ConsoleTreatment): String =
+    if (treatment == ConsoleTreatment.SYSTEMATIC) svg else withoutHalo(svg)
+
+/** Reads the illustration's SVG and leaves it untinted for Systematic, or takes its halo off for Coil's SvgDecoder. */
 class ConsoleArtFetcher(private val art: ConsoleArt, private val options: Options) : Fetcher {
     override suspend fun fetch(): FetchResult {
         val svg = options.context.assets.open("platforms/${art.asset}.svg").use { it.readBytes().decodeToString() }
-        val text = if (art.treatment == ConsoleTreatment.SYSTEMATIC) art.palette.recolorSvg(svg) else withoutHalo(svg)
+        val text = consoleArtSvg(svg, art.treatment)
         return SourceResult(
             source = ImageSource(Buffer().writeUtf8(text), options.context),
             mimeType = "image/svg+xml",
@@ -64,14 +74,20 @@ class ConsoleFinishing(private val treatment: ConsoleTreatment, private val colo
     }
 }
 
+/** Pixelated treatments draw via [PixelConsole]; Coil's SVG pipeline falls back to Systematic if ever passed one. */
+internal fun resolvedConsoleArtTreatment(treatment: ConsoleTreatment): ConsoleTreatment =
+    if (treatment.pixelated) ConsoleTreatment.SYSTEMATIC else treatment
+
 /** The request for [asset]'s console in [art]'s treatment and colors, shown in a [box] pixels square. */
-fun consoleArtRequest(context: Context, asset: String, art: LibraryArt, box: Int): ImageRequest =
-    ImageRequest.Builder(context)
-        .data(ConsoleArt(asset, art.palette, art.treatment))
+fun consoleArtRequest(context: Context, asset: String, art: LibraryArt, box: Int): ImageRequest {
+    val treatment = resolvedConsoleArtTreatment(art.treatment)
+    return ImageRequest.Builder(context)
+        .data(ConsoleArt(asset, art.palette, treatment))
         .apply {
-            if (art.treatment != ConsoleTreatment.SYSTEMATIC) {
+            if (treatment != ConsoleTreatment.SYSTEMATIC) {
                 size(ConsoleFinish.inside(box))
-                transformations(ConsoleFinishing(art.treatment, art.colors))
+                transformations(ConsoleFinishing(treatment, art.colors))
             }
         }
         .build()
+}

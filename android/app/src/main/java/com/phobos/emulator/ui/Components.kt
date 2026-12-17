@@ -289,10 +289,21 @@ fun PspFastFileIoItem(checked: Boolean, onCheckedChange: (Boolean) -> Unit) = Se
 )
 
 @Composable
-fun SettingsSwitchItem(title: String, description: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
+fun SettingsSwitchItem(title: String, description: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit) =
+    SettingsSwitchItem(title = title, description = description, checked = checked, icon = null, onCheckedChange = onCheckedChange)
+
+@Composable
+fun SettingsSwitchItem(
+    title: String,
+    description: String,
+    checked: Boolean,
+    icon: ImageVector?,
+    onCheckedChange: (Boolean) -> Unit,
+) {
     ListItem(
         headlineContent = { Text(title) },
         supportingContent = if (description.isNotEmpty()) { { Text(description) } } else null,
+        leadingContent = if (icon != null) { { IconBadge(icon) } } else null,
         trailingContent = {
             val solid = LocalPhobosTheme.current.solid
             if (solid != null) {

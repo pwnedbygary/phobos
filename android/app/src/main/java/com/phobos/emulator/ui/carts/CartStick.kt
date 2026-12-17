@@ -15,8 +15,8 @@ object CartStick {
     private const val DEADZONE = 0.15f
     private const val YAW_PER_SECOND = 2.4
     private const val ZOOM_PER_SECOND = 1.15
-    private const val MIN_ZOOM = 0.48
-    private const val MAX_ZOOM = 1.65
+    internal const val MIN_ZOOM = 0.48
+    internal const val MAX_ZOOM = 1.65
 
     private val views = AtomicInteger(0)
 
@@ -38,6 +38,9 @@ object CartStick {
     @Volatile
     var zoomScale = 1.0
         private set
+
+    @Volatile
+    private var minZoom: Double = MIN_ZOOM
 
     @Volatile
     private var axisX = 0f
@@ -62,8 +65,18 @@ object CartStick {
         yaw = 0.0
         pitch = 0.0
         zoomScale = 1.0
+        minZoom = MIN_ZOOM
         axisX = 0f
         axisY = 0f
+    }
+
+    /** Updates the dynamic minimum zoom floor so models cannot zoom inside the viewport or near plane. */
+    fun setMinZoom(value: Double) {
+        val clamped = value.coerceIn(MIN_ZOOM, MAX_ZOOM)
+        minZoom = clamped
+        if (zoomScale < clamped) {
+            zoomScale = clamped
+        }
     }
 
     /** The renderer's current automatic angle, added once when the user first takes the stick. */
@@ -107,7 +120,7 @@ object CartStick {
             yaw += x * YAW_PER_SECOND * dt
         }
         if (y != 0f) {
-            zoomScale = (zoomScale + y * ZOOM_PER_SECOND * dt).coerceIn(MIN_ZOOM, MAX_ZOOM)
+            zoomScale = (zoomScale + y * ZOOM_PER_SECOND * dt).coerceIn(minZoom, MAX_ZOOM)
         }
     }
 
