@@ -26,6 +26,7 @@ import androidx.compose.ui.window.Dialog
 import com.phobos.emulator.ui.theme.pillShape
 import com.phobos.emulator.util.DRIVER_SOURCES
 import com.phobos.emulator.util.DriverAsset
+import com.phobos.emulator.util.DriverDownload
 import com.phobos.emulator.util.DriverSource
 import kotlinx.coroutines.launch
 
@@ -49,7 +50,7 @@ fun DriverManagerScreen(viewModel: MainViewModel, onBack: () -> Unit) {
     var assetsSource by remember { mutableStateOf<DriverSource?>(null) }
     var isFetching by remember { mutableStateOf(false) }
     var fetchError by remember { mutableStateOf<String?>(null) }
-    val progress by viewModel.downloadProgress.collectAsState()
+    val activeDownload by viewModel.driverDownload.collectAsState()
 
     // Delete modal state — `installed` also drives the Active Driver selector list.
     var showDelete by remember { mutableStateOf(false) }
@@ -100,7 +101,7 @@ fun DriverManagerScreen(viewModel: MainViewModel, onBack: () -> Unit) {
         ) {
             item {
                 DriverActionsCard(
-                    progress = progress,
+                    activeDownload = activeDownload,
                     onDownload = { showDownload = true },
                     onInstall = { launcher.launch(arrayOf("*/*")) },
                     onDelete = { openDelete() }
@@ -225,11 +226,11 @@ fun DriverManagerScreen(viewModel: MainViewModel, onBack: () -> Unit) {
                             } else {
                                 LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                     items(assets) { asset ->
-                                        val (downloaded, total) = progress
-                                        val downloading = downloaded >= 0 && assetsSource != null
+                                        val anyDownloading = activeDownload != null
+                                        val isThisDownloading = activeDownload?.isForAsset(asset) == true
                                         Card(
                                             modifier = Modifier.fillMaxWidth()
-                                                .clickable(enabled = !downloading) { viewModel.downloadAndInstallDriver(context, assetsSource!!, asset) }
+                                                .clickable(enabled = !anyDownloading) { viewModel.downloadAndInstallDriver(context, assetsSource!!, asset) }
                                         ) {
                                             Column(modifier = Modifier.padding(12.dp)) {
                                                 Text(asset.name, style = MaterialTheme.typography.titleSmall)
@@ -237,10 +238,10 @@ fun DriverManagerScreen(viewModel: MainViewModel, onBack: () -> Unit) {
                                                     "${asset.tag}  ·  ${formatDriverSize(asset.size)}",
                                                     style = MaterialTheme.typography.bodySmall
                                                 )
-                                                if (downloading) {
+                                                if (isThisDownloading) {
                                                     Spacer(modifier = Modifier.height(8.dp))
                                                     ProgressBar(
-                                                        progress = if (total > 0) ({ (downloaded.toFloat() / total).coerceIn(0f, 1f) }) else null,
+                                                        progress = activeDownload?.fractionOrNull()?.let { f -> { f } },
                                                         modifier = Modifier.fillMaxWidth()
                                                     )
                                                 }
@@ -301,22 +302,21 @@ fun DriverManagerScreen(viewModel: MainViewModel, onBack: () -> Unit) {
 
 /** Download, install and delete actions on a glass card, with the progress of a driver being downloaded for install. */
 @Composable
-private fun DriverActionsCard(progress: Pair<Long, Long>, onDownload: () -> Unit, onInstall: () -> Unit, onDelete: () -> Unit) {
+private fun DriverActionsCard(activeDownload: DriverDownload?, onDownload: () -> Unit, onInstall: () -> Unit, onDelete: () -> Unit) {
     SettingsCard {
         Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
             DriverActionsRow(onDownload, onInstall, onDelete)
-            val (downloaded, total) = progress
-            if (downloaded >= 0) {
+            if (activeDownload != null) {
                 Spacer(modifier = Modifier.height(12.dp))
                 Text(
-                    if (total > 0 && downloaded > 0) "Downloading driver: ${formatDriverSize(downloaded)} of ${formatDriverSize(total)}"
-                    else "Downloading driver…",
+                    if (activeDownload.total > 0 && activeDownload.downloaded > 0) "Downloading ${activeDownload.assetName}: ${formatDriverSize(activeDownload.downloaded)} of ${formatDriverSize(activeDownload.total)}"
+                    else "Downloading driver: ${activeDownload.assetName}",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Spacer(modifier = Modifier.height(6.dp))
                 ProgressBar(
-                    progress = if (total > 0) ({ (downloaded.toFloat() / total).coerceIn(0f, 1f) }) else null,
+                    progress = activeDownload.fractionOrNull()?.let { f -> { f } },
                     modifier = Modifier.fillMaxWidth()
                 )
                 Spacer(modifier = Modifier.height(4.dp))

@@ -32,6 +32,21 @@ data class DriverAsset(
 )
 
 /**
+ * An in-flight driver download, keyed by the asset URL it started for so only that
+ * asset shows progress even when sibling assets share the same release tag.
+ */
+data class DriverDownload(
+    val assetUrl: String,
+    val assetName: String,
+    val downloaded: Long,
+    val total: Long, // -1L when unknown
+) {
+    fun isForAsset(asset: DriverAsset): Boolean = assetUrl == asset.url
+    fun fractionOrNull(): Float? =
+        if (total > 0L) (downloaded.toFloat() / total.toFloat()).coerceIn(0f, 1f) else null
+}
+
+/**
  * A release tag with its digit runs collapsed. Repos publish several driver lines side by side
  * (StevenMXZ: Turnip "v26.3.0-R5", Turnip Gen8 "v36" and Qualcomm "v863.1_a7xx"), and a line keeps
  * its tag's shape from one release to the next.
