@@ -3,8 +3,10 @@ package com.phobos.emulator.ui.cartridge
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -12,12 +14,13 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
@@ -52,6 +55,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.phobos.emulator.BuildConfig
@@ -151,11 +155,13 @@ fun CartridgeSettingsScreen(
                     contentAlignment = Alignment.Center,
                 ) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back", tint = scheme.onBackground) }
                 Spacer(Modifier.width(14.dp))
-                Column {
+                Column(Modifier.weight(1f)) {
                     Text(
                         "SETTINGS",
                         style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 2.sp),
                         color = scheme.onBackground.copy(alpha = 0.55f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                     val solid = theme.solid
                     val baseSettingsHeadline = MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.Bold)
@@ -163,99 +169,173 @@ fun CartridgeSettingsScreen(
                         if (solid?.capitalHeaders == true) "PHOBOS" else "Phobos",
                         style = solid?.titleStyle(baseSettingsHeadline) ?: baseSettingsHeadline,
                         color = scheme.onBackground,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                         modifier = if (theme.retrowave) Modifier.neonBloom(scheme.primary) else Modifier,
                     )
                 }
-                Spacer(Modifier.weight(1f))
+                Spacer(Modifier.width(12.dp))
                 Text(
                     "Version ${BuildConfig.VERSION_NAME}",
                     style = MaterialTheme.typography.labelSmall,
                     color = scheme.onBackground.copy(alpha = 0.45f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
-            Row(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 20.dp)) {
-                Column(
-                    Modifier
-                        .width(232.dp)
-                        .fillMaxHeight()
-                        .padding(end = 18.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    groups.forEachIndexed { index, item ->
-                        val on = index == selected
-                        val solid = theme.solid
-                        val itemShape = MaterialTheme.shapes.small
-                        val tabModifier = when {
-                            on && solid != null -> solid.panel(itemShape, scheme.surfaceContainerHigh)
-                            on && theme.retrowave -> Modifier
-                                .neonGlow(scheme.primary, itemShape, intensity = 0.4f)
-                                .clip(itemShape)
-                                .background(scheme.onBackground.copy(alpha = 0.12f))
-                            on -> Modifier.clip(itemShape).background(scheme.onBackground.copy(alpha = 0.12f))
-                            else -> Modifier.clip(itemShape)
+            BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+                if (!isCompactCartridgeWidth(maxWidth)) {
+                    Row(Modifier.fillMaxSize().padding(horizontal = 20.dp)) {
+                        Column(
+                            Modifier
+                                .width(232.dp)
+                                .fillMaxHeight()
+                                .padding(end = 18.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            groups.forEachIndexed { index, item ->
+                                val on = index == selected
+                                val solid = theme.solid
+                                val itemShape = MaterialTheme.shapes.small
+                                val tabModifier = when {
+                                    on && solid != null -> solid.panel(itemShape, scheme.surfaceContainerHigh)
+                                    on && theme.retrowave -> Modifier
+                                        .neonGlow(scheme.primary, itemShape, intensity = 0.4f)
+                                        .clip(itemShape)
+                                        .background(scheme.onBackground.copy(alpha = 0.12f))
+                                    on -> Modifier.clip(itemShape).background(scheme.onBackground.copy(alpha = 0.12f))
+                                    else -> Modifier.clip(itemShape)
+                                }
+                                Row(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .then(tabModifier)
+                                        .clickable { selected = index }
+                                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        item.title,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = scheme.onBackground.copy(alpha = if (on) 0.95f else 0.58f),
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.weight(1f))
+                            Text(
+                                "Phobos · ares cores",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = scheme.onBackground.copy(alpha = 0.35f),
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                            )
                         }
+                        Box(
+                            Modifier
+                                .width(1.dp)
+                                .fillMaxHeight()
+                                .background(scheme.onBackground.copy(alpha = 0.08f)),
+                        )
+                        SettingsGroupContent(
+                            group = group,
+                            modifier = Modifier.weight(1f).fillMaxHeight(),
+                            contentPadding = PaddingValues(start = 22.dp, end = 8.dp, bottom = 24.dp),
+                        )
+                    }
+                } else {
+                    Column(Modifier.fillMaxSize()) {
                         Row(
                             Modifier
                                 .fillMaxWidth()
-                                .then(tabModifier)
-                                .clickable { selected = index }
-                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                                .horizontalScroll(rememberScrollState())
+                                .padding(horizontal = 16.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Text(
-                                item.title,
-                                style = MaterialTheme.typography.titleSmall,
-                                color = scheme.onBackground.copy(alpha = if (on) 0.95f else 0.58f),
-                            )
-                        }
-                    }
-                    Spacer(Modifier.weight(1f))
-                    Text(
-                        "Phobos · ares cores",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = scheme.onBackground.copy(alpha = 0.35f),
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                    )
-                }
-                Box(
-                    Modifier
-                        .width(1.dp)
-                        .fillMaxHeight()
-                        .background(scheme.onBackground.copy(alpha = 0.08f)),
-                )
-                LazyColumn(
-                    Modifier.weight(1f).fillMaxHeight(),
-                    contentPadding = PaddingValues(start = 22.dp, end = 8.dp, bottom = 24.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    item {
-                        Text(
-                            group.title,
-                            style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
-                            color = scheme.onBackground,
-                            modifier = Modifier.padding(top = 6.dp, bottom = 6.dp),
-                        )
-                    }
-                    item {
-                        SettingsCard {
-                            group.items.forEach { item ->
-                                when (item) {
-                                    is CartridgeSettingItem.Toggle -> SettingsSwitchItem(
-                                        title = item.title,
-                                        description = item.description,
-                                        checked = item.checked,
-                                        onCheckedChange = item.onCheckedChange,
-                                        icon = item.icon,
-                                    )
-                                    is CartridgeSettingItem.Entry -> SettingsClickableItem(
-                                        title = item.title,
-                                        description = item.description,
-                                        onClick = item.onClick,
-                                        icon = item.icon,
+                            groups.forEachIndexed { index, item ->
+                                val on = index == selected
+                                val solid = theme.solid
+                                val itemShape = MaterialTheme.shapes.small
+                                val tabModifier = when {
+                                    on && solid != null -> solid.panel(itemShape, scheme.surfaceContainerHigh)
+                                    on && theme.retrowave -> Modifier
+                                        .neonGlow(scheme.primary, itemShape, intensity = 0.4f)
+                                        .clip(itemShape)
+                                        .background(scheme.onBackground.copy(alpha = 0.12f))
+                                    on -> Modifier.clip(itemShape).background(scheme.onBackground.copy(alpha = 0.12f))
+                                    else -> Modifier
+                                        .clip(itemShape)
+                                        .background(scheme.onBackground.copy(alpha = 0.04f))
+                                }
+                                Box(
+                                    tabModifier
+                                        .clickable { selected = index }
+                                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        item.title,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = scheme.onBackground.copy(alpha = if (on) 0.95f else 0.58f),
+                                        maxLines = 1,
                                     )
                                 }
                             }
                         }
+                        Box(
+                            Modifier
+                                .fillMaxWidth()
+                                .height(1.dp)
+                                .background(scheme.onBackground.copy(alpha = 0.08f)),
+                        )
+                        SettingsGroupContent(
+                            group = group,
+                            modifier = Modifier.weight(1f).fillMaxWidth(),
+                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsGroupContent(
+    group: CartridgeSettingGroup,
+    modifier: Modifier,
+    contentPadding: PaddingValues,
+) {
+    val scheme = MaterialTheme.colorScheme
+    LazyColumn(
+        modifier = modifier,
+        contentPadding = contentPadding,
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        item {
+            Text(
+                group.title,
+                style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
+                color = scheme.onBackground,
+                modifier = Modifier.padding(top = 6.dp, bottom = 6.dp),
+            )
+        }
+        item {
+            SettingsCard {
+                group.items.forEach { item ->
+                    when (item) {
+                        is CartridgeSettingItem.Toggle -> SettingsSwitchItem(
+                            title = item.title,
+                            description = item.description,
+                            checked = item.checked,
+                            onCheckedChange = item.onCheckedChange,
+                            icon = item.icon,
+                        )
+                        is CartridgeSettingItem.Entry -> SettingsClickableItem(
+                            title = item.title,
+                            description = item.description,
+                            onClick = item.onClick,
+                            icon = item.icon,
+                        )
                     }
                 }
             }

@@ -439,7 +439,8 @@ fun CartridgeLibraryScreen(
                         Row(
                             Modifier
                                 .fillMaxWidth()
-                                .padding(top = 2.dp, bottom = 6.dp),
+                                .padding(horizontal = 12.dp, vertical = 4.dp)
+                                .padding(top = 0.dp, bottom = 2.dp),
                             horizontalArrangement = Arrangement.Center,
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
@@ -468,6 +469,7 @@ fun CartridgeLibraryScreen(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier
+                                    .weight(1f, fill = false)
                                     .then(solid?.plate() ?: Modifier)
                                     .clip(MaterialTheme.shapes.small)
                                     .clickable { onSystemClick(Uri.encode(selectedSystem)) }
@@ -781,53 +783,34 @@ private fun CartridgeOverlay(
             ),
     ) {
         Column(Modifier.fillMaxSize()) {
-            Row(
-                Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 18.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Box(
-                    Modifier
-                        .size(38.dp)
-                        .clip(CircleShape)
+            BoxWithConstraints(Modifier.fillMaxWidth()) {
+                val compact = isCompactCartridgeWidth(maxWidth)
+                val searchShape = pillShape()
+                val searchFrame = when {
+                    solid != null -> solid.panel(searchShape, scheme.surfaceContainerHigh)
+                    theme.retrowave -> Modifier
+                        .neonGlow(scheme.primary, searchShape, intensity = 0.45f)
+                        .clip(searchShape)
+                        .background(scheme.surface.copy(alpha = 0.85f))
+                        .border(1.dp, scheme.primary.copy(alpha = 0.65f), searchShape)
+                    else -> Modifier
+                        .clip(searchShape)
                         .background(scheme.onBackground.copy(alpha = 0.07f))
-                        .clickable(onClick = onClose),
-                    contentAlignment = Alignment.Center,
-                ) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back", tint = scheme.onBackground) }
-                Spacer(Modifier.width(14.dp))
+                        .border(1.dp, scheme.onBackground.copy(alpha = 0.12f), searchShape)
+                }
                 val overlayTitle = when (overlay) {
                     Overlay.Favorites -> "Favorites"
                     Overlay.Switcher -> "Game Switcher"
                     Overlay.Search -> "Search"
                 }
                 val baseOverlayHeadline = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold)
-                Text(
-                    if (solid?.capitalHeaders == true) overlayTitle.uppercase() else overlayTitle,
-                    style = solid?.titleStyle(baseOverlayHeadline) ?: baseOverlayHeadline,
-                    color = scheme.onBackground,
-                    modifier = if (theme.retrowave) Modifier.neonBloom(scheme.primary) else Modifier,
-                )
-                Spacer(Modifier.weight(1f))
-                if (overlay == Overlay.Search) {
-                    val searchShape = pillShape()
-                    val searchFrame = when {
-                        solid != null -> solid.panel(searchShape, scheme.surfaceContainerHigh)
-                        theme.retrowave -> Modifier
-                            .neonGlow(scheme.primary, searchShape, intensity = 0.45f)
-                            .clip(searchShape)
-                            .background(scheme.surface.copy(alpha = 0.85f))
-                            .border(1.dp, scheme.primary.copy(alpha = 0.65f), searchShape)
-                        else -> Modifier
-                            .clip(searchShape)
-                            .background(scheme.onBackground.copy(alpha = 0.07f))
-                            .border(1.dp, scheme.onBackground.copy(alpha = 0.12f), searchShape)
-                    }
+                val searchBox: @Composable (Modifier) -> Unit = { fieldModifier ->
                     BasicTextField(
                         value = query,
                         onValueChange = { query = it },
                         singleLine = true,
                         textStyle = MaterialTheme.typography.bodyLarge.copy(color = scheme.onBackground),
-                        modifier = Modifier
-                            .width(280.dp)
+                        modifier = fieldModifier
                             .focusRequester(searchFocus)
                             .then(searchFrame)
                             .padding(horizontal = 16.dp, vertical = 10.dp),
@@ -840,6 +823,65 @@ private fun CartridgeOverlay(
                             }
                         },
                     )
+                }
+                if (!compact) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 18.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(
+                            Modifier
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .background(scheme.onBackground.copy(alpha = 0.07f))
+                                .clickable(onClick = onClose),
+                            contentAlignment = Alignment.Center,
+                        ) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back", tint = scheme.onBackground) }
+                        Spacer(Modifier.width(14.dp))
+                        Text(
+                            if (solid?.capitalHeaders == true) overlayTitle.uppercase() else overlayTitle,
+                            style = solid?.titleStyle(baseOverlayHeadline) ?: baseOverlayHeadline,
+                            color = scheme.onBackground,
+                            modifier = if (theme.retrowave) Modifier.neonBloom(scheme.primary) else Modifier,
+                        )
+                        Spacer(Modifier.weight(1f))
+                        if (overlay == Overlay.Search) {
+                            searchBox(Modifier.width(280.dp))
+                        }
+                    }
+                } else {
+                    Column(
+                        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Box(
+                                Modifier
+                                    .size(38.dp)
+                                    .clip(CircleShape)
+                                    .background(scheme.onBackground.copy(alpha = 0.07f))
+                                    .clickable(onClick = onClose),
+                                contentAlignment = Alignment.Center,
+                            ) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back", tint = scheme.onBackground) }
+                            Spacer(Modifier.width(14.dp))
+                            Text(
+                                if (solid?.capitalHeaders == true) overlayTitle.uppercase() else overlayTitle,
+                                style = solid?.titleStyle(baseOverlayHeadline) ?: baseOverlayHeadline,
+                                color = scheme.onBackground,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .then(if (theme.retrowave) Modifier.neonBloom(scheme.primary) else Modifier),
+                            )
+                        }
+                        if (overlay == Overlay.Search) {
+                            searchBox(Modifier.fillMaxWidth())
+                        }
+                    }
                 }
             }
             if (overlay == Overlay.Switcher && running != null) {

@@ -10,6 +10,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -22,6 +23,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -526,73 +528,133 @@ private fun SystemHeader(
     onSort: () -> Unit,
     onFolder: () -> Unit,
 ) {
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        if (!isCompactCartridgeWidth(maxWidth)) {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                SystemBackButton(onBack)
+                Spacer(Modifier.width(14.dp))
+                SystemTitleBlock(system, facts, Modifier.weight(1f))
+                IconButtonBox(Icons.Rounded.Folder, "ROM folder", onFolder)
+                Spacer(Modifier.width(8.dp))
+                SystemSortPill(facts, alphabetical, position, count, onSort)
+                Spacer(Modifier.width(12.dp))
+                CartridgeSegmented(
+                    options = CartridgeView.entries,
+                    selected = view,
+                    label = { it.label },
+                    onSelect = onView,
+                )
+            }
+        } else {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    SystemBackButton(onBack)
+                    Spacer(Modifier.width(12.dp))
+                    SystemTitleBlock(system, facts, Modifier.weight(1f))
+                    Spacer(Modifier.width(8.dp))
+                    IconButtonBox(Icons.Rounded.Folder, "ROM folder", onFolder)
+                    Spacer(Modifier.width(8.dp))
+                    SystemSortPill(facts, alphabetical, position, count, onSort)
+                }
+                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
+                    CartridgeSegmented(
+                        options = CartridgeView.entries,
+                        selected = view,
+                        label = { it.label },
+                        onSelect = onView,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SystemBackButton(onBack: () -> Unit) {
+    val scheme = MaterialTheme.colorScheme
+    Box(
+        Modifier
+            .size(38.dp)
+            .clip(CircleShape)
+            .background(scheme.onBackground.copy(alpha = 0.07f))
+            .clickable(onClick = onBack),
+        contentAlignment = Alignment.Center,
+    ) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back", tint = scheme.onBackground) }
+}
+
+@Composable
+private fun SystemTitleBlock(system: String, facts: SystemFacts, modifier: Modifier = Modifier) {
     val scheme = MaterialTheme.colorScheme
     val theme = LocalPhobosTheme.current
     val solid = theme.solid
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 20.dp, vertical = 14.dp),
-        verticalAlignment = Alignment.CenterVertically,
+    Column(modifier) {
+        Text(
+            facts.eyebrow.uppercase(),
+            style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 1.8.sp),
+            color = scheme.onBackground.copy(alpha = 0.58f),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        val headerTitle = if (solid?.capitalHeaders == true) system.uppercase() else system
+        val baseHeader = MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.Bold)
+        Text(
+            headerTitle,
+            style = solid?.titleStyle(baseHeader) ?: baseHeader,
+            color = scheme.onBackground,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = if (theme.retrowave) Modifier.neonBloom(scheme.primary) else Modifier,
+        )
+    }
+}
+
+@Composable
+private fun SystemSortPill(
+    facts: SystemFacts,
+    alphabetical: Boolean,
+    position: Int,
+    count: Int,
+    onSort: () -> Unit,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val theme = LocalPhobosTheme.current
+    val solid = theme.solid
+    val sortShape = pillShape()
+    val sortFrame = when {
+        solid != null -> solid.panel(sortShape, facts.color.copy(alpha = 0.25f))
+        theme.retrowave -> Modifier
+            .neonGlow(facts.color, sortShape, intensity = 0.45f)
+            .clip(sortShape)
+            .background(facts.color.copy(alpha = 0.25f))
+            .border(1.dp, facts.color.copy(alpha = 0.7f), sortShape)
+        else -> Modifier
+            .clip(sortShape)
+            .background(facts.color.copy(alpha = 0.25f))
+            .border(1.dp, facts.color.copy(alpha = 0.5f), sortShape)
+    }
+    Box(
+        sortFrame
+            .clickable(onClick = onSort)
+            .padding(horizontal = 11.dp, vertical = 6.dp),
     ) {
-        Box(
-            Modifier
-                .size(38.dp)
-                .clip(CircleShape)
-                .background(scheme.onBackground.copy(alpha = 0.07f))
-                .clickable(onClick = onBack),
-            contentAlignment = Alignment.Center,
-        ) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back", tint = scheme.onBackground) }
-        Spacer(Modifier.width(14.dp))
-        Column(Modifier.weight(1f)) {
-            Text(
-                facts.eyebrow.uppercase(),
-                style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 1.8.sp),
-                color = scheme.onBackground.copy(alpha = 0.58f),
-            )
-            val headerTitle = if (solid?.capitalHeaders == true) system.uppercase() else system
-            val baseHeader = MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.Bold)
-            Text(
-                headerTitle,
-                style = solid?.titleStyle(baseHeader) ?: baseHeader,
-                color = scheme.onBackground,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = if (theme.retrowave) Modifier.neonBloom(scheme.primary) else Modifier,
-            )
-        }
-        IconButtonBox(Icons.Rounded.Folder, "ROM folder", onFolder)
-        Spacer(Modifier.width(8.dp))
-        val sortShape = pillShape()
-        val sortFrame = when {
-            solid != null -> solid.panel(sortShape, facts.color.copy(alpha = 0.25f))
-            theme.retrowave -> Modifier
-                .neonGlow(facts.color, sortShape, intensity = 0.45f)
-                .clip(sortShape)
-                .background(facts.color.copy(alpha = 0.25f))
-                .border(1.dp, facts.color.copy(alpha = 0.7f), sortShape)
-            else -> Modifier
-                .clip(sortShape)
-                .background(facts.color.copy(alpha = 0.25f))
-                .border(1.dp, facts.color.copy(alpha = 0.5f), sortShape)
-        }
-        Box(
-            sortFrame
-                .clickable(onClick = onSort)
-                .padding(horizontal = 11.dp, vertical = 6.dp),
-        ) {
-            Text(
-                if (alphabetical) "A–Z  $position/$count" else "RECENT  $position/$count",
-                style = MaterialTheme.typography.labelSmall,
-                color = scheme.onBackground,
-            )
-        }
-        Spacer(Modifier.width(12.dp))
-        CartridgeSegmented(
-            options = CartridgeView.entries,
-            selected = view,
-            label = { it.label },
-            onSelect = onView,
+        Text(
+            if (alphabetical) "A–Z  $position/$count" else "RECENT  $position/$count",
+            style = MaterialTheme.typography.labelSmall,
+            color = scheme.onBackground,
+            maxLines = 1,
         )
     }
 }
@@ -689,7 +751,9 @@ private fun EmptySystem(
     Box(modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
         Column(
             Modifier
-                .width(440.dp)
+                .padding(horizontal = 20.dp)
+                .widthIn(max = 440.dp)
+                .fillMaxWidth()
                 .then(cardFrame)
                 .padding(28.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
