@@ -435,6 +435,7 @@ struct GE {
   template<typename Read> auto readVertexWith(const Read& read, u32 address, const VertexFormat& format) -> Vertex;
   auto readVerticesFrom(const u8* bytes, const u32* offsets, u32 count, const VertexFormat& format, Vertex* out)
     -> void;
+  auto readVerticesFrom(const u8* bytes, u32 stride, u32 count, const VertexFormat& format, Vertex* out) -> void;
   auto readIndex(u32 n, const VertexFormat& format) -> u32;
 
   //lighting.cpp
@@ -492,14 +493,24 @@ struct GE {
   auto patch(bool spline, u32 argument) -> void;
 
   //four.cpp
+  enum class FourBlend : u32 {
+    None, SrcAlpha, FixedFixedAdd, SrcAlphaFixedAdd, FixedInvSrcColorAdd, FixedSrcAlphaAdd, FixedInvSrcAlphaAdd,
+    DstColorFixedAdd, DstColorSrcColorAdd, Generic
+  };
   auto fourFriendly(const Job& job) const -> bool;
   template<u32 Format> auto depthFirst(const PixelState& p, s32 x, s32 y, Four& four) -> bool;
   auto texelsFour(const Look& look, bool linear, s32x4 live, const s32x4 (&u)[3], const s32x4 (&v)[3],
                   s32x4 (&texel)[4]) const -> void;
   auto combineFour(const Look& look, s32x4 (&color)[4], const s32x4 (&texel)[4]) const -> void;
-  template<u32 Format> auto pixelsFour(const PixelState& p, s32 x, s32 y, Four& four) -> void;
-  template<u32 Format> auto spriteFours(const Job& job, s32 fromY, s32 toY) -> void;
-  template<u32 Format> auto triangleFours(const Job& job, s32 fromY, s32 toY) -> void;
+  template<u32 Format, FourBlend Blend, bool Stencil, bool Clear, bool Fast>
+  auto pixelsFour(const PixelState& p, s32 x, s32 y, Four& four) -> void;
+  template<u32 Format, FourBlend Blend, bool Stencil, bool Clear, bool Fast>
+  auto spriteFoursAs(const Job& job, s32 fromY, s32 toY) -> void;
+  template<u32 Format, FourBlend Blend, bool Stencil, bool Clear, bool Fast>
+  auto triangleFoursAs(const Job& job, s32 fromY, s32 toY) -> void;
+  template<u32 Format, bool Sprite> alwaysinline auto foursDispatch(const Job& job, s32 fromY, s32 toY) -> void;
+  template<u32 Format> [[gnu::noinline]] auto spriteFours(const Job& job, s32 fromY, s32 toY) -> void;
+  template<u32 Format> [[gnu::noinline]] auto triangleFours(const Job& job, s32 fromY, s32 toY) -> void;
 
   //raster.cpp
   template<u32 Format> auto shadeAs(const Look& look, bool linear, s32 x, s32 y, u32 z, u32 color, u32 specular,
@@ -516,8 +527,23 @@ struct GE {
   template<u32 Format> auto rasterizeAs(const Job& job, s32 fromY, s32 toY) -> void;
   auto rasterize(const Job& job, s32 fromY, s32 toY) -> void;
 
+  template<typename Signature> struct FunctionRef;
+  template<typename R, typename... Args>
+  struct FunctionRef<R(Args...)> {
+    void* object;
+    R (*call)(void*, Args...);
+    FunctionRef() : object(nullptr), call(nullptr) {}
+    template<typename F> requires(std::is_lvalue_reference_v<F> &&
+                                  !std::is_same_v<std::decay_t<F>, FunctionRef>)
+    FunctionRef(F&& f) : object(const_cast<void*>(static_cast<const void*>(&f))),
+      call([](void* p, Args... args) -> R { return (*static_cast<std::decay_t<F>*>(p))(args...); }) {}
+    explicit operator bool() const { return call != nullptr; }
+    auto operator()(Args... args) const -> R { return call(object, args...); }
+  };
+
   //texture.cpp
   auto sampler() const -> Sampler;
+  auto samplerKept() -> const Sampler&;
   auto texel(const Sampler& texture, s32 u, s32 v) -> u32;
   auto direct(const Sampler& texture) -> const u8*;
   auto sample(const Sampler& texture, float u, float v) -> u32;
@@ -537,10 +563,10 @@ struct GE {
   //over it has been drawn (render to texture: threads.cpp).
   //copyDraws: whether a primitive drawing over its texture draws the same from a copy taken first (readsAhead()).
   auto decode(Look& look, const Region& region, u32 rows, bool allowDefer = false,
-              const std::function<auto () -> bool>& copyDraws = {},
-              const std::function<auto () -> TexelBox>& boxOf = {}) -> void;
+              FunctionRef<bool()> copyDraws = {},
+              FunctionRef<TexelBox()> boxOf = {}) -> void;
   auto ensureDecoded(Batch& batch) -> void;
-  auto fillDecoded(Look& look, u32 rows, const std::function<auto () -> TexelBox>& boxOf = {}) -> void;
+  auto fillDecoded(Look& look, u32 rows, FunctionRef<TexelBox()> boxOf = {}) -> void;
   auto decodeTexels(const Sampler& t, const u8* palette, u32 low, u32 high, u32 width, u32 from, u32 rows,
                     u32* texels, u32 left = 0, u32 right = ~0u, u32 outTop = 0, u32 outLeft = 0) -> void;
   auto textureWritten(u32 page) -> void;
@@ -549,6 +575,7 @@ struct GE {
 
   //pixel.cpp
   auto pixelState() const -> PixelState;
+  auto pixelKept() -> const PixelState&;
   template<u32 Format> auto drawPixelAs(const PixelState& pixel, s32 x, s32 y, u32 z, u32 color, u32 fog) -> void;
 
   //transfer.cpp
@@ -601,6 +628,20 @@ struct GE {
     float viewWorld[12], clipping[16];  //(cached from world, view and projection in transformKept())
     Transform transform{};
   } keptTransform;
+
+  struct KeptPixel {
+    static constexpr u32 Words = 38;
+    bool valid = false;
+    u32 words[Words]{};
+    PixelState state{};
+  } keptPixel;
+
+  struct KeptSampler {
+    static constexpr u32 Words = 7;
+    bool valid = false;
+    u32 words[Words]{};
+    Sampler state{};
+  } keptSampler;
 
   std::vector<Vertex> primitiveVertices;  //the primitive being drawn's (draw.cpp); a curved surface's points
   std::vector<u32> vertexOffsets;         //(readVertices()': where each of them is, read in a run)
@@ -657,8 +698,9 @@ struct GE {
     std::vector<std::thread> workers;   //the threads besides the GE's own
     std::mutex mutex;
     std::condition_variable wake, finished;
-    u64 round = 0;            //goes up as each batch starts being drawn, which the workers wake for
-    bool quit = false;
+    std::atomic<u64> round{0};          //goes up as each batch starts being drawn, which the workers wake for
+    std::atomic<u32> waiters{0};        //threads waiting on finished (reclaim(), settle(), settleThrough())
+    std::atomic<bool> quit{false};
     bool held = false;        //the workers take no batch (tests: one kept being drawn till they've looked)
     u64 shared = 2048;        //a batch with fewer pixels is drawn on the GE's thread alone (tests may make it 0)
   } drawing;

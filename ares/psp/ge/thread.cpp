@@ -1374,37 +1374,60 @@ auto GE::readCopiedVertices(u32 count, const VertexFormat& format) -> void {
     }
   }
   if(count && format.size) {
-    auto& offsets = vertexOffsets;
-    offsets.resize(count);
-    u32 least = ~0u, most = 0;
-    for(u32 n = 0; n < count; n++) {
-      u32 i = format.indexFormat ? index(n) : n;
-      offsets[n] = i, least = std::min(least, i), most = std::max(most, i);
-    }
-    for(auto& offset : offsets) offset = (offset - least) * format.size;  //(from the least's vertex: copyVertices())
-    u32 first = vertexAddress + least * format.size;
-    const u8* bytes = copied.at(first, (most - least + 1) * format.size);
-    if(bytes && vertexRuns && format.morphs == 1) {
-      vertices.resize(count);
-      readVerticesFrom(bytes, offsets.data(), count, format, vertices.data());
-      vertexRunsRead++;
+    if(!format.indexFormat) {
+      const u8* bytes = copied.at(vertexAddress, count * format.size);
+      if(bytes && vertexRuns && format.morphs == 1) {
+        vertices.resize(count);
+        readVerticesFrom(bytes, format.size, count, format, vertices.data());
+        vertexRunsRead++;
+      } else {
+        for(u32 n = 0; n < count; n++) {
+          u32 address = vertexAddress + n * format.size;
+          const u8* base = copied.at(address, format.size);
+          vertices.push_back(readVertexWith([&](u32 size, u32 at) -> u32 {
+            if(!base) return 0;
+            const u8* b = base + (at - address);
+            if(size == 1) return b[0];
+            if(size == 2) return b[0] | b[1] << 8;
+            return b[0] | b[1] << 8 | b[2] << 16 | u32(b[3]) << 24;
+          }, address, format));
+        }
+      }
     } else {
+      auto& offsets = vertexOffsets;
+      offsets.resize(count);
+      u32 least = ~0u, most = 0;
       for(u32 n = 0; n < count; n++) {
-        u32 address = first + offsets[n];
-        const u8* base = copied.at(address, format.size);
-        vertices.push_back(readVertexWith([&](u32 size, u32 at) -> u32 {
-          if(!base) return 0;
-          const u8* b = base + (at - address);
-          if(size == 1) return b[0];
-          if(size == 2) return b[0] | b[1] << 8;
-          return b[0] | b[1] << 8 | b[2] << 16 | u32(b[3]) << 24;
-        }, address, format));
+        u32 i = index(n);
+        offsets[n] = i, least = std::min(least, i), most = std::max(most, i);
+      }
+      for(auto& offset : offsets) offset = (offset - least) * format.size;  //(from the least's vertex: copyVertices())
+      u32 first = vertexAddress + least * format.size;
+      const u8* bytes = copied.at(first, (most - least + 1) * format.size);
+      if(bytes && vertexRuns && format.morphs == 1) {
+        vertices.resize(count);
+        readVerticesFrom(bytes, offsets.data(), count, format, vertices.data());
+        vertexRunsRead++;
+      } else {
+        for(u32 n = 0; n < count; n++) {
+          u32 address = first + offsets[n];
+          const u8* base = copied.at(address, format.size);
+          vertices.push_back(readVertexWith([&](u32 size, u32 at) -> u32 {
+            if(!base) return 0;
+            const u8* b = base + (at - address);
+            if(size == 1) return b[0];
+            if(size == 2) return b[0] | b[1] << 8;
+            return b[0] | b[1] << 8 | b[2] << 16 | u32(b[3]) << 24;
+          }, address, format));
+        }
       }
     }
   }
-  for(auto& vertex : vertices) {
-    if(!format.colorFormat) vertex.color = ambient;
-    if(format.through) vertex.u = keep15(vertex.u), vertex.v = keep15(vertex.v);
+  if(!format.colorFormat || format.through) {
+    for(auto& vertex : vertices) {
+      if(!format.colorFormat) vertex.color = ambient;
+      if(format.through) vertex.u = keep15(vertex.u), vertex.v = keep15(vertex.v);
+    }
   }
   u32 from = vertexAddress;
   if(format.indexFormat) indexAddress += count * indexBytes;

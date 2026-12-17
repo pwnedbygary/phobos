@@ -256,6 +256,77 @@ auto GE::readVerticesFrom(const u8* bytes, const u32* offsets, u32 count, const 
   }
 }
 
+static alwaysinline auto readNumberPtr(const u8* at, u32 format, bool isSigned) -> float {
+  if(format == 1) return isSigned ? float(s8(at[0])) : float(at[0]);
+  if(format == 2) {
+    u16 value;
+    std::memcpy(&value, at, 2);
+    return isSigned ? float(s16(value)) : float(value);
+  }
+  #if defined(__GNUC__) && !defined(__clang__)
+  u32 bits;
+  std::memcpy(&bits, at, 4);
+  return vertexFloat(bits);
+  #else
+  float value;
+  std::memcpy(&value, at, 4);
+  return value;
+  #endif
+}
+
+static alwaysinline auto readColorPtr(const u8* at, u32 format) -> u32 {
+  if(format == 7) {
+    u32 value;
+    std::memcpy(&value, at, 4);
+    return value;
+  }
+  u16 c;
+  std::memcpy(&c, at, 2);
+  u32 r, g, b, a;
+  if(format == 4) r = widen(c & 31, 5), g = widen(c >> 5 & 63, 6), b = widen(c >> 11 & 31, 5), a = 255;
+  else if(format == 5) r = widen(c & 31, 5), g = widen(c >> 5 & 31, 5), b = widen(c >> 10 & 31, 5), a = c >> 15 ? 255 : 0;
+  else r = widen(c & 15, 4), g = widen(c >> 4 & 15, 4), b = widen(c >> 8 & 15, 4), a = widen(c >> 12, 4);
+  return r | g << 8 | b << 16 | a << 24;
+}
+
+//Single-pass contiguous stride vertex reader for non-indexed PRIMs without morph targets.
+auto GE::readVerticesFrom(const u8* bytes, u32 stride, u32 count, const VertexFormat& f, Vertex* out) -> void {
+  const float wScale = unit(f.weightFormat, f.through);
+  const u32 wSize = numberSize(f.weightFormat);
+  const float tScale = unit(f.textureFormat, f.through);
+  const u32 tSize = numberSize(f.textureFormat);
+  const float nScale = unit(f.normalFormat, f.through);
+  const u32 nSize = numberSize(f.normalFormat);
+  const bool hasPos = f.positionFormat && !(f.through && f.positionFormat == 1);
+  const float pScale = unit(f.positionFormat, f.through);
+  const u32 pSize = numberSize(f.positionFormat);
+  const bool zSigned = !f.through;
+
+  for(u32 n = 0; n < count; n++, bytes += stride) {
+    Vertex& v = out[n];
+    if(f.weightFormat) {
+      const u8* at = bytes + f.weightOffset;
+      for(u32 k = 0; k < f.weights; k++) v.weights[k] = readNumberPtr(at + k * wSize, f.weightFormat, false) * wScale;
+    }
+    if(f.textureFormat) {
+      const u8* at = bytes + f.textureOffset;
+      v.u = readNumberPtr(at, f.textureFormat, false) * tScale;
+      v.v = readNumberPtr(at + tSize, f.textureFormat, false) * tScale;
+    }
+    if(f.colorFormat) v.color = readColorPtr(bytes + f.colorOffset, f.colorFormat);
+    if(f.normalFormat) {
+      const u8* at = bytes + f.normalOffset;
+      for(u32 k = 0; k < 3; k++) v.normal[k] = readNumberPtr(at + k * nSize, f.normalFormat, true) * nScale;
+    }
+    if(hasPos) {
+      const u8* at = bytes + f.positionOffset;
+      v.x = readNumberPtr(at, f.positionFormat, true) * pScale;
+      v.y = readNumberPtr(at + pSize, f.positionFormat, true) * pScale;
+      v.z = readNumberPtr(at + pSize * 2, f.positionFormat, zSigned) * pScale;
+    }
+  }
+}
+
 //The n-th index of an indexed PRIM (or BOUNDING_BOX): which vertex, counted from the vertex address. Format 3, which
 //pspgu.h doesn't name, holds 32-bit indices of which the GE takes the low 16 bits, as pspautotests recorded on a PSP:
 //gpu/primitives/indices drew with them as with the others, indices32 drew 0x10000 as 0 and 0xffff0000 as 0, and

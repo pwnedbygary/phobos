@@ -129,6 +129,30 @@ auto GE::pixelState() const -> PixelState {
   return p;  //depthRange and fog: the primitive says (3D only)
 }
 
+static constexpr u8 PixelCommands[] = {
+  GE::ClearMode, GE::FrameBufferPointer, GE::FrameBufferWidth, GE::FrameBufferPixelFormat,
+  GE::DepthBufferPointer, GE::DepthBufferWidth, GE::AlphaTestEnable, GE::ColorTestEnable,
+  GE::StencilTestEnable, GE::DepthTestEnable, GE::AlphaBlendEnable, GE::DitherEnable,
+  GE::LogicOpEnable, GE::DepthMask, GE::AlphaTest, GE::ColorTest, GE::ColorReference,
+  GE::ColorTestMask, GE::StencilTest, GE::StencilOperation, GE::DepthTest, GE::BlendMode,
+  GE::BlendFixedA, GE::BlendFixedB, GE::Dither0, GE::Dither0 + 1, GE::Dither0 + 2, GE::Dither0 + 3,
+  GE::LogicOp, GE::MaskColor, GE::MaskAlpha, GE::Scissor1, GE::Scissor2, GE::Region1,
+  GE::Region2, GE::MinZ, GE::MaxZ, GE::FogColor
+};
+static_assert(sizeof(PixelCommands) == GE::KeptPixel::Words);
+
+auto GE::pixelKept() -> const PixelState& {
+  auto& k = keptPixel;
+  bool same = k.valid;
+  for(u32 i = 0; i < KeptPixel::Words; i++) {
+    u32 w = commands[PixelCommands[i]];
+    same = same && k.words[i] == w;
+    k.words[i] = w;
+  }
+  if(!same) k.state = pixelState(), k.valid = true;
+  return k.state;
+}
+
 //A pixel at (x, y), inside the scissor rectangle, with depth z, color (8888, each channel 0-255) and fog (0-255), in
 //a frame buffer of Format (p.format). (Its arithmetic is whole numbers throughout, none of them below zero where a
 //division becomes a shift.)

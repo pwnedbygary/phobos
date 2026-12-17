@@ -424,6 +424,9 @@ struct GPU : GE::Renderer {
     //The pipelines made so far, as the driver keeps them, for the next session to start with (System's "Pipeline
     //Cache": the GPU::vulkan() of a game's next start); none where it has nothing to say
     virtual auto pipelineData() -> std::vector<u8> { return {}; }
+    //Commands recorded before a list's end handed to the GPU, and at a list's end at least these (submit())
+    virtual auto submitEvery() const -> u32 { return 128u; }
+    virtual auto submitEnough() const -> u32 { return 32u; }
     virtual auto submit(const Recorded& recorded) -> bool = 0;  //run, not waited for
     virtual auto finish(const Recorded& recorded) -> bool = 0;  //run, and everything waited for
     //Readback n of the last finish(): its 8888s and stencils (none for one at more than 1), a row after another
@@ -656,14 +659,18 @@ struct GPU : GE::Renderer {
   static auto blendFor(const Pipeline& k) -> Pipeline;
 
 private:
-  static constexpr u32 SubmitEvery = 128;  //commands recorded, handed to the GPU without waiting for the list's end
-  static constexpr u32 SubmitEnough = 32;  //and at a list's end, at least these (submit())
   GE* ge = nullptr;
   Recorded recorded;
   std::vector<std::unique_ptr<Target>> targets;
   Target* target = nullptr;  //the PRIM's
   u32 column = 0, row = 0;   //and where in it the PRIM's frame buffer starts (targetFor())
   bool drawing = false;      //the PRIM draws something (begin())
+  bool beginValid = false;   //consecutive PRIMs with identical target, region, and settings (begin())
+  struct {
+    GE::Region region{};
+    bool through = false;
+    u64 drawnSerial = 0, busyCleared = 0;
+  } lastBegin;
   State state;               //its settings
   bool stateKept = false;    //and they're the last recorded's (emit())
   u32 filter = 0, shade = 0; //TEXTURE_FILTER, SHADE_MODE

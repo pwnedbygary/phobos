@@ -192,16 +192,23 @@ uvec4 sampleTexture(vec2 at, bool linear) {
   //picture's size for the exact path. A texture taken from a frame buffer (TEXELS, INDEXED) and a copy's rows and
   //columns (taken) keep the GE's texelFetch path)
   if(FASTFILTER != 0u && TEXELS == 4u && INDEXED == 0u && push.textureScale == 1u
-     && (vertexFlags >> 8 & 0xfffffu) == 0u && push.resolution > 1u
-     && textureSize(texels, 0) == ivec2(int(width), int(height))) {
-    vec2 size = vec2(float(width), float(height));
-    if(heldU) held.x = clamp(held.x, 0.5, size.x - 0.5);
-    if(heldV) held.y = clamp(held.y, 0.5, size.y - 0.5);
-    if(!heldU) held.x -= size.x * floor(held.x / size.x);
-    if(!heldV) held.y -= size.y * floor(held.y / size.y);
-    //(a level of detail said outright: the DEPTH_RANGE discard above has already split the control flow, and the
-    //implicit derivatives of a plain texture() need not be defined there. The sampler clamps to the base level.)
-    return uvec4(textureLod(texels, held / size, 0.0) * 255.0 + 0.5);
+     && push.resolution > 1u) {
+    ivec2 texSize = textureSize(texels, 0);
+    uint taken = vertexFlags >> 8 & 0xfffffu;
+    ivec2 valid = taken != 0u ? min(texSize, ivec2(taken & 1023u, taken >> 10)) : texSize;
+    if(valid.x > 0 && valid.y > 0) {
+      vec2 size = vec2(float(width), float(height));
+      if(heldU) held.x = clamp(held.x, 0.5, float(valid.x) - 0.5);
+      else held.x -= size.x * floor(held.x / size.x);
+      if(heldV) held.y = clamp(held.y, 0.5, float(valid.y) - 0.5);
+      else held.y -= size.y * floor(held.y / size.y);
+      if((heldU || (valid.x == int(width) && texSize.x == int(width)) || (held.x >= 0.5 && held.x <= float(valid.x) - 0.5))
+         && (heldV || (valid.y == int(height) && texSize.y == int(height)) || (held.y >= 0.5 && held.y <= float(valid.y) - 0.5))) {
+        //(a level of detail said outright: the DEPTH_RANGE discard above has already split the control flow, and the
+        //implicit derivatives of a plain texture() need not be defined there. The sampler clamps to the base level.)
+        return uvec4(textureLod(texels, held / vec2(texSize), 0.0) * 255.0 + 0.5);
+      }
+    }
   }
   ivec2 base = ivec2(floor(held * 256.0)) - 128;
   uint u0 = inside(base.x >> 8, width, heldU), u1 = inside((base.x >> 8) + 1, width, heldU);

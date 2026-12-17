@@ -123,6 +123,7 @@ auto GPU::tell(const std::string& what) -> void {
 //and the software renderer draws from now on (ready()).
 auto GPU::lose() -> void {
   backend->lost = true;
+  beginValid = false;
   if(ge) ge->reportLost();  //(threaded: the emulation thread's model takes PRIMs as the software renderer's from then)
   tell("the GPU stopped answering; the software renderer draws from now on");
 }
@@ -180,6 +181,7 @@ auto GPU::targetFor(const GE::PixelState& p, const GE::Region& region, u32& colu
 auto GPU::fill(Target& t, u32 from, u32 to, const GE::PixelState& p, u8 parts, u32 left, u32 right) -> void {
   right = std::min(right, t.stride - 1);
   if(from >= to || left > right) return;
+  beginValid = false;
   (void)p;
   u32 width = right - left + 1, height = to - from, count = width * height, bytes = t.bytes();
   u32 depthCopy = Memory::depthCopy(t.format);
@@ -449,6 +451,7 @@ auto GPU::putDepth(u32 first, u32 last, bool finishing) -> void {
     if(newest) put.push_back(&t);
   }
   if(put.empty() || !ready()) return;
+  beginValid = false;
   //(where they were newer, the fills below take them: moveIntoDepth())
   if(finishing && drawnOver(*ge, first, last)) finish(*ge);
   std::sort(put.begin(), put.end(), [](Target* a, Target* b) { return a->depthAt < b->depthAt; });
@@ -558,6 +561,7 @@ static auto widen(s32 (&box)[4], s32 left, s32 top, s32 right, s32 bottom) -> vo
 //pixels all in a rectangle that reaches none it drew are filled as that rectangle, in one go: its other pixels are
 //memory's too (Brave Story's list, written beside its picture a row at a time, is 16 ranges of 32 pixels).
 auto GPU::revive(Target& t, std::vector<std::pair<u32, u32>>& ranges) -> void {
+  beginValid = false;
   if(&ranges == &t.dead) drawnSerial++;  //(drawn bytes again)
   if(&ranges == &t.beside) t.besideFull = false;
   u32 bytes = t.bytes(), rowBytes = t.stride * bytes;
@@ -601,6 +605,7 @@ auto GPU::revive(Target& t, std::vector<std::pair<u32, u32>>& ranges) -> void {
 //nothing for those (drawnOver()), as for bytes beside its pixels (besideChanged()), and a finish leaves them be.
 auto GPU::overwritten(GE& ge, u32 first, u32 last) -> void {
   this->ge = &ge;
+  beginValid = false;
   for(auto& t : targets) {
     if(!t->drawn() || !t->reaches(first, last, t->left, t->top, t->right, t->bottom)) continue;
     u32 bytes = t->bytes(), rowBytes = t->stride * bytes;
@@ -1229,20 +1234,39 @@ auto GPU::begin(GE& ge, const GE::Look& look, bool through, const GE::Region& re
   drawing = false;
   reached();
   auto& p = look.pixel;
-  if(!ready() || (look.textured && !p.clear && !held && !look.decoded)) return held.reset(), false;
+  if(!ready() || (look.textured && !p.clear && !held && !look.decoded)) return held.reset(), beginValid = false, false;
   //(a long list's draws handed over as they come, so the GPU draws while the CPU goes on)
-  if(recorded.commands.size() >= SubmitEvery) flush();
+  if(recorded.commands.size() >= backend->submitEvery()) flush();
   //(where it may draw: the scissor rectangle, or less, where its vertices reach, in 2D: draw.cpp)
   if(!p.stride || region.left > region.right || region.top > region.bottom || region.right < 0 || region.bottom < 0) {
-    return held.reset(), true;
+    return held.reset(), beginValid = false, true;
+  }
+  if(beginValid && !held && !p.clear && target && !target->stale &&
+     target->dead.empty() && target->beside.empty() && !target->besideFull &&
+     through == lastBegin.through &&
+     region.left == lastBegin.region.left && region.top == lastBegin.region.top &&
+     region.right == lastBegin.region.right && region.bottom == lastBegin.region.bottom &&
+     drawnSerial == lastBegin.drawnSerial && ge.memory.busyCleared == lastBegin.busyCleared &&
+     sourcesFirst > sourcesLast && (!blendsByAlpha || target->lags[0] > target->lags[2])) {
+    u32 prevFilter = filter, prevShade = shade;
+    filter = ge.commands[GE::TextureFilter];
+    shade = ge.commands[GE::ShadeMode];
+    if(kept(look)) {
+      if(!column && !row && p.depthTest && p.depthWrite) target->depthAt = ++depthSerial, target->depthKept = false;
+      if(!state.pipeline.clear && state.pipeline.reads) statistics.readingDraws++;
+      reach = {target, {state.scissor[0], state.scissor[1], state.scissor[2], state.scissor[3]}};
+      drawing = true;
+      return true;
+    }
+    filter = prevFilter, shade = prevShade;
   }
   u32 column = 0, row = 0;
   Target* t = targetFor(p, region, column, row);
-  if(!t || region.bottom + s32(row) >= s32(t->height)) return held.reset(), false;
+  if(!t || region.bottom + s32(row) >= s32(t->height)) return held.reset(), beginValid = false, false;
   s32 bottom = region.bottom + row;
   s32 left = std::max(region.left, 0) + column, top = std::max(region.top, 0) + row;
   s32 right = std::min<s32>(region.right, t->stride - 1 - column) + column;
-  if(left > right || top > bottom) return held.reset(), true;
+  if(left > right || top > bottom) return held.reset(), beginValid = false, true;
   //Bytes memory may have changed in its pages while the GPU drew in them, or since in pages it hasn't drawn in
   //(beside): filled again from memory before this PRIM draws over them.
   s32 uLeft = left, uTop = top, uRight = right, uBottom = bottom;
@@ -1333,7 +1357,7 @@ auto GPU::begin(GE& ge, const GE::Look& look, bool through, const GE::Region& re
       }
     }
   }
-  if(!ready()) return held.reset(), false;
+  if(!ready()) return held.reset(), beginValid = false, false;
   //(the colors filled afresh where memory's changed, the depth where memory's depth has: rows of it, or all of it
   //for another depth buffer; neither replaces the other's newer pixels on the GPU. A frame buffer that's part of
   //another's target, which doesn't reach its depth buffer, leaves the target's depth as it is: God of War's four
@@ -1384,6 +1408,9 @@ auto GPU::begin(GE& ge, const GE::Look& look, bool through, const GE::Region& re
   if(lagging) widen(t->lags, left, top, right, bottom);
   own(*t, left, top, right, bottom);
   reach = {t, {state.scissor[0], state.scissor[1], state.scissor[2], state.scissor[3]}};
+  beginValid = !p.clear && !held && !t->stale && t->dead.empty() && t->beside.empty() && !t->besideFull &&
+               sourcesFirst > sourcesLast && !t->told.empty();
+  lastBegin = {region, through, drawnSerial, ge.memory.busyCleared};
   drawing = true;
   return true;
 }
@@ -1542,7 +1569,16 @@ auto GPU::screenTriangle(const Vertex (&v)[3]) -> bool {
     std::fill_n(m.weights + 2, 6, 0.0f);
     m.transform = Model::OnScreen;
   }
-  reachOver(v, 3);
+  auto box = reachOver(v, 3);
+  //(fast mode's 16-bit targets read the frame buffer in draw.frag: later reads16 draws need this primitive in boxes)
+  if(!backend->readsInOrder && fast && target->format < 3) {
+    if(boxesTarget != state.target) boxes.clear(), boxesTarget = state.target;
+    if(boxes.size() < MostBoxes) boxes.push_back(box);
+    else {
+      auto& b = boxes.back();
+      b = {std::min(b[0], box[0]), std::min(b[1], box[1]), std::max(b[2], box[2]), std::max(b[3], box[3])};
+    }
+  }
   u32 first = recorded.indices.size();
   u32* indices = recorded.indices.append(3);
   for(u32 n = 0; n < 3; n++) indices[n] = base + n;
@@ -1776,24 +1812,42 @@ auto GPU::mesh(GE& ge, const GE::Transform& t, const std::vector<GE::Vertex>& ve
   if(!again) statistics.meshes++;
 }
 
+static auto sameTransform(const GE::Transform& a, const GE::Transform& b) -> bool {
+  if(std::memcmp(&a, &b, offsetof(GE::Transform, bones))) return false;
+  if(std::memcmp(&a.weights, &b.weights, offsetof(GE::Transform, unlit) - offsetof(GE::Transform, weights))) return false;
+  if(a.shadeU != b.shadeU || a.shadeV != b.shadeV) return false;
+  if(a.weights && std::memcmp(a.bones, b.bones, std::min(a.weights, 8u) * 12 * sizeof(float))) return false;
+  if((a.lighting || a.mapMode == 2) && std::memcmp(a.lights, b.lights, sizeof(a.lights))) return false;
+  return true;
+}
+
 //mesh()'s block for these settings (and the texels its PRIM takes), in recorded's transforms: the last one's again
 //where they're the same.
 auto GPU::transformed(const GE::Transform& t) -> u32 {
   auto& transforms = recorded.transforms;
   u32 taken = textured ? takenFlags : 0;
-  if(!transforms.empty() && !std::memcmp(&t, &lastTransform, sizeof(t)) && column == lastColumn && row == lastRow &&
+  if(!transforms.empty() && sameTransform(t, lastTransform) && column == lastColumn && row == lastRow &&
      taken == lastTaken) {
     return transforms.size() - 1;
   }
-  lastTransform = t, lastColumn = column, lastRow = row, lastTaken = taken;
-  Transformed b{};
+  std::memcpy(&lastTransform, &t, offsetof(GE::Transform, bones));
+  std::memcpy(&lastTransform.weights, &t.weights, offsetof(GE::Transform, unlit) - offsetof(GE::Transform, weights));
+  lastTransform.shadeU = t.shadeU, lastTransform.shadeV = t.shadeV;
+  if(t.weights) std::memcpy(lastTransform.bones, t.bones, std::min(t.weights, 8u) * 12 * sizeof(float));
+  bool needLights = t.lighting || t.mapMode == 2;
+  if(needLights) std::memcpy(lastTransform.lights, t.lights, sizeof(t.lights));
+  lastColumn = column, lastRow = row, lastTaken = taken;
+  Transformed b;
+  std::memset(&b, 0, offsetof(Transformed, lights));
   auto columns43 = [](const float* m, float (&out)[4][4]) {
     for(u32 c = 0; c < 4; c++) for(u32 r = 0; r < 3; r++) out[c][r] = m[c * 3 + r];
   };
   columns43(t.world, b.world), columns43(t.view, b.view), columns43(t.textureMatrix, b.texture);
   for(u32 c = 0; c < 4; c++) for(u32 r = 0; r < 4; r++) b.projection[c][r] = t.projection[c * 4 + r];
-  for(u32 bone = 0; bone < t.weights && bone < 8; bone++) {
+  u32 boneCount = std::min(t.weights, 8u);
+  for(u32 bone = 0; bone < boneCount; bone++) {
     float (&out)[4][4] = b.bones[bone];
+    out[0][3] = out[1][3] = out[2][3] = out[3][3] = 0.0f;
     columns43(t.bones + bone * 12, out);
   }
   for(u32 n = 0; n < 3; n++) b.viewport[n] = t.scale[n], b.center[n] = t.center[n];
@@ -1805,25 +1859,35 @@ auto GPU::transformed(const GE::Transform& t) -> u32 {
   b.modes[0] = t.mapSource, b.modes[1] = t.shadeU, b.modes[2] = t.shadeV;
   u32 mapping = t.mapMode == 1 || t.mapMode == 2 ? t.mapMode : 0;
   b.modes[3] = t.normalReverse | t.separateSpecular << 1 | t.vertexColor << 2 | t.fog << 3 | t.lighting << 4 |
-               mapping << 5 | std::min(t.weights, 8u) << 8;
+               mapping << 5 | boneCount << 8;
   b.material[0] = t.materialColor, b.material[1] = t.materialEmissive;
   b.material[2] = t.materialAmbient, b.material[3] = t.materialDiffuse;
   b.material2[0] = t.materialSpecular, b.material2[1] = t.ambientLight, b.material2[2] = taken;
   for(u32 n = 0; n < 3; n++) b.viewDirection[n] = t.viewDirection[n];
   b.viewDirection[3] = t.specularPower;
-  for(u32 n = 0; n < 4; n++) {
-    auto& light = t.lights[n];
-    auto& out = b.lights[n];
-    for(u32 k = 0; k < 3; k++) {
-      out.position[k] = light.position[k], out.direction[k] = light.direction[k];
-      out.attenuation[k] = light.attenuation[k];
+  if(needLights) {
+    for(u32 n = 0; n < 4; n++) {
+      auto& light = t.lights[n];
+      auto& out = b.lights[n];
+      out.position[3] = 0.0f;
+      for(u32 k = 0; k < 3; k++) {
+        out.position[k] = light.position[k], out.direction[k] = light.direction[k];
+        out.attenuation[k] = light.attenuation[k];
+      }
+      out.direction[3] = light.cutoff, out.attenuation[3] = light.exponent;
+      out.colors[0] = light.ambient, out.colors[1] = light.diffuse, out.colors[2] = light.shine;
+      out.colors[3] = light.enabled | light.directional << 1 | light.spot << 2 | light.specular << 3 |
+                      light.powered << 4;
     }
-    out.direction[3] = light.cutoff, out.attenuation[3] = light.exponent;
-    out.colors[0] = light.ambient, out.colors[1] = light.diffuse, out.colors[2] = light.shine;
-    out.colors[3] = light.enabled | light.directional << 1 | light.spot << 2 | light.specular << 3 |
-                    light.powered << 4;
   }
-  if(!transforms.empty() && !std::memcmp(&transforms.back(), &b, sizeof(b))) return transforms.size() - 1;
+  if(!transforms.empty()) {
+    const Transformed& prev = transforms.back();
+    if(!std::memcmp(&prev, &b, offsetof(Transformed, lights)) &&
+       (!needLights || !std::memcmp(prev.lights, b.lights, sizeof(b.lights))) &&
+       (!boneCount || !std::memcmp(prev.bones, b.bones, boneCount * sizeof(b.bones[0])))) {
+      return transforms.size() - 1;
+    }
+  }
   transforms.push_back(b);
   return transforms.size() - 1;
 }
@@ -1833,12 +1897,13 @@ auto GPU::transformed(const GE::Transform& t) -> u32 {
 //WipEout Pure, 209); what's less waits for the next list, the frame shown or a finish.
 auto GPU::submit(GE& ge) -> void {
   this->ge = &ge;
-  if(recorded.empty() || !ready() || recorded.commands.size() < SubmitEnough) return;
+  if(recorded.empty() || !ready() || recorded.commands.size() < backend->submitEnough()) return;
   flush();
 }
 
 auto GPU::flush() -> void {
   if(recorded.empty() || !ready()) return;
+  beginValid = false;
   if(!backend->submit(recorded)) lose();
   recorded.clear();
   statistics.submits++;
@@ -1867,6 +1932,7 @@ auto GPU::release() -> void {
 //again, to hear of whoever else changes them.
 auto GPU::finish(GE& ge) -> void {
   this->ge = &ge;
+  beginValid = false;
   bool drawn = false;
   for(auto& t : targets) drawn |= t->drawn();
   if(recorded.empty() && !drawn) return ge.reportFinish();
@@ -1949,6 +2015,7 @@ auto GPU::finish(GE& ge) -> void {
 auto GPU::written(GE& ge, u32 page) -> void {
   u32 base = Memory::VRAMBase / Memory::PageSize;
   if(page < base || page >= base + GE::VRAMPages) return;
+  beginValid = false;
   page -= base;
   depthChanged(page * Memory::PageSize & ~0x3fffu);
   if(owners[page]) return;
@@ -2300,6 +2367,7 @@ auto GPU::drawnOver(GE& ge, u32 first, u32 last) -> bool {
 //draws, shows or lends a texture over them (begin(), picture(), holds()), and after it next finishes. A change
 //over what it drew is its own (own() telling memory of its pixels), and nothing to keep.
 auto GPU::besideChanged(GE& ge, u32 first, u32 last) -> void {
+  beginValid = false;
   if(drawnOver(ge, first, last)) return;
   for(auto& t : targets) {
     if(t->rows && t->address <= last && first < t->end() && !t->covered(first, last)) keepBeside(*t, first, last);
@@ -2382,6 +2450,7 @@ auto GPU::Target::touch(u32 first, u32 last) -> bool {
 //(not filled here: memory tells of the change while it goes through its pages, and a fill watches them again. At
 //MostBeside the target is filled afresh instead.)
 auto GPU::keepBeside(Target& t, u32 first, u32 last) -> void {
+  beginValid = false;
   if(t.touch(first, last)) return;
   if(t.beside.size() >= MostBeside) return void(t.stale = true);
   t.beside.push_back({first, last}), t.besideFull = true;
@@ -2518,7 +2587,7 @@ auto GPU::drop() -> void {
   recorded.clear();
   held.reset();
   reach = {};
-  target = nullptr, drawing = false;
+  target = nullptr, drawing = false, beginValid = false;
   for(auto& owner : owners) owner = nullptr;
   for(auto& pages : depthSources) pages = 0;
   sourcesFirst = ~0u, sourcesLast = 0;
