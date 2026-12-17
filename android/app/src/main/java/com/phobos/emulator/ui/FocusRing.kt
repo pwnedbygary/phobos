@@ -49,7 +49,21 @@ private class FocusRingNode(var color: Color, var shape: Shape, var width: Dp) :
         drawContent()
         if (!focused) return
         val stroke = width.toPx()
+        val insetPx = focusRingInset(size.width, size.height, stroke) ?: return
         // Half the stroke in from the edge, so the ring stays inside what clips the element
-        inset(stroke / 2) { drawOutline(shape.createOutline(size, layoutDirection, this), color, style = Stroke(stroke)) }
+        inset(insetPx) { drawOutline(shape.createOutline(size, layoutDirection, this), color, style = Stroke(stroke)) }
     }
+}
+
+/**
+ * Returns the uniform inset in pixels to apply before drawing a focus ring of [strokePx] on a node of
+ * [width] x [height], or `null` when the node has no drawable area or cannot fit the inset without
+ * producing a negative dimension in `DrawScope.inset`.
+ */
+internal fun focusRingInset(width: Float, height: Float, strokePx: Float): Float? {
+    if (!width.isFinite() || !height.isFinite() || !strokePx.isFinite()) return null
+    if (width <= 0f || height <= 0f || strokePx <= 0f) return null
+    val insetPx = strokePx / 2f
+    if (width <= insetPx * 2f || height <= insetPx * 2f) return null
+    return insetPx
 }

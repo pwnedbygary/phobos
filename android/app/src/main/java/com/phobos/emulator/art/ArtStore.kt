@@ -43,7 +43,8 @@ private fun sha1(text: String): String =
 /**
  * The downloaded pictures in [dir], and for every game they were looked for: when it was last seen (in a scan or a
  * Library row), each kind's picture, or when to look again after a miss or a failure. One JSON file, `art.json`,
- * version 1, rewritten whole (to a .tmp file, then renamed) after every 20 changes and at [flush]. A missing file is an
+ * version 2 (v1 files migrate by clearing stale retry timestamps while keeping downloaded pictures), rewritten whole
+ * (to a .tmp file, then renamed) after every 20 changes and at [flush]. A missing file is an
  * empty store; an unreadable one is moved aside to `art.json.corrupt`, the pictures it described are deleted, and the
  * store starts empty; one from a newer Phobos is left alone, and nothing is downloaded. Calls may come from any thread.
  */
@@ -76,9 +77,10 @@ class ArtStore(
     fun load() {
         if (loaded) return
         loaded = true
+        var migrated = false
         if (stateFile.exists()) {
             try {
-                read(stateFile.readText())
+                migrated = read(stateFile.readText())
             } catch (e: JSONException) {
                 log("Artwork: ${stateFile.name} couldn't be read (${e.message}); starting again")
                 entries.clear()
@@ -90,18 +92,20 @@ class ArtStore(
             }
         }
         if (writable) sweep()
+        if (writable && migrated) save()
         publish()
     }
 
-    private fun read(text: String) {
+    private fun read(text: String): Boolean {
         val root = JSONObject(text)
         val version = root.getInt("version")
         if (version > VERSION) {
             log("Artwork: ${stateFile.name} is from a newer Phobos (version $version); downloads are off")
             writable = false
-            return
+            return false
         }
         if (version < 1) throw JSONException("version $version")
+        val clearStaleRetries = version < VERSION
         val games = root.getJSONArray("games")
         for (i in 0 until games.length()) {
             val game = games.getJSONObject(i)
@@ -112,12 +116,13 @@ class ArtStore(
                 if (state.has("file")) {
                     val picture = Picture(state.getString("file"), state.getLong("bytes"))
                     if (File(dir, picture.file).isFile) entry.pictures[kind] = picture
-                } else if (state.has("retryAt")) {
+                } else if (!clearStaleRetries && state.has("retryAt")) {
                     entry.retryAt[kind] = state.getLong("retryAt")
                 }
             }
             entries[key] = entry
         }
+        return clearStaleRetries
     }
 
     /** Deletes picture files no game holds: left by a failed write, or by a file that couldn't be read. */
@@ -338,7 +343,7 @@ class ArtStore(
 
     companion object {
         const val FILE_NAME = "art.json"
-        const val VERSION = 1
+        const val VERSION = 2
         private const val SAVE_EVERY = 20
         private const val TEMP_FOLDER = "incoming"
     }
@@ -346,13 +351,13 @@ class ArtStore(
 
 /**
  * The server's folder listings, kept in [dir] for [ART_LISTING_MS]: one JSON file per folder and kind with the names
- * and when they were fetched. A folder the server doesn't have is kept as a listing of nothing, for as long. Android
- * may clear [dir] (it's in the cache folder); listings are then fetched again.
+ * and when they were fetched. Empty listings are never served from cache so poisoned 404 results don't stick.
+ * Android may clear [dir] (it's in the cache folder); listings are then fetched again.
  */
 class ArtListingCache(private val dir: File, private val now: () -> Long = System::currentTimeMillis) {
     private fun file(folder: String, kind: ArtKind) = File(dir, "${sha1("$folder\n${kind.folder}")}.json")
 
-    /** [folder]'s [kind] listing if one fetched in the last two weeks is kept, else null. */
+    /** [folder]'s [kind] listing if a non-empty one fetched in the last two weeks is kept, else null. */
     @Synchronized
     fun get(folder: String, kind: ArtKind): ArtListing? = try {
         val root = JSONObject(file(folder, kind).readText())
@@ -361,7 +366,7 @@ class ArtListingCache(private val dir: File, private val now: () -> Long = Syste
             null
         } else {
             val names = root.getJSONArray("names")
-            ArtListing(List(names.length()) { names.getString(it) })
+            if (names.length() == 0) null else ArtListing(List(names.length()) { names.getString(it) })
         }
     } catch (_: IOException) {
         null

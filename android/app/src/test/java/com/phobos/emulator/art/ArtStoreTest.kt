@@ -128,7 +128,7 @@ class ArtStoreTest {
 
     @Test fun aFileFromANewerPhobosIsLeftAloneAndNothingIsDownloaded() {
         val file = folder.root.resolve("art").apply { mkdirs() }.resolve(ArtStore.FILE_NAME)
-        val text = """{"version":2,"games":[]}"""
+        val text = """{"version":${ArtStore.VERSION + 1},"games":[]}"""
         file.writeText(text)
         val store = store()
         assertFalse(store.writable())
@@ -136,6 +136,48 @@ class ArtStoreTest {
         assertFalse(store.wanted(zelda, ArtKind.BOX))
         store.flush()
         assertEquals(text, file.readText())
+    }
+
+    @Test fun v1ToV2MigrationClearsStaleRetriesButKeepsExistingPictures() {
+        val dir = folder.root.resolve("art").apply { mkdirs() }
+        val boxFile = File(dir, "box/existing.jpg").apply {
+            parentFile!!.mkdirs()
+            writeBytes(ByteArray(42))
+        }
+        val futureRetry = clock + 7 * day
+        val v1Json = """
+            {
+              "version": 1,
+              "games": [
+                {
+                  "system": "Game Boy",
+                  "name": "Tetris (World).gb",
+                  "seen": 1000,
+                  "box": {"file": "box/existing.jpg", "bytes": 42},
+                  "snap": {"retryAt": $futureRetry},
+                  "label": {"retryAt": $futureRetry}
+                }
+              ]
+            }
+        """.trimIndent()
+        File(dir, ArtStore.FILE_NAME).writeText(v1Json)
+
+        val migrated = store()
+        migrated.load()
+        assertEquals(boxFile, migrated.boxes.value[tetris])
+        assertFalse("existing picture stays satisfied", migrated.wanted(tetris, ArtKind.BOX))
+        assertTrue("stale snap retry cleared", migrated.wanted(tetris, ArtKind.SNAP))
+        assertTrue("stale label retry cleared", migrated.wanted(tetris, ArtKind.LABEL))
+
+        val savedText = File(dir, ArtStore.FILE_NAME).readText()
+        assertTrue("re-saved as v2", "\"version\":${ArtStore.VERSION}" in savedText)
+
+        // New misses recorded under v2 are preserved across restarts
+        migrated.missed(tetris, ArtKind.SNAP, failed = false)
+        migrated.flush()
+        val reopened = store()
+        reopened.load()
+        assertFalse("v2 miss is respected after restart", reopened.wanted(tetris, ArtKind.SNAP))
     }
 
     @Test fun forgettingAllDeletesThePicturesButKeepsTheGames() {
@@ -160,7 +202,7 @@ class ArtStoreTest {
         clock += 14 * day
         assertNull(cache.get("Nintendo - Game Boy", ArtKind.BOX))
         cache.put("Nintendo - Game Boy", ArtKind.BOX, emptyList())
-        assertEquals(emptyList<String>(), cache.get("Nintendo - Game Boy", ArtKind.BOX)!!.names)
+        assertNull("empty listings are ignored so poisoned 404 caches recover", cache.get("Nintendo - Game Boy", ArtKind.BOX))
         cache.dropAll()
         assertNull(cache.get("Nintendo - Game Boy", ArtKind.BOX))
     }

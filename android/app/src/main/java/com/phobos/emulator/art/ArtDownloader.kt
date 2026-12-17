@@ -30,6 +30,10 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.ConcurrentHashMap
+import org.json.JSONArray
+import org.json.JSONException
+import org.json.JSONObject
 
 /** libretro's thumbnail server, for box art, screenshots and logos; label scans come from the LaunchBox host ([ArtKind.LABEL]). */
 const val ART_SERVER = "https://thumbnails.libretro.com"
@@ -107,6 +111,14 @@ class ArtDownloader internal constructor(
     private val loading = HashMap<String, Deferred<ArtListing?>>()
     private val read = HashMap<String, Pair<ArtListing, Long>>()
     private val failedAt = HashMap<String, Long>()
+    private val githubListings = ConcurrentHashMap.newKeySet<String>()
+    @Volatile private var artServerDownUntil = Long.MIN_VALUE
+
+    private fun isArtServerOnCooldown(): Boolean = now() < artServerDownUntil
+
+    private fun markArtServerDown() {
+        artServerDownUntil = now() + ART_SERVER_COOLDOWN_MS
+    }
 
     /** Each game's box art file. */
     val boxes: StateFlow<Map<GameKey, File>> = store.boxes
@@ -211,6 +223,8 @@ class ArtDownloader internal constructor(
                 read.clear()
                 failedAt.clear()
             }
+            githubListings.clear()
+            artServerDownUntil = Long.MIN_VALUE
             listings.dropAll()
             request(store.known())
         }
@@ -333,8 +347,19 @@ class ArtDownloader internal constructor(
                 if (!store.makeRoom(keep, job.since)) return
                 unpaused()
                 val file = store.newTempFile()
+                val useGithub = isArtServerOnCooldown() || "$folder\n${kind.name}" in githubListings
+                val primaryUrl = if (useGithub) githubPictureUrl(folder, kind, name) else pictureUrl(folder, kind, name)
                 try {
-                    fetcher.picture(pictureUrl(folder, kind, name), kind, file)
+                    try {
+                        fetcher.picture(primaryUrl, kind, file)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        if (useGithub) throw e
+                        log("Artwork: $folder/${kind.folder}/$name failed on $ART_SERVER (${e.message}); trying GitHub")
+                        markArtServerDown()
+                        fetcher.picture(githubPictureUrl(folder, kind, name), kind, file)
+                    }
                     store.stored(key, kind, file)
                     got = true
                     break
@@ -427,24 +452,67 @@ class ArtDownloader internal constructor(
     private suspend fun fetchListing(folder: String, kind: ArtKind): ArtListing? {
         listings.get(folder, kind)?.let { return it }
         unpaused()
-        return try {
-            val names = parseArtListing(fetcher.listing(listingUrl(folder, kind)))
-            if (names.isEmpty()) {
-                log("Artwork: $folder/${kind.folder} listed no pictures")
-                null
-            } else {
-                listings.put(folder, kind, names)
-                ArtListing(names)
+        if (!isArtServerOnCooldown()) {
+            try {
+                val names = parseArtListing(fetcher.listing(listingUrl(folder, kind)))
+                if (names.isNotEmpty()) {
+                    listings.put(folder, kind, names)
+                    return ArtListing(names)
+                }
+                log("Artwork: $folder/${kind.folder} listed no pictures on $ART_SERVER; falling back to GitHub")
+                markArtServerDown()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: ArtLookupException) {
+                log("Artwork: $folder/${kind.folder} lookup timed out on $ART_SERVER (${e.message}); falling back to GitHub")
+                markArtServerDown()
+            } catch (e: ArtGone) {
+                log("Artwork: $folder/${kind.folder} gone on $ART_SERVER (${e.message}); falling back to GitHub")
+                markArtServerDown()
+            } catch (e: Exception) {
+                log("Artwork: $folder/${kind.folder} failed on $ART_SERVER (${e.message}); falling back to GitHub")
             }
+        }
+        return fetchGithubListing(folder, kind)
+    }
+
+    private suspend fun fetchGithubListing(folder: String, kind: ArtKind): ArtListing? {
+        unpaused()
+        return try {
+            val recursive = parseGithubRecursiveTree(fetcher.listing(githubTreeUrl(folder, recursive = true)))
+            if (!recursive.truncated) {
+                val fetchedAt = now()
+                for ((k, names) in recursive.byKind) {
+                    if (names.isNotEmpty()) {
+                        listings.put(folder, k, names)
+                        githubListings.add("$folder\n${k.name}")
+                    }
+                }
+                listingLock.withLock {
+                    for (k in ArtKind.entries) {
+                        if (k != ArtKind.LABEL) {
+                            read["$folder\n${k.name}"] = ArtListing(recursive.byKind[k].orEmpty()) to fetchedAt
+                        }
+                    }
+                }
+                return ArtListing(recursive.byKind[kind].orEmpty())
+            }
+            val rootTree = fetcher.listing(githubTreeUrl(folder, recursive = false))
+            val sha = parseGithubSubtreeSha(rootTree, kind.folder) ?: return ArtListing(emptyList())
+            val subtreeNames = parseGithubSubtreeFiles(fetcher.listing(githubSubtreeUrl(folder, sha)))
+            if (subtreeNames.isNotEmpty()) {
+                listings.put(folder, kind, subtreeNames)
+                githubListings.add("$folder\n${kind.name}")
+            }
+            ArtListing(subtreeNames)
         } catch (e: CancellationException) {
             throw e
         } catch (e: ArtLookupException) {
             throw e
         } catch (e: ArtGone) {
-            listings.put(folder, kind, emptyList())
             ArtListing(emptyList())
         } catch (e: Exception) {
-            log("Artwork: $folder/${kind.folder}: ${e.message}")
+            log("Artwork: GitHub $folder/${kind.folder}: ${e.message}")
             null
         }
     }
@@ -454,6 +522,7 @@ class ArtDownloader internal constructor(
             for (folder in folders) for (kind in ArtKind.entries) {
                 read.remove("$folder\n${kind.name}")
                 failedAt.remove("$folder\n${kind.name}")
+                githubListings.remove("$folder\n${kind.name}")
             }
         }
         listings.drop(folders)
@@ -461,6 +530,7 @@ class ArtDownloader internal constructor(
 
     companion object {
         private const val LISTING_FAILURE_MS = 60_000L
+        internal const val ART_SERVER_COOLDOWN_MS = 30L * 60_000L
 
         @Volatile private var instance: ArtDownloader? = null
 
@@ -501,6 +571,72 @@ fun listingUrl(folder: String, kind: ArtKind): String = "$ART_SERVER/${encodeUri
 /** The picture [name] in [folder]'s [kind]. */
 fun pictureUrl(folder: String, kind: ArtKind, name: String): String =
     "$ART_SERVER/${encodeUriComponent(folder)}/${kind.folder}/${encodeUriComponent(name)}.png"
+
+/** URI-encoded GitHub repository path segment in `libretro-thumbnails` for a system [folder]. */
+fun githubRepo(folder: String): String = encodeUriComponent(folder.replace(' ', '_'))
+
+/** GitHub git tree API URL for [folder] (`master`, recursive or root). */
+fun githubTreeUrl(folder: String, recursive: Boolean = true): String =
+    "https://api.github.com/repos/libretro-thumbnails/${githubRepo(folder)}/git/trees/master" +
+        if (recursive) "?recursive=1" else ""
+
+/** GitHub git subtree API URL for [folder] and a directory [sha]. */
+fun githubSubtreeUrl(folder: String, sha: String): String =
+    "https://api.github.com/repos/libretro-thumbnails/${githubRepo(folder)}/git/trees/$sha"
+
+/** Raw GitHub picture URL for [name] in [folder]'s [kind]. */
+fun githubPictureUrl(folder: String, kind: ArtKind, name: String): String =
+    "https://raw.githubusercontent.com/libretro-thumbnails/${githubRepo(folder)}/master/${kind.folder}/${encodeUriComponent(name)}.png"
+
+internal data class GithubTreeResult(val truncated: Boolean, val byKind: Map<ArtKind, List<String>>)
+
+internal fun parseGithubRecursiveTree(json: String): GithubTreeResult {
+    val root = JSONObject(json)
+    val truncated = root.optBoolean("truncated", false)
+    val tree = root.optJSONArray("tree") ?: JSONArray()
+    val prefixes = ArtKind.entries.map { it to "${it.folder}/" }
+    val grouped = HashMap<ArtKind, MutableList<String>>()
+    for (i in 0 until tree.length()) {
+        val entry = tree.getJSONObject(i)
+        if (entry.optString("type") != "blob") continue
+        val path = entry.optString("path")
+        for ((kind, prefix) in prefixes) {
+            if (path.startsWith(prefix)) {
+                val rest = path.substring(prefix.length)
+                if ('/' !in rest && rest.endsWith(".png")) {
+                    grouped.getOrPut(kind) { ArrayList() }.add(rest.removeSuffix(".png"))
+                }
+                break
+            }
+        }
+    }
+    return GithubTreeResult(truncated, grouped)
+}
+
+internal fun parseGithubSubtreeSha(json: String, folderName: String): String? {
+    val tree = JSONObject(json).optJSONArray("tree") ?: return null
+    for (i in 0 until tree.length()) {
+        val entry = tree.getJSONObject(i)
+        if (entry.optString("type") == "tree" && entry.optString("path") == folderName) {
+            return entry.optString("sha").ifEmpty { null }
+        }
+    }
+    return null
+}
+
+internal fun parseGithubSubtreeFiles(json: String): List<String> {
+    val tree = JSONObject(json).optJSONArray("tree") ?: return emptyList()
+    val names = ArrayList<String>()
+    for (i in 0 until tree.length()) {
+        val entry = tree.getJSONObject(i)
+        if (entry.optString("type") != "blob") continue
+        val path = entry.optString("path")
+        if ('/' !in path && path.endsWith(".png")) {
+            names.add(path.removeSuffix(".png"))
+        }
+    }
+    return names
+}
 
 /** JavaScript's encodeURIComponent, as Cartridge builds the server's URLs. */
 internal fun encodeUriComponent(text: String): String {
@@ -544,10 +680,10 @@ internal fun artDecodeSample(width: Int, height: Int, kind: ArtKind): Int? {
 
 /**
  * Fetches with [HttpURLConnection], as Phobos's update and driver downloads do: [userAgent], 15 s to connect and 30 s
- * to read, and no redirect followed, so every request goes to [ART_SERVER] or, for label scans, the LaunchBox
- * host ([ArtKind.LABEL]). The host is resolved first through
- * [resolver], bounded, so a platform lookup that hangs can't hold a worker; a fetch over a second is logged once with
- * its phases. A picture is scaled down to its kind's width with Android's own decoder.
+ * to read, and no redirect followed, so every request goes to [ART_SERVER], the GitHub `libretro-thumbnails` mirror
+ * (`api.github.com` / `raw.githubusercontent.com`), or, for label scans, the LaunchBox host ([ArtKind.LABEL]). The host
+ * is resolved first through [resolver], bounded, so a platform lookup that hangs can't hold a worker; a fetch over a
+ * second is logged once with its phases. A picture is scaled down to its kind's width with Android's own decoder.
  */
 internal class HttpArtFetcher(
     private val userAgent: String,
