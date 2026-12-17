@@ -171,7 +171,7 @@ auto GPU::Scanout::expandCompactToFull() -> void {
         for(u32 i = 0; i < div; i++) dst[i] = c;
       }
       if(dstY + 1 < OutputHeight) {
-        std::memcpy(dstRow0 + OutputPitch, dstRow0, activeWidth * sizeof(u32));
+        memcpy(dstRow0 + OutputPitch, dstRow0, activeWidth * sizeof(u32));
       }
     }
   }

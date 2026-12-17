@@ -372,7 +372,7 @@ auto Screen::refresh() -> void {
       }
     } else if(_progressive && _progressiveDouble) {
       if((y & 1) && y > yBegin && !_lineOverrideActive[y - 1]) {
-        std::memcpy(target, output + (y - 1) * width + xBegin, rowSpan * sizeof(u32));
+        memory::copy<u32>(target, output + (y - 1) * width + xBegin, rowSpan);
       } else {
         source = input + (y & ~1) * pitch + xBegin;
         for(u32 x = xBegin; x < xEnd; x++) {
