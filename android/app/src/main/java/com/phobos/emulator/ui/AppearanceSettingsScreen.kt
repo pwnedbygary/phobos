@@ -16,6 +16,8 @@ import androidx.compose.ui.unit.dp
 import com.phobos.emulator.data.CatalogBackdrop
 import com.phobos.emulator.data.CrtBackdropScene
 import com.phobos.emulator.data.EmulatorSettings
+import com.phobos.emulator.data.GameMediaDisplay
+import com.phobos.emulator.data.GameTitleDisplay
 import com.phobos.emulator.data.GlassBackdropScene
 import com.phobos.emulator.data.GlassEffects
 import com.phobos.emulator.data.MangaBackdropScene
@@ -73,6 +75,22 @@ fun AppearanceSettingsScreen(viewModel: MainViewModel, onBack: () -> Unit) {
                         options = PlatformIconPack.entries,
                         label = { it.label },
                         onSelect = { viewModel.setPlatformIconPack(it) },
+                    )
+                    SettingsDropdownItem(
+                        title = "Game display",
+                        description = settings.gameMediaDisplay.description,
+                        current = settings.gameMediaDisplay,
+                        options = GameMediaDisplay.entries,
+                        label = { it.label },
+                        onSelect = { viewModel.setGameMediaDisplay(it) },
+                    )
+                    SettingsDropdownItem(
+                        title = "Game titles",
+                        description = settings.gameTitleDisplay.description,
+                        current = settings.gameTitleDisplay,
+                        options = GameTitleDisplay.entries,
+                        label = { it.label },
+                        onSelect = { viewModel.setGameTitleDisplay(it) },
                     )
                     SettingsSwitchItem(
                         title = "Intro",

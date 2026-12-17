@@ -2,11 +2,19 @@ package com.phobos.emulator.util
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import com.phobos.emulator.data.GameTitleDisplay
 import java.security.MessageDigest
 
-/** The title to show for a game: the disc's own, if it has one, else the file's name. */
-fun displayTitle(fileName: String, discTitle: String?): String =
-    discTitle?.takeIf { it.isNotBlank() } ?: fileName
+/** The title to show for a game according to [mode]: the disc's own, if it has one, else the file's name. */
+fun displayTitle(
+    fileName: String,
+    discTitle: String?,
+    mode: GameTitleDisplay = GameTitleDisplay.ENGLISH,
+): String = when (mode) {
+    GameTitleDisplay.FILENAME -> fileName
+    GameTitleDisplay.UNTRANSLATED -> discTitle?.takeIf { it.isNotBlank() } ?: fileName
+    GameTitleDisplay.ENGLISH -> discTitle?.takeIf { it.isNotBlank() && !hasNonLatinScript(it) } ?: fileName
+}
 
 /** The cache key for a disc's icon: its URI, size and modification time, so a changed file gets a new icon.
  *  The URI's slashes are replaced so the key is a safe file name. */

@@ -28,7 +28,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
-import com.phobos.emulator.util.displayTitle
+import com.phobos.emulator.data.GameTitleDisplay
+import com.phobos.emulator.util.gameTitle
 
 /**
  * "Cart Options" for one game: shell finish and colour, written through [CartLooks] as a per-game entry in the
@@ -40,6 +41,7 @@ fun CartOptionsDialog(
     system: String,
     romName: String,
     romTitle: String? = null,
+    titleMode: GameTitleDisplay = GameTitleDisplay.ENGLISH,
     looksJson: String,
     onSave: (String) -> Unit,
     onDismiss: () -> Unit,
@@ -56,7 +58,7 @@ fun CartOptionsDialog(
         title = { Text("Cart Options") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
-                Text(displayTitle(romName, romTitle), style = MaterialTheme.typography.labelLarge)
+                Text(gameTitle(romName, romTitle, titleMode), style = MaterialTheme.typography.labelLarge)
                 Spacer(Modifier.height(12.dp))
                 Text("Finish", style = MaterialTheme.typography.labelMedium)
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {

@@ -97,6 +97,7 @@ import androidx.core.content.ContextCompat
 import coil.compose.AsyncImage
 import com.phobos.emulator.R
 import com.phobos.emulator.data.GameRecord
+import com.phobos.emulator.data.GameTitleDisplay
 import com.phobos.emulator.util.gameTitle
 import kotlinx.coroutines.delay
 import java.io.File
@@ -367,11 +368,13 @@ fun CartridgeGameTile(
     box: File?,
     width: Dp,
     modifier: Modifier = Modifier,
+    titleMode: GameTitleDisplay = GameTitleDisplay.ENGLISH,
+    allowBoxFallback: Boolean = true,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
-    val title = gameTitle(record.key.name, record.title)
+    val title = gameTitle(record.key.name, record.title, titleMode)
     val source = remember { MutableInteractionSource() }
     Column(
         modifier = modifier
@@ -394,7 +397,7 @@ fun CartridgeGameTile(
                 .border(1.dp, scheme.onBackground.copy(alpha = 0.08f), MaterialTheme.shapes.medium),
             contentAlignment = Alignment.Center,
         ) {
-            val image = picture ?: box
+            val image = picture ?: if (allowBoxFallback) box else null
             if (image != null) {
                 AsyncImage(
                     model = image,

@@ -1,5 +1,6 @@
 package com.phobos.emulator.ui.cartridge
 
+import com.phobos.emulator.data.GameTitleDisplay
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
@@ -27,5 +28,20 @@ class CartTitleTest {
     @Test
     fun anEmptyResultFallsBackToTheFile() {
         assertEquals("(USA)", cartTitle("(USA).zip"))
+    }
+
+    @Test
+    fun cartTitleRespectsGameTitleDisplayModes() {
+        val jpFile = "Boku no Natsuyasumi (Japan) [v1.1].iso"
+        val jpDisc = "ぼくのなつやすみ"
+        assertEquals("Boku no Natsuyasumi", cartTitle(jpFile, jpDisc, GameTitleDisplay.ENGLISH))
+        assertEquals("ぼくのなつやすみ", cartTitle(jpFile, jpDisc, GameTitleDisplay.UNTRANSLATED))
+        assertEquals("Boku no Natsuyasumi (Japan) [v1.1]", cartTitle(jpFile, jpDisc, GameTitleDisplay.FILENAME))
+
+        val enFile = "ULUS00000 (USA).iso"
+        val enDisc = "A PSP Title (USA)"
+        assertEquals("A PSP Title", cartTitle(enFile, enDisc, GameTitleDisplay.ENGLISH))
+        assertEquals("A PSP Title (USA)", cartTitle(enFile, enDisc, GameTitleDisplay.UNTRANSLATED))
+        assertEquals("ULUS00000 (USA)", cartTitle(enFile, enDisc, GameTitleDisplay.FILENAME))
     }
 }

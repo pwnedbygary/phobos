@@ -11,6 +11,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.phobos.emulator.art.BundledLabelIndex
 import com.phobos.emulator.art.LabelMatch
+import com.phobos.emulator.data.GameMediaDisplay
+import com.phobos.emulator.data.GameTitleDisplay
 import com.phobos.emulator.data.PlatformIconPack
 
 /**
@@ -54,12 +56,22 @@ fun CartsSettingsScreen(viewModel: MainViewModel, onBack: () -> Unit) {
                 }
             }
             item {
-                SettingsCategory("Game Carts") {
-                    SettingsSwitchItem(
-                        title = "3D Game Carts",
-                        description = "A system's games as their own 3D cartridges (or discs), and Library cards as carts. Off shows box art.",
-                        checked = settings.carts,
-                        onCheckedChange = { viewModel.setCarts(it) }
+                SettingsCategory("Games") {
+                    SettingsDropdownItem(
+                        title = "Game display",
+                        description = settings.gameMediaDisplay.description,
+                        current = settings.gameMediaDisplay,
+                        options = GameMediaDisplay.entries,
+                        label = { it.label },
+                        onSelect = { viewModel.setGameMediaDisplay(it) },
+                    )
+                    SettingsDropdownItem(
+                        title = "Game titles",
+                        description = settings.gameTitleDisplay.description,
+                        current = settings.gameTitleDisplay,
+                        options = GameTitleDisplay.entries,
+                        label = { it.label },
+                        onSelect = { viewModel.setGameTitleDisplay(it) },
                     )
                     SettingsSwitchItem(
                         title = "Real Label Scans",

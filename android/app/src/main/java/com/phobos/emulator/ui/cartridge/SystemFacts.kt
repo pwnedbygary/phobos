@@ -1,6 +1,7 @@
 package com.phobos.emulator.ui.cartridge
 
 import androidx.compose.ui.graphics.Color
+import com.phobos.emulator.data.GameTitleDisplay
 import com.phobos.emulator.ui.carts.CartShapes
 import com.phobos.emulator.util.displayTitle
 import com.phobos.emulator.util.romTitle
@@ -86,11 +87,19 @@ internal fun allSystemFacts(): List<SystemFacts> = facts.values.toList()
 
 
 /**
- * A file name as the room prints it: no extension, no region/version/revision tags and no disc number. The tags
- * stay in the record and the saves; only the page and the cart's label show the clean title.
+ * A file name as the room prints it: no extension, and (except in [GameTitleDisplay.FILENAME] or for a
+ * verbatim [GameTitleDisplay.UNTRANSLATED] disc title) no region/version/revision tags and no disc number.
+ * The tags stay in the record and the saves; only the page and the cart's label show the clean title.
  */
-fun cartTitle(fileName: String, discTitle: String? = null): String {
-    val base = displayTitle(romTitle(fileName), discTitle)
+fun cartTitle(
+    fileName: String,
+    discTitle: String? = null,
+    mode: GameTitleDisplay = GameTitleDisplay.ENGLISH,
+): String {
+    val fileBase = romTitle(fileName)
+    if (mode == GameTitleDisplay.FILENAME) return fileBase
+    if (mode == GameTitleDisplay.UNTRANSLATED && !discTitle.isNullOrBlank()) return discTitle
+    val base = displayTitle(fileBase, discTitle, mode)
     val cleaned = base
         .replace(Regex("""\s*[\[(][^\])]*[\])]"""), "")
         .replace(Regex("""\s{2,}"""), " ")

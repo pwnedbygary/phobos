@@ -102,10 +102,11 @@ class CartRenderer(
         nativeSurface = null
     }
 
-    /** Shows [shape] (a cart GLB name) or, when [disc] is set, a disc GLB name; null clears the view. */
+    /** Shows [shape] (a cart GLB name), a disc GLB when [disc] is set, or a 3D box GLB when [asBox] is set; null clears the view. */
     fun show(
         shape: String?,
         disc: Boolean = false,
+        asBox: Boolean = false,
         look: LookResolver.Look? = null,
         wear: Int = 0,
         label: android.graphics.Bitmap? = null,
@@ -139,7 +140,12 @@ class CartRenderer(
             }
             return
         }
-        val cart = if (disc) owner.disc(shape) else owner.cart(shape)
+        val shellMode = if (asBox || disc) CartGlbLabelPatch.ShellMode.OPAQUE else CartGlbLabelPatch.shellModeFor(look?.finish)
+        val cart = when {
+            asBox -> owner.box(shape)
+            disc -> owner.disc(shape)
+            else -> owner.cart(shape, shellMode)
+        }
         if (cart != null) {
             scene.addEntities(cart.entities)
             val previous = lookTextures.toList()
@@ -147,11 +153,12 @@ class CartRenderer(
             lookTextures += CartMaterials.apply(
                 owner.engine,
                 cart.entities,
-                look,
-                wear,
+                if (asBox) null else look,
+                if (asBox) 0 else wear,
                 label,
                 CartShellPalette.forShape(shape),
                 shape = shape,
+                context = context,
             )
             if (previous.isNotEmpty()) {
                 runCatching { owner.engine.flushAndWait() }
