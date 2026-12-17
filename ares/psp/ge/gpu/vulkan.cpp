@@ -1136,8 +1136,8 @@ struct VulkanBackend : GPU::Backend {
   }
 
   //The pictures a move takes the source's pixels into (width x height of its colors, stencilWidth x height of its
-  //stencils), and the set that samples them: made afresh where they're smaller, the old ones destroyed once the runs
-  //that use them are done
+  //stencils, in the GPU's pixels: the source's scale x scale above 1x), and the set that samples them: made afresh
+  //where they're smaller, the old ones destroyed once the runs that use them are done
   auto moveStage(u32 width, u32 height, u32 stencilWidth) -> bool {
     if(width <= moveWidth && height <= moveHeight && stencilWidth <= moveStencilWidth && moveSet) return true;
     if(moveSet || moveColors.image || moveStencils.image) {
@@ -1192,10 +1192,10 @@ struct VulkanBackend : GPU::Backend {
     for(u32 bit = 0; bit < (format == 2 ? 4u : 8u); bit++) draw(1 << bit, (format == 2 ? 0x11 : 1) << bit);
   }
 
-  //A Move (move.frag): the source's rectangle, one of each pixel's colors and its stencils' rows through the
-  //middle of each (as a read back for memory takes them), taken into pictures of the PSP's size, through the slot's
-  //staging buffer at stencils for the stencils (all their rows in one copy, which a driver may record as one blit
-  //each; none for a 5650 source, whose colors are all it takes), then drawn
+  //A Move (move.frag): the source's rectangle, all its colors and stencils at the GPU's resolution (scale x scale
+  //texels a PSP pixel), taken into pictures of that size, through the slot's staging buffer at stencils for the
+  //stencils (all their rows in one copy, which a driver may record as one blit each; none for a 5650 source, whose
+  //colors are all it takes), then drawn
   //into the target's rectangle, each pixel the source's at its bytes (where they're the rectangle's): the colors
   //and the stencil at once (stencilExport), or the colors and then the stencil's bits (stencilBits()); or (parts 2)
   //into its depth, by the DEPTH module's pipeline, the depth alone written.
@@ -1203,7 +1203,7 @@ struct VulkanBackend : GPU::Backend {
     -> void {
     if(c.parts == 2 && !moveDepthPipeline) return;
     u32 width = c.sourceWidth, height = c.sourceHeight, pitch = movedPitch(c);
-    if(!moveStage(width, height, pitch)) return void(lost = true);
+    if(!moveStage(width * scale, height * scale, pitch)) return void(lost = true);
     constexpr auto DepthStencil = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
     constexpr auto Source = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, Destination = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     constexpr auto Read = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -1218,17 +1218,9 @@ struct VulkanBackend : GPU::Backend {
       transitions(commands, {{from.color.image, Color, ColorLayout, Source},
                              {moveColors.image, Color, VK_IMAGE_LAYOUT_UNDEFINED, Destination}});
     }
-    if(scale == 1) {
-      VkImageCopy region{{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, offset, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {},
-                         {width, height, 1}};
-      vk.vkCmdCopyImage(commands, from.color.image, Source, moveColors.image, Destination, 1, &region);
-    } else {  //(shrunk as a read back for memory is: one of each pixel's scale x scale)
-      VkImageBlit blit{{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-                       {offset, {offset.x + s32(width * scale), offset.y + s32(height * scale), 1}},
-                       {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{0, 0, 0}, {s32(width), s32(height), 1}}};
-      vk.vkCmdBlitImage(commands, from.color.image, Source, moveColors.image, Destination, 1, &blit,
-                        VK_FILTER_NEAREST);
-    }
+    VkImageCopy region{{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, offset, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {},
+                       {width * scale, height * scale, 1}};
+    vk.vkCmdCopyImage(commands, from.color.image, Source, moveColors.image, Destination, 1, &region);
     if(!stenciled) {
       transitions(commands, {{from.color.image, Color, Source, ColorLayout},
                              {moveColors.image, Color, Destination, Read},
@@ -1245,9 +1237,8 @@ struct VulkanBackend : GPU::Backend {
                              {moveColors.image, Color, Destination, Read},
                              {from.depth.image, DepthStencil, Source, DepthLayout},
                              {moveStencils.image, Color, VK_IMAGE_LAYOUT_UNDEFINED, Destination}}, &copied);
-      //(each pixel's middle row: every scale-th of the rows, from the middle of the first pixel's)
-      VkBufferImageCopy stencilCopy{stencils + u64(scale / 2) * pitch, pitch * scale, 0, {Color, 0, 0, 1}, {},
-                                    {width * scale, height, 1}};
+      //(all its rows, as they came from the source: one copy)
+      VkBufferImageCopy stencilCopy{stencils, pitch, 0, {Color, 0, 0, 1}, {}, {width * scale, height * scale, 1}};
       vk.vkCmdCopyBufferToImage(commands, slot.staging.buffer, moveStencils.image, Destination, 1, &stencilCopy);
       transition(commands, moveStencils.image, Color, Destination, Read);
     }
