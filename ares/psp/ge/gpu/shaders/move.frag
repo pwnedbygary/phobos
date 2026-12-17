@@ -1,12 +1,13 @@
 //A frame buffer's pixels moved from one target into another whose rows are the same bytes (docs/psp-gpu-renderers.md,
 //"Owned until needed"): what putting them back in memory and filling the other from memory would leave there, done
-//on the GPU. The source's pixels, one of each of the PSP's (the one a read back takes: at the middle of its scale x
-//scale), come as two pictures of a rectangle of them at the PSP's size: the colors, and the stencils, a row of the
-//target's at a time (scale x the width, of which the pixel's is at its middle). Each of the target's pixels is the
+//on the GPU. The source's rectangle comes as two full-resolution pictures, each PSP pixel scale x scale of them: the
+//colors, and the stencils (all the source's rows). Each of the target's pixels at each of its subpixels is the
 //source's at its bytes (its rows may be another number of bytes than the target's: the same memory as frame buffers
-//of two widths), where they're the rectangle's: narrowed to the source's format as memory keeps it (the stencil its
-//alpha), the bytes taken as the target's format, and widened as a fill widens them (gpu.cpp's narrowTarget() and
-//widenTarget()). Elsewhere the target's pixel stays as it is.
+//of two widths), at the source pixel's own subpixel (g / scale pixel, g % scale subpixel: the same at scale 1, the
+//middle subpixel scale / 2 where a PSP pixel is narrowed to one for memory and for 1x read backs): where it's the
+//rectangle's, narrowed to the source's format as memory keeps it (the stencil its alpha), the bytes taken as the
+//target's format, and widened as a fill widens them (gpu.cpp's narrowTarget() and widenTarget()). Elsewhere the
+//target's pixel stays as it is.
 //
 //The colors are written as they are; the stencil, which a shader can't write, a bit at a time as copy.frag does, or
 //with them where the GPU lets a shader give the stencil's value (EXPORT: VK_EXT_shader_stencil_export).
@@ -44,10 +45,11 @@ layout(set = 0, binding = 1) uniform usampler2D stencils;
 
 layout(location = 0) out vec4 outColor;
 
-//The source's pixel (the rectangle's column and row) as memory keeps it
-uint narrowed(int column, int row) {
-  uvec4 c = uvec4(texelFetch(colors, ivec2(column, row), 0) * 255.0 + 0.5);
-  uint s = texelFetch(stencils, ivec2(column * int(push.scale) + int(push.scale) / 2, row), 0).r;
+//The source's pixel (the rectangle's column and row) at subpixel sub, as memory keeps it
+uint narrowed(int column, int row, ivec2 sub) {
+  ivec2 p = ivec2(column, row) * int(push.scale) + sub;
+  uvec4 c = uvec4(texelFetch(colors, p, 0) * 255.0 + 0.5);
+  uint s = texelFetch(stencils, p, 0).r;
   uint format = push.formats & 255u;
   if(format == 0u) return c.r >> 3 | c.g >> 2 << 5 | c.b >> 3 << 11;
   if(format == 1u) return c.r >> 3 | c.g >> 3 << 5 | c.b >> 3 << 10 | s >> 7 << 15;
@@ -58,7 +60,9 @@ uint narrowed(int column, int row) {
 uint widened(uint value, uint bits) { return value << (8u - bits) | value >> (2u * bits - 8u); }
 
 void main() {
-  ivec2 at = ivec2(gl_FragCoord.xy - vec2(push.origin)) / int(push.scale);
+  ivec2 g = ivec2(gl_FragCoord.xy - vec2(push.origin));
+  ivec2 at = g / int(push.scale);
+  ivec2 sub = g - at * int(push.scale);
   uint from = push.formats & 255u, to = push.formats >> 8;
   int bytes = to == 3u ? 4 : 2, sourceBytes = from == 3u ? 4 : 2;
 #if defined(DEPTH)
@@ -79,14 +83,14 @@ void main() {
   if(column < push.box.x || column > push.box.z || row < push.box.y || row > push.box.w) discard;
   column -= push.box.x, row -= push.box.y;
 #if defined(DEPTH)
-  uint depth = narrowed(column, row);
+  uint depth = narrowed(column, row, sub);
   if(sourceBytes == 4) depth = depth >> uint(inRow & 2) * 8u & 0xffffu;  //(half of one)
   gl_FragDepth = float(depth) * (1.0 / 65536.0);                          //(as draw.frag's DEPTHS has them)
 #else
   uint p;
-  if(bytes == sourceBytes) p = narrowed(column, row);                                 //(a pixel for a pixel)
-  else if(bytes == 4) p = narrowed(column, row) | narrowed(column + 1, row) << 16;     //(two for one)
-  else p = narrowed(column, row) >> uint(inRow & 2) * 8u & 0xffffu;                    //(half of one)
+  if(bytes == sourceBytes) p = narrowed(column, row, sub);                                 //(a pixel for a pixel)
+  else if(bytes == 4) p = narrowed(column, row, sub) | narrowed(column + 1, row, sub) << 16; //(two for one)
+  else p = narrowed(column, row, sub) >> uint(inRow & 2) * 8u & 0xffffu;                    //(half of one)
   uvec4 c;
   if(to == 0u) c = uvec4(widened(p & 31u, 5u), widened(p >> 5 & 63u, 6u), widened(p >> 11 & 31u, 5u), 0u);
   else if(to == 1u) c = uvec4(widened(p & 31u, 5u), widened(p >> 5 & 31u, 5u), widened(p >> 10 & 31u, 5u),

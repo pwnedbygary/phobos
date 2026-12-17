@@ -2260,6 +2260,86 @@ static auto gpuStridedMoves() -> void {
   gpu->resolution(1);
 }
 
+//Above 1x, a move keeps the subpixels inside each PSP pixel: a diagonal triangle edge's colors at scale x scale
+//(each subpixel its own) moved from one target into another over the same pages (an 8888 target 16 rows down), not
+//shrunk to one color a pixel. The picture read back at that scale still has distinct subpixels along the edge, as
+//the same triangle drawn straight into another target has them.
+static auto gpuMoveSubpixels() -> void {
+  auto gpu = renderer();
+  if(!gpu) return;
+  if(!gpu->backend->moves) return skip("vulkan-moves", "the GPU doesn't move pixels between targets");
+  constexpr u32 Source = 0x6'0000, Reference = 0x7'0000;  //(page-aligned, where no other test draws)
+  constexpr u32 Black = 0xff00'0000u, Red = 0xff00'00ffu;
+  struct Vertex { float u, v; u32 color; float x, y, z; };
+  for(u32 scale : {2u, 3u}) {
+    if(!scaleTaken(gpu, scale)) break;
+    gpu->resolution(scale);
+    System hardware;
+    hardware.ge.setRenderer(gpu);
+    auto triangle = [&](float y) {
+      u32 to = GPUVertices;
+      for(auto v : {Vertex{0, 0, Red, 8, y, 0}, Vertex{0, 0, Red, 8, y + 32, 0},
+                    Vertex{0, 0, Red, 36, y + 32, 0}}) {
+        for(u32 word : {bitsOf(v.u), bitsOf(v.v), v.color, bitsOf(v.x), bitsOf(v.y), bitsOf(v.z)}) {
+          hardware.memory.write(4, to, word), to += 4;
+        }
+      }
+      hardware.ge.vertexAddress = GPUVertices;
+      hardware.ge.primitive(GE::Triangles, 3);
+    };
+    //(a right triangle from (8, 16) to (36, 48): its hypotenuse is the diagonal edge, x = 8 + 7/8 (y - 16))
+    prepare(hardware, Source, 3);
+    sprite(hardware, {{{0, 0, 0, 0}, {0, 0, 64, 48}}, Black});
+    triangle(16);
+    u64 moves = stats(gpu).moves;
+    //(another 8888 target 16 rows down, over the same pages: a strip at the right draws in rows the source owns,
+    //moving the source's rows 16-47 into it as rows 0-31)
+    prepare(hardware, Source + 0x1000, 3);
+    sprite(hardware, {{{0, 0, 60, 0}, {0, 0, 63, 48}}, 0xff00'ff00});
+    CHECK(stats(gpu).moves > moves, true);
+    //(the same triangle drawn straight into a target above by 16 rows: what the moved picture must be)
+    prepare(hardware, Reference, 3);
+    sprite(hardware, {{{0, 0, 0, 0}, {0, 0, 64, 48}}, Black});
+    triangle(0);
+    std::vector<u32> moved, reference;
+    CHECK(gpu->picture(Source + 0x1000, 64, 3, 64, 48, moved, scale), true);
+    CHECK(gpu->picture(Reference, 64, 3, 64, 48, reference, scale), true);
+    CHECK(moved.size(), u64(64 * 48) * scale * scale);
+    CHECK(reference.size(), moved.size());
+    u32 apart = 0, mixed = 0;
+    std::vector<u32> lastRed(32);
+    for(u32 y = 0; y < 32 && moved.size() == reference.size(); y++) {
+      for(u32 x = 0; x < 60; x++) {  //(past the strip that triggered the move)
+        bool red = false, black = false;
+        for(u32 sy = 0; sy < scale; sy++) {
+          for(u32 sx = 0; sx < scale; sx++) {
+            u64 at = (y * scale + sy) * 64 * scale + x * scale + sx;
+            u32 got = moved[at], wanted = reference[at];
+            if(got != wanted && apart++ < 4) {
+              std::printf("  %ux, (%u, %u) + (%u, %u): %08x, the reference's %08x\n", scale, x, y, sx, sy, got,
+                          wanted);
+            }
+            red = red || got == Red, black = black || got == Black;
+          }
+        }
+        mixed += red && black;
+        if(red) lastRed[y] = x;
+      }
+    }
+    CHECK(apart, 0u);
+    if(mixed < 8) std::printf("  %ux: %u pixels along the diagonal have distinct subpixels\n", scale, mixed);
+    CHECK(mixed >= 8, true);
+    //(the diagonal: its edge near column 8 at the top row and 35 at the last, never moving left)
+    CHECK(lastRed[0] >= 7 && lastRed[0] <= 9, true);
+    CHECK(lastRed[31] >= 34 && lastRed[31] <= 36, true);
+    u32 geometry = 0;
+    for(u32 y = 1; y < 32; y++) geometry += lastRed[y] < lastRed[y - 1];
+    CHECK(geometry, 0u);
+    hardware.ge.setRenderer(nullptr);
+  }
+  gpu->resolution(1);
+}
+
 //Vertices read from VRAM the GPU drew over (two points whose vertices, through mode, an 8888 color and 16-bit
 //positions, are the pixels of a sprite drawn just before, read in a row and by indices, those also past the PRIM's
 //two vertices from the first, which are then in the page before, which nothing draws): the GPU's pixels put back
@@ -6445,6 +6525,7 @@ auto gpuTests() -> Tests {
     {"gpu a PRIM it refuses among the drawing threads: drawn in order, the GPU's pages kept", gpuRefusedAmongThreads},
     {"gpu the same memory as frame buffers of other formats and places: moved on the GPU", gpuMoves},
     {"gpu the same memory as frame buffers of other row widths: moved on the GPU", gpuStridedMoves},
+    {"gpu pixels moved between targets above 1x: subpixels along a diagonal edge kept", gpuMoveSubpixels},
     {"gpu frame buffers side by side in one target's rows", gpuSideBySide},
     {"gpu vertices and a list read from what it drew, and pages given back without a finish", gpuVerticesDrawn},
     {"gpu a block transfer over pixels it drew: memory's at once, nothing finished", gpuTransferOver},
