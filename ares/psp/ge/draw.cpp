@@ -210,31 +210,31 @@ static auto pixelsAcross(const s64 (&at)[3], s32 first, s32 last) -> s64 {
 //hot functions that meet it, which with "Fast" count its pixels alone (GE::owe()), as they did before. A triangle
 //meshTriangles() hands on whole: its texels as transformRest() would place them (texture mapping 0; the others counted
 //as a texel a pixel), none worked out for an untextured one.
-[[gnu::noinline]] static auto oweMeshTriangle(GE& ge, const GE::Look& look, const GE::Transform& t, const GE::Vertex& a,
-                                              const GE::Vertex& b, const GE::Vertex& c, s64 area, const s64 (&x)[3],
-                                              const s64 (&y)[3], const Sixteenths& inside) -> void {
+static auto oweMeshTriangle(GE& ge, const GE::PrimTiming& pt, bool mapUv, f64 uScale, f64 uOffset, f64 vScale,
+                            f64 vOffset, const GE::Vertex& a, const GE::Vertex& b, const GE::Vertex& c, s64 area,
+                            const s64 (&x)[3], const s64 (&y)[3], const Sixteenths& inside,
+                            const GE::PixelState& r) -> void {
   f64 texels = 1;
   GE::TexelsRead box;
-  if(look.textured && t.mapMode == 0) {
+  if(mapUv) {
     const GE::Vertex* corners[3] = {&a, &b, &c};
     f64 u[3], v[3];
     for(u32 k : range(3)) {
-      u[k] = (f64(corners[k]->u) * t.textureScale[0] + t.textureOffset[0]) * t.textureWidth;
-      v[k] = (f64(corners[k]->v) * t.textureScale[1] + t.textureOffset[1]) * t.textureHeight;
+      u[k] = f64(corners[k]->u) * uScale + uOffset;
+      v[k] = f64(corners[k]->v) * vScale + vOffset;
     }
     texels = std::abs((u[1] - u[0]) * (v[2] - v[0]) - (v[1] - v[0]) * (u[2] - u[0])) / (std::abs(area) / 256.0);
     box = {std::min({u[0], u[1], u[2]}), std::min({v[0], v[1], v[2]}), std::max({u[0], u[1], u[2]}),
            std::max({v[0], v[1], v[2]})};
   }
-  auto& r = look.pixel;
-  ge.owePrimitive(look, pixelsInside(x, y, inside), pixelsAcross(y, r.top, r.bottom), pixelsAcross(x, r.left, r.right),
+  ge.owePrimitive(pt, pixelsInside(x, y, inside), pixelsAcross(y, r.top, r.bottom), pixelsAcross(x, r.left, r.right),
                   texels, box, 4);
 }
 //A triangle placed already (placedTriangle()), its texels where 3D's texture mapping doesn't take them from elsewhere
 //(mapped), as meshTriangles() counts them.
-[[gnu::noinline]] static auto owePlacedTriangle(GE& ge, const GE::Look& look, const GE::Vertex& a, const GE::Vertex& b,
-                                                const GE::Vertex& c, bool mapped, s64 area, const s64 (&x)[3],
-                                                const s64 (&y)[3]) -> void {
+static auto owePlacedTriangle(GE& ge, const GE::Look& look, const GE::Vertex& a, const GE::Vertex& b,
+                              const GE::Vertex& c, bool mapped, s64 area, const s64 (&x)[3],
+                              const s64 (&y)[3]) -> void {
   f64 texels = 1;
   GE::TexelsRead box;
   if(look.textured && mapped) {
@@ -247,8 +247,8 @@ static auto pixelsAcross(const s64 (&at)[3], s32 first, s32 last) -> s64 {
                   texels, box, 4);
 }
 //A sprite (rectangle()): its texels a pixel its texture's area over its own.
-[[gnu::noinline]] static auto oweSprite(GE& ge, const GE::Look& look, const GE::Vertex& from, const GE::Vertex& to,
-                                        const GE::Job& job, bool covers) -> void {
+static auto oweSprite(GE& ge, const GE::Look& look, const GE::Vertex& from, const GE::Vertex& to,
+                      const GE::Job& job, bool covers) -> void {
   s64 columns = covers ? job.lastX - job.firstX + 1 : 0, rows = covers ? job.lastY - job.firstY + 1 : 0;
   f64 texels = 1;
   GE::TexelsRead box;
@@ -261,25 +261,59 @@ static auto pixelsAcross(const s64 (&at)[3], s32 first, s32 last) -> s64 {
   ge.owePrimitive(look, u64(columns * rows), rows, columns, texels, box, 3, true);
 }
 
+auto GE::primTiming(const Look& look, bool sprite) const -> PrimTiming {
+  PrimTiming pt;
+  auto& p = look.pixel;
+  pt.pixelRateWide = p.format == 3 ? Cost::Pixel32 : Cost::Pixel16;
+  pt.depthPixel = (p.format == 3 && (p.clear ? p.clearDepth : p.depthTest)) ? Cost::DepthPixel : 0.0;
+  pt.textured = look.textured;
+  pt.wide16 = p.format != 3;
+  pt.sprite = sprite;
+  if(look.textured) {
+    auto& t = look.texture;
+    pt.bits = t.format < 8 ? TexelBits[t.format] : t.format == 8 ? 4 : 8;
+    u32 physical = t.address & 0x1fff'ffff;
+    pt.vram = physical >= Memory::VRAMBase && physical < Memory::VRAMBase + Memory::VRAMWindow;
+    pt.levels = commands[TextureMode] >> 16 & 7;
+    pt.bias = f64(s8(commands[TextureLevel] >> 16)) / 16;
+    pt.levelMode = commands[TextureLevel] & 3;
+    pt.baseWidth = std::min<u32>(t.width, 512);
+    pt.baseHeight = std::min<u32>(t.height, 512);
+    pt.swizzled = t.swizzled;
+    pt.compressed = t.format >= 8;
+    pt.indices = pt.bits <= 8;
+    pt.threshold = pt.indices ? Cost::WideIndices : Cost::WideTexels;
+    const f64* rate = t.format == 7 ? Cost::Clut32FetchByte : Cost::FetchByte;
+    pt.fetchRate = rate[(pt.vram ? 2 : 0) + !pt.swizzled];
+    pt.from0 = pt.vram ? 3 : pt.swizzled ? 0 : pt.baseWidth * pt.baseHeight * pt.bits / 8 > Cost::SmallBytes ? 2 : 1;
+    pt.narrowRate0 = sprite ? Cost::TexelByte[pt.indices][pt.from0][0] : Cost::TriangleTexelByte[pt.indices][pt.from0];
+    pt.wideRate0 = Cost::TexelByte[pt.indices][pt.from0][1];
+  }
+  return pt;
+}
+
+auto GE::owePrimitive(const Look& look, u64 pixels, s64 rows, s64 columns, f64 texels, const TexelsRead& box,
+                      f64 entries, bool sprite) -> void {
+  owePrimitive(primTiming(look, sprite), pixels, rows, columns, texels, box, entries);
+}
+
 //A primitive met with the PSP's timing: what Sony's peaks count of it, and its time in the GE's back end (Cost), handed
 //on through the queue between the two ends (pipeItem()) with the front end's work since the last item and its share of
 //its PRIM's vertices' work: setting it up; its rows, each the longer of the least a row takes and its pixels' (columns:
 //its box's width there, which decides how fast they go); the depth test's; and its texels' (texelClocks()).
-auto GE::owePrimitive(const Look& look, u64 pixels, s64 rows, s64 columns, f64 texels, const TexelsRead& box,
-                      f64 entries, bool sprite) -> void {
+auto GE::owePrimitive(const PrimTiming& pt, u64 pixels, s64 rows, s64 columns, f64 texels, const TexelsRead& box,
+                      f64 entries) -> void {
   owedPixels += pixels, owedPrimitives++;  //(what Sony's peaks count, for the GE profile)
-  auto& p = look.pixel;
   f64 back = Cost::Primitive;
   if(pixels && rows > 0) {
-    f64 rate = columns <= Cost::NarrowColumns ? Cost::NarrowPixel : p.format == 3 ? Cost::Pixel32 : Cost::Pixel16;
+    f64 rate = columns <= Cost::NarrowColumns ? Cost::NarrowPixel : pt.pixelRateWide;
     back += f64(rows) * std::max(Cost::Row, f64(pixels) / f64(rows) * rate);
-    if(p.format == 3 && (p.clear ? p.clearDepth : p.depthTest)) back += f64(pixels) * Cost::DepthPixel;
-    if(look.textured) {
-      f64 texelTime = texelClocks(look, pixels, texels, box, sprite);
+    if(pt.depthPixel > 0) back += f64(pixels) * pt.depthPixel;
+    if(pt.textured) {
+      f64 texelTime = texelClocks(pt, pixels, texels, box);
       back += texelTime;
       if constexpr(Cost::Contended) {  //(all of the back end's clocks counted below)
-        u32 at = look.texture.address & 0x1fff'ffff;
-        if(at < Memory::VRAMBase || at >= Memory::VRAMBase + Memory::VRAMWindow) ramClocks[2] += texelTime;
+        if(!pt.vram) ramClocks[2] += texelTime;
       }
     }
   }
@@ -288,12 +322,13 @@ auto GE::owePrimitive(const Look& look, u64 pixels, s64 rows, s64 columns, f64 t
     share = pipe.vertices / pipe.left;
     pipe.pending += share, pipe.vertices -= share, pipe.left--;
   }
-  if(look.textured && share > 0) {
-    u32 physical = look.texture.address & 0x1fff'ffff;
-    if(physical < Memory::VRAMBase || physical >= Memory::VRAMBase + Memory::VRAMWindow) back += share * Cost::RamShare;
-  }
+  if(pt.textured && share > 0 && !pt.vram) back += share * Cost::RamShare;
   otherWork(back);
   pipeItem(back, entries);
+}
+
+auto GE::texelClocks(const Look& look, u64 pixels, f64 texels, const TexelsRead& box, bool sprite) -> f64 {
+  return texelClocks(primTiming(look, sprite), pixels, texels, box);
 }
 
 //A primitive's texels' time (Cost::FetchByte, TexelByte), at the mipmap level TEX_LEVEL chooses. The texels it may read
@@ -301,21 +336,17 @@ auto GE::owePrimitive(const Look& look, u64 pixels, s64 rows, s64 columns, f64 t
 //primitive reading more brings in its bytes as the pixels take them: the texels a pixel covers (texels: the texture's
 //area over the pixels'), but for a texture repeating across the primitive, whose repeats on a row come from the cache;
 //at a rate by where they come from, the texel's size and whether its rows read wide.
-auto GE::texelClocks(const Look& look, u64 pixels, f64 texels, const TexelsRead& box, bool sprite) -> f64 {
-  auto& t = look.texture;
-  u32 bits = t.format < 8 ? TexelBits[t.format] : t.format == 8 ? 4 : 8;
-  u32 physical = t.address & 0x1fff'ffff;
-  bool vram = physical >= Memory::VRAMBase && physical < Memory::VRAMBase + Memory::VRAMWindow;
+auto GE::texelClocks(const PrimTiming& pt, u64 pixels, f64 texels, const TexelsRead& box) -> f64 {
+  u32 bits = pt.bits;
   f64 perPixel = std::isfinite(texels) ? std::clamp(texels, 0.0, Cost::TexelsMost) : 1.0;
-  u32 level = 0, levels = commands[TextureMode] >> 16 & 7;
-  if(levels && std::isfinite(texels) && texels > 0) {
-    f64 bias = f64(s8(commands[TextureLevel] >> 16)) / 16;
-    f64 chosen = (commands[TextureLevel] & 3) == 1 ? bias : 0.5 * std::log2(texels) + bias;
-    level = u32(std::clamp(std::floor(chosen + 0.5), 0.0, f64(levels)));
+  u32 level = 0;
+  if(pt.levels && std::isfinite(texels) && texels > 0) {
+    f64 chosen = pt.levelMode == 1 ? pt.bias : 0.5 * std::log2(texels) + pt.bias;
+    level = u32(std::clamp(std::floor(chosen + 0.5), 0.0, f64(pt.levels)));
     perPixel = std::clamp(texels / f64(1u << 2 * level), 0.0, Cost::TexelsMost);
   }
-  f64 width = std::max(1u, std::min<u32>(t.width, 512) >> level);
-  f64 height = std::max(1u, std::min<u32>(t.height, 512) >> level);
+  f64 width = std::max(1u, pt.baseWidth >> level);
+  f64 height = std::max(1u, pt.baseHeight >> level);
   f64 scale = 1.0 / f64(1u << level);
   bool known = box.u1 >= box.u0 && box.v1 >= box.v0;
   f64 span = known ? (box.u1 - box.u0) * scale : 0;  //the level's texels a row spans
@@ -329,7 +360,7 @@ auto GE::texelClocks(const Look& look, u64 pixels, f64 texels, const TexelsRead&
   };
   f64 u0, u1, v0, v1;
   fetches(box.u0, box.u1, width, std::min(128.0 / bits, width), u0, u1);
-  fetches(box.v0, box.v1, height, t.swizzled ? std::min(8.0, height) : 1.0, v0, v1);
+  fetches(box.v0, box.v1, height, pt.swizzled ? std::min(8.0, height) : 1.0, v0, v1);
   f64 region = (u1 - u0) * (v1 - v0) * bits / 8;
   if(region <= Cost::CacheBytes) {
     auto& c = texelCache;
@@ -342,8 +373,7 @@ auto GE::texelClocks(const Look& look, u64 pixels, f64 texels, const TexelsRead&
     }
     f64 fresh = region - inside, clocks = 0;
     if(fresh > 0) {
-      const f64* rate = t.format == 7 ? Cost::Clut32FetchByte : Cost::FetchByte;
-      clocks = (c.fetched ? 0 : Cost::FetchFixed) + fresh * rate[(vram ? 2 : 0) + !t.swizzled];
+      clocks = (c.fetched ? 0 : Cost::FetchFixed) + fresh * pt.fetchRate;
       c.fetched = true;
     }
     if(held) {
@@ -357,19 +387,21 @@ auto GE::texelClocks(const Look& look, u64 pixels, f64 texels, const TexelsRead&
   texelCache = {0, 0, 0, 0, true};  //(holding the last of what it streamed)
   f64 shrunk = perPixel <= Cost::ShrunkMost ? perPixel : std::sqrt(perPixel * Cost::ShrunkMost);
   f64 narrow = f64(pixels) * shrunk * reuse * bits / 8, wide = f64(pixels) * std::sqrt(perPixel) * reuse * bits / 8;
-  if(t.format >= 8) return wide * Cost::CompressedByte;
+  if(pt.compressed) return wide * Cost::CompressedByte;
   f64 distinct = std::min(span, width);
-  bool indices = bits <= 8;
-  f64 threshold = indices ? Cost::WideIndices : Cost::WideTexels;
   f64 rowsWide = 0;
-  if(distinct > threshold) {
-    f64 narrowRows = (threshold / distinct) * (threshold / distinct);
-    if(look.pixel.format != 3) narrowRows *= 1 - Cost::TriangleWide16;
-    rowsWide = sprite ? 1 : 1 - narrowRows;
+  if(distinct > pt.threshold) {
+    f64 narrowRows = (pt.threshold / distinct) * (pt.threshold / distinct);
+    if(pt.wide16) narrowRows *= 1 - Cost::TriangleWide16;
+    rowsWide = pt.sprite ? 1 : 1 - narrowRows;
   }
-  u32 from = vram ? 3 : t.swizzled ? 0 : width * height * bits / 8 > Cost::SmallBytes ? 2 : 1;
-  f64 narrowRate = sprite ? Cost::TexelByte[indices][from][0] : Cost::TriangleTexelByte[indices][from];
-  return (1 - rowsWide) * narrow * narrowRate + rowsWide * wide * Cost::TexelByte[indices][from][1];
+  f64 narrowRate = pt.narrowRate0, wideRate = pt.wideRate0;
+  if(level > 0) {
+    u32 from = pt.vram ? 3 : pt.swizzled ? 0 : width * height * bits / 8 > Cost::SmallBytes ? 2 : 1;
+    narrowRate = pt.sprite ? Cost::TexelByte[pt.indices][from][0] : Cost::TriangleTexelByte[pt.indices][from];
+    wideRate = Cost::TexelByte[pt.indices][from][1];
+  }
+  return (1 - rowsWide) * narrow * narrowRate + rowsWide * wide * wideRate;
 }
 
 //With the PSP's timing, a PRIM met: what the last left of its vertices' work (primitives culled or cut away) goes to
@@ -398,7 +430,7 @@ auto GE::pipeDrain() -> void {
 auto GE::pipeItem(f64 back, f64 entries) -> void {
   auto& q = pipe;
   constexpr u32 Room = Pipe::Room;
-  if(wordsRun) {  //(the words read since the last item: from RAM, and from VRAM, ramWordsAt())
+  if(wordsRun && *wordsRun != q.words) {  //(the words read since the last item: from RAM, and from VRAM, ramWordsAt())
     u64 ram = ramWordsAt(*wordsRun);
     ramRead(1, f64(ram - q.ramWords) * Cost::Command);
     otherWork(f64(*wordsRun - q.words - (ram - q.ramWords)) * Cost::Command);
@@ -1046,15 +1078,22 @@ auto GE::drawVertices(u32 kind, const VertexFormat& format, std::vector<Vertex>&
 auto GE::meshTriangles(const Look& look, const Transform& t, u32 kind, u32 strip, s32 facing,
                        std::vector<Vertex>& vertices) -> void {
   u32 count = vertices.size();
-  placed.resize(count), handed.clear();
-  float viewWorld[12], clipping[16];
-  for(u32 c = 0; c < 4; c++) turn43(t.view, t.world + c * 3, viewWorld + c * 3);
-  for(u32 r = 0; r < 3; r++) viewWorld[9 + r] += t.view[9 + r];
-  for(u32 c = 0; c < 4; c++) {
-    for(u32 r = 0; r < 4; r++) {
-      clipping[c * 4 + r] = viewWorld[c * 3] * t.projection[r] + viewWorld[c * 3 + 1] * t.projection[4 + r] +
-                            viewWorld[c * 3 + 2] * t.projection[8 + r] + (c == 3 ? t.projection[12 + r] : 0.0f);
+  placed.resize(count);
+  float localClipping[16];
+  const float* clipping = keptTransform.clipping;
+  if(&t != &keptTransform.transform) {
+    float viewWorld[12];
+    for(u32 c = 0; c < 4; c++) turn43(t.view, t.world + c * 3, viewWorld + c * 3);
+    for(u32 r = 0; r < 3; r++) viewWorld[9 + r] += t.view[9 + r];
+    for(u32 c = 0; c < 4; c++) {
+      for(u32 r = 0; r < 4; r++) {
+        localClipping[c * 4 + r] = viewWorld[c * 3] * t.projection[r] +
+                                   viewWorld[c * 3 + 1] * t.projection[4 + r] +
+                                   viewWorld[c * 3 + 2] * t.projection[8 + r] +
+                                   (c == 3 ? t.projection[12 + r] : 0.0f);
+      }
     }
+    clipping = localClipping;
   }
   //a corner's bits: off the screen; z / w past the far end, or the near one (outOfSight()); w below 0; w not above 0;
   //nearer than the near plane (z + w below 0)
@@ -1101,16 +1140,21 @@ auto GE::meshTriangles(const Look& look, const Transform& t, u32 kind, u32 strip
     placeFour(n, cx, cy, cz, cw);
   }
   bool again = false;
-  if(handing.size() < 3 * count) handing.resize(3 * count);
-  u32* into = handing.data();
-  u32 filled = 0;
+  if(handed.capacity() < 3 * count) handed.reserve(3 * count);
+  handed.clear();
   auto hand = [&] {
-    if(!filled) return;
-    handed.assign(into, into + filled);
+    if(handed.empty()) return;
     renderer->mesh(*this, t, vertices, handed, again);
-    filled = 0, again = true;
+    handed.clear(), again = true;
   };
   Sixteenths inside = sixteenthsOf(look.pixel);
+  const PrimTiming pt = pspTiming ? primTiming(look) : PrimTiming{};
+  const bool mapUv = look.textured && t.mapMode == 0;
+  const f64 uScale = f64(t.textureScale[0]) * t.textureWidth;
+  const f64 uOffset = f64(t.textureOffset[0]) * t.textureWidth;
+  const f64 vScale = f64(t.textureScale[1]) * t.textureHeight;
+  const f64 vOffset = f64(t.textureOffset[1]) * t.textureHeight;
+  const auto& r = look.pixel;
   auto consider = [&](u32 a, u32 b, u32 c, s32 facing) {
     const MeshCorner &pa = placed[a], &pb = placed[b], &pc = placed[c];
     u32 any = pa.bits | pb.bits | pc.bits, all = pa.bits & pb.bits & pc.bits;
@@ -1126,9 +1170,9 @@ auto GE::meshTriangles(const Look& look, const Transform& t, u32 kind, u32 strip
     s64 area = (pb.x - x0) * (pc.y - y0) - (pb.y - y0) * (pc.x - x0);
     if(area == 0 || (facing && (area > 0) != (facing > 0))) return;
     if(!pspTiming) owe(pixelsInside({x0, pb.x, pc.x}, {y0, pb.y, pc.y}, inside));
-    else oweMeshTriangle(*this, look, t, vertices[a], vertices[b], vertices[c], area, {x0, pb.x, pc.x},
-                         {y0, pb.y, pc.y}, inside);
-    into[filled] = c, into[filled + 1] = a, into[filled + 2] = b, filled += 3;
+    else oweMeshTriangle(*this, pt, mapUv, uScale, uOffset, vScale, vOffset, vertices[a], vertices[b], vertices[c],
+                         area, {x0, pb.x, pc.x}, {y0, pb.y, pc.y}, inside, r);
+    handed.push_back(c), handed.push_back(a), handed.push_back(b);
   };
   if(kind == Triangles) {
     for(u32 n = 0; n + 2 < count; n += 3) consider(n, n + 1, n + 2, facing);

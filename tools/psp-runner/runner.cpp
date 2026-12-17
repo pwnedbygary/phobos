@@ -474,7 +474,7 @@ auto main(int argc, char** argv) -> int {
   std::string geThread;
   std::set<u32> pngAt;
   std::vector<std::string> pressItems;
-  bool lateFrames = false, gePspTiming = true, fastFileIo = false;
+  bool lateFrames = false, gePspTiming = true, geCacheTiming = false, fastFileIo = false;
   std::string pipelineCache, frameTimesFile;
   fs::path reportFile;
   u32 startTime = 0, screenStopsAt = 0;
@@ -544,6 +544,7 @@ auto main(int argc, char** argv) -> int {
     else if(option == "--trace-savedata") traceSavedata = true;
     else if(option == "--trace-io") traceIo = true;
     else if(option == "--ge-profile") geProfileFile = next();
+    else if(option == "--ge-cache-timing") geCacheTiming = true;
     else if(option == "--ge-profile-from") geProfileFrom = parseUint(next(), option), geProfileFromGiven = true;
     else if(option == "--report") reportFile = next();
     else if(option == "--start-time") startTime = parseUint(next(), option), startTimeGiven = true;
@@ -678,6 +679,7 @@ auto main(int argc, char** argv) -> int {
   if(resolution) PlayStationPortable::option("Resolution", std::to_string(resolution).c_str());
   if(lateFrames) PlayStationPortable::option("Late Frames", "true");
   PlayStationPortable::option("GE Timing", gePspTiming ? "PSP" : "Fast");
+  if(!geProfileFile.empty() || geCacheTiming) PlayStationPortable::option("GE Cache Timing", "true");
   PlayStationPortable::option("File I/O", fastFileIo ? "Fast" : "PSP");
   if(!pipelineCache.empty()) PlayStationPortable::option("Pipeline Cache", pipelineCache.c_str());
 

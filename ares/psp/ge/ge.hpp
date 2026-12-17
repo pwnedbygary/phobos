@@ -598,6 +598,7 @@ struct GE {
     bool valid = false, bonesValid = false;
     u32 bones[96], world[12], view[12], projection[16], textureMatrix[12];
     u32 settings[Settings], lighting[Lighting];
+    float viewWorld[12], clipping[16];  //(cached from world, view and projection in transformKept())
     Transform transform{};
   } keptTransform;
 
@@ -762,7 +763,7 @@ struct GE {
   //meshTriangles() hands to the renderer
   struct MeshCorner { s32 x, y; u32 bits; };
   std::vector<MeshCorner> placed;
-  std::vector<u32> handed, handing;  //(handing: room for a PRIM's corners as they're found, handed over in runs)
+  std::vector<u32> handed;  //(a PRIM's corners as they're found, handed over in runs)
 
   //What a PSP's GE takes over its work, in its clocks (the bus's, half the PLL's), as tools/psp-measure timed lists of
   //known work on the owner's PSP: rounds 6, 8, 9 and 10 (docs/psp-core.md, parts 76, 106, 110 and 112), at 222/111 and
@@ -969,6 +970,18 @@ struct GE {
   //The texels a primitive may read, at the texture's first level: u0 to u1 across, v0 to v1 down (u1 below u0: not
   //known, so the whole texture).
   struct TexelsRead { f64 u0 = 0, v0 = 0, u1 = -1, v1 = -1; };
+  //PRIM-constant pixel/texel cost state hoisted out of per-triangle loops (draw.cpp).
+  struct PrimTiming {
+    f64 pixelRateWide = 0, depthPixel = 0, bias = 0, threshold = 0, fetchRate = 0;
+    f64 narrowRate0 = 0, wideRate0 = 0;
+    u32 bits = 0, levels = 0, levelMode = 0, baseWidth = 0, baseHeight = 0, from0 = 0;
+    bool textured = false, vram = false, swizzled = false, compressed = false, indices = false;
+    bool wide16 = false, sprite = false;
+  };
+  auto primTiming(const Look& look, bool sprite = false) const -> PrimTiming;
+  auto owePrimitive(const PrimTiming& pt, u64 pixels, s64 rows, s64 columns, f64 texels, const TexelsRead& box,
+                    f64 entries) -> void;
+  auto texelClocks(const PrimTiming& pt, u64 pixels, f64 texels, const TexelsRead& box) -> f64;
   //A primitive met: its pixels, rows and widest row in pixels, its texels a pixel and those it may read, its entries in
   //the queue between the GE's two ends (Cost::Queue), and whether it's a sprite.
   auto owePrimitive(const Look& look, u64 pixels, s64 rows, s64 columns, f64 texels, const TexelsRead& box,

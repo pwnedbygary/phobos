@@ -1669,9 +1669,8 @@ auto GPU::line(const GE::Job& job, const std::vector<GE::LinePixel>& pixels) -> 
 //and one whose pipeline the driver won't make.
 auto GPU::meshes(GE&, const GE::Transform&, u32 count) -> bool {
   if(!fast || !backend->transforms || count < MeshLeast) return false;
-  if(target->format < 3) return false;  //(reads16: a 16-bit frame buffer is read in the shader, not GPU-blended)
   if(!drawing) return true;
-  if(state.pipeline.clear) return false;
+  if(state.pipeline.clear || (target->format < 3 && state.pipeline.reads)) return false;
   return meshDrawable();
 }
 
@@ -1761,6 +1760,17 @@ auto GPU::mesh(GE& ge, const GE::Transform& t, const std::vector<GE::Vertex>& ve
           state.scissor[1] + state.scissor[3] - 1);
   u32 index = meshState();  //(meshes() found its pipeline drawable)
   if(index == ~0u) return;
+  if(!backend->readsInOrder && fast && target->format < 3 && state.scissor[2] > 0 && state.scissor[3] > 0) {
+    if(boxesTarget != state.target) boxes.clear(), boxesTarget = state.target;
+    std::array<float, 4> box = {float(state.scissor[0]), float(state.scissor[1]),
+                                float(state.scissor[0] + state.scissor[2]),
+                                float(state.scissor[1] + state.scissor[3])};
+    if(boxes.size() < MostBoxes) boxes.push_back(box);
+    else {
+      auto& b = boxes.back();
+      b = {std::min(b[0], box[0]), std::min(b[1], box[1]), std::max(b[2], box[2]), std::max(b[3], box[3])};
+    }
+  }
   meshDraw(index, first, corners.size());
   statistics.primitives += corners.size() / 3;
   if(!again) statistics.meshes++;
