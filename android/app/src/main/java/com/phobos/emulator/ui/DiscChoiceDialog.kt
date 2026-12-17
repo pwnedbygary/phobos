@@ -4,8 +4,10 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
@@ -44,7 +46,7 @@ fun DiscChoiceDialog(
         onDismissRequest = onDismiss,
         title = { DialogSystemBars(fullScreen, inGame); Text(title) },
         text = {
-            Column(Modifier.selectableGroup()) {
+            Column(Modifier.selectableGroup().verticalScroll(rememberScrollState())) {
                 discs.forEachIndexed { index, disc ->
                     Row(
                         Modifier
@@ -90,7 +92,7 @@ fun SideChoiceDialog(
         onDismissRequest = onDismiss,
         title = { DialogSystemBars(fullScreen, inGame = true); Text("Change side") },
         text = {
-            Column(Modifier.selectableGroup()) {
+            Column(Modifier.selectableGroup().verticalScroll(rememberScrollState())) {
                 options.forEachIndexed { index, side ->
                     Row(
                         Modifier

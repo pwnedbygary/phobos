@@ -580,7 +580,7 @@ private fun rememberSaveTransfer(viewModel: MainViewModel, settings: EmulatorSet
             onDismissRequest = { choosingFormat = false },
             title = { DialogSystemBars(settings.fullScreenMode, inGame = true); Text("Export save") },
             text = {
-                Column {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
                     for (format in N64SaveFormat.entries) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,

@@ -6,6 +6,8 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.PressInteraction
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Star
@@ -29,6 +31,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalViewConfiguration
+import androidx.compose.ui.text.style.TextOverflow
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -55,9 +58,12 @@ fun GameMenu(
             key.keyCode == KeyEvent.KEYCODE_BUTTON_A &&
                 guard.drops(key.action == KeyEvent.ACTION_DOWN, key.repeatCount)
         },
-        title = { DialogSystemBars(fullScreen, inGame = false); Text(title) },
+        title = {
+            DialogSystemBars(fullScreen, inGame = false)
+            Text(title, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        },
         text = {
-            Column {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
                 Text(
                     system,
                     style = MaterialTheme.typography.bodyMedium,

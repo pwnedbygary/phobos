@@ -99,6 +99,7 @@ class ArtDownloaderTest {
 
     @Test fun aFolderTheServerHasntIsAListingOfNothing() {
         server.pages[listingUrl(gameBoy, ArtKind.BOX)] = { throw ArtGone("HTTP 404") }
+        server.pages[githubTreeUrl(gameBoy, recursive = true)] = { throw ArtGone("HTTP 404") }
         val art = downloader()
         art.request(listOf(ArtGame(tetris)))
         art.idle()
@@ -109,6 +110,7 @@ class ArtDownloaderTest {
     @Test fun aPictureThatsGoneIsAMissAndOneThatFailedIsTriedAgainInAnHour() {
         server.pages[listingUrl(gameBoy, ArtKind.BOX)] = { page("Tetris (World)", "My Secret Homebrew") }
         server.pictures[pictureUrl(gameBoy, ArtKind.BOX, "Tetris (World)")] = { throw ArtGone("HTTP 404") }
+        server.pictures[githubPictureUrl(gameBoy, ArtKind.BOX, "Tetris (World)")] = { throw ArtGone("HTTP 404") }
         val art = downloader()
         art.request(listOf(ArtGame(tetris), ArtGame(secret)))
         art.idle()
@@ -321,6 +323,7 @@ class ArtDownloaderTest {
 
     @Test fun aLookupTimeoutStampsNeitherMissNorFailure() {
         server.pages[listingUrl(gameBoy, ArtKind.BOX)] = { throw ArtLookupException("lookup of x timed out") }
+        server.pages[githubTreeUrl(gameBoy, recursive = true)] = { throw ArtLookupException("lookup of api.github.com timed out") }
         val scope = threadedScope()
         val art = threadedDownloader(scope, requeueMs = hour)
         art.request(listOf(ArtGame(tetris)))
@@ -422,17 +425,19 @@ class ArtDownloaderTest {
 
     @Test fun aTimedOutListingDoesNotBarTheFoldersOtherGames() {
         val boxes = listingUrl(gameBoy, ArtKind.BOX)
+        val ghTree = githubTreeUrl(gameBoy, recursive = true)
         var calls = 0
-        server.pages[boxes] = {
+        server.pages[boxes] = { throw ArtLookupException("lookup of thumbnails.libretro.com timed out") }
+        server.pages[ghTree] = {
             calls++
             if (calls == 1) {
-                throw ArtLookupException("lookup of x timed out")
+                throw ArtLookupException("lookup of api.github.com timed out")
             } else {
-                page("Tetris (World)", "My Secret Homebrew")
+                """{"truncated": false, "tree": [{"path": "Named_Boxarts/Tetris (World).png", "type": "blob"}, {"path": "Named_Boxarts/My Secret Homebrew.png", "type": "blob"}]}"""
             }
         }
-        server.pictures[pictureUrl(gameBoy, ArtKind.BOX, "Tetris (World)")] = {}
-        server.pictures[pictureUrl(gameBoy, ArtKind.BOX, "My Secret Homebrew")] = {}
+        server.pictures[githubPictureUrl(gameBoy, ArtKind.BOX, "Tetris (World)")] = {}
+        server.pictures[githubPictureUrl(gameBoy, ArtKind.BOX, "My Secret Homebrew")] = {}
         val scope = threadedScope()
         val art = threadedDownloader(scope, requeueMs = 200)
         art.request(listOf(ArtGame(tetris), ArtGame(secret)))
@@ -445,7 +450,8 @@ class ArtDownloaderTest {
     @Test fun aLookupTimeoutIsRequeuedAndDownloadsAfterwards() {
         var attempts = 0
         server.pages[listingUrl(gameBoy, ArtKind.BOX)] = { page("Tetris (World)") }
-        server.pictures[pictureUrl(gameBoy, ArtKind.BOX, "Tetris (World)")] = {
+        server.pictures[pictureUrl(gameBoy, ArtKind.BOX, "Tetris (World)")] = { throw ArtLookupException("timed out") }
+        server.pictures[githubPictureUrl(gameBoy, ArtKind.BOX, "Tetris (World)")] = {
             attempts++
             if (attempts == 1) throw ArtLookupException("timed out")
         }
@@ -460,7 +466,11 @@ class ArtDownloaderTest {
     @Test fun theQueueKeepsMovingWhileAJobWaitsForItsLookupRetry() {
         server.pages[listingUrl(gameBoy, ArtKind.BOX)] = { page("Tetris (World)", "My Secret Homebrew") }
         server.pictures[pictureUrl(gameBoy, ArtKind.BOX, "My Secret Homebrew")] = {}
+        server.pictures[githubPictureUrl(gameBoy, ArtKind.BOX, "My Secret Homebrew")] = {}
         server.pictures[pictureUrl(gameBoy, ArtKind.BOX, "Tetris (World)")] = {
+            throw ArtLookupException("timed out")
+        }
+        server.pictures[githubPictureUrl(gameBoy, ArtKind.BOX, "Tetris (World)")] = {
             throw ArtLookupException("timed out")
         }
         val scope = threadedScope()
@@ -490,5 +500,173 @@ class ArtDownloaderTest {
         clock += 60_000
         assertTrue("a cancelled picture records no miss", store.wanted(tetris, ArtKind.BOX))
         assertFalse("and no picture", tetris in store.boxes.value)
+    }
+
+    @Test fun fallsBackToGithubRecursiveTreeAndPopulatesAllKindsInOneCallWithCooldown() {
+        val nesFolder = "Nintendo - Nintendo Entertainment System"
+        val contra = GameKey("Famicom", "Contra (USA).nes")
+        server.pages[listingUrl(gameBoy, ArtKind.BOX)] = { throw ArtGone("HTTP 404") }
+        server.pages[githubTreeUrl(gameBoy, recursive = true)] = {
+            """
+            {
+              "truncated": false,
+              "tree": [
+                {"path": "Named_Boxarts/Tetris (World).png", "type": "blob"},
+                {"path": "Named_Snaps/Tetris (World).png", "type": "blob"},
+                {"path": "Named_Logos/Tetris (World).png", "type": "blob"}
+              ]
+            }
+            """.trimIndent()
+        }
+        server.pictures[githubPictureUrl(gameBoy, ArtKind.BOX, "Tetris (World)")] = {}
+        server.pictures[githubPictureUrl(gameBoy, ArtKind.SNAP, "Tetris (World)")] = {}
+        server.pictures[githubPictureUrl(gameBoy, ArtKind.LOGO, "Tetris (World)")] = {}
+
+        // Second system during cooldown should skip ART_SERVER completely
+        server.pages[githubTreeUrl(nesFolder, recursive = true)] = {
+            """{"truncated": false, "tree": [{"path": "Named_Boxarts/Contra (USA).png", "type": "blob"}]}"""
+        }
+        server.pictures[githubPictureUrl(nesFolder, ArtKind.BOX, "Contra (USA)")] = {}
+
+        val art = downloader(kinds = ArtKind.entries)
+        art.request(listOf(ArtGame(tetris), ArtGame(contra)))
+        art.idle()
+
+        assertTrue(tetris in store.boxes.value)
+        assertTrue(contra in store.boxes.value)
+        assertEquals(1, server.asked.count { it == githubTreeUrl(gameBoy, recursive = true) })
+        assertFalse("cooldown skips ART_SERVER for subsequent systems", server.asked.contains(listingUrl(nesFolder, ArtKind.BOX)))
+    }
+
+    @Test fun fallsBackToNonRecursiveSubtreeWhenGithubTreeIsTruncated() {
+        server.pages[listingUrl(gameBoy, ArtKind.BOX)] = { throw ArtGone("HTTP 404") }
+        server.pages[githubTreeUrl(gameBoy, recursive = true)] = {
+            """{"truncated": true, "tree": [{"path": "Named_Boxarts/Other (USA).png", "type": "blob"}]}"""
+        }
+        server.pages[githubTreeUrl(gameBoy, recursive = false)] = {
+            """{"truncated": false, "tree": [{"path": "Named_Boxarts", "type": "tree", "sha": "abc123"}]}"""
+        }
+        server.pages[githubSubtreeUrl(gameBoy, "abc123")] = {
+            """{"truncated": false, "tree": [{"path": "Tetris (World).png", "type": "blob"}]}"""
+        }
+        server.pictures[githubPictureUrl(gameBoy, ArtKind.BOX, "Tetris (World)")] = {}
+
+        val art = downloader()
+        art.request(listOf(ArtGame(tetris)))
+        art.idle()
+
+        assertTrue(tetris in store.boxes.value)
+        assertTrue(server.asked.contains(githubSubtreeUrl(gameBoy, "abc123")))
+    }
+
+    @Test fun githubRateLimitIsTransientAndNotCachedAsEmpty() {
+        server.pages[listingUrl(gameBoy, ArtKind.BOX)] = { throw ArtGone("HTTP 404") }
+        server.pages[githubTreeUrl(gameBoy, recursive = true)] = { throw IOException("HTTP 403") }
+
+        val art = downloader()
+        art.request(listOf(ArtGame(tetris)))
+        art.idle()
+
+        assertFalse("waiting for failure retry", store.wanted(tetris, ArtKind.BOX))
+        clock += hour
+        assertTrue("rate limit is retried in an hour, not a 7-day miss", store.wanted(tetris, ArtKind.BOX))
+    }
+
+    @Test fun truncatedGithubTreeDoesNotCachePartialSiblingKinds() {
+        val cache = ArtListingCache(File(folder.root, "listings"), now = { clock })
+        val art = ArtDownloader(
+            store, cache, server, { emptyMap() }, { clock },
+            CoroutineScope(Dispatchers.Unconfined), {},
+        ).also { it.configure(listOf(ArtKind.BOX), us) }
+
+        server.pages[listingUrl(gameBoy, ArtKind.BOX)] = { throw ArtGone("HTTP 404") }
+        server.pages[githubTreeUrl(gameBoy, recursive = true)] = {
+            """
+            {
+              "truncated": true,
+              "tree": [
+                {"path": "Named_Boxarts/Other (USA).png", "type": "blob"},
+                {"path": "Named_Snaps/Partial Only.png", "type": "blob"}
+              ]
+            }
+            """.trimIndent()
+        }
+        server.pages[githubTreeUrl(gameBoy, recursive = false)] = {
+            """
+            {
+              "truncated": false,
+              "tree": [
+                {"path": "Named_Boxarts", "type": "tree", "sha": "boxsha"},
+                {"path": "Named_Snaps", "type": "tree", "sha": "snapsha"}
+              ]
+            }
+            """.trimIndent()
+        }
+        server.pages[githubSubtreeUrl(gameBoy, "boxsha")] = {
+            """{"truncated": false, "tree": [{"path": "Tetris (World).png", "type": "blob"}]}"""
+        }
+        server.pages[githubSubtreeUrl(gameBoy, "snapsha")] = {
+            """{"truncated": false, "tree": [{"path": "Tetris (World).png", "type": "blob"}]}"""
+        }
+        server.pictures[githubPictureUrl(gameBoy, ArtKind.BOX, "Tetris (World)")] = {}
+        server.pictures[githubPictureUrl(gameBoy, ArtKind.SNAP, "Tetris (World)")] = {}
+
+        art.request(listOf(ArtGame(tetris)))
+        art.idle()
+
+        assertTrue(tetris in store.boxes.value)
+        assertEquals(listOf("Tetris (World)"), cache.get(gameBoy, ArtKind.BOX)?.names)
+        assertEquals("partial sibling kind from truncated tree must NOT be cached", null, cache.get(gameBoy, ArtKind.SNAP))
+
+        // Now requesting SNAP must fetch its own complete subtree instead of using partial truncated results
+        art.configure(listOf(ArtKind.BOX, ArtKind.SNAP), us)
+        art.request(listOf(ArtGame(tetris)))
+        art.idle()
+
+        assertTrue(server.asked.contains(githubSubtreeUrl(gameBoy, "snapsha")))
+        assertEquals(2, store.stats.value.pictures)
+    }
+
+    @Test fun fallsBackToGithubPictureOnArtServerIOExceptionAndLookupTimeout() {
+        // Case 1: ART_SERVER picture returns HTTP 503 / IOException
+        server.pages[listingUrl(gameBoy, ArtKind.BOX)] = { page("Tetris (World)") }
+        server.pictures[pictureUrl(gameBoy, ArtKind.BOX, "Tetris (World)")] = { throw IOException("HTTP 503") }
+        server.pictures[githubPictureUrl(gameBoy, ArtKind.BOX, "Tetris (World)")] = {}
+
+        val art1 = downloader()
+        art1.request(listOf(ArtGame(tetris)))
+        art1.idle()
+        assertTrue("503 on ART_SERVER picture fell back to GitHub", tetris in store.boxes.value)
+
+        // Case 2: ART_SERVER picture throws ArtLookupException (DNS timeout)
+        val store2 = ArtStore(File(folder.root, "art2"), now = { clock })
+        val art2 = ArtDownloader(
+            store2, ArtListingCache(File(folder.root, "listings2"), now = { clock }), server, { emptyMap() }, { clock },
+            CoroutineScope(Dispatchers.Unconfined), {},
+        ).also { it.configure(listOf(ArtKind.BOX), us) }
+        server.pictures[pictureUrl(gameBoy, ArtKind.BOX, "Tetris (World)")] = {
+            throw ArtLookupException("lookup of thumbnails.libretro.com timed out")
+        }
+
+        art2.request(listOf(ArtGame(tetris)))
+        art2.idle()
+        assertTrue("lookup timeout on ART_SERVER picture fell back to GitHub", tetris in store2.boxes.value)
+    }
+
+    @Test fun fallsBackToGithubListingOnArtServerLookupTimeout() {
+        server.pages[listingUrl(gameBoy, ArtKind.BOX)] = {
+            throw ArtLookupException("lookup of thumbnails.libretro.com timed out")
+        }
+        server.pages[githubTreeUrl(gameBoy, recursive = true)] = {
+            """{"truncated": false, "tree": [{"path": "Named_Boxarts/Tetris (World).png", "type": "blob"}]}"""
+        }
+        server.pictures[githubPictureUrl(gameBoy, ArtKind.BOX, "Tetris (World)")] = {}
+
+        val art = downloader()
+        art.request(listOf(ArtGame(tetris)))
+        art.idle()
+
+        assertTrue("lookup timeout on ART_SERVER listing fell back to GitHub", tetris in store.boxes.value)
+        assertTrue(server.asked.contains(githubPictureUrl(gameBoy, ArtKind.BOX, "Tetris (World)")))
     }
 }
