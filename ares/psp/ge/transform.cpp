@@ -120,9 +120,23 @@ auto GE::transformKept(bool skinned) -> Transform& {
     }
     return !same;
   };
-  renew(k.world, world, 12, t.world, k.valid);
+  bool worldMoved = renew(k.world, world, 12, t.world, k.valid);
   bool viewed = renew(k.view, view, 12, t.view, k.valid);
-  renew(k.projection, projection, 16, t.projection, k.valid);
+  bool projected = renew(k.projection, projection, 16, t.projection, k.valid);
+  if(worldMoved || viewed) {
+    for(u32 c = 0; c < 4; c++) turn43(t.view, t.world + c * 3, k.viewWorld + c * 3);
+    for(u32 r = 0; r < 3; r++) k.viewWorld[9 + r] += t.view[9 + r];
+  }
+  if(worldMoved || viewed || projected) {
+    for(u32 c = 0; c < 4; c++) {
+      for(u32 r = 0; r < 4; r++) {
+        k.clipping[c * 4 + r] = k.viewWorld[c * 3] * t.projection[r] +
+                                k.viewWorld[c * 3 + 1] * t.projection[4 + r] +
+                                k.viewWorld[c * 3 + 2] * t.projection[8 + r] +
+                                (c == 3 ? t.projection[12 + r] : 0.0f);
+      }
+    }
+  }
   renew(k.textureMatrix, textureMatrix, 12, t.textureMatrix, k.valid);
   if(skinned) renew(k.bones, bones, 96, t.bones, k.bonesValid), k.bonesValid = true;
   if(gathered(SettingsCommands, k.settings)) settingsState(t);

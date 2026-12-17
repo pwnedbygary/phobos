@@ -61,6 +61,7 @@ auto option(string name, string value) -> bool {
   if(name == "Pipeline Cache") system.pipelineCache = value;
   if(name == "Dialogs") system.dialogs = value.boolean();
   if(name == "GE Timing") system.gePspTiming = value != "Fast";
+  if(name == "GE Cache Timing") system.geCacheTiming = value.boolean();
   if(name == "File I/O") system.fastFileIo = value == "Fast";
   return true;
 }
@@ -652,8 +653,8 @@ auto System::power(bool reset) -> void {
   kernel.frontDialogs = dialogs;
   kernel.gePspTiming = gePspTiming;
   kernel.fastFileIo = fastFileIo;
-  cpu.dataCache.enabled = cpu.instructionCache.enabled = gePspTiming;  //(the CPU's traffic with RAM beside the GE:
-                                                                         //Allegrex::Cache)
+  cpu.dataCache.enabled = cpu.instructionCache.enabled = gePspTiming && geCacheTiming;  //(the CPU's traffic with RAM beside the GE:
+                                                                                           //Allegrex::Cache)
   //The devices are the system's to give: the memory stick here, the disc in startProgram(); none left from the game
   //before.
   kernel.devices.clear();

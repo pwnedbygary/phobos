@@ -71,6 +71,7 @@ struct System {
   bool dialogs = false;          //the host shows the system's dialogs itself (option "Dialogs")
   bool gePspTiming = true;       //the GE takes a PSP's time, not Sony's peaks (option "GE Timing": "PSP", the
                                  //default, or "Fast")
+  bool geCacheTiming = false;    //CPU data/instruction cache tag simulation beside GE Timing = PSP (option "GE Cache Timing")
   bool fastFileIo = false;       //file requests take no device time (option "File I/O": "PSP", the default, or "Fast",
                                  //experimental: loads, saves and installs at the host's speed); taken at the next
                                  //power on (Kernel::fastFileIo)
