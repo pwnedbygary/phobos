@@ -121,6 +121,7 @@ import com.phobos.emulator.BuildConfig
 import com.phobos.emulator.util.AppUpdate
 import com.phobos.emulator.util.AppUpdater
 import com.phobos.emulator.util.DriverAsset
+import com.phobos.emulator.util.DriverDownload
 import com.phobos.emulator.util.DriverDownloader
 import com.phobos.emulator.util.DriverSource
 import com.phobos.emulator.util.FirmwareCandidate
@@ -279,9 +280,9 @@ class MainViewModel(
     /** The press being captured for a binding, in Settings or the pause menu. */
     val controlCapture = ControlCapture(viewModelScope)
 
-    // Driver download progress (downloaded, total); total = -1 when unknown.
-    private val _downloadProgress = MutableStateFlow(Pair(-1L, -1L))
-    val downloadProgress: StateFlow<Pair<Long, Long>> = _downloadProgress.asStateFlow()
+    // In-flight driver download, keyed by asset URL; null when idle.
+    private val _driverDownload = MutableStateFlow<DriverDownload?>(null)
+    val driverDownload: StateFlow<DriverDownload?> = _driverDownload.asStateFlow()
 
     // One-shot events surfaced to the UI as Toasts.
     private val _driverUpdateEvent = MutableSharedFlow<String>()
@@ -2536,13 +2537,17 @@ class MainViewModel(
      * and records the source repo + tag in a sidecar file for update checks.
      */
     fun downloadAndInstallDriver(context: Context, source: DriverSource, asset: DriverAsset) {
+        if (!_driverDownload.compareAndSet(null, DriverDownload(asset.url, asset.name, 0L, -1L))) return
         viewModelScope.launch(Dispatchers.IO) {
-            _downloadProgress.value = 0L to -1L
+            val tempFile = File(context.cacheDir, "driver_dl_${System.currentTimeMillis()}.zip")
             try {
                 val driverDir = File(context.filesDir, "gpu_drivers")
                 if (!driverDir.exists()) driverDir.mkdirs()
-                val tempFile = File(context.cacheDir, "driver_dl_${System.currentTimeMillis()}.zip")
-                DriverDownloader.download(asset.url, tempFile) { d, t -> _downloadProgress.value = d to t }
+                DriverDownloader.download(asset.url, tempFile) { d, t ->
+                    _driverDownload.update { cur ->
+                        if (cur?.assetUrl == asset.url) cur.copy(downloaded = d, total = t) else cur
+                    }
+                }
                 tempFile.inputStream().use { input ->
                     val path = extractSoFromZip(input, driverDir, "${source.repo}_${source.owner}_${asset.tag}", "${source.owner}/${source.repo}@${asset.tag}")
                     if (path != null) {
@@ -2554,12 +2559,12 @@ class MainViewModel(
                         _driverErrorEvent.emit("No .so driver found in ${asset.name}")
                     }
                 }
-                runCatching { tempFile.delete() }
             } catch (e: Exception) {
                 Log.e("Phobos", "Failed to download/install driver: ${e.message}")
                 _driverErrorEvent.emit("Download failed: ${e.message}")
             } finally {
-                _downloadProgress.value = -1L to -1L
+                runCatching { tempFile.delete() }
+                _driverDownload.update { cur -> if (cur?.assetUrl == asset.url) null else cur }
             }
         }
     }
