@@ -5,6 +5,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.height
@@ -36,6 +38,7 @@ import com.phobos.emulator.util.gameTitle
  * settings' look map ("g:<id>" -> "finish|#rrggbb"). "System default" removes the per-game entry so the system's
  * look (or a special edition) applies again. Colours and finishes are Cartridge's own lists.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun CartOptionsDialog(
     system: String,
@@ -61,13 +64,11 @@ fun CartOptionsDialog(
                 Text(gameTitle(romName, romTitle, titleMode), style = MaterialTheme.typography.labelLarge)
                 Spacer(Modifier.height(12.dp))
                 Text("Finish", style = MaterialTheme.typography.labelMedium)
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    LookResolver.shellFinishes.take(3).forEach { f ->
-                        FilterChip(selected = finish == f.id, onClick = { finish = f.id }, label = { Text(f.label) })
-                    }
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    LookResolver.shellFinishes.drop(3).forEach { f ->
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    LookResolver.shellFinishes.forEach { f ->
                         FilterChip(selected = finish == f.id, onClick = { finish = f.id }, label = { Text(f.label) })
                     }
                 }

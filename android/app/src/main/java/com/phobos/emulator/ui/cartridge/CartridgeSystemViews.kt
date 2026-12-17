@@ -441,127 +441,248 @@ fun CartridgeTower(
     val scheme = MaterialTheme.colorScheme
     val towerState = rememberLazyListState()
     LaunchedEffect(focused) { runCatching { towerState.animateScrollToItem(focused) } }
-    Row(Modifier.fillMaxSize().padding(horizontal = 20.dp)) {
-        LazyColumn(
-            state = towerState,
-            modifier = Modifier.weight(0.58f).fillMaxHeight(),
-            contentPadding = PaddingValues(vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(7.dp),
-        ) {
-            itemsIndexed(roms, key = { _, rom -> rom.name }) { index, rom ->
-                val selected = index == focused
-                val tint = towerColor(index, facts)
-                val ink = if (tint.luminance() > 0.35f) Color.Black else Color.White
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .height(38.dp)
-                        .clip(RoundedCornerShape(9.dp))
-                        .background(if (selected) tint.copy(alpha = 0.55f) else tint.copy(alpha = 0.30f))
-                        .border(
-                            1.dp,
-                            if (selected) scheme.onBackground.copy(alpha = 0.25f) else Color.Transparent,
-                            RoundedCornerShape(9.dp),
-                        )
-                        .combinedClickable(
-                            onClick = { if (selected) onStart(rom) else onFocus(index) },
-                            onLongClick = { onMenu(rom) },
-                        )
-                        .padding(horizontal = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val compact = isCompactCartridgeWidth(maxWidth)
+        if (!compact) {
+            Row(Modifier.fillMaxSize().padding(horizontal = 20.dp)) {
+                TowerGameList(
+                    roms = roms,
+                    focused = focused,
+                    facts = facts,
+                    titleMode = titleMode,
+                    towerState = towerState,
+                    onFocus = onFocus,
+                    onStart = onStart,
+                    onMenu = onMenu,
+                    modifier = Modifier.weight(0.58f).fillMaxHeight(),
+                )
+                Spacer(Modifier.width(18.dp))
+                TowerPreviewPane(
+                    system = system,
+                    facts = facts,
+                    focusedRom = focusedRom,
+                    cartPicture = cartPicture,
+                    box = box,
+                    labels = labels,
+                    boxes = boxes,
+                    looks = looks,
+                    liveCart = liveCart,
+                    clearColor = clearColor,
+                    specialEditions = specialEditions,
+                    wearOn = wearOn,
+                    engraving = engraving,
+                    themeKey = themeKey,
+                    playtimeSeconds = playtimeSeconds,
+                    titleMode = titleMode,
+                    asBox = asBox,
+                    allowBoxFallback = allowBoxFallback,
+                    onStart = onStart,
+                    onMenu = onMenu,
+                    modifier = Modifier.weight(0.42f).fillMaxHeight(),
+                )
+            }
+        } else {
+            Column(Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
+                TowerPreviewPane(
+                    system = system,
+                    facts = facts,
+                    focusedRom = focusedRom,
+                    cartPicture = cartPicture,
+                    box = box,
+                    labels = labels,
+                    boxes = boxes,
+                    looks = looks,
+                    liveCart = liveCart,
+                    clearColor = clearColor,
+                    specialEditions = specialEditions,
+                    wearOn = wearOn,
+                    engraving = engraving,
+                    themeKey = themeKey,
+                    playtimeSeconds = playtimeSeconds,
+                    titleMode = titleMode,
+                    asBox = asBox,
+                    allowBoxFallback = allowBoxFallback,
+                    onStart = onStart,
+                    onMenu = onMenu,
+                    modifier = Modifier.fillMaxWidth().weight(0.42f),
+                )
+                Spacer(Modifier.height(10.dp))
+                TowerGameList(
+                    roms = roms,
+                    focused = focused,
+                    facts = facts,
+                    titleMode = titleMode,
+                    towerState = towerState,
+                    onFocus = onFocus,
+                    onStart = onStart,
+                    onMenu = onMenu,
+                    modifier = Modifier.fillMaxWidth().weight(0.58f),
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun TowerGameList(
+    roms: List<RomFile>,
+    focused: Int,
+    facts: SystemFacts,
+    titleMode: GameTitleDisplay,
+    towerState: LazyListState,
+    onFocus: (Int) -> Unit,
+    onStart: (RomFile) -> Unit,
+    onMenu: (RomFile) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val scheme = MaterialTheme.colorScheme
+    LazyColumn(
+        state = towerState,
+        modifier = modifier,
+        contentPadding = PaddingValues(vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(7.dp),
+    ) {
+        itemsIndexed(roms, key = { _, rom -> rom.name }) { index, rom ->
+            val selected = index == focused
+            val tint = towerColor(index, facts)
+            val ink = if (tint.luminance() > 0.35f) Color.Black else Color.White
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .height(38.dp)
+                    .clip(RoundedCornerShape(9.dp))
+                    .background(if (selected) tint.copy(alpha = 0.55f) else tint.copy(alpha = 0.30f))
+                    .border(
+                        1.dp,
+                        if (selected) scheme.onBackground.copy(alpha = 0.25f) else Color.Transparent,
+                        RoundedCornerShape(9.dp),
+                    )
+                    .combinedClickable(
+                        onClick = { if (selected) onStart(rom) else onFocus(index) },
+                        onLongClick = { onMenu(rom) },
+                    )
+                    .padding(horizontal = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    facts.short,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = ink.copy(alpha = 0.85f),
+                    modifier = Modifier.width(38.dp),
+                )
+                Text(
+                    cartTitle(rom.name, rom.title, titleMode),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = ink.copy(alpha = 0.95f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                if (selected) {
                     Text(
-                        facts.short,
+                        "▶",
                         style = MaterialTheme.typography.labelSmall,
-                        color = ink.copy(alpha = 0.85f),
-                        modifier = Modifier.width(38.dp),
+                        color = ink.copy(alpha = 0.8f),
                     )
-                    Text(
-                        cartTitle(rom.name, rom.title, titleMode),
-                        style = MaterialTheme.typography.labelLarge,
-                        color = ink.copy(alpha = 0.95f),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                    if (selected) {
-                        Text(
-                            "▶",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = ink.copy(alpha = 0.8f),
-                        )
-                    }
                 }
             }
         }
-        Spacer(Modifier.width(18.dp))
-        Column(
-            Modifier.weight(0.42f).fillMaxHeight(),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center,
-        ) {
-            val rom = focusedRom
-            if (rom != null && liveCart) {
-                val theme = LocalPhobosTheme.current
-                val solid = theme.solid
-                val frameShape = MaterialTheme.shapes.medium
-                val towerFrame = when {
-                    solid != null -> solid.panel(frameShape, scheme.surfaceContainer)
-                    theme.retrowave -> Modifier
-                        .neonGlow(facts.color, frameShape, intensity = 0.5f)
-                        .clip(frameShape)
-                        .border(1.dp, facts.color.copy(alpha = 0.7f), frameShape)
-                    else -> Modifier
-                        .clip(frameShape)
-                        .border(1.dp, scheme.onBackground.copy(alpha = 0.16f), frameShape)
-                }
-                Box(
-                    Modifier
-                        .fillMaxHeight(0.82f)
-                        .aspectRatio(1f)
-                        .then(towerFrame),
-                ) {
-                    LiveCartView(
-                        system = system,
-                        rom = rom,
-                        labels = labels,
-                        boxes = boxes,
-                        themeKey = themeKey,
-                        looks = looks,
-                        specialEditions = specialEditions,
-                        wearOn = wearOn,
-                        engraving = engraving,
-                        playtimeSeconds = { playtimeSeconds(rom) },
-                        title = cartTitle(rom.name, rom.title, titleMode),
-                        titleMode = titleMode,
-                        asBox = asBox,
-                        zoom = 0.90f,
-                        studio = false,
-                        autoSpin = false,
-                        gentleSway = true,
-                        baseYawDeg = 18f,
-                        basePitchDeg = 10f,
-                        clearColor = clearColor,
-                        modifier = Modifier.matchParentSize(),
-                    )
-                    Box(Modifier.matchParentSize().combinedClickable(
-                        onClick = { onStart(rom) },
-                        onLongClick = { onMenu(rom) },
-                    ))
-                }
-            } else {
-                CartridgeMediaTile(
-                    system = system,
-                    title = cartTitle(focusedRom?.name ?: "", focusedRom?.title, titleMode),
-                    picture = cartPicture,
-                    box = box,
-                    width = 220.dp,
-                    selected = true,
-                    allowBoxFallback = allowBoxFallback,
-                    onClick = { focusedRom?.let(onStart) },
-                    onLongClick = { focusedRom?.let(onMenu) },
-                )
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun TowerPreviewPane(
+    system: String,
+    facts: SystemFacts,
+    focusedRom: RomFile?,
+    cartPicture: File?,
+    box: File?,
+    labels: Map<GameKey, File>,
+    boxes: Map<GameKey, File>,
+    looks: Map<GameKey, LookResolver.Look>,
+    liveCart: Boolean,
+    clearColor: Color,
+    specialEditions: Boolean,
+    wearOn: Boolean,
+    engraving: String,
+    themeKey: String,
+    playtimeSeconds: (RomFile) -> Long,
+    titleMode: GameTitleDisplay,
+    asBox: Boolean,
+    allowBoxFallback: Boolean,
+    onStart: (RomFile) -> Unit,
+    onMenu: (RomFile) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val scheme = MaterialTheme.colorScheme
+    Column(
+        modifier,
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+    ) {
+        val rom = focusedRom
+        if (rom != null && liveCart) {
+            val theme = LocalPhobosTheme.current
+            val solid = theme.solid
+            val frameShape = MaterialTheme.shapes.medium
+            val towerFrame = when {
+                solid != null -> solid.panel(frameShape, scheme.surfaceContainer)
+                theme.retrowave -> Modifier
+                    .neonGlow(facts.color, frameShape, intensity = 0.5f)
+                    .clip(frameShape)
+                    .border(1.dp, facts.color.copy(alpha = 0.7f), frameShape)
+                else -> Modifier
+                    .clip(frameShape)
+                    .border(1.dp, scheme.onBackground.copy(alpha = 0.16f), frameShape)
             }
+            Box(
+                Modifier
+                    .fillMaxHeight(0.82f)
+                    .aspectRatio(1f)
+                    .then(towerFrame),
+            ) {
+                LiveCartView(
+                    system = system,
+                    rom = rom,
+                    labels = labels,
+                    boxes = boxes,
+                    themeKey = themeKey,
+                    looks = looks,
+                    specialEditions = specialEditions,
+                    wearOn = wearOn,
+                    engraving = engraving,
+                    playtimeSeconds = { playtimeSeconds(rom) },
+                    title = cartTitle(rom.name, rom.title, titleMode),
+                    titleMode = titleMode,
+                    asBox = asBox,
+                    zoom = 0.90f,
+                    studio = false,
+                    autoSpin = false,
+                    gentleSway = true,
+                    baseYawDeg = 18f,
+                    basePitchDeg = 10f,
+                    clearColor = clearColor,
+                    modifier = Modifier.matchParentSize(),
+                )
+                Box(Modifier.matchParentSize().combinedClickable(
+                    onClick = { onStart(rom) },
+                    onLongClick = { onMenu(rom) },
+                ))
+            }
+        } else {
+            CartridgeMediaTile(
+                system = system,
+                title = cartTitle(focusedRom?.name ?: "", focusedRom?.title, titleMode),
+                picture = cartPicture,
+                box = box,
+                width = 220.dp,
+                selected = true,
+                allowBoxFallback = allowBoxFallback,
+                onClick = { focusedRom?.let(onStart) },
+                onLongClick = { focusedRom?.let(onMenu) },
+            )
         }
     }
 }
