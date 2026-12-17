@@ -1388,6 +1388,9 @@ namespace ares {
     setpriority(PRIO_PROCESS, 0, -10);
     phobos_placement::Placement placement;
     placement.start();  //(the cores this thread may run on, before it's narrowed to the last four)
+    phobos_placement::Ps1Placement ps1Placement;
+    ps1Placement.start(placement.allowed, placement.cores);
+    bool ps1Placed = false;
     bool placed = false;
     cpu_set_t cpuset;
     CPU_ZERO(&cpuset);
@@ -1471,6 +1474,14 @@ namespace ares {
           if (pinFastest) sched_setaffinity(0, sizeof(cpu_set_t), &fastestSet);
           else if (pinnedToFastest) sched_setaffinity(0, sizeof(cpu_set_t), &cpuset);
           pinnedToFastest = pinFastest;
+        }
+        bool isPs1 = localRoot && localRoot->name() == "PlayStation";
+        if (pinFastest && isPs1) {
+          ps1Placement.place();
+          ps1Placed = true;
+        } else if (ps1Placed) {
+          ps1Placement.release();
+          ps1Placed = false;
         }
         emuThreadCore.store((s32)sched_getcpu(), std::memory_order_relaxed);
         #endif

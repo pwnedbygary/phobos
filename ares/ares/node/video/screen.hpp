@@ -48,6 +48,7 @@ struct Screen : Video {
   auto setScale(f64 scaleX, f64 scaleY) -> void;
   auto setAspect(f64 aspectX, f64 aspectY) -> void;
   auto setOverscan(bool overscan) -> void;
+  auto setDirtyBounds(u32 width, u32 height) -> void;
 
   auto setSaturation(f64 saturation) -> void;
   auto setGamma(f64 gamma) -> void;
@@ -137,5 +138,9 @@ protected:
   u32  _viewportY = 0;
   u32  _viewportWidth = 0;
   u32  _viewportHeight = 0;
+  u32  _dirtyWidth = 0;
+  u32  _dirtyHeight = 0;
+  u32  _prevDirtyWidth = 0;
+  u32  _prevDirtyHeight = 0;
   bool _phosphorHistoryValid = false;
 };

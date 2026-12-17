@@ -3,6 +3,10 @@
 Screen::Screen(string name, u32 width, u32 height) : Video(name) {
   _canvasWidth  = width;
   _canvasHeight = height;
+  _dirtyWidth   = width;
+  _dirtyHeight  = height;
+  _prevDirtyWidth  = width;
+  _prevDirtyHeight = height;
 
   if(width && height) {
     _inputA = std::make_unique<u32[]>(width * height);
@@ -105,6 +109,12 @@ auto Screen::setViewport(u32 x, u32 y, u32 width, u32 height) -> void {
 auto Screen::setOverscan(bool overscan) -> void {
   lock_guard<recursive_mutex> lock(_mutex);
   _overscan = overscan;
+}
+
+auto Screen::setDirtyBounds(u32 width, u32 height) -> void {
+  lock_guard<recursive_mutex> lock(_mutex);
+  _dirtyWidth = min(width, _canvasWidth);
+  _dirtyHeight = min(height, _canvasHeight);
 }
 
 auto Screen::setSize(u32 width, u32 height) -> void {
@@ -248,7 +258,17 @@ auto Screen::frame() -> void {
     // a presented one (passthrough frames never read these buffers).
     {
       lock_guard<mutex> frameLock(_frameMutex);
-      if(_frame && !_passthrough) memory::fill<u32>(_inputA.get(), _canvasWidth * _canvasHeight, _fillColor);
+      if(_frame && !_passthrough) {
+        u32 clearW = min(_canvasWidth, max(_dirtyWidth, _prevDirtyWidth));
+        u32 clearH = min(_canvasHeight, max(_dirtyHeight, _prevDirtyHeight));
+        if(clearW >= _canvasWidth && clearH >= _canvasHeight) {
+          memory::fill<u32>(_inputA.get(), _canvasWidth * _canvasHeight, _fillColor);
+        } else {
+          for(u32 y : range(clearH)) {
+            memory::fill<u32>(_inputA.get() + y * _canvasWidth, clearW, _fillColor);
+          }
+        }
+      }
       _frame = true;
     }
     _frameCondition.notify_all();
@@ -296,19 +316,28 @@ auto Screen::refresh() -> void {
     _deinterlaceHistory = std::make_unique<u32[]>(width * height);
   }
 
-  for(u32 y : range(height)) {
-    auto source = input  + y * pitch;
-    auto target = output + y * width;
+  bool viewportOnly = !_colorBleed && !_phosphor && !_interframeBlending && _sprites.empty()
+    && _rotation == 0 && !(_interlace && _deinterlace != "Weave")
+    && viewWidth > 0 && viewHeight > 0 && viewX + viewWidth <= width && viewY + viewHeight <= height;
+  u32 yBegin = viewportOnly ? viewY : 0;
+  u32 yEnd   = viewportOnly ? viewY + viewHeight : height;
+  u32 xBegin = viewportOnly ? viewX : 0;
+  u32 xEnd   = viewportOnly ? viewX + viewWidth : width;
+  u32 rowSpan = xEnd - xBegin;
+
+  for(u32 y = yBegin; y < yEnd; y++) {
+    auto source = input  + y * pitch + xBegin;
+    auto target = output + y * width + xBegin;
 
     if (_lineOverrideActive[y]) {
-      auto source = _lineOverride[y];
-      for(u32 x : range(width)) {
+      auto source = _lineOverride[y] + xBegin;
+      for(u32 x = xBegin; x < xEnd; x++) {
         auto color = *source++;
         *target++ = color;
       }
     } else if(_interlace) {
       if(_deinterlace == "Phosphor") {
-        for(u32 x : range(width)) {
+        for(u32 x = xBegin; x < xEnd; x++) {
           auto current = (y & 1) == u32(_interlaceField) ? _palette[*source++] : 0xff000000;
           *target = phosphor(current, *target);
           target++;
@@ -319,9 +348,9 @@ auto Screen::refresh() -> void {
           sourceY = y ? y - 1 : min(1u, height - 1);
           nextY = y + 1 < height ? y + 1 : sourceY;
         }
-        source = input + sourceY * pitch;
-        auto next = input + nextY * pitch;
-        for(u32 x : range(width)) {
+        source = input + sourceY * pitch + xBegin;
+        auto next = input + nextY * pitch + xBegin;
+        for(u32 x = xBegin; x < xEnd; x++) {
           auto color = _palette[*source++];
           if(sourceY != nextY) {
             auto other = _palette[*next++];
@@ -336,19 +365,23 @@ auto Screen::refresh() -> void {
           *target++ = color;
         }
       } else if((_interlaceField & 1) == (y & 1)) {
-        for(u32 x : range(width)) {
+        for(u32 x = xBegin; x < xEnd; x++) {
           auto color = _palette[*source++];
           *target++ = color;
         }
       }
     } else if(_progressive && _progressiveDouble) {
-      source = input + (y & ~1) * pitch;
-      for(u32 x : range(width)) {
-        auto color = _palette[*source++];
-        *target++ = color;
+      if((y & 1) && y > yBegin && !_lineOverrideActive[y - 1]) {
+        memory::copy<u32>(target, output + (y - 1) * width + xBegin, rowSpan);
+      } else {
+        source = input + (y & ~1) * pitch + xBegin;
+        for(u32 x = xBegin; x < xEnd; x++) {
+          auto color = _palette[*source++];
+          *target++ = color;
+        }
       }
     } else if(_phosphor) {
-      for(u32 x : range(width)) {
+      for(u32 x = xBegin; x < xEnd; x++) {
         auto current = _palette[*source++];
         if(!_phosphorHistoryValid) {
           *target++ = current;
@@ -360,13 +393,13 @@ auto Screen::refresh() -> void {
       }
     } else if(_interframeBlending) {
       n32 mask = 1 << 24 | 1 << 16 | 1 << 8 | 1 << 0;
-      for(u32 x : range(width)) {
+      for(u32 x = xBegin; x < xEnd; x++) {
         auto a = *target;
         auto b = _palette[*source++];
         *target++ = (a + b - ((a ^ b) & mask)) >> 1;
       }
     } else {
-      for(u32 x : range(width)) {
+      for(u32 x = xBegin; x < xEnd; x++) {
         auto color = _palette[*source++];
         *target++ = color;
       }
@@ -460,7 +493,17 @@ auto Screen::refresh() -> void {
     swap(viewWidth, viewHeight);
   }
 
-  memory::fill<u32>(_inputB.get(), width * height, _fillColor);
+  u32 clearW = min(_canvasWidth, max(_dirtyWidth, _prevDirtyWidth));
+  u32 clearH = min(_canvasHeight, max(_dirtyHeight, _prevDirtyHeight));
+  if(clearW >= _canvasWidth && clearH >= _canvasHeight) {
+    memory::fill<u32>(_inputB.get(), _canvasWidth * _canvasHeight, _fillColor);
+  } else {
+    for(u32 y : range(clearH)) {
+      memory::fill<u32>(_inputB.get() + y * _canvasWidth, clearW, _fillColor);
+    }
+  }
+  _prevDirtyWidth = _dirtyWidth;
+  _prevDirtyHeight = _dirtyHeight;
   // Present outside the lock: the platform may block for a free window buffer
   // (vsync), and frame() on the emulation thread must not wait for that.
   lock.unlock();

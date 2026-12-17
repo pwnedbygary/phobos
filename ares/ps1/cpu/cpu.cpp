@@ -45,8 +45,10 @@ auto CPU::unload() -> void {
 alwaysinline auto CPU::instructionPrologue(u32 instruction) -> void {
   pipeline.address = ipu.pc;
   pipeline.instruction = instruction;
-  u32 opcode = instruction >> 26;
-  if(opcode >= 0x20 && opcode <= 0x26 && (instruction >> 16 & 31) == readTarget) readTarget = 0;
+  if(unlikely(readTarget)) {
+    u32 opcode = instruction >> 26;
+    if(opcode >= 0x20 && opcode <= 0x26 && (instruction >> 16 & 31) == readTarget) readTarget = 0;
+  }
   if(unlikely((ipu.pc & 0x1fff'ffef) == 0xa0)) {
     if(unlikely(debugger.tracer.message->enabled())) debugger.message();
   }
@@ -213,12 +215,14 @@ auto CPU::stepSlow(u32 clocks) -> void {
     stepClocks = min<u32>(stepClocks, cyclesUntilForcedSync);
     if(writeQueue.count | writeQueue.remaining) stepClocks = writeQueueWindow(stepClocks);
 
-    mulDivRemaining -= min(mulDivRemaining, stepClocks);
-    recoveryWait -= min(recoveryWait, stepClocks);
-    gte.remaining -= min(gte.remaining, stepClocks);
-    if(unlikely(gte.lzcrDelay)) { if(stepClocks >= gte.lzcrDelay) { gte.lzcr = gte.lzcrNext; gte.lzcrDelay = 0; } else gte.lzcrDelay -= stepClocks; }
-    readLatency -= min(readLatency, stepClocks);
-    readWritebackRemaining -= min(readWritebackRemaining, stepClocks);
+    if(unlikely(mulDivRemaining | gte.remaining | gte.lzcrDelay | readLatency | readWritebackRemaining | recoveryWait)) {
+      mulDivRemaining -= min(mulDivRemaining, stepClocks);
+      recoveryWait -= min(recoveryWait, stepClocks);
+      gte.remaining -= min<u32>(gte.remaining, stepClocks);
+      if(unlikely(gte.lzcrDelay)) { if(stepClocks >= gte.lzcrDelay) { gte.lzcr = gte.lzcrNext; gte.lzcrDelay = 0; } else gte.lzcrDelay -= stepClocks; }
+      readLatency -= min(readLatency, stepClocks);
+      readWritebackRemaining -= min(readWritebackRemaining, stepClocks);
+    }
     accruedCycles += stepClocks;
     clocks -= stepClocks;
     cyclesUntilForcedSync -= stepClocks;
