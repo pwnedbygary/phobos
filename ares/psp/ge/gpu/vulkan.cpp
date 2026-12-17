@@ -540,7 +540,7 @@ struct VulkanBackend : GPU::Backend {
     return ok;
   }
 
-  //(at a higher resolution, a target starts as tall as a PSP's screen, 272 rows and a few, and grows as it's
+  //(at a higher resolution, a target starts as tall as a PSP's screen, 288 rows, and grows as it's
   //reached: 512 rows of 512 pixels at 10 times the PSP's size would be 300 MiB, a screen's 160)
   auto makeTarget(u32 width, u32 height) -> u32 override {
     if(lost) return 0;
@@ -2458,6 +2458,8 @@ struct VulkanBackend : GPU::Backend {
       std::chrono::steady_clock::now() - dataBegan).count());
     return data;
   }
+  auto submitEvery() const -> u32 override { return 128u; }
+  auto submitEnough() const -> u32 override { return 32u; }
   auto submit(const GPU::Recorded& recorded) -> bool override { return run(recorded, false); }
   auto finish(const GPU::Recorded& recorded) -> bool override {
     if(recorded.empty()) return !lost && waitAll();

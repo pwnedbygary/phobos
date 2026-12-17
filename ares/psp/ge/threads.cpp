@@ -46,6 +46,16 @@
 #include <unistd.h>
 #endif
 
+static alwaysinline auto spinPause() -> void {
+  #if defined(__aarch64__)
+  asm volatile("isb" ::: "memory");
+  #elif defined(__x86_64__) || defined(__i386__)
+  __builtin_ia32_pause();
+  #else
+  std::this_thread::yield();
+  #endif
+}
+
 GE::~GE() {
   //The machine is going: drawing still going on is finished, but its owner's page table may be gone already, so
   //nothing is put back into it; and memory, which outlives the GE, hears from it no more.
@@ -67,12 +77,12 @@ auto GE::setThreads(u32 count) -> void {
   flush();
   {
     std::lock_guard lock(drawing.mutex);
-    drawing.quit = true;
+    drawing.quit.store(true, std::memory_order_release);
   }
   drawing.wake.notify_all();
   for(auto& worker : drawing.workers) worker.join();
   drawing.workers.clear();
-  drawing.quit = false;
+  drawing.quit.store(false, std::memory_order_relaxed);
   drawing.threads = count;
   for(u32 n = 1; n < count; n++) drawing.workers.emplace_back([this] { worker(); });
 }
@@ -87,31 +97,34 @@ auto GE::worker() -> void {
   for(long core = 0; core < sysconf(_SC_NPROCESSORS_CONF) && core < CPU_SETSIZE; core++) CPU_SET(core, &cores);
   sched_setaffinity(0, sizeof(cores), &cores);
   #endif
-  u64 seen;
-  {
-    std::lock_guard lock(drawing.mutex);
-    seen = drawing.round;
-  }
+  u64 seen = drawing.round.load(std::memory_order_acquire);
   while(true) {
+    for(u32 spin = 0; spin < 512; spin++) {
+      if(drawing.quit.load(std::memory_order_acquire) ||
+         drawing.round.load(std::memory_order_acquire) != seen) break;
+      spinPause();
+    }
     Batch* batch;
     {
       std::unique_lock lock(drawing.mutex);
       drawing.wake.wait(lock, [&] {
-        return drawing.quit || (!drawing.held && drawing.drawn && drawing.round != seen);
+        return drawing.quit.load(std::memory_order_relaxed) ||
+               (!drawing.held && drawing.drawn && drawing.round.load(std::memory_order_relaxed) != seen);
       });
-      if(drawing.quit) return;
-      seen = drawing.round;
+      if(drawing.quit.load(std::memory_order_relaxed)) return;
+      seen = drawing.round.load(std::memory_order_relaxed);
       batch = drawing.drawn;
       batch->users++;
     }
     drawBands(*batch);
-    bool started;
+    bool started, notifyFinished;
     {
       std::lock_guard lock(drawing.mutex);
       started = drew(*batch);
+      notifyFinished = drawing.waiters.load(std::memory_order_relaxed) != 0;
     }
     if(started) drawing.wake.notify_all();
-    drawing.finished.notify_all();
+    if(notifyFinished) drawing.finished.notify_all();
   }
 }
 
@@ -125,8 +138,11 @@ auto GE::drawBands(Batch& batch) -> void {
       ensureDecoded(batch);
       batch.readsDone.store(true, std::memory_order_release);
       batch.decodeState.store(2, std::memory_order_release);
+      batch.decodeState.notify_all();
     } else {
-      while(batch.decodeState.load(std::memory_order_acquire) != 2) std::this_thread::yield();
+      while(batch.decodeState.load(std::memory_order_acquire) != 2) {
+        batch.decodeState.wait(1, std::memory_order_acquire);
+      }
     }
   }
   while(true) {
@@ -150,7 +166,7 @@ auto GE::startBands(Batch& batch) -> void {
   batch.nextBand.store(0, std::memory_order_relaxed);
   batch.bandsLeft.store(batch.bands, std::memory_order_relaxed);
   drawing.drawn = &batch;
-  drawing.round++;
+  drawing.round.fetch_add(1, std::memory_order_release);
 }
 
 //A thread done drawing bands of the batch (holding the mutex): if that finished its last, it's done, and the one
@@ -250,7 +266,9 @@ auto GE::reclaim(Batch& batch) -> void {
       if(drew(*drawn)) drawing.wake.notify_all();
       continue;
     }
+    drawing.waiters.fetch_add(1, std::memory_order_relaxed);
     drawing.finished.wait(lock);
+    drawing.waiters.fetch_sub(1, std::memory_order_relaxed);
   }
   lock.unlock();
   clearBatch(batch);
@@ -329,7 +347,9 @@ auto GE::settle() -> void {
       if(drew(*batch)) drawing.wake.notify_all();
       continue;
     }
+    drawing.waiters.fetch_add(1, std::memory_order_relaxed);
     drawing.finished.wait(lock);
+    drawing.waiters.fetch_sub(1, std::memory_order_relaxed);
   }
   lock.unlock();
   for(auto& batch : drawing.batches) {
@@ -395,7 +415,9 @@ template<typename Reaches> auto GE::settleThrough(const Reaches& reaches) -> boo
       if(drew(*batch)) drawing.wake.notify_all();
       continue;
     }
+    drawing.waiters.fetch_add(1, std::memory_order_relaxed);
     drawing.finished.wait(lock);
+    drawing.waiters.fetch_sub(1, std::memory_order_relaxed);
   }
   lock.unlock();
   reap();

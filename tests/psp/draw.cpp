@@ -1162,8 +1162,9 @@ static auto drawCopiedTexture() -> void {
       CHECK(copied.ge.readsAhead(look, corners, corners.size()), test.ahead);
       //(decode() takes the copy where readsAhead() says so, and only there)
       GE::Look decoding = std::move(look);
+      auto copyDraws = [&] { return copied.ge.readsAhead(decoding, corners, corners.size()); };
       copied.ge.decode(decoding, GE::Region{pixel.left, pixel.top, pixel.right, pixel.bottom}, 512, false,
-                       [&] { return copied.ge.readsAhead(decoding, corners, corners.size()); });
+                       copyDraws);
       CHECK(decoding.texture.decoded != nullptr, test.ahead);
       copied.ge.dropTextures();  //(the draw decodes afresh)
       copied.draw(GE::Sprites, test.sprites);

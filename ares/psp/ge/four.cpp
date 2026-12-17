@@ -151,6 +151,14 @@ static alwaysinline auto logicLanes(u32 operation, GE::s32x4 s, GE::s32x4 d) -> 
   return splatLanes(0xff);
 }
 
+template<GE::FourBlend Blend, bool Stencil, bool Clear, bool Fast>
+struct FourChoice {
+  static constexpr GE::FourBlend blend = Blend;
+  static constexpr bool stencil = Stencil;
+  static constexpr bool clear = Clear;
+  static constexpr bool fast = Fast;
+};
+
 //Whether the job may be drawn four pixels at a time (see the top of this file): a triangle or a sprite, its texture
 //(if any) kept decoded, or to be as its batch starts (deferred: no band draws before
 //that, threads.cpp; one whose primitive is drawn at once instead, defer() turning it down, is read from memory as it
@@ -323,7 +331,7 @@ alwaysinline auto GE::combineFour(const Look& look, s32x4 (&color)[4], const s32
 //depthFirst() has seen: the alpha test, fog, the color test, the stencil test, the depth written, blending, dithering,
 //the logic operation and the frame buffer written, lane by lane. All four lanes are written at once, those dropped with the very bytes
 //they had (or their stencil changed, by the stencil test).
-template<u32 Format>
+template<u32 Format, GE::FourBlend Blend, bool Stencil, bool Clear, bool Fast>
 alwaysinline auto GE::pixelsFour(const PixelState& p, s32 x, s32 y, Four& four) -> void {
   constexpr u32 bytes = Format == 3 ? 4 : 2;
   constexpr u32 colorBits = Format == 0 ? 0xffff : Format == 1 ? 0x7fff : Format == 2 ? 0x0fff : 0x00ff'ffff;
@@ -331,22 +339,6 @@ alwaysinline auto GE::pixelsFour(const PixelState& p, s32 x, s32 y, Four& four) 
   u8* vram = memory.vram.data();
   //(the four's bytes are side by side and on a multiple of their size: see depthFirst())
   u32 at = (p.frameBuffer + (y * p.stride + x) * bytes) & (Memory::VRAMSize - 1);
-  u32x4 old;
-  if(four.full && bytes == 4) {
-    std::memcpy(&old, vram + at, 16);
-  } else if(four.full) {
-    u16 halves[4];
-    std::memcpy(halves, vram + at, 8);
-    old = u32x4{halves[0], halves[1], halves[2], halves[3]};
-  } else {
-    u32 pixels[4] = {};
-    for(u32 n = 0; n < 4; n++) {
-      if(!four.inside[n]) continue;
-      if constexpr(bytes == 4) std::memcpy(&pixels[n], vram + at + n * 4, 4);
-      else { u16 half; std::memcpy(&half, vram + at + n * 2, 2); pixels[n] = half; }
-    }
-    old = u32x4{pixels[0], pixels[1], pixels[2], pixels[3]};
-  }
   auto& color = four.color;
   auto writeDepth = [&] {
     u32 offset = Memory::vramOffset(Memory::depthCopy(Format),
@@ -364,21 +356,170 @@ alwaysinline auto GE::pixelsFour(const PixelState& p, s32 x, s32 y, Four& four) 
     if constexpr(Format == 2) return r >> 4 | g >> 4 << 4 | b >> 4 << 8 | a >> 4 << 12;
     return r | g << 8 | b << 16 | a << 24;
   };
+  auto loadOld = [&](const s32x4& mask) -> u32x4 {
+    u32x4 old{};
+    if(four.full && bytes == 4) {
+      std::memcpy(&old, vram + at, 16);
+    } else if(four.full) {
+      u16 halves[4];
+      std::memcpy(halves, vram + at, 8);
+      old = u32x4{halves[0], halves[1], halves[2], halves[3]};
+    } else {
+      u32 pixels[4] = {};
+      for(u32 n = 0; n < 4; n++) {
+        if(!mask[n]) continue;
+        if constexpr(bytes == 4) std::memcpy(&pixels[n], vram + at + n * 4, 4);
+        else { u16 half; std::memcpy(&half, vram + at + n * 2, 2); pixels[n] = half; }
+      }
+      old = u32x4{pixels[0], pixels[1], pixels[2], pixels[3]};
+    }
+    return old;
+  };
+  auto storePixels = [&](u32x4 pixel, const s32x4& mask) {
+    if(four.full) {
+      if constexpr(bytes == 4) std::memcpy(vram + at, &pixel, 16);
+      else {
+        u16 halves[4] = {u16(pixel[0]), u16(pixel[1]), u16(pixel[2]), u16(pixel[3])};
+        std::memcpy(vram + at, halves, 8);
+      }
+      return;
+    }
+    for(u32 n = 0; n < 4; n++) {
+      if(!mask[n]) continue;
+      if constexpr(bytes == 4) { u32 word = pixel[n]; std::memcpy(vram + at + n * 4, &word, 4); }
+      else { u16 half = pixel[n]; std::memcpy(vram + at + n * 2, &half, 2); }
+    }
+  };
+  auto widenRGB = [&](u32x4 old, s32x4 (&out)[3]) {
+    s32x4 c = s32x4(old);
+    if constexpr(Format == 0) {
+      s32x4 r = c & 31, g = c >> 5 & 63, b = c >> 11 & 31;
+      out[0] = r << 3 | r >> 2, out[1] = g << 2 | g >> 4, out[2] = b << 3 | b >> 2;
+    } else if constexpr(Format == 1) {
+      s32x4 r = c & 31, g = c >> 5 & 31, b = c >> 10 & 31;
+      out[0] = r << 3 | r >> 2, out[1] = g << 3 | g >> 2, out[2] = b << 3 | b >> 2;
+    } else if constexpr(Format == 2) {
+      for(u32 n = 0; n < 3; n++) { s32x4 v = c >> n * 4 & 15; out[n] = v << 4 | v; }
+    } else {
+      for(u32 n = 0; n < 3; n++) out[n] = s32x4(old >> n * 8 & 0xff);
+    }
+  };
+
+  auto widenAlpha = [&](u32x4 old) -> s32x4 {
+    s32x4 c = s32x4(old);
+    if constexpr(Format == 0) return s32x4{};
+    else if constexpr(Format == 1) return pickLanes((c >> 15 & 1) != 0, splatLanes(255), s32x4{});
+    else if constexpr(Format == 2) { s32x4 v = c >> 12 & 15; return v << 4 | v; }
+    else return s32x4(old >> 24 & 0xff);
+  };
+
+  if constexpr(Fast) {
+    if constexpr(Clear) {
+      if(p.clearDepth) writeDepth();
+      u32 keep = p.writeMask | (p.clearColor ? 0 : colorBits) | (p.clearAlpha ? 0 : stencilBits);
+      if(keep == (bytes == 4 ? u32(0xffff'ffff) : u32(0xffff))) return;  //all bits kept: the pixels stay as they were
+      u32x4 old = loadOld(four.inside);
+      u32x4 pixel = (narrow(color) & ~keep) | (old & keep);
+      pixel = u32x4(pickLanes(four.live, s32x4(pixel), s32x4(old)));
+      return storePixels(pixel, four.live);
+    }
+    s32x4 alpha = color[3];
+    if(p.alphaTest) {
+      four.live &= passesLanes(p.alphaFunction, alpha & s32(p.alphaMask), splatLanes(p.alphaReference & p.alphaMask));
+    }
+    if(!anyLane(four.live)) return;
+    if(p.fog) {
+      for(u32 n = 0; n < 3; n++) {
+        color[n] = (color[n] * four.fog + s32(channel(p.fogColor, n)) * (255 - four.fog) + 255) >> 8;
+      }
+    }
+    //The frame buffer's old pixels are loaded only where this path reads them: blending, the stencil test and
+    //preserved stencil/alpha bits always need them, as do a write mask and the lanes of a full four that the alpha
+    //or depth test dropped (the whole four is stored at once).
+    bool needOld;
+    if constexpr(Blend != FourBlend::None || Stencil || stencilBits != 0) needOld = true;
+    else needOld = p.writeMask != 0 || (four.full && anyLane(~four.live));
+    u32x4 old{};
+    if(needOld) old = loadOld(four.live);
+    s32x4 oldRgb[3];
+    if constexpr(Blend != FourBlend::None) widenRGB(old, oldRgb);
+    s32x4 rgb[4] = {color[0], color[1], color[2], s32x4{}};
+    s32x4 writes = four.live;
+    if constexpr(Stencil) {
+      s32x4 stencil = widenAlpha(old);
+      s32x4 passes = passesLanes(p.stencilFunction, splatLanes(p.stencilReference & p.stencilMask),
+                                 stencil & s32(p.stencilMask));
+      s32x4 drawn = passes & four.passed;
+      stencil = pickLanes(drawn, stencilLanes<Format>(p.stencilPass, p.stencilReference, stencil),
+                          pickLanes(passes, stencilLanes<Format>(p.stencilDepthFail, p.stencilReference, stencil),
+                                    stencilLanes<Format>(p.stencilFail, p.stencilReference, stencil)));
+      s32x4 only[4] = {s32x4{}, s32x4{}, s32x4{}, stencil};
+      u32 keepStencil = p.writeMask | colorBits;
+      old = u32x4(pickLanes(writes & ~drawn, s32x4((narrow(only) & ~keepStencil) | (old & keepStencil)), s32x4(old)));
+      four.live &= drawn;
+      if(!anyLane(four.live)) return storePixels(old, writes);
+      rgb[3] = stencil;
+    }
+    if constexpr(Blend != FourBlend::None) {
+      for(u32 n = 0; n < 3; n++) {
+        s32x4 s = color[n], d = oldRgb[n];
+        s32x4 sourceTerm, destinationTerm;
+        if constexpr(Blend == FourBlend::SrcAlpha) {
+          s32x4 sAlpha2 = alpha * 2 + 1, dAlpha2 = (255 - alpha) * 2 + 1;
+          sourceTerm = (s * 2 + 1) * sAlpha2 >> 10;
+          destinationTerm = (d * 2 + 1) * dAlpha2 >> 10;
+        } else if constexpr(Blend == FourBlend::FixedFixedAdd) {
+          s32x4 fA = splatLanes(channel(p.fixedA, n)), fB = splatLanes(channel(p.fixedB, n));
+          sourceTerm = (s * 2 + 1) * (fA * 2 + 1) >> 10;
+          destinationTerm = (d * 2 + 1) * (fB * 2 + 1) >> 10;
+        } else if constexpr(Blend == FourBlend::SrcAlphaFixedAdd) {
+          s32x4 fB = splatLanes(channel(p.fixedB, n));
+          sourceTerm = (s * 2 + 1) * (alpha * 2 + 1) >> 10;
+          destinationTerm = (d * 2 + 1) * (fB * 2 + 1) >> 10;
+        } else if constexpr(Blend == FourBlend::FixedInvSrcColorAdd) {
+          s32x4 fA = splatLanes(channel(p.fixedA, n));
+          sourceTerm = (s * 2 + 1) * (fA * 2 + 1) >> 10;
+          destinationTerm = (d * 2 + 1) * ((255 - s) * 2 + 1) >> 10;
+        } else if constexpr(Blend == FourBlend::FixedSrcAlphaAdd) {
+          s32x4 fA = splatLanes(channel(p.fixedA, n));
+          sourceTerm = (s * 2 + 1) * (fA * 2 + 1) >> 10;
+          destinationTerm = (d * 2 + 1) * (alpha * 2 + 1) >> 10;
+        } else if constexpr(Blend == FourBlend::FixedInvSrcAlphaAdd) {
+          s32x4 fA = splatLanes(channel(p.fixedA, n));
+          sourceTerm = (s * 2 + 1) * (fA * 2 + 1) >> 10;
+          destinationTerm = (d * 2 + 1) * ((255 - alpha) * 2 + 1) >> 10;
+        } else if constexpr(Blend == FourBlend::DstColorFixedAdd) {
+          s32x4 fB = splatLanes(channel(p.fixedB, n));
+          sourceTerm = (s * 2 + 1) * (d * 2 + 1) >> 10;
+          destinationTerm = (d * 2 + 1) * (fB * 2 + 1) >> 10;
+        } else {  //DstColorSrcColorAdd
+          sourceTerm = (s * 2 + 1) * (d * 2 + 1) >> 10;
+          destinationTerm = sourceTerm;
+        }
+        rgb[n] = sourceTerm + destinationTerm;
+      }
+    }
+    if(p.dither) {
+      const s32* row = &p.ditherMatrix[(y & 3) * 4];
+      s32x4 dither = {row[0], row[1], row[2], row[3]};
+      for(u32 n = 0; n < 3; n++) rgb[n] += dither;
+    }
+    if(Blend != FourBlend::None || p.dither) {
+      for(u32 n = 0; n < 3; n++) rgb[n] = heldLanes(rgb[n], 0, 255);
+    }
+    u32 keep = p.writeMask | (Stencil ? 0 : stencilBits);
+    u32x4 pixel = (narrow(rgb) & ~keep) | (old & keep);
+    pixel = u32x4(pickLanes(four.live, s32x4(pixel), s32x4(old)));
+    if(p.depthWrite) writeDepth();
+    return storePixels(pixel, writes);
+  }
+
+  u32x4 old = loadOld(four.inside);
   s32x4 writes = four.live;  //the lanes written: those drawn, and those the stencil test dropped
   auto write = [&](u32x4 pixel, u32 keep) {
     pixel = (pixel & ~keep) | (old & keep);
     pixel = u32x4(pickLanes(four.live, s32x4(pixel), s32x4(old)));
-    for(u32 n = 0; n < 4 && !four.full; n++) {
-      if(!writes[n]) continue;
-      if constexpr(bytes == 4) { u32 word = pixel[n]; std::memcpy(vram + at + n * 4, &word, 4); }
-      else { u16 half = pixel[n]; std::memcpy(vram + at + n * 2, &half, 2); }
-    }
-    if(!four.full) return;
-    if constexpr(bytes == 4) std::memcpy(vram + at, &pixel, 16);
-    else {
-      u16 halves[4] = {u16(pixel[0]), u16(pixel[1]), u16(pixel[2]), u16(pixel[3])};
-      std::memcpy(vram + at, halves, 8);
-    }
+    storePixels(pixel, writes);
   };
 
   if(p.clear) {  //the vertex's alpha goes in as the stencil
@@ -408,20 +549,14 @@ alwaysinline auto GE::pixelsFour(const PixelState& p, s32 x, s32 y, Four& four) 
   //alpha is the stencil.
   s32x4 oldColor[4];
   {
+    s32x4 rgbOld[3];
+    widenRGB(old, rgbOld);
+    for(u32 n = 0; n < 3; n++) oldColor[n] = rgbOld[n];
     s32x4 c = s32x4(old);
-    if constexpr(Format == 0) {
-      s32x4 r = c & 31, g = c >> 5 & 63, b = c >> 11 & 31;
-      oldColor[0] = r << 3 | r >> 2, oldColor[1] = g << 2 | g >> 4, oldColor[2] = b << 3 | b >> 2;
-      oldColor[3] = s32x4{};
-    } else if constexpr(Format == 1) {
-      s32x4 r = c & 31, g = c >> 5 & 31, b = c >> 10 & 31;
-      oldColor[0] = r << 3 | r >> 2, oldColor[1] = g << 3 | g >> 2, oldColor[2] = b << 3 | b >> 2;
-      oldColor[3] = pickLanes((c >> 15 & 1) != 0, splatLanes(255), s32x4{});
-    } else if constexpr(Format == 2) {
-      for(u32 n = 0; n < 4; n++) { s32x4 v = c >> n * 4 & 15; oldColor[n] = v << 4 | v; }
-    } else {
-      for(u32 n = 0; n < 4; n++) oldColor[n] = s32x4(old >> n * 8 & 0xff);
-    }
+    if constexpr(Format == 0) oldColor[3] = s32x4{};
+    else if constexpr(Format == 1) oldColor[3] = pickLanes((c >> 15 & 1) != 0, splatLanes(255), s32x4{});
+    else if constexpr(Format == 2) { s32x4 v = c >> 12 & 15; oldColor[3] = v << 4 | v; }
+    else oldColor[3] = s32x4(old >> 24 & 0xff);
   }
   //The stencil test: a lane failing it, or the depth test (depthFirst() kept those), has its stencil changed as
   //STENCIL_OPERATION's "fail" or "depth fail" says, its color kept, and is dropped; the rest take "pass"'s.
@@ -493,8 +628,8 @@ alwaysinline auto GE::pixelsFour(const PixelState& p, s32 x, s32 y, Four& four) 
 //A sprite's rows, four pixels at a time: spriteRows() (raster.cpp), lane by lane. Its depth and color are the same
 //at every pixel; across x, its texture coordinate's texel axes (and in 3D, its R(q)) are worked out once a column,
 //down y once a row (in 3D t times the column's R(q), at every pixel).
-template<u32 Format>
-auto GE::spriteFours(const Job& job, s32 fromY, s32 toY) -> void {
+template<u32 Format, GE::FourBlend Blend, bool Stencil, bool Clear, bool Fast>
+auto GE::spriteFoursAs(const Job& job, s32 fromY, s32 toY) -> void {
   auto& s = job.sprite;
   auto& look = *job.look;
   auto& p = look.pixel;
@@ -547,9 +682,16 @@ auto GE::spriteFours(const Job& job, s32 fromY, s32 toY) -> void {
       s32x4 column = x + Lanes;
       four.live = four.inside = (column >= job.firstX) & (column <= job.lastX);
       four.full = x >= job.firstX && x + 3 <= job.lastX;
-      four.z = splatLanes(s.z);
-      four.depth = s32x4{};
-      if(!depthFirst<Format>(p, x, y, four)) continue;
+      if constexpr(!Fast) {
+        four.z = splatLanes(s.z);
+        four.depth = s32x4{};
+        if(!depthFirst<Format>(p, x, y, four)) continue;
+      } else {
+        four.z = splatLanes(s.z);
+        four.depth = s32x4{};
+        four.passed = splatLanes(-1);
+        if((p.depthTest || p.depthRange) && !depthFirst<Format>(p, x, y, four)) continue;
+      }
       for(u32 n = 0; n < 4; n++) four.color[n] = baseColor[n];
       if(textured) {
         u32 at = x - firstX;
@@ -576,15 +718,58 @@ auto GE::spriteFours(const Job& job, s32 fromY, s32 toY) -> void {
       if(p.fog) {  //fogAt(): the right half's fog from the middle column on
         four.fog = pickLanes(column * 16 + 8 + 1 >= s.middle, splatLanes(s.rightFog), splatLanes(s.leftFog));
       }
-      pixelsFour<Format>(p, x, y, four);
+      pixelsFour<Format, Blend, Stencil, Clear, Fast>(p, x, y, four);
     }
   }
 }
 
+template<u32 Format, bool Sprite>
+alwaysinline auto GE::foursDispatch(const Job& job, s32 fromY, s32 toY) -> void {
+  auto& p = job.look->pixel;
+  auto run = [&](auto choice) -> void {
+    constexpr FourBlend blend = decltype(choice)::blend;
+    constexpr bool stencil = decltype(choice)::stencil;
+    constexpr bool clear = decltype(choice)::clear;
+    constexpr bool fast = decltype(choice)::fast;
+    if constexpr(Sprite) return spriteFoursAs<Format, blend, stencil, clear, fast>(job, fromY, toY);
+    else return triangleFoursAs<Format, blend, stencil, clear, fast>(job, fromY, toY);
+  };
+  if(p.clear) return run(FourChoice<FourBlend::None, false, true, true>{});
+  if(p.colorTest || p.logicOp) return run(FourChoice<FourBlend::Generic, false, false, false>{});
+  if(!p.blend) {
+    if(p.stencilTest) return run(FourChoice<FourBlend::None, true, false, true>{});
+    return run(FourChoice<FourBlend::None, false, false, true>{});
+  }
+  if(p.blendOperation == 0) {
+    u32 source = p.blendSource, destination = p.blendDestination;
+    if(source == 2 && destination == 3) {
+      if(!p.stencilTest) return run(FourChoice<FourBlend::SrcAlpha, false, false, true>{});
+    } else if(source >= 10 && destination >= 10) {
+      if(!p.stencilTest) return run(FourChoice<FourBlend::FixedFixedAdd, false, false, true>{});
+      return run(FourChoice<FourBlend::FixedFixedAdd, true, false, true>{});
+    } else if(source == 2 && destination >= 10) {
+      if(!p.stencilTest) return run(FourChoice<FourBlend::SrcAlphaFixedAdd, false, false, true>{});
+      return run(FourChoice<FourBlend::SrcAlphaFixedAdd, true, false, true>{});
+    } else if(!p.stencilTest) {
+      if(source >= 10 && destination == 1) return run(FourChoice<FourBlend::FixedInvSrcColorAdd, false, false, true>{});
+      if(source >= 10 && destination == 2) return run(FourChoice<FourBlend::FixedSrcAlphaAdd, false, false, true>{});
+      if(source >= 10 && destination == 3) return run(FourChoice<FourBlend::FixedInvSrcAlphaAdd, false, false, true>{});
+      if(source == 0 && destination >= 10) return run(FourChoice<FourBlend::DstColorFixedAdd, false, false, true>{});
+      if(source == 0 && destination == 0) return run(FourChoice<FourBlend::DstColorSrcColorAdd, false, false, true>{});
+    }
+  }
+  return run(FourChoice<FourBlend::Generic, false, false, false>{});
+}
+
+template<u32 Format>
+[[gnu::noinline]] auto GE::spriteFours(const Job& job, s32 fromY, s32 toY) -> void {
+  return foursDispatch<Format, true>(job, fromY, toY);
+}
+
 //A triangle's rows, four pixels at a time: triangleRows() (raster.cpp), lane by lane. Each row's pixels inside it are
 //found as there (in 64 bits); its fours then run from the multiple of four at or before the first.
-template<u32 Format>
-auto GE::triangleFours(const Job& job, s32 fromY, s32 toY) -> void {
+template<u32 Format, GE::FourBlend Blend, bool Stencil, bool Clear, bool Fast>
+auto GE::triangleFoursAs(const Job& job, s32 fromY, s32 toY) -> void {
   auto& r = job.triangle;
   auto& look = *job.look;
   auto& p = look.pixel;
@@ -717,8 +902,13 @@ auto GE::triangleFours(const Job& job, s32 fromY, s32 toY) -> void {
           }
         }
         if(p.fog) four.fog = levelsAt(7, k);
-        pixelsFour<Format>(p, x, y, four);
+        pixelsFour<Format, Blend, Stencil, Clear, Fast>(p, x, y, four);
       }
     }
   }
+}
+
+template<u32 Format>
+[[gnu::noinline]] auto GE::triangleFours(const Job& job, s32 fromY, s32 toY) -> void {
+  return foursDispatch<Format, false>(job, fromY, toY);
 }

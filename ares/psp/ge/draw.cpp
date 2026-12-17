@@ -206,30 +206,6 @@ static auto pixelsAcross(const s64 (&at)[3], s32 first, s32 last) -> s64 {
   return std::max<s64>(0, to - from + 1);
 }
 
-//With the PSP's timing, a primitive's pixels, rows, widest row and texels worked out for owePrimitive() out of the
-//hot functions that meet it, which with "Fast" count its pixels alone (GE::owe()), as they did before. A triangle
-//meshTriangles() hands on whole: its texels as transformRest() would place them (texture mapping 0; the others counted
-//as a texel a pixel), none worked out for an untextured one.
-static auto oweMeshTriangle(GE& ge, const GE::PrimTiming& pt, bool mapUv, f64 uScale, f64 uOffset, f64 vScale,
-                            f64 vOffset, const GE::Vertex& a, const GE::Vertex& b, const GE::Vertex& c, s64 area,
-                            const s64 (&x)[3], const s64 (&y)[3], const Sixteenths& inside,
-                            const GE::PixelState& r) -> void {
-  f64 texels = 1;
-  GE::TexelsRead box;
-  if(mapUv) {
-    const GE::Vertex* corners[3] = {&a, &b, &c};
-    f64 u[3], v[3];
-    for(u32 k : range(3)) {
-      u[k] = f64(corners[k]->u) * uScale + uOffset;
-      v[k] = f64(corners[k]->v) * vScale + vOffset;
-    }
-    texels = std::abs((u[1] - u[0]) * (v[2] - v[0]) - (v[1] - v[0]) * (u[2] - u[0])) / (std::abs(area) / 256.0);
-    box = {std::min({u[0], u[1], u[2]}), std::min({v[0], v[1], v[2]}), std::max({u[0], u[1], u[2]}),
-           std::max({v[0], v[1], v[2]})};
-  }
-  ge.owePrimitive(pt, pixelsInside(x, y, inside), pixelsAcross(y, r.top, r.bottom), pixelsAcross(x, r.left, r.right),
-                  texels, box, 4);
-}
 //A triangle placed already (placedTriangle()), its texels where 3D's texture mapping doesn't take them from elsewhere
 //(mapped), as meshTriangles() counts them.
 static auto owePlacedTriangle(GE& ge, const GE::Look& look, const GE::Vertex& a, const GE::Vertex& b,
@@ -385,8 +361,9 @@ auto GE::texelClocks(const PrimTiming& pt, u64 pixels, f64 texels, const TexelsR
     return clocks;
   }
   texelCache = {0, 0, 0, 0, true};  //(holding the last of what it streamed)
-  f64 shrunk = perPixel <= Cost::ShrunkMost ? perPixel : std::sqrt(perPixel * Cost::ShrunkMost);
-  f64 narrow = f64(pixels) * shrunk * reuse * bits / 8, wide = f64(pixels) * std::sqrt(perPixel) * reuse * bits / 8;
+  f64 root = std::sqrt(perPixel);
+  f64 shrunk = perPixel <= Cost::ShrunkMost ? perPixel : root * std::sqrt(Cost::ShrunkMost);
+  f64 narrow = f64(pixels) * shrunk * reuse * bits / 8, wide = f64(pixels) * root * reuse * bits / 8;
   if(pt.compressed) return wide * Cost::CompressedByte;
   f64 distinct = std::min(span, width);
   f64 rowsWide = 0;
@@ -515,18 +492,18 @@ auto GE::readVertices(u32 count, const VertexFormat& format) -> void {
   //row, after the drawing above; or by indices, indices and vertices all in RAM, where drawnFirst() has nothing to
   //ask and memory.read() takes the same bytes)
   const u8* bytes = nullptr;
+  bool contiguous = !format.indexFormat;
   if(vertexRuns && format.morphs == 1 && count && format.size) {
-    auto& offsets = vertexOffsets;
-    offsets.resize(count);
     auto inRAM = [&](u32 address, u64 size) -> const u8* {
       u32 physical = address & 0x1fff'ffff;
       if(physical < Memory::RAMBase || physical - Memory::RAMBase + size > memory.ram.size()) return nullptr;
       return &memory.ram[physical - Memory::RAMBase];
     };
-    if(!format.indexFormat) {
+    if(contiguous) {
       if(together) bytes = memory.pointer(vertexAddress, count * format.size);
-      for(u32 n = 0; n < count && bytes; n++) offsets[n] = n * format.size;
     } else if(const u8* indices = inRAM(indexAddress, u64(count) * indexBytes)) {
+      auto& offsets = vertexOffsets;
+      offsets.resize(count);
       u32 most = 0;
       for(u32 n = 0; n < count; n++) {
         u32 index;
@@ -540,7 +517,8 @@ auto GE::readVertices(u32 count, const VertexFormat& format) -> void {
   }
   if(bytes) {
     vertices.resize(count);
-    readVerticesFrom(bytes, vertexOffsets.data(), count, format, vertices.data());
+    if(contiguous) readVerticesFrom(bytes, format.size, count, format, vertices.data());
+    else readVerticesFrom(bytes, vertexOffsets.data(), count, format, vertices.data());
     vertexRunsRead++;
   } else {
     for(u32 n = 0; n < count; n++) {
@@ -552,9 +530,11 @@ auto GE::readVertices(u32 count, const VertexFormat& format) -> void {
       vertices.push_back(readVertex(address, format));
     }
   }
-  for(auto& vertex : vertices) {
-    if(!format.colorFormat) vertex.color = ambient;
-    if(format.through) vertex.u = keep15(vertex.u), vertex.v = keep15(vertex.v);
+  if(!format.colorFormat || format.through) {
+    for(auto& vertex : vertices) {
+      if(!format.colorFormat) vertex.color = ambient;
+      if(format.through) vertex.u = keep15(vertex.u), vertex.v = keep15(vertex.v);
+    }
   }
   u32 from = vertexAddress;
   if(format.indexFormat) indexAddress += count * indexBytes;
@@ -726,10 +706,10 @@ auto GE::texelsReached(const Look& look, const Transform& t, u32 kind, u32 strip
 auto GE::drawVertices(u32 kind, const VertexFormat& format, std::vector<Vertex>& vertices, u32 strip) -> void {
   u32 count = vertices.size();
   strip = std::max(strip, 1u);
-  auto pixel = pixelState();
+  auto pixel = pixelKept();
   pixel.depthRange = !format.through;
   pixel.fog = !format.through && !pixel.clear && (commands[FogEnable] & 1);
-  Sampler texture = sampler();
+  Sampler texture = samplerKept();
   bool textured = (commands[TextureMappingEnable] & 1) && !pixel.clear;
   Look look = lookFor(pixel, textured ? &texture : nullptr);
   //Where it may draw: inside the scissor rectangle, and in 2D, where its vertices' sprites, triangles or points can
@@ -942,15 +922,10 @@ auto GE::drawVertices(u32 kind, const VertexFormat& format, std::vector<Vertex>&
     //Hardware keeps its own copy of a frame buffer: don't defer a software-batch wait for it. It takes texels only
     //inside its box, where that's known (texelBox()): of a texture in VRAM, where the GPU may have drawn it.
     if(hardware && rows == ~0u) drawnRows = renderer->memoryRows(*this, look.texture, texelsTaken);
-    struct Boxing {
-      const Sampler& texture; u32 kind; bool through; const std::vector<Vertex>& vertices; const Transform& t;
-    };
-    Boxing boxing{look.texture, kind, format.through, vertices, t};
-    std::function<auto () -> TexelBox> boxOf;
+    auto boxCalc = [&] { return texelBox(look.texture, kind, format.through, vertices, t); };
+    FunctionRef<TexelBox()> boxOf;
     u32 physical = look.texture.address & 0x1fff'ffff;
-    if(hardware && boxes && physical - Memory::VRAMBase < Memory::VRAMWindow) {
-      boxOf = [&boxing] { return texelBox(boxing.texture, boxing.kind, boxing.through, boxing.vertices, boxing.t); };
-    }
+    if(hardware && boxes && physical - Memory::VRAMBase < Memory::VRAMWindow) boxOf = boxCalc;
     decode(look, hardware ? Region{0, 0, -1, -1} : region, drawnRows, !hardware, copyDraws, boxOf);
     if(!look.texture.decoded && !look.deferRows) look.texture.bytes = direct(look.texture);
   }
@@ -1140,12 +1115,17 @@ auto GE::meshTriangles(const Look& look, const Transform& t, u32 kind, u32 strip
     placeFour(n, cx, cy, cz, cw);
   }
   bool again = false;
-  if(handed.capacity() < 3 * count) handed.reserve(3 * count);
-  handed.clear();
+  handed.resize(3 * count);
+  u32* handedOut = handed.data();
   auto hand = [&] {
-    if(handed.empty()) return;
+    if(!handedOut || handedOut == handed.data()) return;
+    u32 written = u32(handedOut - handed.data());
+    if(!written) return;
+    handed.resize(written);
     renderer->mesh(*this, t, vertices, handed, again);
-    handed.clear(), again = true;
+    again = true;
+    handed.resize(3 * count);
+    handedOut = handed.data();
   };
   Sixteenths inside = sixteenthsOf(look.pixel);
   const PrimTiming pt = pspTiming ? primTiming(look) : PrimTiming{};
@@ -1155,6 +1135,46 @@ auto GE::meshTriangles(const Look& look, const Transform& t, u32 kind, u32 strip
   const f64 vScale = f64(t.textureScale[1]) * t.textureHeight;
   const f64 vOffset = f64(t.textureOffset[1]) * t.textureHeight;
   const auto& r = look.pixel;
+  bool unmappedStream = false;
+  f64 unmappedRate = 0;
+  f64 vertexShare = 0;
+  if(pspTiming) {
+    if(wordsRun && *wordsRun != pipe.words) {
+      u64 ram = ramWordsAt(*wordsRun);
+      ramRead(1, f64(ram - pipe.ramWords) * Cost::Command);
+      otherWork(f64(*wordsRun - pipe.words - (ram - pipe.ramWords)) * Cost::Command);
+      pipe.pending += f64(*wordsRun - pipe.words) * Cost::Command;
+      pipe.words = *wordsRun, pipe.ramWords = ram;
+    }
+    if(pipe.left) vertexShare = pipe.vertices / pipe.left;
+    if(pt.textured && !mapUv) {
+      u32 level = 0;
+      f64 perPixel = 1.0;
+      if(pt.levels) {
+        level = u32(std::clamp(std::floor(pt.bias + 0.5), 0.0, f64(pt.levels)));
+        perPixel = std::clamp(1.0 / f64(1u << 2 * level), 0.0, Cost::TexelsMost);
+      }
+      f64 width = std::max(1u, pt.baseWidth >> level);
+      f64 height = std::max(1u, pt.baseHeight >> level);
+      f64 region = width * height * pt.bits / 8;
+      if(region > Cost::CacheBytes) {
+        unmappedStream = true;
+        f64 root = std::sqrt(perPixel);
+        f64 shrunk = perPixel <= Cost::ShrunkMost ? perPixel : root * std::sqrt(Cost::ShrunkMost);
+        if(pt.compressed) {
+          unmappedRate = root * (pt.bits / 8.0) * Cost::CompressedByte;
+        } else {
+          f64 narrowRate = pt.narrowRate0;
+          if(level > 0) {
+            u32 from = pt.vram ? 3 : pt.swizzled ? 0 : width * height * pt.bits / 8 > Cost::SmallBytes ? 2 : 1;
+            narrowRate = Cost::TriangleTexelByte[pt.indices][from];
+          }
+          unmappedRate = shrunk * (pt.bits / 8.0) * narrowRate;
+        }
+      }
+    }
+  }
+  const bool boxValid = inside.left < inside.right && inside.top < inside.bottom;
   auto consider = [&](u32 a, u32 b, u32 c, s32 facing) {
     const MeshCorner &pa = placed[a], &pb = placed[b], &pc = placed[c];
     u32 any = pa.bits | pb.bits | pc.bits, all = pa.bits & pb.bits & pc.bits;
@@ -1164,15 +1184,82 @@ auto GE::meshTriangles(const Look& look, const Transform& t, u32 kind, u32 strip
       hand();
       Vertex corners[3] = {vertices[a], vertices[b], vertices[c]};  //(the vertices kept as they came, for the runs)
       for(auto& corner : corners) transform(corner, t);
-      return clipTriangle(look, t, corners[0], corners[1], corners[2], facing);
+      clipTriangle(look, t, corners[0], corners[1], corners[2], facing);
+      if(pspTiming) vertexShare = pipe.left ? pipe.vertices / pipe.left : 0;
+      return;
     }
-    s64 x0 = pa.x, y0 = pa.y;
-    s64 area = (pb.x - x0) * (pc.y - y0) - (pb.y - y0) * (pc.x - x0);
+    s64 x0 = pa.x, y0 = pa.y, x1 = pb.x, y1 = pb.y, x2 = pc.x, y2 = pc.y;
+    s64 area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
     if(area == 0 || (facing && (area > 0) != (facing > 0))) return;
-    if(!pspTiming) owe(pixelsInside({x0, pb.x, pc.x}, {y0, pb.y, pc.y}, inside));
-    else oweMeshTriangle(*this, pt, mapUv, uScale, uOffset, vScale, vOffset, vertices[a], vertices[b], vertices[c],
-                         area, {x0, pb.x, pc.x}, {y0, pb.y, pc.y}, inside, r);
-    handed.push_back(c), handed.push_back(a), handed.push_back(b);
+    s64 minX = std::min({x0, x1, x2}), maxX = std::max({x0, x1, x2});
+    s64 minY = std::min({y0, y1, y2}), maxY = std::max({y0, y1, y2});
+    u64 pixels = boxValid
+               ? (minX >= inside.left && maxX <= inside.right && minY >= inside.top && maxY <= inside.bottom
+                  ? u64(std::abs(area)) / 512
+                  : pixelsCut({x0, x1, x2}, {y0, y1, y2}, inside.left, inside.right, inside.top, inside.bottom))
+               : 0;
+    if(!pspTiming) {
+      owe(pixels);
+    } else {
+      owedPixels += pixels, owedPrimitives++;
+      f64 back = Cost::Primitive;
+      if(pixels) {
+        s64 rows = std::max<s64>(0, std::min<s64>(floorDivide64(maxY - 8, 16), r.bottom) -
+                                    std::max<s64>(floorDivide64(minY - 8 + 15, 16), r.top) + 1);
+        if(rows > 0) {
+          s64 columns = std::max<s64>(0, std::min<s64>(floorDivide64(maxX - 8, 16), r.right) -
+                                         std::max<s64>(floorDivide64(minX - 8 + 15, 16), r.left) + 1);
+          f64 rate = columns <= Cost::NarrowColumns ? Cost::NarrowPixel : pt.pixelRateWide;
+          back += f64(rows) * std::max(Cost::Row, f64(pixels) / f64(rows) * rate);
+          if(pt.depthPixel > 0) back += f64(pixels) * pt.depthPixel;
+          if(pt.textured) {
+            f64 texelTime;
+            if(!mapUv) {
+              if(unmappedStream) {
+                texelCache = {0, 0, 0, 0, true};
+                texelTime = f64(pixels) * unmappedRate;
+              } else {
+                texelTime = texelClocks(pt, pixels, 1.0, {});
+              }
+            } else {
+              f64 u0 = f64(vertices[a].u) * uScale + uOffset, v0 = f64(vertices[a].v) * vScale + vOffset;
+              f64 u1 = f64(vertices[b].u) * uScale + uOffset, v1 = f64(vertices[b].v) * vScale + vOffset;
+              f64 u2 = f64(vertices[c].u) * uScale + uOffset, v2 = f64(vertices[c].v) * vScale + vOffset;
+              f64 texels = std::abs((u1 - u0) * (v2 - v0) - (v1 - v0) * (u2 - u0)) / (f64(std::abs(area)) / 256.0);
+              TexelsRead box{std::min({u0, u1, u2}), std::min({v0, v1, v2}), std::max({u0, u1, u2}),
+                             std::max({v0, v1, v2})};
+              texelTime = texelClocks(pt, pixels, texels, box);
+            }
+            back += texelTime;
+            if constexpr(Cost::Contended) {
+              if(!pt.vram) ramClocks[2] += texelTime;
+            }
+          }
+        }
+      }
+      f64 share = 0;
+      if(pipe.left) {
+        share = vertexShare;
+        pipe.pending += share, pipe.vertices -= share, pipe.left--;
+      }
+      if(pt.textured && share > 0 && !pt.vram) back += share * Cost::RamShare;
+      otherWork(back);
+      static_assert((Pipe::Room & (Pipe::Room - 1)) == 0);
+      auto& q = pipe;
+      f64 front = q.front + q.pending;
+      q.pending = 0;
+      while(q.count && (q.entries + 4 > Cost::Queue || q.count == Pipe::Room)) {
+        auto& oldest = q.items[q.first];
+        front = std::max(front, oldest.done);
+        q.entries -= oldest.entries;
+        q.first = (q.first + 1) & (Pipe::Room - 1), q.count--;
+      }
+      q.front = front;
+      q.back = std::max(q.back, front) + back;
+      q.items[(q.first + q.count) & (Pipe::Room - 1)] = {4, q.back};
+      q.count++, q.entries += 4;
+    }
+    handedOut[0] = c, handedOut[1] = a, handedOut[2] = b, handedOut += 3;
   };
   if(kind == Triangles) {
     for(u32 n = 0; n + 2 < count; n += 3) consider(n, n + 1, n + 2, facing);
@@ -1185,6 +1272,7 @@ auto GE::meshTriangles(const Look& look, const Transform& t, u32 kind, u32 strip
     for(u32 n = 1; n + 1 < count; n++) consider(0, n, n + 1, facing);
   }
   hand();
+  if(!handedOut || handedOut == handed.data()) handed.clear();
 }
 
 //A job set up: drawn, and the bytes of VRAM it may write noted (touched: its frame buffer's rows, and its depth

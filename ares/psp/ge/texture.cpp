@@ -85,6 +85,24 @@ auto GE::sampler() const -> Sampler {
   return t;
 }
 
+static constexpr u8 SamplerCommands[] = {
+  GE::TextureFormat, GE::TextureAddress0, GE::TextureBufferWidth0, GE::TextureSize0,
+  GE::TextureMode, GE::TextureWrap, GE::ClutFormat
+};
+static_assert(sizeof(SamplerCommands) == GE::KeptSampler::Words);
+
+auto GE::samplerKept() -> const Sampler& {
+  auto& k = keptSampler;
+  bool same = k.valid;
+  for(u32 i = 0; i < KeptSampler::Words; i++) {
+    u32 w = commands[SamplerCommands[i]];
+    same = same && k.words[i] == w;
+    k.words[i] = w;
+  }
+  if(!same) k.state = sampler(), k.valid = true;
+  return k.state;
+}
+
 //CLUT_LOAD: the palette copied into the GE.
 auto GE::loadClut() -> void {
   if(render) return handClut();  //(threaded: thread.cpp)
@@ -351,8 +369,8 @@ static auto drawsOver(const GE::PixelState& p, const TexelRows& texels, s32 left
 //so the GE's thread never waits on the decode. The palette is kept as it is now (a later CLUT_LOAD must not change
 //what this primitive samples).
 auto GE::decode(Look& look, const Region& region, u32 rows, bool allowDefer,
-                const std::function<auto () -> bool>& copyDraws,
-                const std::function<auto () -> TexelBox>& boxOf) -> void {
+                FunctionRef<bool()> copyDraws,
+                FunctionRef<TexelBox()> boxOf) -> void {
   Sampler& t = look.texture;
   const PixelState& pixel = look.pixel;
   look.decoded.reset();
@@ -539,7 +557,7 @@ auto GE::decodeTexels(const Sampler& t, const u8* palette, u32 low, u32 high, u3
 //whole would wait for the GPU (some byte of it drawn there since the last finish: render to texture, as Backbone's
 //glow tiles, each taking 32x34 texels of a 512x512 picture whose last rows are the frame buffer they draw into), only
 //the box is decoded, as a part (Decoded::part).
-auto GE::fillDecoded(Look& look, u32 rows, const std::function<auto () -> TexelBox>& boxOf) -> void {
+auto GE::fillDecoded(Look& look, u32 rows, FunctionRef<TexelBox()> boxOf) -> void {
   Sampler& t = look.texture;
   rows = std::min({rows, t.height, 512u});
   u32 low, high;
