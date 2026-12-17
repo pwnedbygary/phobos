@@ -54,9 +54,12 @@ import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.phobos.emulator.data.EmulatorSettings
 import com.phobos.emulator.data.GameKey
+import com.phobos.emulator.data.GameMediaDisplay
 import com.phobos.emulator.data.GameRecord
+import com.phobos.emulator.data.GameTitleDisplay
 import com.phobos.emulator.ui.RomFile
 import com.phobos.emulator.ui.carts.CartBitmapCache
+import com.phobos.emulator.ui.carts.CartShapes
 import com.phobos.emulator.ui.carts.CartThumbnailer
 import com.phobos.emulator.ui.carts.LiveCartView
 import com.phobos.emulator.ui.carts.LookResolver
@@ -80,6 +83,7 @@ fun CartridgeMediaTile(
     favourite: Boolean = false,
     showTitle: Boolean = true,
     bare: Boolean = false,
+    allowBoxFallback: Boolean = true,
     caption: String? = null,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
@@ -121,7 +125,7 @@ fun CartridgeMediaTile(
                 .then(tileFrame),
             contentAlignment = Alignment.Center,
         ) {
-            val image = picture ?: box
+            val image = picture ?: if (allowBoxFallback) box else null
             if (image != null) {
                 AsyncImage(
                     model = image,
@@ -185,6 +189,9 @@ fun CarouselView(
     playtimeSeconds: (RomFile) -> Long,
     thumbnailer: CartThumbnailer?,
     cache: CartBitmapCache?,
+    titleMode: GameTitleDisplay = GameTitleDisplay.ENGLISH,
+    asBox: Boolean = false,
+    allowBoxFallback: Boolean = true,
     onFocus: (Int) -> Unit,
     onStart: (RomFile) -> Unit,
     onMenu: (RomFile) -> Unit,
@@ -213,7 +220,7 @@ fun CarouselView(
                     val picture = rememberCartCardFile(
                         system = system,
                         name = rom.name,
-                        title = cartTitle(rom.name, rom.title),
+                        title = cartTitle(rom.name, rom.title, titleMode),
                         labelFile = labels[key],
                         box = boxes[key],
                         looksJson = looksJson,
@@ -226,6 +233,7 @@ fun CarouselView(
                         thumbnailer = thumbnailer,
                         cache = cache,
                         enabled = cartsEnabled,
+                        asBox = asBox,
                         size = 384,
                     )
                     if (index == focused && liveCart) {
@@ -265,7 +273,9 @@ fun CarouselView(
                                 wearOn = wearOn,
                                 engraving = engraving,
                                 playtimeSeconds = { playtimeSeconds(rom) },
-                                title = cartTitle(rom.name, rom.title),
+                                title = cartTitle(rom.name, rom.title, titleMode),
+                                titleMode = titleMode,
+                                asBox = asBox,
                                 zoom = 0.90f,
                                 studio = false,
                                 autoSpin = false,
@@ -284,13 +294,14 @@ fun CarouselView(
                     } else {
                         CartridgeMediaTile(
                             system = system,
-                            title = cartTitle(rom.name, rom.title),
+                            title = cartTitle(rom.name, rom.title, titleMode),
                             picture = picture,
                             box = boxes[key],
                             width = thumb,
                             selected = index == focused,
                             showTitle = false,
                             bare = index != focused,
+                            allowBoxFallback = allowBoxFallback,
                             onClick = { if (index == focused) onStart(rom) else onFocus(index) },
                             onLongClick = { onMenu(rom) },
                         )
@@ -300,6 +311,20 @@ fun CarouselView(
         }
         Box(Modifier.height(4.dp).fillMaxWidth().background(scheme.onBackground.copy(alpha = 0.04f)))
     }
+}
+
+internal fun gridColumnCount(availableWidthDp: Float): Int =
+    ((availableWidthDp - 40f + 12f) / (132f + 12f)).toInt().coerceAtLeast(2)
+
+internal fun gridRowStep(focused: Int, deltaRows: Int, columns: Int, count: Int): Int {
+    if (count <= 0 || columns <= 0) return 0
+    val clampedFocused = focused.coerceIn(0, count - 1)
+    if (deltaRows == 0) return clampedFocused
+    val row = clampedFocused / columns
+    val lastRow = (count - 1) / columns
+    val targetRow = row + deltaRows
+    if (targetRow < 0 || targetRow > lastRow) return clampedFocused
+    return (clampedFocused + deltaRows * columns).coerceIn(0, count - 1)
 }
 
 /** The whole system as a grid of carts. */
@@ -315,128 +340,70 @@ fun CartridgeGrid(
     settings: EmulatorSettings,
     themeKey: String,
     recorded: Map<String, GameRecord>,
+    onColumnsChanged: (Int) -> Unit = {},
     onFocus: (Int) -> Unit,
     onStart: (RomFile) -> Unit,
     onMenu: (RomFile) -> Unit,
 ) {
     val gridState = rememberLazyGridState()
-    LaunchedEffect(focused) { runCatching { gridState.animateScrollToItem(focused) } }
-    LazyVerticalGrid(
-        state = gridState,
-        columns = GridCells.Adaptive(132.dp),
-        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 8.dp),
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-        modifier = Modifier.fillMaxSize(),
-    ) {
-        itemsIndexed(roms, key = { _, rom -> rom.name }) { index, rom ->
-            val key = GameKey(system, rom.name)
-            val record = recorded[rom.name]
-            val picture = rememberCartCardFile(
-                system = system,
-                name = rom.name,
-                title = cartTitle(rom.name, rom.title),
-                labelFile = if (settings.realLabels) labels[key] else null,
-                box = boxes[key],
-                looksJson = settings.cartsLooks,
-                specialEditions = settings.cartsSpecialEditions,
-                wearOn = settings.cartsWear,
-                playTimeMs = record?.playTimeMs ?: 0,
-                themeKey = themeKey,
-                faceKey = themeKey,
-                engraving = settings.cartsEngraving,
-                thumbnailer = thumbnailer,
-                cache = cache,
-                enabled = settings.carts,
-            )
-            CartridgeMediaTile(
-                system = system,
-                title = cartTitle(rom.name, rom.title),
-                picture = picture,
-                box = boxes[key],
-                selected = index == focused,
-                favourite = record?.favourite == true,
-                caption = record?.let { if (it.plays > 0) if (it.plays == 1) "1 play" else "${it.plays} plays" else null },
-                onClick = { if (index == focused) onStart(rom) else onFocus(index) },
-                onLongClick = { onMenu(rom) },
-            )
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val gridCols = remember(maxWidth) { gridColumnCount(maxWidth.value) }
+        LaunchedEffect(gridCols) { onColumnsChanged(gridCols) }
+        LaunchedEffect(focused, gridCols) {
+            val info = gridState.layoutInfo
+            val visible = info.visibleItemsInfo.firstOrNull { it.index == focused }
+            val fullyVisible = visible != null &&
+                visible.offset.y >= info.viewportStartOffset &&
+                visible.offset.y + visible.size.height <= info.viewportEndOffset
+            if (!fullyVisible) {
+                runCatching { gridState.animateScrollToItem(focused) }
+            }
         }
-    }
-}
-
-/** Carts standing on shelves, four or five to a row. */
-@Composable
-fun CartridgeShelf(
-    system: String,
-    roms: List<RomFile>,
-    focused: Int,
-    labels: Map<GameKey, File>,
-    boxes: Map<GameKey, File>,
-    thumbnailer: CartThumbnailer?,
-    cache: CartBitmapCache?,
-    settings: EmulatorSettings,
-    themeKey: String,
-    recorded: Map<String, GameRecord>,
-    onFocus: (Int) -> Unit,
-    onStart: (RomFile) -> Unit,
-    onMenu: (RomFile) -> Unit,
-) {
-    val scheme = MaterialTheme.colorScheme
-    val shelfState = rememberLazyListState()
-    LaunchedEffect(focused) { runCatching { shelfState.animateScrollToItem(focused / 5) } }
-    LazyColumn(
-        state = shelfState,
-        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(18.dp),
-        modifier = Modifier.fillMaxSize(),
-    ) {
-        itemsIndexed(roms.chunked(5), key = { _, row -> row.first().name }) { rowIndex, row ->
-            Column {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    row.forEachIndexed { column, rom ->
-                        val index = rowIndex * 5 + column
-                        val key = GameKey(system, rom.name)
-                        val record = recorded[rom.name]
-                        val picture = rememberCartCardFile(
-                            system = system,
-                            name = rom.name,
-                            title = cartTitle(rom.name, rom.title),
-                            labelFile = if (settings.realLabels) labels[key] else null,
-                            box = boxes[key],
-                            looksJson = settings.cartsLooks,
-                            specialEditions = settings.cartsSpecialEditions,
-                            wearOn = settings.cartsWear,
-                            playTimeMs = record?.playTimeMs ?: 0,
-                            themeKey = themeKey,
-                            faceKey = themeKey,
-                            engraving = settings.cartsEngraving,
-                            thumbnailer = thumbnailer,
-                            cache = cache,
-                            enabled = settings.carts,
-                        )
-                        CartridgeMediaTile(
-                            system = system,
-                            title = cartTitle(rom.name, rom.title),
-                            picture = picture,
-                            box = boxes[key],
-                            modifier = Modifier.weight(1f),
-                            selected = index == focused,
-                            favourite = record?.favourite == true,
-                            onClick = { if (index == focused) onStart(rom) else onFocus(index) },
-                            onLongClick = { onMenu(rom) },
-                        )
-                    }
-                    repeat(5 - row.size) { Spacer(Modifier.weight(1f)) }
-                }
-                Box(
-                    Modifier
-                        .fillMaxWidth()
-                        .padding(top = 4.dp)
-                        .height(1.dp)
-                        .background(scheme.onBackground.copy(alpha = 0.10f)),
+        LazyVerticalGrid(
+            state = gridState,
+            columns = GridCells.Fixed(gridCols),
+            contentPadding = PaddingValues(horizontal = 20.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier.fillMaxSize(),
+        ) {
+            itemsIndexed(roms, key = { _, rom -> rom.name }) { index, rom ->
+                val key = GameKey(system, rom.name)
+                val record = recorded[rom.name]
+                val title = cartTitle(rom.name, rom.title, settings.gameTitleDisplay)
+                val mediaDisplay = settings.gameMediaDisplay
+                val asBox = mediaDisplay == GameMediaDisplay.BOXES_3D
+                val cartsEnabled = mediaDisplay != GameMediaDisplay.BOX_ART_2D
+                val allowBoxFallback = !(cartsEnabled && mediaDisplay == GameMediaDisplay.CARTS_3D && CartShapes.cartShape(system) != null && thumbnailer != null)
+                val picture = rememberCartCardFile(
+                    system = system,
+                    name = rom.name,
+                    title = title,
+                    labelFile = if (settings.realLabels) labels[key] else null,
+                    box = boxes[key],
+                    looksJson = settings.cartsLooks,
+                    specialEditions = settings.cartsSpecialEditions,
+                    wearOn = settings.cartsWear,
+                    playTimeMs = record?.playTimeMs ?: 0,
+                    themeKey = themeKey,
+                    faceKey = themeKey,
+                    engraving = settings.cartsEngraving,
+                    thumbnailer = thumbnailer,
+                    cache = cache,
+                    enabled = cartsEnabled,
+                    asBox = asBox,
+                )
+                CartridgeMediaTile(
+                    system = system,
+                    title = title,
+                    picture = picture,
+                    box = boxes[key],
+                    selected = index == focused,
+                    favourite = record?.favourite == true,
+                    allowBoxFallback = allowBoxFallback,
+                    caption = record?.let { if (it.plays > 0) if (it.plays == 1) "1 play" else "${it.plays} plays" else null },
+                    onClick = { if (index == focused) onStart(rom) else onFocus(index) },
+                    onLongClick = { onMenu(rom) },
                 )
             }
         }
@@ -464,6 +431,9 @@ fun CartridgeTower(
     engraving: String,
     themeKey: String,
     playtimeSeconds: (RomFile) -> Long,
+    titleMode: GameTitleDisplay = GameTitleDisplay.ENGLISH,
+    asBox: Boolean = false,
+    allowBoxFallback: Boolean = true,
     onFocus: (Int) -> Unit,
     onStart: (RomFile) -> Unit,
     onMenu: (RomFile) -> Unit,
@@ -507,7 +477,7 @@ fun CartridgeTower(
                         modifier = Modifier.width(38.dp),
                     )
                     Text(
-                        cartTitle(rom.name, rom.title),
+                        cartTitle(rom.name, rom.title, titleMode),
                         style = MaterialTheme.typography.labelLarge,
                         color = ink.copy(alpha = 0.95f),
                         maxLines = 1,
@@ -562,7 +532,9 @@ fun CartridgeTower(
                         wearOn = wearOn,
                         engraving = engraving,
                         playtimeSeconds = { playtimeSeconds(rom) },
-                        title = cartTitle(rom.name, rom.title),
+                        title = cartTitle(rom.name, rom.title, titleMode),
+                        titleMode = titleMode,
+                        asBox = asBox,
                         zoom = 0.90f,
                         studio = false,
                         autoSpin = false,
@@ -580,11 +552,12 @@ fun CartridgeTower(
             } else {
                 CartridgeMediaTile(
                     system = system,
-                    title = cartTitle(focusedRom?.name ?: "", focusedRom?.title),
+                    title = cartTitle(focusedRom?.name ?: "", focusedRom?.title, titleMode),
                     picture = cartPicture,
                     box = box,
                     width = 220.dp,
                     selected = true,
+                    allowBoxFallback = allowBoxFallback,
                     onClick = { focusedRom?.let(onStart) },
                     onLongClick = { focusedRom?.let(onMenu) },
                 )

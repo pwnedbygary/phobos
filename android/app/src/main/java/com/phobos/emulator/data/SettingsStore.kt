@@ -148,6 +148,18 @@ enum class AspectRatioMode(val label: String) {
     INTEGER_SCALED("Integer Scaled")
 }
 
+enum class GameTitleDisplay(val label: String, val description: String) {
+    ENGLISH("English", "Show English titles; falls back to the filename when a disc title is in another script"),
+    UNTRANSLATED("Untranslated", "Show the original disc or ROM title as stored in the game"),
+    FILENAME("Filename", "Show the ROM filename without its file extension"),
+}
+
+enum class GameMediaDisplay(val label: String, val description: String) {
+    CARTS_3D("3D Carts & Discs", "Interactive 3D cartridges and discs with real label scans"),
+    BOXES_3D("3D Game Boxes", "Interactive 3D game cases and boxes wrapped in box artwork"),
+    BOX_ART_2D("2D Box Artwork", "Flat 2D box art covers without 3D rendering"),
+}
+
 data class EmulatorSettings(
     val themeId: String = ThemeRegistry.DEFAULT_ID,
     val uiEffects: UiEffects = UiEffects.NONE,
@@ -159,6 +171,7 @@ data class EmulatorSettings(
     val glassBackdrop: GlassBackdropScene = GlassBackdropScene.GLOWS,
     val xmbBackdrop: XmbBackdropScene = XmbBackdropScene.WAVES,
     val platformIconPack: PlatformIconPack = PlatformIconPack.SYSTEMATIC,
+    val gameTitleDisplay: GameTitleDisplay = GameTitleDisplay.ENGLISH,
     val screensaverDelay: ScreensaverDelay = ScreensaverDelay.OFF,
     /** Independent of the app style: which catalog backdrop the idle screensaver shows. */
     val screensaverBackdrop: CatalogBackdrop = CatalogBackdrop.MATCH_APP,
@@ -230,6 +243,8 @@ data class EmulatorSettings(
     val consoleDioramas: Boolean = true,
     /** Show carts (or discs) in a system's list, and the Library's cards as their carts. */
     val carts: Boolean = true,
+    /** How games are displayed in Cartridge views: 3D carts/discs, 3D game boxes, or flat 2D box art. */
+    val gameMediaDisplay: GameMediaDisplay = GameMediaDisplay.CARTS_3D,
     /** With carts, download their real label scans from the LaunchBox Games Database. */
     val realLabels: Boolean = true,
     /** Special-edition shells (gold Zelda, the Pokemon colours) unless switched off. */
@@ -334,6 +349,8 @@ class SettingsStore(private val dataStore: DataStore<Preferences>) {
         val GLASS_BACKDROP = stringPreferencesKey("glass_backdrop")
         val XMB_BACKDROP = stringPreferencesKey("xmb_backdrop")
         val PLATFORM_ICON_PACK = stringPreferencesKey("platform_icon_pack")
+        val GAME_TITLE_DISPLAY = stringPreferencesKey("game_title_display")
+        val GAME_MEDIA_DISPLAY = stringPreferencesKey("game_media_display")
         val SCREENSAVER_DELAY = stringPreferencesKey("screensaver_delay")
         val SCREENSAVER_BACKDROP = stringPreferencesKey("screensaver_backdrop")
         val GLASS_EFFECTS = stringPreferencesKey("glass_effects")
@@ -565,6 +582,12 @@ class SettingsStore(private val dataStore: DataStore<Preferences>) {
             return rawMap[key]?.toString() ?: default
         }
 
+        val legacyCarts = safeGet(CARTS, true)
+        val resolvedMediaDisplay = enumOrDefault(
+            safeGetString(GAME_MEDIA_DISPLAY, ""),
+            if (legacyCarts) GameMediaDisplay.CARTS_3D else GameMediaDisplay.BOX_ART_2D,
+        )
+
         EmulatorSettings(
             // System and the other themes since removed read as Phobos.
             themeId = ThemeRegistry.find(safeGetString(UI_THEME, ThemeRegistry.DEFAULT_ID)).id,
@@ -584,6 +607,7 @@ class SettingsStore(private val dataStore: DataStore<Preferences>) {
             xmbBackdrop = enumOrDefault(safeGetString(XMB_BACKDROP, ""), XmbBackdropScene.WAVES),
             // The Phobos, Pixel and Manga packs, since removed, read as Systematic.
             platformIconPack = enumOrDefault(safeGetString(PLATFORM_ICON_PACK, ""), PlatformIconPack.SYSTEMATIC),
+            gameTitleDisplay = enumOrDefault(safeGetString(GAME_TITLE_DISPLAY, ""), GameTitleDisplay.ENGLISH),
             screensaverDelay = enumOrDefault(safeGetString(SCREENSAVER_DELAY, ""), ScreensaverDelay.OFF),
             screensaverBackdrop = screensaverBackdropNamed(safeGetString(SCREENSAVER_BACKDROP, "")),
             glassEffects = enumOrDefault(safeGetString(GLASS_EFFECTS, GlassEffects.FULL.name), GlassEffects.FULL),
@@ -643,7 +667,8 @@ class SettingsStore(private val dataStore: DataStore<Preferences>) {
             artDownload = safeGet(ART_DOWNLOAD, true),
             artExtras = safeGet(ART_EXTRAS, true),
             consoleDioramas = safeGet(CONSOLE_DIORAMAS, true),
-            carts = safeGet(CARTS, true),
+            carts = resolvedMediaDisplay != GameMediaDisplay.BOX_ART_2D,
+            gameMediaDisplay = resolvedMediaDisplay,
             realLabels = safeGet(REAL_LABELS, true),
             cartsSpecialEditions = safeGet(CARTS_SPECIAL_EDITIONS, true),
             cartsWear = safeGet(CARTS_WEAR, true),
@@ -762,6 +787,7 @@ class SettingsStore(private val dataStore: DataStore<Preferences>) {
     suspend fun setGlassBackdrop(scene: GlassBackdropScene) = dataStore.edit { it[GLASS_BACKDROP] = scene.name }
     suspend fun setXmbBackdrop(scene: XmbBackdropScene) = dataStore.edit { it[XMB_BACKDROP] = scene.name }
     suspend fun setPlatformIconPack(pack: PlatformIconPack) = dataStore.edit { it[PLATFORM_ICON_PACK] = pack.name }
+    suspend fun setGameTitleDisplay(mode: GameTitleDisplay) = dataStore.edit { it[GAME_TITLE_DISPLAY] = mode.name }
     suspend fun setScreensaverDelay(delay: ScreensaverDelay) = dataStore.edit { it[SCREENSAVER_DELAY] = delay.name }
     suspend fun setScreensaverBackdrop(backdrop: CatalogBackdrop) = dataStore.edit { it[SCREENSAVER_BACKDROP] = backdrop.name }
     suspend fun setGlassEffects(level: GlassEffects) = dataStore.edit { it[GLASS_EFFECTS] = level.name }
@@ -907,7 +933,14 @@ class SettingsStore(private val dataStore: DataStore<Preferences>) {
     suspend fun setArtDownload(enabled: Boolean) = dataStore.edit { it[ART_DOWNLOAD] = enabled }
     suspend fun setArtExtras(enabled: Boolean) = dataStore.edit { it[ART_EXTRAS] = enabled }
     suspend fun setConsoleDioramas(enabled: Boolean) = dataStore.edit { it[CONSOLE_DIORAMAS] = enabled }
-    suspend fun setCarts(enabled: Boolean) = dataStore.edit { it[CARTS] = enabled }
+    suspend fun setGameMediaDisplay(mode: GameMediaDisplay) = dataStore.edit {
+        it[GAME_MEDIA_DISPLAY] = mode.name
+        it[CARTS] = mode != GameMediaDisplay.BOX_ART_2D
+    }
+    suspend fun setCarts(enabled: Boolean) = dataStore.edit {
+        it[CARTS] = enabled
+        it[GAME_MEDIA_DISPLAY] = if (enabled) GameMediaDisplay.CARTS_3D.name else GameMediaDisplay.BOX_ART_2D.name
+    }
     suspend fun setRealLabels(enabled: Boolean) = dataStore.edit { it[REAL_LABELS] = enabled }
     suspend fun setCartsSpecialEditions(enabled: Boolean) = dataStore.edit { it[CARTS_SPECIAL_EDITIONS] = enabled }
     suspend fun setCartsWear(enabled: Boolean) = dataStore.edit { it[CARTS_WEAR] = enabled }

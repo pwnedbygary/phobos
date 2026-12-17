@@ -56,26 +56,37 @@ class CartsEngine private constructor(private val context: Context) {
 
     class LoadedCart(val key: String, val asset: FilamentAsset, val entities: IntArray)
 
-    /** `carts/carts/<shape>.glb` for a cart, `carts/discs/<shape>.glb` for a disc; null when it cannot be loaded. */
-    fun cart(shape: String): LoadedCart? = load("carts/$shape")
+    /** `carts/carts/<shape>.glb` for a cart, keyed by [shellMode]; null when it cannot be loaded. */
+    internal fun cart(
+        shape: String,
+        shellMode: CartGlbLabelPatch.ShellMode = CartGlbLabelPatch.ShellMode.OPAQUE,
+    ): LoadedCart? = load("carts/$shape", patchLabel = true, shellMode = shellMode, cacheKey = "carts/$shape/${shellMode.name}")
 
     /** The disc shell used for disc systems (minidisc carries PSP, as Cartridge has no UMD spec). */
     fun disc(shape: String): LoadedCart? = load("discs/$shape")
 
+    /** 3D game box/case (`carts/boxes/<shape>.glb`), patched for box art on `label`. */
+    fun box(shape: String): LoadedCart? = load("boxes/$shape")
+
     /** Standalone console/handheld GLB (`carts/consoles/<modelId>.glb`), preserving authored PBR materials. */
     fun console(modelId: String): LoadedCart? = load("consoles/$modelId", patchLabel = false)
 
-    private fun load(key: String, patchLabel: Boolean = true): LoadedCart? {
-        loaded[key]?.let { return it }
+    private fun load(
+        key: String,
+        patchLabel: Boolean = true,
+        shellMode: CartGlbLabelPatch.ShellMode = CartGlbLabelPatch.ShellMode.OPAQUE,
+        cacheKey: String = key,
+    ): LoadedCart? {
+        loaded[cacheKey]?.let { return it }
         val asset = try {
             val bytes = context.assets.open("carts/$key.glb").use { it.readBytes() }
             val buffer = ByteBuffer.allocateDirect(bytes.size).apply { put(bytes) }
             buffer.rewind()
-            createAsset(buffer, patchLabel = patchLabel)?.also { it.releaseSourceData() }
+            createAsset(buffer, patchLabel = patchLabel, shellMode = shellMode)?.also { it.releaseSourceData() }
         } catch (e: Exception) {
             null
         } ?: return null
-        return LoadedCart(key, asset, asset.entities).also { loaded[key] = it }
+        return LoadedCart(cacheKey, asset, asset.entities).also { loaded[cacheKey] = it }
     }
 
     /**
@@ -83,10 +94,14 @@ class CartsEngine private constructor(private val context: Context) {
      * (background thread) and the live view (main thread) both load shells. Every asset is registered for release.
      */
     @Synchronized
-    internal fun createAsset(buffer: ByteBuffer, patchLabel: Boolean = true): FilamentAsset? = runCatching {
+    internal fun createAsset(
+        buffer: ByteBuffer,
+        patchLabel: Boolean = true,
+        shellMode: CartGlbLabelPatch.ShellMode = CartGlbLabelPatch.ShellMode.OPAQUE,
+    ): FilamentAsset? = runCatching {
         // Direct buffers (assets are loaded into allocateDirect) have no array: copy, then patch in memory.
         val bytes = ByteArray(buffer.remaining()).also { buffer.duplicate().get(it) }
-        val patched = if (patchLabel) CartGlbLabelPatch.patch(bytes) else bytes
+        val patched = if (patchLabel) CartGlbLabelPatch.patch(bytes, shellMode = shellMode) else bytes
         assets.createAsset(ByteBuffer.wrap(patched).order(java.nio.ByteOrder.nativeOrder()))?.also { asset ->
             // Register before the (fallible) resource load: a load that throws must not leak the asset.
             createdAssets.add(asset)
@@ -107,6 +122,7 @@ class CartsEngine private constructor(private val context: Context) {
         runCatching { assets.destroy() }
         runCatching { materials.destroy() }
         runCatching { engine.destroyScene(scene) }
+        CartMaterials.release(engine)
         runCatching { engine.destroy() }
     }
 

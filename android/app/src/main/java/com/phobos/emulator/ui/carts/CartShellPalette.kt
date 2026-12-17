@@ -28,6 +28,11 @@ object CartShellPalette {
         "cd" to "#2a2a30",        // CD jewel case / disc: near-black
         "psx" to "#1d1d21",       // PlayStation disc: black
         "minidisc" to "#6a6a70",  // PSP's nearest caddied disc: grey
+        "box_psp" to "#1e2026",   // PSP UMD keep-case: sleek charcoal plastic
+        "box_jewel" to "#1a1c22", // CD jewel case: dark tinted plastic
+        "box_wide" to "#23252c",  // Landscape cardboard box: dark neutral
+        "box_square" to "#23252c",// Handheld cardboard box: dark neutral
+        "box_tall" to "#23252c",  // Tall console box/clamshell: dark neutral
     )
 
     /** The shell colour for [shape], or Cartridge's generic plastic when the shape is unknown. */

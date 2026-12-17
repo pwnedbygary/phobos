@@ -50,6 +50,8 @@ import com.phobos.emulator.data.GlassBackdropScene
 import com.phobos.emulator.data.GlassEffects
 import com.phobos.emulator.data.MangaBackdropScene
 import com.phobos.emulator.data.PixelBackdropScene
+import com.phobos.emulator.data.GameMediaDisplay
+import com.phobos.emulator.data.GameTitleDisplay
 import com.phobos.emulator.data.PlatformIconPack
 import com.phobos.emulator.data.PlayClock
 import com.phobos.emulator.data.RegionPreference
@@ -383,6 +385,8 @@ class MainViewModel(
     fun setGlassBackdrop(scene: GlassBackdropScene) = viewModelScope.launch { settingsStore.setGlassBackdrop(scene) }
     fun setXmbBackdrop(scene: XmbBackdropScene) = viewModelScope.launch { settingsStore.setXmbBackdrop(scene) }
     fun setPlatformIconPack(pack: PlatformIconPack) = viewModelScope.launch { settingsStore.setPlatformIconPack(pack) }
+    fun setGameTitleDisplay(mode: GameTitleDisplay) = viewModelScope.launch { settingsStore.setGameTitleDisplay(mode) }
+    fun setGameMediaDisplay(mode: GameMediaDisplay) = viewModelScope.launch { settingsStore.setGameMediaDisplay(mode) }
     fun setScreensaverDelay(delay: ScreensaverDelay) = viewModelScope.launch { settingsStore.setScreensaverDelay(delay) }
     fun setScreensaverBackdrop(backdrop: CatalogBackdrop) = viewModelScope.launch { settingsStore.setScreensaverBackdrop(backdrop) }
     fun setGlassEffects(level: GlassEffects) = viewModelScope.launch { settingsStore.setGlassEffects(level) }
@@ -3471,7 +3475,7 @@ class MainViewModel(
                         currentSystemName = effectiveSystem
                         currentRomName = rom.name
                         _loadedGame.value = ControlLevel.Game(effectiveSystem, rom.name)
-                        _loadedTitle.value = gameTitle(rom.name, rom.title)
+                        _loadedTitle.value = gameTitle(rom.name, rom.title, settings.value.gameTitleDisplay)
                         _loadedDiscs.value = rom.discs
                         _currentDisc.value = discIndex
                         _laserdiscSide.value = null

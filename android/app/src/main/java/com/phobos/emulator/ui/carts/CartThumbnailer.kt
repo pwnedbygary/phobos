@@ -116,14 +116,24 @@ class CartThumbnailer(
         scene.skybox = null
     }
 
-    private fun entities(shape: String, disc: Boolean): IntArray? {
-        val key = (if (disc) "discs/" else "carts/") + shape
+    private fun entities(
+        shape: String,
+        disc: Boolean,
+        asBox: Boolean = false,
+        shellMode: CartGlbLabelPatch.ShellMode = CartGlbLabelPatch.ShellMode.OPAQUE,
+    ): IntArray? {
+        val path = when {
+            asBox -> "boxes/"
+            disc -> "discs/"
+            else -> "carts/"
+        } + shape
+        val key = if (!asBox && !disc) "$path/${shellMode.name}" else path
         loaded[key]?.let { return it.entities }
         val asset = runCatching {
-            val bytes = context.assets.open("carts/$key.glb").use { it.readBytes() }
+            val bytes = context.assets.open("carts/$path.glb").use { it.readBytes() }
             val buffer = ByteBuffer.allocateDirect(bytes.size).apply { put(bytes) }
             buffer.rewind()
-            owner.createAsset(buffer, patchLabel = true)?.also {
+            owner.createAsset(buffer, patchLabel = true, shellMode = shellMode)?.also {
                 it.releaseSourceData()
                 buffers[key] = buffer
             }
@@ -177,11 +187,12 @@ class CartThumbnailer(
         look: LookResolver.Look? = null,
         wear: Int = 0,
         label: android.graphics.Bitmap? = null,
+        asBox: Boolean = false,
     ): Bitmap? {
         // The draw, the material update and the readback submission are Filament calls: they run on the engine's
         // thread. The wait for the readback and the pixel copy run here, on the caller's thread.
         val pending = onEngineThread {
-            owner.renderGate.render { renderOnEngineThread(shape, disc, width, height, look, wear, label) }
+            owner.renderGate.render { renderOnEngineThread(shape, disc, width, height, look, wear, label, asBox) }
         } ?: return null
         return finish(pending)
     }
@@ -230,11 +241,13 @@ class CartThumbnailer(
         look: LookResolver.Look?,
         wear: Int,
         label: android.graphics.Bitmap?,
+        asBox: Boolean = false,
     ): Pending? {
         if (released || !CartsEngine.isRunning() || CartsEngine.currentEngineId() != engineId ||
             width <= 0 || height <= 0
         ) return null
-        val ents = entities(shape, disc) ?: return null
+        val shellMode = if (asBox || disc) CartGlbLabelPatch.ShellMode.OPAQUE else CartGlbLabelPatch.shellModeFor(look?.finish)
+        val ents = entities(shape, disc, asBox, shellMode) ?: return null
         val t = target(width, height)
         // Frame the shell from its own world bounds: the baked models range from 48 to 190 units tall, so a fixed
         // camera distance either makes a speck of the small ones or crops the big ones. Both axes are fitted, so a
@@ -266,7 +279,16 @@ class CartThumbnailer(
         view.viewport = Viewport(0, 0, width, height)
 
         for (e in ents) runCatching { scene.addEntity(e) }
-        val lookTextures = CartMaterials.apply(engine, ents, look, wear, label, CartShellPalette.forShape(shape), shape = shape)
+        val lookTextures = CartMaterials.apply(
+            engine,
+            ents,
+            if (asBox) null else look,
+            if (asBox) 0 else wear,
+            label,
+            CartShellPalette.forShape(shape),
+            shape = shape,
+            context = context,
+        )
         // Transparent clear: the card is composited by Compose over the Library tile, so no studio backdrop leaks in.
         renderer.clearOptions = Renderer.ClearOptions().apply {
             clear = true
@@ -291,7 +313,11 @@ class CartThumbnailer(
         for (e in ents) runCatching { scene.remove(e) }
         // Keep this apply's textures on the asset: the next apply replaces them (CartMaterials always sets a live
         // label map, the placeholder when there is no scan), so nothing is destroyed while a material samples it.
-        val assetKey = (if (disc) "discs/" else "carts/") + shape
+        val assetKey = when {
+            asBox -> "boxes/$shape"
+            disc -> "discs/$shape"
+            else -> "carts/$shape/${shellMode.name}"
+        }
         appliedTextures[assetKey]?.forEach { runCatching { engine.destroyTexture(it) } }
         appliedTextures[assetKey] = lookTextures
         return Pending(width, height, buffer, descriptor, latch)

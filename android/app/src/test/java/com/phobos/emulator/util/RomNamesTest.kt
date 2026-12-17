@@ -1,5 +1,6 @@
 package com.phobos.emulator.util
 
+import com.phobos.emulator.data.GameTitleDisplay
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
@@ -51,5 +52,20 @@ class RomNamesTest {
         assertEquals("Discworld (USA)", withoutDiscNumber("Discworld (USA)"))
         assertEquals("CD Games (Demo)", withoutDiscNumber("CD Games (Demo)"))
         assertEquals("(Disc 1)", withoutDiscNumber("(Disc 1)"))
+    }
+
+    @Test
+    fun gameTitleDisplayModesHandleScriptsAndFilenames() {
+        val jpFile = "Chrono Trigger (Japan) [T-En].iso"
+        val jpDisc = "クロノ・トリガー"
+        assertEquals("Chrono Trigger (Japan) [T-En]", gameTitle(jpFile, jpDisc, GameTitleDisplay.ENGLISH))
+        assertEquals("クロノ・トリガー", gameTitle(jpFile, jpDisc, GameTitleDisplay.UNTRANSLATED))
+        assertEquals("Chrono Trigger (Japan) [T-En]", gameTitle(jpFile, jpDisc, GameTitleDisplay.FILENAME))
+
+        val enFile = "ULUS10490 (USA).iso"
+        val enDisc = "Grand Theft Auto: Chinatown Wars"
+        assertEquals("Grand Theft Auto: Chinatown Wars", gameTitle(enFile, enDisc, GameTitleDisplay.ENGLISH))
+        assertEquals("Grand Theft Auto: Chinatown Wars", gameTitle(enFile, enDisc, GameTitleDisplay.UNTRANSLATED))
+        assertEquals("ULUS10490 (USA)", gameTitle(enFile, enDisc, GameTitleDisplay.FILENAME))
     }
 }

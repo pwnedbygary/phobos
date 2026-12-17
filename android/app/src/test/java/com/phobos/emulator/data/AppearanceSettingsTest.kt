@@ -225,4 +225,59 @@ class AppearanceSettingsTest {
         withStore { store, _ -> store.setIntroAnimation(true) }
         withStore { store, _ -> assertTrue(store.settings.first().introAnimation) }
     }
+
+    @Test
+    fun gameTitleDisplayDefaultsToEnglishAndPersistsAcrossStarts() {
+        withStore { store, dataStore ->
+            assertEquals(GameTitleDisplay.ENGLISH, store.settings.first().gameTitleDisplay)
+            dataStore.edit { it[SettingsStore.GAME_TITLE_DISPLAY] = "UNKNOWN_MODE" }
+            assertEquals(GameTitleDisplay.ENGLISH, store.settings.first().gameTitleDisplay)
+            store.setGameTitleDisplay(GameTitleDisplay.UNTRANSLATED)
+            assertEquals(GameTitleDisplay.UNTRANSLATED, store.settings.first().gameTitleDisplay)
+            assertEquals("UNTRANSLATED", dataStore.data.first()[stringPreferencesKey("game_title_display")])
+        }
+        withStore { store, _ ->
+            assertEquals(GameTitleDisplay.UNTRANSLATED, store.settings.first().gameTitleDisplay)
+            store.setGameTitleDisplay(GameTitleDisplay.FILENAME)
+        }
+        withStore { store, _ ->
+            assertEquals(GameTitleDisplay.FILENAME, store.settings.first().gameTitleDisplay)
+        }
+    }
+
+    @Test
+    fun gameMediaDisplayMigratesLegacyCartsAndPersistsAcrossStarts() {
+        withStore { store, dataStore ->
+            assertEquals(GameMediaDisplay.CARTS_3D, store.settings.first().gameMediaDisplay)
+            assertTrue(store.settings.first().carts)
+
+            // Legacy CARTS=false without GAME_MEDIA_DISPLAY migrates to BOX_ART_2D
+            dataStore.edit {
+                it.remove(SettingsStore.GAME_MEDIA_DISPLAY)
+                it[SettingsStore.CARTS] = false
+            }
+            assertEquals(GameMediaDisplay.BOX_ART_2D, store.settings.first().gameMediaDisplay)
+            assertFalse(store.settings.first().carts)
+
+            // Unknown stored GAME_MEDIA_DISPLAY falls back to legacy CARTS
+            dataStore.edit {
+                it[SettingsStore.GAME_MEDIA_DISPLAY] = "UNKNOWN_MODE"
+                it[SettingsStore.CARTS] = true
+            }
+            assertEquals(GameMediaDisplay.CARTS_3D, store.settings.first().gameMediaDisplay)
+
+            store.setGameMediaDisplay(GameMediaDisplay.BOXES_3D)
+            assertEquals(GameMediaDisplay.BOXES_3D, store.settings.first().gameMediaDisplay)
+            assertTrue(store.settings.first().carts)
+            assertEquals("BOXES_3D", dataStore.data.first()[stringPreferencesKey("game_media_display")])
+        }
+        withStore { store, _ ->
+            assertEquals(GameMediaDisplay.BOXES_3D, store.settings.first().gameMediaDisplay)
+            store.setGameMediaDisplay(GameMediaDisplay.BOX_ART_2D)
+        }
+        withStore { store, _ ->
+            assertEquals(GameMediaDisplay.BOX_ART_2D, store.settings.first().gameMediaDisplay)
+            assertFalse(store.settings.first().carts)
+        }
+    }
 }

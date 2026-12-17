@@ -98,6 +98,36 @@ object CartShapes {
     /** The 4a shell for [system] under assets/carts, or null (keep console art). */
     fun cartShape(system: String): String? = shapes[system]
 
+    /** The 3D game box GLB base name under `assets/carts/boxes/` for [system]. */
+    fun boxShape(system: String): String = when (system) {
+        "PlayStation Portable" -> "box_psp"
+        "PlayStation",
+        "Sega CD",
+        "Saturn",
+        "Dreamcast",
+        "PC Engine CD",
+        "Neo Geo CD",
+        "3DO",
+        "PC-FX",
+        "Mega CD",
+        "Mega CD 32X" -> "box_jewel"
+        "Super Famicom",
+        "Nintendo 64",
+        "Super Game Boy",
+        "Virtual Boy" -> "box_wide"
+        "Game Boy",
+        "Game Boy Color",
+        "Game Boy Advance",
+        "Game Gear",
+        "Atari Lynx",
+        "Neo Geo Pocket",
+        "Neo Geo Pocket Color",
+        "WonderSwan",
+        "WonderSwan Color",
+        "Pocket Challenge V2" -> "box_square"
+        else -> "box_tall"
+    }
+
     /** Whether [system]'s shell is one of the disc outputs. */
     fun isDisc(system: String): Boolean = shapes[system] in discShapes
 

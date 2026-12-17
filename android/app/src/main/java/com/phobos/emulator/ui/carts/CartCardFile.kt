@@ -36,27 +36,36 @@ fun rememberCartCardFile(
     thumbnailer: CartThumbnailer?,
     cache: CartBitmapCache?,
     enabled: Boolean,
+    asBox: Boolean = false,
     size: Int = 256,
 ): File? {
     val context: Context = LocalContext.current
-    val shape = CartShapes.cartShape(system) ?: return null
+    val shape = if (asBox) CartShapes.boxShape(system) else (CartShapes.cartShape(system) ?: return null)
     if (!enabled || cache == null) return null
-    val disc = CartShapes.isDisc(system)
-    val engravingFor = if (CartShapes.entry(system)?.id == "gba") engraving else "none"
+    val disc = !asBox && CartShapes.isDisc(system)
+    val engravingFor = if (!asBox && CartShapes.entry(system)?.id == "gba") engraving else "none"
     val renderShape = if (engravingFor != "none") "gba-$engravingFor" else shape
-    val look = LookResolver.resolve(
+    val look = if (asBox) null else LookResolver.resolve(
         LookResolver.GameInput(CartLooks.gameId(system, name), name),
         system,
         CartLooks.parse(looksJson),
         specialEditions,
     )
-    val wear = if (wearOn) LookResolver.wearLevel(playTimeMs / 1000, "on") else 0
-    val labelDesc = labelFile?.let { "${it.lastModified()}:${it.length()}" }
-        ?: "gen:${title ?: name}:$themeKey:${box?.lastModified() ?: 0}-${box?.length() ?: 0}"
-    val key = remember(system, name, renderShape, look, wear, labelDesc, themeKey, faceKey) {
+    val wear = if (asBox || !wearOn) 0 else LookResolver.wearLevel(playTimeMs / 1000, "on")
+    val labelDesc = if (asBox) {
+        "box:${title ?: name}:$themeKey:${box?.lastModified() ?: 0}-${box?.length() ?: 0}"
+    } else {
+        labelFile?.let { "${it.lastModified()}:${it.length()}" }
+            ?: "gen:${title ?: name}:$themeKey:${box?.lastModified() ?: 0}-${box?.length() ?: 0}"
+    }
+    val key = remember(system, name, renderShape, asBox, look, wear, labelDesc, themeKey, faceKey) {
         CartBitmapCache.Key(
             gameId = CartLooks.gameId(system, name),
-            kind = (if (disc) "disc:" else "cart:") + renderShape,
+            kind = (when {
+                asBox -> "box:"
+                disc -> "disc:"
+                else -> "cart:"
+            }) + renderShape,
             theme = themeKey,
             face = faceKey,
             finish = look?.finish ?: "",
@@ -78,8 +87,12 @@ fun rememberCartCardFile(
             }
             runCatching {
                 cache.get(key) { target ->
-                    val label = CartLabelSource.label(context, system, title ?: name, box, labelFile, themeKey)
-                    val bmp = thumb.render(renderShape, disc, size, size, look, wear, label)
+                    val label = if (asBox) {
+                        CartLabelSource.boxCover(context, title ?: name, box, themeKey)
+                    } else {
+                        CartLabelSource.label(context, system, title ?: name, box, labelFile, themeKey)
+                    }
+                    val bmp = thumb.render(renderShape, disc, size, size, look, wear, label, asBox = asBox)
                     label?.recycle()
                     if (bmp == null) throw IllegalStateException("cart render failed")
                     try {

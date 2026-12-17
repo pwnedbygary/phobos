@@ -18,6 +18,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
 import com.phobos.emulator.data.GameKey
+import com.phobos.emulator.data.GameTitleDisplay
 import com.phobos.emulator.ui.RomFile
 import java.io.File
 
@@ -38,6 +39,8 @@ fun LiveCartView(
     engraving: String,
     playtimeSeconds: (RomFile) -> Long,
     title: String? = null,
+    titleMode: GameTitleDisplay = GameTitleDisplay.ENGLISH,
+    asBox: Boolean = false,
     zoom: Float = 1f,
     studio: Boolean = true,
     autoSpin: Boolean = true,
@@ -49,15 +52,15 @@ fun LiveCartView(
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
-    val shape = CartShapes.cartShape(system) ?: return
-    val disc = CartShapes.isDisc(system)
-    val renderShape = if (CartShapes.entry(system)?.id == "gba" && engraving != "none") "gba-$engraving" else shape
+    val shape = if (asBox) CartShapes.boxShape(system) else (CartShapes.cartShape(system) ?: return)
+    val disc = !asBox && CartShapes.isDisc(system)
+    val renderShape = if (!asBox && CartShapes.entry(system)?.id == "gba" && engraving != "none") "gba-$engraving" else shape
     val key = rom?.let { GameKey(system, it.name) }
-    val look = key?.let { looks[it] } ?: rom?.let { if (specialEditions) LookResolver.findSpecialEdition(it.name, system) else null }
-    val wear = if (wearOn && rom != null) LookResolver.wearLevel(playtimeSeconds(rom), "on") else 0
+    val look = if (asBox) null else (key?.let { looks[it] } ?: rom?.let { if (specialEditions) LookResolver.findSpecialEdition(it.name, system) else null })
+    val wear = if (!asBox && wearOn && rom != null) LookResolver.wearLevel(playtimeSeconds(rom), "on") else 0
     val label = key?.let { labels[it] }
     val box = key?.let { boxes[it] }
-    val shownTitle = title ?: rom?.let { com.phobos.emulator.util.displayTitle(it.name, it.title) } ?: ""
+    val shownTitle = title ?: rom?.let { com.phobos.emulator.util.gameTitle(it.name, it.title, titleMode) } ?: ""
     val clearRgb = remember(clearColor) { clearColor?.let { floatArrayOf(it.red, it.green, it.blue) } }
 
     var renderer by remember { mutableStateOf<CartRenderer?>(null) }
@@ -106,16 +109,21 @@ fun LiveCartView(
         clearRgb?.let { renderer?.setClearColor(it[0], it[1], it[2]) }
     }
     LaunchedEffect(
-        renderShape, disc, look, wear, label?.lastModified(), label?.length(),
+        renderShape, disc, asBox, look, wear, label?.lastModified(), label?.length(),
         box?.lastModified(), box?.length(), shownTitle, themeKey, baseYawDeg, basePitchDeg, renderer, surfaceReady,
     ) {
         val r = renderer ?: return@LaunchedEffect
         val bitmap = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            CartLabelSource.label(context, system, shownTitle, box, label, themeKey)
+            if (asBox) {
+                CartLabelSource.boxCover(context, shownTitle, box, themeKey)
+            } else {
+                CartLabelSource.label(context, system, shownTitle, box, label, themeKey)
+            }
         }
         r.show(
             shape = renderShape,
             disc = disc,
+            asBox = asBox,
             look = look,
             wear = wear,
             label = bitmap,

@@ -40,6 +40,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.phobos.emulator.data.GameKey
+import com.phobos.emulator.data.GameTitleDisplay
 import com.phobos.emulator.ui.RomFile
 import com.phobos.emulator.ui.focusRing
 import androidx.compose.ui.focus.onFocusChanged
@@ -68,6 +69,7 @@ fun CartGrid(
     playtimeSeconds: (RomFile) -> Long,
     themeKey: String,
     faceKey: String,
+    titleMode: GameTitleDisplay = GameTitleDisplay.ENGLISH,
     onStart: (RomFile) -> Unit,
     onMenu: (RomFile) -> Unit,
     onFavourite: (RomFile) -> Unit,
@@ -103,13 +105,14 @@ fun CartGrid(
                 wearOn = wearOn,
                 engraving = engraving,
                 playtimeSeconds = playtimeSeconds,
+                titleMode = titleMode,
                 modifier = Modifier.fillMaxWidth().height(180.dp),
             )
         }
         items(roms, key = { it.name }) { rom ->
             val key = GameKey(system, rom.name)
             val title = if (rom.discs.isNotEmpty()) romTitle(rom.name)
-                else com.phobos.emulator.util.displayTitle(rom.name, rom.title)
+                else com.phobos.emulator.util.gameTitle(rom.name, rom.title, titleMode)
             val look = looks[key]
                 ?: if (specialEditions) LookResolver.findSpecialEdition(rom.name, system) else null
             val wear = if (wearOn) LookResolver.wearLevel(playtimeSeconds(rom), "on") else 0

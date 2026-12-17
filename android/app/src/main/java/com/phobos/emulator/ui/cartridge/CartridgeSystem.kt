@@ -70,7 +70,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.phobos.emulator.data.GameKey
+import com.phobos.emulator.data.GameMediaDisplay
 import com.phobos.emulator.data.GameRecord
+import com.phobos.emulator.data.GameTitleDisplay
 import com.phobos.emulator.ui.DiscChoiceDialog
 import com.phobos.emulator.ui.DialogSystemBars
 import com.phobos.emulator.ui.GameMenu
@@ -91,22 +93,22 @@ import com.phobos.emulator.ui.theme.neonBloom
 import com.phobos.emulator.ui.theme.neonGlow
 import com.phobos.emulator.ui.theme.pillShape
 import com.phobos.emulator.util.displayTitle
+import com.phobos.emulator.util.gameTitle
 import com.phobos.emulator.util.romTitle
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
 
-/** The four ways Cartridge shows a system's games. */
+/** The three ways Cartridge shows a system's games. */
 enum class CartridgeView(val label: String) {
     Carousel("Carousel"),
     Grid("Grid"),
-    Shelf("Shelf"),
     Tower("Tower"),
 }
 
 /**
- * A system's page in Cartridge's language: a live focused cart, the game's name and marks, and the four view
+ * A system's page in Cartridge's language: a live focused cart, the game's name and marks, and the three view
  * modes. It replaces the styled system page only for the Cartridge effect; scanning, the folder picker, the game
  * menu and the start path are the same.
  */
@@ -129,17 +131,22 @@ fun CartridgeSystemScreen(
     val themeKey = theme.theme.name
     val facts = factsFor(systemName)
     val shape = CartShapes.cartShape(systemName)
-    val canLive = settings.carts && !gameLoaded && shape != null
+    val mediaDisplay = settings.gameMediaDisplay
+    val asBox = mediaDisplay == GameMediaDisplay.BOXES_3D
+    val cartsEnabled = mediaDisplay != GameMediaDisplay.BOX_ART_2D
+    val canLive = cartsEnabled && !gameLoaded && (asBox || shape != null)
     val engine = remember(canLive) { if (canLive) CartsEngine.get(context) else null }
     val live = canLive && engine != null
     val thumbnailer = remember(engine) { engine?.let { CartThumbnailer(context, it) } }
+    val allowBoxFallback = !(cartsEnabled && mediaDisplay == GameMediaDisplay.CARTS_3D && shape != null && thumbnailer != null)
     val cache = remember { CartBitmapCache(File(context.cacheDir, "cart-render"), 64L * 1024 * 1024) }
     DisposableEffect(thumbnailer) { onDispose { thumbnailer?.release() } }
     val recorded = remember(records, systemName) {
         records.orEmpty().filter { it.key.system == systemName }.associateBy { it.key.name }
     }
     var chooseView by rememberSaveable(systemName) { mutableStateOf(CartridgeView.Carousel.name) }
-    val view = CartridgeView.entries.firstOrNull { it.name == chooseView } ?: CartridgeView.Carousel
+    val view = CartridgeView.entries.firstOrNull { it.name == chooseView } ?: CartridgeView.Grid
+    var gridCols by remember { mutableIntStateOf(2) }
     var alphabetical by rememberSaveable(systemName) { mutableStateOf(true) }
     var focused by rememberSaveable(systemName) { mutableIntStateOf(0) }
     var menuFor by remember { mutableStateOf<Pair<RomFile, Boolean>?>(null) }
@@ -147,9 +154,9 @@ fun CartridgeSystemScreen(
     var choosingDisc by remember { mutableStateOf<RomFile?>(null) }
     var notFound by remember { mutableStateOf<Pair<String, String>?>(null) }
 
-    val sorted = remember(roms, alphabetical, recorded) {
+    val sorted = remember(roms, alphabetical, recorded, settings.gameTitleDisplay) {
         if (alphabetical) {
-            roms.sortedWith(compareBy({ displayTitle(it.name, it.title).lowercase() }, { it.name }))
+            roms.sortedWith(compareBy({ gameTitle(it.name, it.title, settings.gameTitleDisplay).lowercase() }, { it.name }))
         } else {
             roms.sortedByDescending { recorded[it.name]?.lastPlayed ?: 0L }
         }
@@ -260,8 +267,20 @@ fun CartridgeSystemScreen(
                 when (key) {
                     android.view.KeyEvent.KEYCODE_DPAD_LEFT -> move(-1)
                     android.view.KeyEvent.KEYCODE_DPAD_RIGHT -> move(1)
-                    android.view.KeyEvent.KEYCODE_DPAD_UP -> move(-1)
-                    android.view.KeyEvent.KEYCODE_DPAD_DOWN -> move(1)
+                    android.view.KeyEvent.KEYCODE_DPAD_UP -> {
+                        if (view == CartridgeView.Grid) {
+                            if (sorted.isNotEmpty()) focused = gridRowStep(focused, -1, gridCols, sorted.size)
+                        } else {
+                            move(-1)
+                        }
+                    }
+                    android.view.KeyEvent.KEYCODE_DPAD_DOWN -> {
+                        if (view == CartridgeView.Grid) {
+                            if (sorted.isNotEmpty()) focused = gridRowStep(focused, 1, gridCols, sorted.size)
+                        } else {
+                            move(1)
+                        }
+                    }
                     android.view.KeyEvent.KEYCODE_BUTTON_L1 -> cycle(-1)
                     android.view.KeyEvent.KEYCODE_BUTTON_R1 -> cycle(1)
                     android.view.KeyEvent.KEYCODE_BUTTON_X -> {
@@ -323,12 +342,12 @@ fun CartridgeSystemScreen(
                 val focusedLooks = remember(focusedLook, focusedRom) {
                     if (focusedRom != null && focusedLook != null) mapOf(GameKey(systemName, focusedRom.name) to focusedLook) else emptyMap()
                 }
-                val cartPicture = if (settings.carts) {
+                val cartPicture = if (cartsEnabled) {
                     focusedRom?.let {
                         rememberCartCardFile(
                             system = systemName,
                             name = it.name,
-                            title = cartTitle(it.name, it.title),
+                            title = cartTitle(it.name, it.title, settings.gameTitleDisplay),
                             labelFile = label,
                             box = box,
                             looksJson = settings.cartsLooks,
@@ -340,7 +359,8 @@ fun CartridgeSystemScreen(
                             engraving = settings.cartsEngraving,
                             thumbnailer = thumbnailer,
                             cache = cache,
-                            enabled = settings.carts,
+                            enabled = cartsEnabled,
+                            asBox = asBox,
                             size = 512,
                         )
                     }
@@ -357,7 +377,7 @@ fun CartridgeSystemScreen(
                             liveCart = live,
                             clearColor = studioClear,
                             looksJson = settings.cartsLooks,
-                            cartsEnabled = settings.carts,
+                            cartsEnabled = cartsEnabled,
                             specialEditions = settings.cartsSpecialEditions,
                             wearOn = settings.cartsWear,
                             engraving = settings.cartsEngraving,
@@ -365,6 +385,9 @@ fun CartridgeSystemScreen(
                             playtimeSeconds = { rom -> (recorded[rom.name]?.playTimeMs ?: 0L) / 1000 },
                             thumbnailer = thumbnailer,
                             cache = cache,
+                            titleMode = settings.gameTitleDisplay,
+                            asBox = asBox,
+                            allowBoxFallback = allowBoxFallback,
                             onFocus = { focused = it },
                             onStart = start,
                             onMenu = { menuFor = it to false },
@@ -380,21 +403,7 @@ fun CartridgeSystemScreen(
                             settings = settings,
                             themeKey = themeKey,
                             recorded = recorded,
-                            onFocus = { focused = it },
-                            onStart = start,
-                            onMenu = { menuFor = it to false },
-                        )
-                        CartridgeView.Shelf -> CartridgeShelf(
-                            system = systemName,
-                            roms = sorted,
-                            focused = focused,
-                            labels = if (settings.realLabels) labels else emptyMap(),
-                            boxes = boxes,
-                            thumbnailer = thumbnailer,
-                            cache = cache,
-                            settings = settings,
-                            themeKey = themeKey,
-                            recorded = recorded,
+                            onColumnsChanged = { gridCols = it },
                             onFocus = { focused = it },
                             onStart = start,
                             onMenu = { menuFor = it to false },
@@ -417,6 +426,9 @@ fun CartridgeSystemScreen(
                             engraving = settings.cartsEngraving,
                             themeKey = themeKey,
                             playtimeSeconds = { rom -> (recorded[rom.name]?.playTimeMs ?: 0L) / 1000 },
+                            titleMode = settings.gameTitleDisplay,
+                            asBox = asBox,
+                            allowBoxFallback = allowBoxFallback,
                             onFocus = { focused = it },
                             onStart = start,
                             onMenu = { menuFor = it to false },
@@ -429,18 +441,19 @@ fun CartridgeSystemScreen(
                     rom = focusedRom,
                     record = record,
                     multiDisc = focusedRom?.discs?.size ?: 0,
+                    titleMode = settings.gameTitleDisplay,
                 )
             }
             CartridgeHints(
-                items = listOf(
-                    "A" to "Play",
-                    "B" to "Back",
-                    "X" to "Favorite",
-                    "Y" to "Options",
-                    "L/R" to "View",
-                    "R" to "Rotate · Zoom",
-                    "Q" to "A–Z",
-                ),
+                items = buildList {
+                    add("A" to "Play")
+                    add("B" to "Back")
+                    add("X" to "Favorite")
+                    add("Y" to "Options")
+                    add("L/R" to "View")
+                    if (live) add("R" to "Rotate · Zoom")
+                    add("Q" to "A–Z")
+                },
             )
         }
     }
@@ -448,12 +461,12 @@ fun CartridgeSystemScreen(
     menuFor?.let { (game, heldA) ->
         val key = GameKey(systemName, game.name)
         GameMenu(
-            title = displayTitle(game.name, game.title),
+            title = gameTitle(game.name, game.title, settings.gameTitleDisplay),
             system = systemName,
             items = gameMenuItems(
                 recorded[game.name],
                 artwork = settings.artDownload && com.phobos.emulator.art.hasArt(systemName),
-                carts = settings.carts && shape != null,
+                carts = mediaDisplay == GameMediaDisplay.CARTS_3D && shape != null,
             ),
             openedByHeldA = heldA,
             fullScreen = settings.fullScreenMode,
@@ -475,6 +488,7 @@ fun CartridgeSystemScreen(
             system = systemName,
             romName = rom.name,
             romTitle = rom.title,
+            titleMode = settings.gameTitleDisplay,
             looksJson = settings.cartsLooks,
             onSave = viewModel::setCartsLooks,
             onDismiss = { cartOptionsFor = null },
@@ -498,7 +512,7 @@ fun CartridgeSystemScreen(
     }
 }
 
-/** The page header: back, the system's eyebrow and name, the index, and the four views. */
+/** The page header: back, the system's eyebrow and name, the index, and the three views. */
 @Composable
 private fun SystemHeader(
     system: String,
@@ -723,10 +737,17 @@ private fun EmptySystem(
 
 /** The game's title and marks, under the carts. */
 @Composable
-private fun GameInfo(system: String, facts: SystemFacts, rom: RomFile?, record: GameRecord?, multiDisc: Int) {
+private fun GameInfo(
+    system: String,
+    facts: SystemFacts,
+    rom: RomFile?,
+    record: GameRecord?,
+    multiDisc: Int,
+    titleMode: GameTitleDisplay = GameTitleDisplay.ENGLISH,
+) {
     if (rom == null) return
     val scheme = MaterialTheme.colorScheme
-    val title = cartTitle(rom.name, rom.title)
+    val title = cartTitle(rom.name, rom.title, titleMode)
     val region = remember(rom.name, rom.title) { regionOf(rom.name) }
     val played = record?.lastPlayed ?: 0L
     Column(

@@ -65,6 +65,7 @@ import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
 import com.phobos.emulator.art.hasArt
 import com.phobos.emulator.data.GameKey
+import com.phobos.emulator.data.GameMediaDisplay
 import com.phobos.emulator.data.GameRecord
 import com.phobos.emulator.ui.DialogSystemBars
 import com.phobos.emulator.ui.DiscChoiceDialog
@@ -119,7 +120,10 @@ fun CartridgeLibraryScreen(
     val theme = LocalPhobosTheme.current
     val themeKey = theme.theme.name
     val consoleDioramasOn = settings.consoleDioramas && !gameLoaded
-    val engineNeeded = (settings.consoleDioramas || settings.carts) && !gameLoaded
+    val mediaDisplay = settings.gameMediaDisplay
+    val asBox = mediaDisplay == GameMediaDisplay.BOXES_3D
+    val cartsEnabled = mediaDisplay != GameMediaDisplay.BOX_ART_2D
+    val engineNeeded = (settings.consoleDioramas || cartsEnabled) && !gameLoaded
     val engine = remember(engineNeeded) { if (engineNeeded) CartsEngine.get(context) else null }
     val thumbnailer = remember(engine) { engine?.let { CartThumbnailer(context, it) } }
     val bitmapCache = remember { CartBitmapCache(File(context.cacheDir, "cart-render"), 64L * 1024 * 1024) }
@@ -340,11 +344,11 @@ fun CartridgeLibraryScreen(
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
                         items(recents, key = { "${it.key.system}\n${it.key.name}" }) { record ->
-                            val cart = if (settings.carts) {
+                            val cart = if (cartsEnabled) {
                                 rememberCartCardFile(
                                     system = record.key.system,
                                     name = record.key.name,
-                                    title = cartTitle(record.key.name, record.title),
+                                    title = cartTitle(record.key.name, record.title, settings.gameTitleDisplay),
                                     labelFile = if (settings.realLabels) labels[record.key] else null,
                                     box = boxes[record.key],
                                     looksJson = settings.cartsLooks,
@@ -356,9 +360,11 @@ fun CartridgeLibraryScreen(
                                     engraving = settings.cartsEngraving,
                                     thumbnailer = thumbnailer,
                                     cache = bitmapCache,
-                                    enabled = settings.carts,
+                                    enabled = cartsEnabled,
+                                    asBox = asBox,
                                 )
                             } else null
+                            val allowBoxFallback = !(cartsEnabled && mediaDisplay == GameMediaDisplay.CARTS_3D && CartShapes.cartShape(record.key.system) != null && thumbnailer != null)
                             val selected = row == 0 && recents.indexOf(record) == recentIndex
                             CartridgeGameTile(
                                 record = record,
@@ -367,6 +373,8 @@ fun CartridgeLibraryScreen(
                                 width = 84.dp,
                                 modifier = Modifier
                                     .then(if (selected) Modifier.border(1.dp, MaterialTheme.colorScheme.onBackground.copy(alpha = 0.3f), MaterialTheme.shapes.medium) else Modifier),
+                                titleMode = settings.gameTitleDisplay,
+                                allowBoxFallback = allowBoxFallback,
                                 onClick = { row = 0; recentIndex = recents.indexOf(record); start(record) },
                                 onLongClick = { menu = MenuState(record) },
                             )
@@ -538,12 +546,12 @@ fun CartridgeLibraryScreen(
     menu?.let { state ->
         val record = state.record
         GameMenu(
-            title = cartTitle(record.key.name, record.title),
+            title = cartTitle(record.key.name, record.title, settings.gameTitleDisplay),
             system = record.key.system,
             items = gameMenuItems(
                 record,
                 artwork = settings.artDownload && hasArt(record.key.system),
-                carts = settings.carts && CartShapes.cartShape(record.key.system) != null,
+                carts = mediaDisplay == GameMediaDisplay.CARTS_3D && CartShapes.cartShape(record.key.system) != null,
             ),
             openedByHeldA = state.heldA,
             fullScreen = settings.fullScreenMode,
@@ -565,6 +573,7 @@ fun CartridgeLibraryScreen(
             system = record.key.system,
             romName = record.key.name,
             romTitle = record.title,
+            titleMode = settings.gameTitleDisplay,
             looksJson = settings.cartsLooks,
             onSave = viewModel::setCartsLooks,
             onDismiss = { cartOptionsFor = null },
@@ -591,7 +600,7 @@ fun CartridgeLibraryScreen(
             title = { DialogSystemBars(settings.fullScreenMode, inGame = false); Text("Game Not Found") },
             text = {
                 Text(
-                    "Phobos couldn't open ${cartTitle(record.key.name, record.title)} where it was last found. Its " +
+                    "Phobos couldn't open ${cartTitle(record.key.name, record.title, settings.gameTitleDisplay)} where it was last found. Its " +
                         "file may have moved or been deleted, or Phobos may no longer reach its folder.",
                 )
             },
@@ -741,12 +750,12 @@ private fun CartridgeOverlay(
     LaunchedEffect(overlay) {
         if (overlay == Overlay.Search) runCatching { searchFocus.requestFocus() }
     }
-    val shown = remember(overlay, records, recents, query) {
+    val shown = remember(overlay, records, recents, query, settings.gameTitleDisplay) {
         when (overlay) {
             Overlay.Favorites -> records.filter { it.favourite }
             Overlay.Switcher -> recents
             Overlay.Search -> if (query.isBlank()) emptyList() else records.filter {
-                gameTitle(it.key.name, it.title).contains(query, ignoreCase = true) ||
+                gameTitle(it.key.name, it.title, settings.gameTitleDisplay).contains(query, ignoreCase = true) ||
                     it.key.system.contains(query, ignoreCase = true)
             }
         }
@@ -857,11 +866,14 @@ private fun CartridgeOverlay(
                     verticalArrangement = Arrangement.spacedBy(16.dp),
                 ) {
                     items(shown, key = { "${it.key.system}\n${it.key.name}" }) { record ->
-                        val cart = if (settings.carts) {
+                        val overlayMedia = settings.gameMediaDisplay
+                        val overlayAsBox = overlayMedia == GameMediaDisplay.BOXES_3D
+                        val overlayCartsEnabled = overlayMedia != GameMediaDisplay.BOX_ART_2D
+                        val cart = if (overlayCartsEnabled) {
                             rememberCartCardFile(
                                 system = record.key.system,
                                 name = record.key.name,
-                                title = cartTitle(record.key.name, record.title),
+                                title = cartTitle(record.key.name, record.title, settings.gameTitleDisplay),
                                 labelFile = if (settings.realLabels) labels[record.key] else null,
                                 box = boxes[record.key],
                                 looksJson = settings.cartsLooks,
@@ -873,14 +885,18 @@ private fun CartridgeOverlay(
                                 engraving = settings.cartsEngraving,
                                 thumbnailer = thumbnailer,
                                 cache = cache,
-                                enabled = settings.carts,
+                                enabled = overlayCartsEnabled,
+                                asBox = overlayAsBox,
                             )
                         } else null
+                        val allowBoxFallback = !(overlayCartsEnabled && overlayMedia == GameMediaDisplay.CARTS_3D && CartShapes.cartShape(record.key.system) != null && thumbnailer != null)
                         CartridgeGameTile(
                             record = record,
                             picture = cart,
                             box = boxes[record.key],
                             width = 132.dp,
+                            titleMode = settings.gameTitleDisplay,
+                            allowBoxFallback = allowBoxFallback,
                             onClick = { onStart(record) },
                             onLongClick = { onMenu(record) },
                         )

@@ -33,6 +33,17 @@ object CartLabelSource {
         return generated(context, style, title)
     }
 
+    /** Full uncropped box artwork for 3D game boxes, falling back to a generated cover when [box] is absent. */
+    fun boxCover(
+        context: Context,
+        title: String,
+        box: File?,
+        style: String?,
+    ): Bitmap? {
+        decode(box)?.let { return scaleDown(it) }
+        return generated(context, style, title)
+    }
+
     private fun decode(file: File?): Bitmap? =
         file?.let { runCatching { BitmapFactory.decodeFile(it.absolutePath) }.getOrNull() }
 
