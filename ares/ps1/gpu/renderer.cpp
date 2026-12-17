@@ -110,17 +110,22 @@ auto GPU::Render::loadCLUTCache() const -> void {
   }
 }
 
+template<bool CheckErrorMask>
 auto GPU::Render::texel(Point p) const -> u16 {
   s32 bx = texturePageBaseX;
   s32 by = texturePageBaseY;
   s32 tx = u8(p.x);
   s32 ty = u8(p.y) & texelMaskY | texelOffsetY;
 
-  if(texelErrorMask && (tx & texelErrorMask) == 0) {
-    tx = u8(tx - 1);
-    tx = u8(tx & texelMaskX | texelOffsetX);
-    if(textureDepth == 0 && !(tx & 8)) {
-      tx = u8(tx + 1);
+  if constexpr(CheckErrorMask) {
+    if(texelErrorMask && (tx & texelErrorMask) == 0) {
+      tx = u8(tx - 1);
+      tx = u8(tx & texelMaskX | texelOffsetX);
+      if(textureDepth == 0 && !(tx & 8)) {
+        tx = u8(tx + 1);
+      }
+    } else {
+      tx = u8(tx & texelMaskX | texelOffsetX);
     }
   } else {
     tx = u8(tx & texelMaskX | texelOffsetX);
@@ -143,10 +148,11 @@ auto GPU::Render::texel(Point p) const -> u16 {
         entry.data[2] = 0x7fff;
         entry.data[3] = 0x7fff;
       } else {
-        entry.data[0] = gpu.vram2D[y & 511][base + 0 & 1023];
-        entry.data[1] = gpu.vram2D[y & 511][base + 1 & 1023];
-        entry.data[2] = gpu.vram2D[y & 511][base + 2 & 1023];
-        entry.data[3] = gpu.vram2D[y & 511][base + 3 & 1023];
+        const u16* row = gpu.vram2D[y & 511] + base;
+        entry.data[0] = row[0];
+        entry.data[1] = row[1];
+        entry.data[2] = row[2];
+        entry.data[3] = row[3];
       }
       entry.tag = tag;
     }
@@ -155,7 +161,6 @@ auto GPU::Render::texel(Point p) const -> u16 {
   };
 
   auto readCLUT = [&](u32 entry) -> u16 {
-    loadCLUTCache();
     return gpu.clutCache[entry];
   };
 
@@ -238,7 +243,7 @@ auto GPU::Render::pixel(Point point, Color rgb, Point uv, u16* destination) -> v
   bool maskBit = forceMaskBit;
 
   if constexpr(Flags & Texture) {
-    u16 pixel = texel(uv);
+    u16 pixel = texel<(Flags & Rectangle) != 0>(uv);
     if(!pixel) return;
 
     transparent = pixel >> 15;
@@ -462,7 +467,6 @@ auto GPU::Render::triangle() -> void {
 
   auto drawSpan = [&](s32 y, s32 xStart, s32 xEnd) -> u32 {
     if(xEnd <= xStart) return 0;
-    u32 pixels = 0;
     s32 screenX = i11(xStart + drawingAreaOffsetX);
     s32 screenY = i11(xs0.y + drawingAreaOffsetY) + (y - xs0.y);
     s32 baseX = i11(xs0.x + drawingAreaOffsetX);
@@ -477,13 +481,16 @@ auto GPU::Render::triangle() -> void {
     s32 width = min(xEnd - xStart - skip, drawingAreaOriginX2 + 1 - (screenX + skip));
     if(width <= 0 || screenY < drawingAreaOriginY1 || screenY > drawingAreaOriginY2) return 0;
     screenX += skip;
-    rPoint += s64(dr.x) * skip, gPoint += s64(dg.x) * skip, bPoint += s64(db.x) * skip;
-    uPoint += s64(du.x) * skip, vPoint += s64(dv.x) * skip;
+    if constexpr(Flags & Shade) {
+      rPoint += s64(dr.x) * skip, gPoint += s64(dg.x) * skip, bPoint += s64(db.x) * skip;
+    }
+    if constexpr(Flags & Texture) {
+      uPoint += s64(du.x) * skip, vPoint += s64(dv.x) * skip;
+    }
+    const Color flatColor = Color::fromRGB(g0.r, g0.g, g0.b);
     auto draw = [&](s32 x, u16* destination) {
-      screenX = x;
-      Point out{screenX, screenY};
-      if(out.x >= drawingAreaOriginX1 && out.x <= drawingAreaOriginX2
-      && out.y >= drawingAreaOriginY1 && out.y <= drawingAreaOriginY2) {
+      Point out{x, screenY};
+      if constexpr(Flags & Shade) {
         Color c = Color::fromRGB(
           uclamp<8>(rPoint >> 12),
           uclamp<8>(gPoint >> 12),
@@ -494,10 +501,14 @@ auto GPU::Render::triangle() -> void {
         } else {
           pixel<Flags | Dithering>(out, c, {}, destination);
         }
-        pixels++;
+        rPoint += dr.x, gPoint += dg.x, bPoint += db.x;
+      } else {
+        if constexpr(Flags & Texture) {
+          pixel<Flags | Dithering>(out, flatColor, {s32(uPoint >> 12), s32(vPoint >> 12)}, destination);
+        } else {
+          pixel<Flags | Dithering>(out, flatColor, {}, destination);
+        }
       }
-
-      rPoint += dr.x, gPoint += dg.x, bPoint += db.x;
       if constexpr(Flags & Texture) uPoint += du.x, vPoint += dv.x;
     };
     if constexpr(Flags & Texture) {
@@ -506,7 +517,7 @@ auto GPU::Render::triangle() -> void {
       s32 first = screenX;
       for(s32 x = first; x < first + width; x++) draw(x, nullptr);
     }
-    return pixels;
+    return (u32)width;
   };
 
   auto drawPart = [&](s32 yStart, s32 yEnd, Edge left, Edge right) -> u32 {
@@ -850,20 +861,31 @@ auto GPU::Renderer::synchronize() -> void {
 }
 
 auto GPU::Renderer::main(uintptr_t) -> void {
+  thread::setName("ps1-gpu-render");
   while(true) {
-    for(u32 spins = 0; spins < 16384 && fifo.empty(); spins++) spinloop();
+    for(u32 spins = 0; spins < 4096 && fifo.empty(); spins++) spinloop();
     while(fifo.empty()) {
       u32 sequence = workSequence.load(std::memory_order_acquire);
       sleeping.store(true, std::memory_order_seq_cst);
       if(fifo.empty()) workSequence.wait(sequence, std::memory_order_acquire);
       sleeping.store(false, std::memory_order_relaxed);
     }
-    auto render = fifo.await_read();
     self.vram.mutex.lock();
-    render.execute();
+    u32 processed = 0;
+    bool terminate = false;
+    do {
+      auto render = fifo.await_read();
+      if(render.command == 0x100) {
+        terminate = true;
+        processed++;
+        break;
+      }
+      render.execute();
+      processed++;
+    } while(processed < 64 && !fifo.empty());
     self.vram.mutex.unlock();
-    completedSequence.fetch_add(1, std::memory_order_release);
-    if(render.command == 0x100) thread::exit();
+    completedSequence.fetch_add(processed, std::memory_order_release);
+    if(terminate) thread::exit();
   }
 }
 

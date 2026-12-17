@@ -150,6 +150,16 @@ namespace nall {
         _mm_pause();
         return;
       #endif
+    #elif defined(ARCHITECTURE_ARM64)
+      #if defined(COMPILER_CLANG) || defined(COMPILER_GCC)
+        asm volatile("isb" ::: "memory");
+        return;
+      #endif
+    #elif defined(ARCHITECTURE_ARM32)
+      #if defined(COMPILER_CLANG) || defined(COMPILER_GCC)
+        asm volatile("yield" ::: "memory");
+        return;
+      #endif
     #endif
     usleep(1);
   }

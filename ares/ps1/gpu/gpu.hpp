@@ -407,7 +407,7 @@ struct GPU : Thread, Memory::Interface {
     auto drawableArea(Point a, Point b, Point c) const -> s32;
     auto delta(Point a, Point b, Point c, s32 d[3], s32 area) const -> Delta;
     auto loadCLUTCache() const -> void;
-    auto texel(Point p) const -> u16;
+    template<bool CheckErrorMask = true> auto texel(Point p) const -> u16;
     auto dither(Point p, Color c) const -> Color;
     auto modulate(Color above, Color below) const -> Color;
     auto alpha(u16 above, u16 below) const -> u16;
@@ -506,6 +506,7 @@ struct GPU : Thread, Memory::Interface {
     auto readRGB24(u32 sourceX) -> u32;
     auto lineEnd() -> void;
     auto renderLine() -> void;
+    auto expandCompactToFull() -> void;
     auto power() -> void;
 
     static constexpr u32 OutputPitch = 2812;
@@ -538,6 +539,10 @@ struct GPU : Thread, Memory::Interface {
     bool  hasPrevPixel;
     u32   prevPixelStart;
     u32   prevPixelColor;
+
+    bool  compactEligible = false;
+    u32   compactDivider = 0;
+    u32   compactMaxY = 0;
 
   } scanout{*this};
 

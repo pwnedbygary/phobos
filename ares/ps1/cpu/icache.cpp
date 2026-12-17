@@ -23,15 +23,13 @@ auto CPU::InstructionCache::fetchSlow(u32 address) -> u32 {
       auto* src = (const u32*)&cpu.ram.data[base];
       for(u32 index = word; index < end; index++) line.words[index] = bus.readLatch = src[index];
       cpu.endBusTransaction();
-    }
-    if((address & 0x1fff'ffff) >= 0x1fc0'0000) {
+    } else if((address & 0x1fff'ffff) >= 0x1fc0'0000) {
       cpu.beginBusTransaction(start, size, true);
       for(u32 index = word; index < end; index++) {
         line.words[index] = bios.read<Word>((address & ~0xfu) | index << 2);
       }
       cpu.endBusTransaction();
-    }
-    if((address & 0x1fff'ffff) > memory.ramLimit && (address & 0x1fff'ffff) < 0x1fc0'0000) {
+    } else {
       cpu.beginBusTransaction(start, size, true);
       for(u32 index = word; index < end; index++) {
         line.words[index] = bus.read<Word>(((address & ~0xfu) | index << 2) & 0x1fff'ffff);

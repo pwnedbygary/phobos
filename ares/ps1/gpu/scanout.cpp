@@ -33,21 +33,35 @@ auto GPU::Scanout::queue() -> void {
   u32 viewY2 = self.screen->overscan() ? activeY2 : (pal ? 295 : 248);
   u32 activeWidth = activeX2 - activeX1;
   u32 activeHeight = (activeY2 - activeY1) * LineScale;
-  u32 viewWidth = viewX2 - viewX1;
-  u32 viewHeight = (viewY2 - viewY1) * LineScale;
+  bool useCompact = compactEligible && compactDivider != 0;
+  u32 lineScale = (useCompact && !interlace) ? 1 : LineScale;
+  u32 viewWidth = useCompact ? (viewX2 - viewX1) / compactDivider : (viewX2 - viewX1);
+  u32 viewHeight = (viewY2 - viewY1) * lineScale;
+  u32 viewportX = useCompact ? (viewX1 - activeX1) / compactDivider : (viewX1 - activeX1);
+  u32 viewportY = (viewY1 - activeY1) * lineScale;
+  u32 dirtyWidth = useCompact ? (activeWidth + compactDivider - 1) / compactDivider : activeWidth;
+  u32 dirtyHeight = (activeY2 - activeY1) * lineScale;
 
   if(interlace) self.screen->setInterlace(field);
-  else self.screen->setProgressive(1);
-  self.screen->setScale(0.25, 1.0);
+  else self.screen->setProgressive(useCompact ? 0 : 1);
+  self.screen->setScale(0.25 * (useCompact ? compactDivider : 1), (useCompact && !interlace) ? 2.0 : 1.0);
   self.screen->setAspect(16.0 * activeHeight, 3.0 * activeWidth);
   self.screen->setSize(viewWidth, viewHeight);
-  self.screen->setViewport(viewX1 - activeX1, (viewY1 - activeY1) * LineScale, viewWidth, viewHeight);
+  self.screen->setViewport(viewportX, viewportY, viewWidth, viewHeight);
+  self.screen->setDirtyBounds(dirtyWidth, dirtyHeight);
   self.screen->frame();
+
+  compactEligible = !self.pixelAccuracySetting->value() && (!pal || !self.screen->overscan());
+  compactDivider = 0;
+  compactMaxY = 0;
   scheduler.exit(Event::Frame);
 }
 
 auto GPU::Scanout::lineStart() -> void {
   accurate = self.pixelAccuracySetting->value();
+  if(accurate && compactEligible) {
+    expandCompactToFull();
+  }
   u32 signalY = self.io.vcounter;
   u32 activeY1 = pal ? 20 : 16;
   u32 activeY2 = pal ? 308 : 256;
@@ -60,7 +74,8 @@ auto GPU::Scanout::lineStart() -> void {
   u32 row = signalY - rangeY1;
 
   bool displayField = self.io.field;
-  targetY = (signalY - activeY1) * LineScale + (interlace ? (u32)displayField : 0);
+  u32 lineScale = (compactEligible && !interlace) ? 1 : LineScale;
+  targetY = (signalY - activeY1) * lineScale + (interlace ? (u32)displayField : 0);
 
   bool sourceField = self.io.displayField;
   u32 lineStartY = self.io.displayStartY;
@@ -126,6 +141,45 @@ auto GPU::Scanout::clock(u32 hclock) -> void {
   if(self.io.dotcounter != (s32)self.dotclockDivider()) pixel(hclock);
 }
 
+auto GPU::Scanout::expandCompactToFull() -> void {
+  if(!compactDivider) {
+    compactEligible = false;
+    return;
+  }
+  u32* base = self.screen->pixels(0).data();
+  u32 activeWidth = pal ? (3300 - 488) : (3288 - 488);
+  u32 compactWidth = activeWidth / compactDivider;
+  u32 div = compactDivider;
+  if(interlace) {
+    for(s32 y = (s32)compactMaxY; y >= 0; y -= 2) {
+      u32* row = base + (u32)y * OutputPitch;
+      for(s32 x = (s32)compactWidth - 1; x >= 0; x--) {
+        u32 c = row[x];
+        u32* dst = row + (u32)x * div;
+        for(u32 i = 0; i < div; i++) dst[i] = c;
+      }
+    }
+  } else {
+    for(s32 y = (s32)compactMaxY; y >= 0; y--) {
+      u32* srcRow = base + (u32)y * OutputPitch;
+      u32 dstY = (u32)y * LineScale;
+      if(dstY >= OutputHeight) continue;
+      u32* dstRow0 = base + dstY * OutputPitch;
+      for(s32 x = (s32)compactWidth - 1; x >= 0; x--) {
+        u32 c = srcRow[x];
+        u32* dst = dstRow0 + (u32)x * div;
+        for(u32 i = 0; i < div; i++) dst[i] = c;
+      }
+      if(dstY + 1 < OutputHeight) {
+        std::memcpy(dstRow0 + OutputPitch, dstRow0, activeWidth * sizeof(u32));
+      }
+    }
+  }
+  compactEligible = false;
+  compactDivider = 0;
+  compactMaxY = 0;
+}
+
 auto GPU::Scanout::renderLine() -> void {
   if(!displayCountLatched || !displayOutputActive || targetY >= OutputHeight) return;
 
@@ -148,6 +202,45 @@ auto GPU::Scanout::renderLine() -> void {
   u32 pixelBytes = depth == 0 ? 2 : 3;
   u32 sourceX = (sourceStartX * 2 + sourcePixel * pixelBytes) & 2047;
   u32 blank = depth == 0 ? 1u << 24 : 0u;
+
+  if(compactEligible) {
+    if(disabled) {
+      if(compactDivider) {
+        compactMaxY = max(compactMaxY, targetY);
+        u32* row0 = outputPtr;
+        u32 outX = firstX / compactDivider;
+        u32 outEnd = lastX / compactDivider;
+        while(outX < outEnd && sourcePixel < displayPixelsRemaining) {
+          row0[outX++] = blank;
+          sourcePixel++;
+        }
+      }
+      return;
+    }
+    bool canCompact = (divider == 4 || divider == 5 || divider == 7 || divider == 8 || divider == 10)
+      && (!compactDivider || divider == compactDivider);
+    if(canCompact) {
+      compactDivider = divider;
+      compactMaxY = max(compactMaxY, targetY);
+      u32* row0 = outputPtr;
+      u32 outX = firstX / divider;
+      u32 outEnd = lastX / divider;
+      while(outX < outEnd && sourcePixel < displayPixelsRemaining) {
+        u32 color = disabled ? blank : depth == 0
+          ? 1u << 24 | (self.vram2D[sourceBase >> 11][sourceX >> 1] & 0x7fff)
+          : readRGB24(sourceX);
+        row0[outX++] = color;
+        sourcePixel++;
+        sourceX = (sourceX + pixelBytes) & 2047;
+      }
+      return;
+    }
+    expandCompactToFull();
+    u32 activeY1 = pal ? 20 : 16;
+    targetY = (self.io.vcounter - activeY1) * LineScale + (interlace ? (u32)self.io.field : 0);
+    if(targetY >= OutputHeight) return;
+    outputPtr = self.screen->pixels(0).data() + targetY * OutputPitch;
+  }
   bool duplicate = !interlace && targetY + 1 < OutputHeight;
   u32* row0 = outputPtr;
   u32* row1 = outputPtr + OutputPitch;
@@ -272,4 +365,7 @@ auto GPU::Scanout::power() -> void {
   hasPrevPixel = false;
   prevPixelStart = 0;
   prevPixelColor = 0;
+  compactEligible = !self.pixelAccuracySetting->value();
+  compactDivider = 0;
+  compactMaxY = 0;
 }

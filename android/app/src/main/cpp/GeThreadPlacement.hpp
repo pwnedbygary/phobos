@@ -77,8 +77,8 @@ inline auto rankedCpus(const std::vector<int>& allowed) -> std::vector<int> {
   return {};
 }
 
-//Whether this thread of the app's is the GE's own, by the name the core gives it (ares/psp/ge/thread.cpp).
-inline auto isGeThread(long tid) -> bool {
+//Whether this thread of the app's has the given comm name.
+inline auto isThreadNamed(long tid, const char* target) -> bool {
   std::string path = "/proc/self/task/" + std::to_string(tid) + "/comm";
   char name[32] = {};
   if(FILE* file = std::fopen(path.c_str(), "r")) {
@@ -87,23 +87,29 @@ inline auto isGeThread(long tid) -> bool {
   }
   std::string text = name;
   while(!text.empty() && (text.back() == '\n' || text.back() == ' ')) text.pop_back();
-  return text == "psp-ge-thread";
+  return text == target;
 }
 
-//The GE's own thread's ID; 0 while there's none.
-inline auto geThreadId() -> long {
+//A thread's ID by comm name; 0 while there's none.
+inline auto threadIdByName(const char* target) -> long {
   long found = 0;
   if(DIR* folder = opendir("/proc/self/task")) {
     while(auto entry = readdir(folder)) {
       char* end = nullptr;
       long tid = std::strtol(entry->d_name, &end, 10);
       if(end == entry->d_name || *end) continue;
-      if(isGeThread(tid)) found = tid;
+      if(isThreadNamed(tid, target)) found = tid;
     }
     closedir(folder);
   }
   return found;
 }
+
+//Whether this thread of the app's is the GE's own, by the name the core gives it (ares/psp/ge/thread.cpp).
+inline auto isGeThread(long tid) -> bool { return isThreadNamed(tid, "psp-ge-thread"); }
+
+//The GE's own thread's ID; 0 while there's none.
+inline auto geThreadId() -> long { return threadIdByName("psp-ge-thread"); }
 
 //(a thread on these CPUs: errno, or 0; tid 0 this one)
 inline auto pin(long tid, const std::vector<int>& cpus) -> int {
@@ -162,6 +168,69 @@ struct Placement {
   auto release() -> void {
     if(geTid && !allowed.empty()) pin(geTid, allowed);
     geTid = 0, geCore = emulationCore = -1;
+  }
+};
+
+//Pins PS1's GPU renderer ("ps1-gpu-render") and video screen ("dev.ares.screen") threads to big
+//performance cores (excluding the fastest core reserved for the emulation loop) on heterogeneous SoCs.
+struct Ps1Placement {
+  std::vector<int> allowed, bigCores;
+  long renderTid = 0;
+  long screenTid = 0;
+  unsigned frames = 0;
+
+  auto start(const std::vector<int>& allowedCpusList, const std::vector<int>& ranked) -> void {
+    allowed = allowedCpusList;
+    bigCores.clear();
+    renderTid = 0;
+    screenTid = 0;
+    frames = 0;
+    if(ranked.size() < 2) return;
+
+    long long minScore = -1;
+    for(const char* format : {"/sys/devices/system/cpu/cpu%d/cpu_capacity",
+                              "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq"}) {
+      long long lo = -1, hi = -1;
+      std::vector<std::pair<int, long long>> scores;
+      for(int cpu : ranked) {
+        char path[96];
+        std::snprintf(path, sizeof(path), format, cpu);
+        long long score = readNumber(path);
+        if(score <= 0) { scores.clear(); break; }
+        lo = lo < 0 ? score : std::min(lo, score);
+        hi = hi < 0 ? score : std::max(hi, score);
+        scores.push_back({cpu, score});
+      }
+      if(scores.empty()) continue;
+      minScore = lo;
+      for(size_t i = 1; i < scores.size(); i++) {
+        if(hi > lo && scores[i].second == minScore) continue;
+        bigCores.push_back(scores[i].first);
+      }
+      break;
+    }
+    if(bigCores.empty()) {
+      for(size_t i = 1; i < ranked.size(); i++) bigCores.push_back(ranked[i]);
+    }
+  }
+
+  auto place() -> void {
+    if(bigCores.empty()) return;
+    if(renderTid && !isThreadNamed(renderTid, "ps1-gpu-render")) renderTid = 0;
+    if(screenTid && !isThreadNamed(screenTid, "dev.ares.screen")) screenTid = 0;
+    if((!renderTid || !screenTid) && (frames++ % 60 == 0)) {
+      if(!renderTid) renderTid = threadIdByName("ps1-gpu-render");
+      if(!screenTid) screenTid = threadIdByName("dev.ares.screen");
+    }
+    if(renderTid && pin(renderTid, bigCores) == ESRCH) renderTid = 0;
+    if(screenTid && pin(screenTid, bigCores) == ESRCH) screenTid = 0;
+  }
+
+  auto release() -> void {
+    if(renderTid && !allowed.empty()) pin(renderTid, allowed);
+    if(screenTid && !allowed.empty()) pin(screenTid, allowed);
+    renderTid = 0;
+    screenTid = 0;
   }
 };
 #endif

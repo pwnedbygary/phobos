@@ -84,7 +84,7 @@ inline auto CPU::peek(u32 address) -> u32 {
 }
 
 template<u32 Size>
-inline auto CPU::readIO(u32 address) -> u32 {
+alwaysinline auto CPU::readIO(u32 address) -> u32 {
   beginBusTransaction(address, Size);
   onDieHalf = Size == Half && bus.isOnDie(address);
   if(!bus.busConfiguration(address).width) {
@@ -98,7 +98,7 @@ inline auto CPU::readIO(u32 address) -> u32 {
 
 //read data from the bus
 template<u32 Size>
-inline auto CPU::readBus(u32 address) -> u32 {
+alwaysinline auto CPU::readBus(u32 address) -> u32 {
   if(likely(!scc.status.cache.isolate && (address & 0x7fff'ffff) <= memory.ramLimit)) {
     beginBusTransaction(address, Size);
     auto data = ram.read<Size>(address);
@@ -228,7 +228,7 @@ auto CPU::Breakpoint::testDataBus(u32 address) -> bool {
   return testData<Mode, Word>(address);
 }
 
-inline auto CPU::readWordPartial(u32 address, u32 lanes) -> u32 {
+alwaysinline auto CPU::readWordPartial(u32 address, u32 lanes) -> u32 {
   if constexpr(Accuracy::CPU::Breakpoints) {
     if(unlikely(breakpoint.active)) {
       u32 start = lanes & 1 ? address & ~3u : address;
@@ -240,7 +240,7 @@ inline auto CPU::readWordPartial(u32 address, u32 lanes) -> u32 {
   return readBusWordPartial(address, lanes);
 }
 
-inline auto CPU::writeWordPartial(u32 address, u32 data, u32 lanes) -> void {
+alwaysinline auto CPU::writeWordPartial(u32 address, u32 data, u32 lanes) -> void {
   ioPoll = {};
   if constexpr(Accuracy::CPU::Breakpoints) {
     if(unlikely(breakpoint.active)) {
@@ -253,7 +253,7 @@ inline auto CPU::writeWordPartial(u32 address, u32 data, u32 lanes) -> void {
   return writeBus<Word>(address, data, lanes);
 }
 
-inline auto CPU::readBusWordPartial(u32 address, u32 lanes) -> u32 {
+alwaysinline auto CPU::readBusWordPartial(u32 address, u32 lanes) -> u32 {
   const u32 virtualAddress = address;
   if(likely(!scc.status.cache.isolate && (address & 0x7fff'ffff) <= memory.ramLimit)) {
     beginBusTransaction(virtualAddress, Word);
@@ -399,7 +399,7 @@ inline auto CPU::readBusWordPartial(u32 address, u32 lanes) -> u32 {
 }
 
 template<u32 Size>
-inline auto CPU::read(u32 address) -> u32 {
+alwaysinline auto CPU::read(u32 address) -> u32 {
   if constexpr(Accuracy::CPU::Breakpoints) {
     if(unlikely(breakpoint.active) && breakpoint.testData<Read, Size>(address)) return 0;
   }
@@ -412,7 +412,7 @@ inline auto CPU::read(u32 address) -> u32 {
 }
 
 template<u32 Size>
-inline auto CPU::writeBus(u32 address, u32 data, u32 lanes) -> void {
+alwaysinline auto CPU::writeBus(u32 address, u32 data, u32 lanes) -> void {
   if(likely(!scc.status.cache.isolate && (address & 0x7fff'ffff) <= memory.ramLimit)) {
     return queueWrite(address, data, Size, lanes);
   }
@@ -525,7 +525,7 @@ inline auto CPU::writeBus(u32 address, u32 data, u32 lanes) -> void {
 }
 
 template<u32 Size>
-inline auto CPU::write(u32 address, u32 data, u32 lanes) -> void {
+alwaysinline auto CPU::write(u32 address, u32 data, u32 lanes) -> void {
   ioPoll = {};
   bool misaligned = Accuracy::CPU::AddressErrors && ((Size == Half && (address & 1)) || (Size == Word && (address & 3)));
   if constexpr(Accuracy::CPU::Breakpoints) {
