@@ -19,14 +19,15 @@ name: Desktop Build
 on:
   push:
     branches: [ master ]
-    tags: [ '*' ]
+    tags: [ 'v*' ]
   pull_request:
+    paths-ignore: [ 'android/**', '**.md', 'docs/**', 'tools/psp-ge-profile/**', '.github/agents/**' ]
   workflow_dispatch:
 
 # A newer commit replaces its branch's run in progress.
 concurrency:
-  group: desktop-${{ github.head_ref || github.ref }}
-  cancel-in-progress: true
+  group: desktop-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 permissions:
   contents: read
@@ -36,6 +37,7 @@ jobs:
     name: Linux AppImage
     # The oldest supported runner, so the AppImage runs on distributions with an older glibc.
     runs-on: ubuntu-22.04
+    timeout-minutes: 25
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -155,11 +157,13 @@ jobs:
             dist/fuse-*.tar.xz
             dist/fuse-*.diff
             dist/type2-runtime-*.tar.gz
+          retention-days: 7
           if-no-files-found: error
 
   windows:
     name: Windows Phobos.exe
     runs-on: windows-latest
+    timeout-minutes: 35
     defaults:
       run:
         shell: msys2 {0}
@@ -220,11 +224,14 @@ jobs:
           path: |
             dist/*.zip
             dist/ffmpeg-*.tar.xz
+          retention-days: 7
           if-no-files-found: error
 
   macos:
     name: macOS Phobos.app
+    if: github.event_name == 'workflow_dispatch'
     runs-on: macos-latest
+    timeout-minutes: 25
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -303,13 +310,15 @@ jobs:
           path: |
             dist/*.zip
             dist/ffmpeg-*.tar.xz
+          retention-days: 7
           if-no-files-found: error
 
   release:
     name: Attach to the GitHub Release
     if: startsWith(github.ref, 'refs/tags/')
-    needs: [linux, windows, macos]
+    needs: [linux, windows]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:

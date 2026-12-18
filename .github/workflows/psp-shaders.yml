@@ -14,8 +14,8 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: psp-shaders-${{ github.head_ref || github.ref }}
-  cancel-in-progress: true
+  group: psp-shaders-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 permissions:
   contents: read

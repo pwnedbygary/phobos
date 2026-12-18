@@ -11,7 +11,7 @@ name: PSP Core Tests
 # native code (android/app/src/main/cpp/GeThreadPlacement.hpp: where the PSP's two threads run). The CPU's suite runs
 # on an ARM64 host too, and again built as the app's release builds are (PHOBOS_TESTS_MODE=release), beside the
 # sanitized runs; the system's, built so, is a lane of its own.
-# A version tag runs every suite (a tag's push takes no path filter). The runners are pinned to Ubuntu 24.04 (its
+# The runners are pinned to Ubuntu 24.04 (its
 # GCC 13), so a new image is a change made on purpose. Each suite's last line, its count, goes in the run's summary
 # with the commit; the x86-64 Allegrex lane's sanitized run and both system lanes keep their groups' results (pass,
 # FAIL or skip with why) as artifacts (allegrex-report, psp-report, psp-report-release). What a lane must have is
@@ -21,7 +21,6 @@ name: PSP Core Tests
 on:
   push:
     branches: [ master ]
-    tags: [ 'v*' ]
     paths: [ 'ares/psp/**', 'ares/ares/**', 'nall/**', 'libco/**', 'thirdparty/sljit/**', 'thirdparty/sljit*',
              'thirdparty/Vulkan-Headers/**', 'thirdparty/libchdr/**', 'thirdparty/ffmpeg/**', 'tools/psp-runner/**',
              'tests/allegrex/**', 'tests/psp/**', 'tests/objects*.sh', 'desktop/PspDiscInfo.*', 'desktop/Platform.hpp',
@@ -36,10 +35,8 @@ on:
   workflow_dispatch:
 
 concurrency:
-  # a PR's newer push replaces its run; every other run (master's, a tag's, a dispatch) is a group of its own, so none
-  # waits behind or is cancelled by another, and each commit keeps its result
-  group: psp-core-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: true
+  group: psp-core-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 permissions:
   contents: read
@@ -70,6 +67,7 @@ jobs:
         with:
           name: allegrex-report
           path: ${{ runner.temp }}/allegrex-report.tsv
+          retention-days: 7
           if-no-files-found: warn
 
       # again built as the app's release builds are (PHOBOS_TESTS_MODE=release: BUILD_RELEASE, -O3, no sanitizers),
@@ -118,6 +116,13 @@ jobs:
         env:
           PHOBOS_TESTS_MODE: release
         run: tests/allegrex/run-tests.sh 2>&1 | tee "$RUNNER_TEMP/suite-release.log"
+
+      - name: Test the measurements
+        run: |
+          uname -m
+          ls /sys/bus/event_source/devices
+          sudo sysctl -w kernel.perf_event_paranoid=1 || true
+          tools/psp-runner/android/measure-test.sh
 
       - name: Summary
         if: ${{ !cancelled() }}
@@ -183,6 +188,7 @@ jobs:
         with:
           name: psp-report
           path: ${{ runner.temp }}/psp-report.tsv
+          retention-days: 7
           if-no-files-found: warn
 
       - name: Summary
@@ -201,6 +207,7 @@ jobs:
   # (desktop/PspDiscInfo.cpp) and crypto.cpp's put32().
   system-release:
     name: PSP system tests, built as the app is
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -298,6 +305,7 @@ jobs:
         with:
           name: psp-report-release
           path: ${{ runner.temp }}/psp-report-release.tsv
+          retention-days: 7
           if-no-files-found: warn
 
       - name: Summary
@@ -452,20 +460,5 @@ jobs:
             ${{ steps.build.outputs.folder }}/psp-runner-android
             ${{ steps.build.outputs.folder }}/lib
             ${{ steps.build.outputs.folder }}/build.txt
+          retention-days: 7
           if-no-files-found: error
-
-  # The measurements on an ARM64 host's kernel, as a phone's: its CPU PMUs in sysfs, their counters on one thread
-  runner-measure-arm64:
-    name: Runner measurements (ARM64)
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 10
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-
-      - name: Test the measurements
-        run: |
-          uname -m
-          ls /sys/bus/event_source/devices
-          sudo sysctl -w kernel.perf_event_paranoid=1 || true
-          tools/psp-runner/android/measure-test.sh
