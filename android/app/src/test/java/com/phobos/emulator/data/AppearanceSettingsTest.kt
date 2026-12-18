@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -278,6 +279,36 @@ class AppearanceSettingsTest {
         withStore { store, _ ->
             assertEquals(GameMediaDisplay.BOX_ART_2D, store.settings.first().gameMediaDisplay)
             assertFalse(store.settings.first().carts)
+        }
+    }
+
+    @Test
+    fun dioramasPresetsMatchAllFiveCombinationsAndPersistAtomically() {
+        assertEquals(5, DioramasPreset.entries.size)
+        assertEquals(DioramasPreset.FULL_3D, DioramasPreset.match(true, GameMediaDisplay.CARTS_3D))
+        assertEquals(DioramasPreset.DIORAMA_AND_BOXES_3D, DioramasPreset.match(true, GameMediaDisplay.BOXES_3D))
+        assertEquals(DioramasPreset.DIORAMA_AND_2D_ART, DioramasPreset.match(true, GameMediaDisplay.BOX_ART_2D))
+        assertEquals(DioramasPreset.ICONS_AND_CARTS_3D, DioramasPreset.match(false, GameMediaDisplay.CARTS_3D))
+        assertEquals(DioramasPreset.ALL_2D, DioramasPreset.match(false, GameMediaDisplay.BOX_ART_2D))
+        assertNull("2D console icons with 3D game boxes has no preset", DioramasPreset.match(false, GameMediaDisplay.BOXES_3D))
+
+        withStore { store, dataStore ->
+            store.setArtDownload(false)
+            store.setArtExtras(false)
+            for (preset in DioramasPreset.entries) {
+                store.applyDioramasPreset(preset)
+                val saved = store.settings.first()
+                assertEquals(preset.consoleDioramas, saved.consoleDioramas)
+                assertEquals(preset.gameMediaDisplay, saved.gameMediaDisplay)
+                assertEquals(preset.gameMediaDisplay != GameMediaDisplay.BOX_ART_2D, saved.carts)
+                assertEquals(preset, DioramasPreset.match(saved.consoleDioramas, saved.gameMediaDisplay))
+                assertFalse("preset leaves artDownload alone", saved.artDownload)
+                assertFalse("preset leaves artExtras alone", saved.artExtras)
+                val raw = dataStore.data.first()
+                assertEquals(preset.consoleDioramas, raw[SettingsStore.CONSOLE_DIORAMAS])
+                assertEquals(preset.gameMediaDisplay.name, raw[SettingsStore.GAME_MEDIA_DISPLAY])
+                assertEquals(preset.gameMediaDisplay != GameMediaDisplay.BOX_ART_2D, raw[SettingsStore.CARTS])
+            }
         }
     }
 }

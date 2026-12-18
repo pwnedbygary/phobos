@@ -84,7 +84,7 @@ fun SettingsScreen(
                 SettingsClickableItem(title = "Hotkeys", description = "Map emulator functions to buttons", onClick = onNavigateToHotkeys, icon = Icons.Rounded.Keyboard)
                 SettingsClickableItem(title = "Platform Visibility", description = "Choose which systems to show in your library", onClick = onNavigateToVisibility, icon = Icons.Rounded.Visibility)
                 SettingsClickableItem(title = "Artwork", description = "Box art downloads, and what they send", onClick = onNavigateToArtwork, icon = Icons.Rounded.Image)
-                SettingsClickableItem(title = "Dioramas & Carts", description = "3D console dioramas, game cartridges, labels, shells and wear", onClick = onNavigateToCarts, icon = Icons.Rounded.ViewInAr)
+                SettingsClickableItem(title = "Dioramas & Carts", description = "Console display, game media, presets, cartridges, labels, shells and wear", onClick = onNavigateToCarts, icon = Icons.Rounded.ViewInAr)
             }
         }
         item {

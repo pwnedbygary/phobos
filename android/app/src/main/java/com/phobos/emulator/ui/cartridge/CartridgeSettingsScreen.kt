@@ -102,7 +102,7 @@ fun CartridgeSettingsScreen(
                 CartridgeSettingItem.Entry("Appearance", "Theme: ${theme.theme.name} · colours, style effects", Icons.Rounded.Palette, onNavigateToAppearance),
                 CartridgeSettingItem.Entry("Platform Visibility", "Choose which systems appear in the room", Icons.Rounded.Visibility, onNavigateToVisibility),
                 CartridgeSettingItem.Entry("Artwork", "Box art downloads, and what they send", Icons.Rounded.Image, onNavigateToArtwork),
-                CartridgeSettingItem.Entry("Dioramas & Carts", "3D console dioramas, game cartridges, labels, shells and wear", Icons.Rounded.ViewInAr, onNavigateToCarts),
+                CartridgeSettingItem.Entry("Dioramas & Carts", "Console display, game media, presets, cartridges, labels, shells and wear", Icons.Rounded.ViewInAr, onNavigateToCarts),
             ),
         ),
         CartridgeSettingGroup(

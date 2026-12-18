@@ -67,8 +67,10 @@ import com.phobos.emulator.art.hasArt
 import com.phobos.emulator.data.GameKey
 import com.phobos.emulator.data.GameMediaDisplay
 import com.phobos.emulator.data.GameRecord
+import com.phobos.emulator.input.libraryResumeCombo
 import com.phobos.emulator.ui.DialogSystemBars
 import com.phobos.emulator.ui.DiscChoiceDialog
+import com.phobos.emulator.ui.comboLabel
 import com.phobos.emulator.ui.GameMenu
 import com.phobos.emulator.ui.HoldScreensaver
 import com.phobos.emulator.ui.GameMenuItem
@@ -116,14 +118,16 @@ fun CartridgeLibraryScreen(
     val records by viewModel.gameRecords.collectAsState()
     val boxes by viewModel.artBoxes.collectAsState()
     val labels by viewModel.artLabels.collectAsState()
-    val gameLoaded by viewModel.gameLoaded.collectAsState()
+    val loadedTitle by viewModel.loadedTitle.collectAsState()
+    val activeControls by viewModel.activeControls.collectAsState()
+    val engineAllowed by viewModel.engineAllowed.collectAsState()
     val theme = LocalPhobosTheme.current
     val themeKey = theme.theme.name
-    val consoleDioramasOn = settings.consoleDioramas && !gameLoaded
+    val consoleDioramasOn = settings.consoleDioramas && engineAllowed
     val mediaDisplay = settings.gameMediaDisplay
     val asBox = mediaDisplay == GameMediaDisplay.BOXES_3D
     val cartsEnabled = mediaDisplay != GameMediaDisplay.BOX_ART_2D
-    val engineNeeded = (settings.consoleDioramas || cartsEnabled) && !gameLoaded
+    val engineNeeded = (settings.consoleDioramas || cartsEnabled) && engineAllowed
     val engine = remember(engineNeeded) { if (engineNeeded) CartsEngine.get(context) else null }
     val thumbnailer = remember(engine) { engine?.let { CartThumbnailer(context, it) } }
     val bitmapCache = remember { CartBitmapCache(File(context.cacheDir, "cart-render"), 64L * 1024 * 1024) }
@@ -194,6 +198,10 @@ fun CartridgeLibraryScreen(
     val selectedSystem = systems.getOrNull(systemIndex) ?: systems.firstOrNull()
     val showHeroStage = !(recents.isNotEmpty() && recentsExpanded) && systems.isNotEmpty() && selectedSystem != null
     val liveHero = consoleDioramasOn && engine != null && showHeroStage
+    val resumeKey = remember(activeControls) {
+        libraryResumeCombo(activeControls.hotkeys)?.let(::comboLabel) ?: "▶"
+    }
+    val suspendedTitle = suspendedBannerTitle(running?.romName, loadedTitle, settings.consoleDioramas || cartsEnabled)
     val facts = selectedSystem?.let(::factsFor)
     val selectedSpec = selectedSystem?.let(ConsoleModels::specFor)
     val selectedArt = remember(boxes, selectedSystem, recents) {
@@ -489,6 +497,13 @@ fun CartridgeLibraryScreen(
                     }
                 }
             }
+            if (suspendedTitle != null) {
+                SuspendedGameBanner(
+                    title = suspendedTitle,
+                    onCloseGame = viewModel::unloadSystem,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                )
+            }
             CartridgeActionHints(
                 items = buildList {
                     add(HintAction("←→", "Browse"))
@@ -496,7 +511,7 @@ fun CartridgeLibraryScreen(
                         add(HintAction("A", "Open") { onSystemClick(Uri.encode(selectedSystem)) })
                     }
                     if (running != null) {
-                        add(HintAction("▶", "Resume") { viewModel.swapBackToGame() })
+                        add(HintAction(resumeKey, "Resume") { viewModel.swapBackToGame() })
                     }
                     if (recents.isNotEmpty()) {
                         add(

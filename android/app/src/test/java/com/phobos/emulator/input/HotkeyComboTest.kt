@@ -532,6 +532,18 @@ class HotkeyComboTest {
         assertFalse("a device that sent it once, not connected now", backSeen(listOf(pad), setOf("pad's keys")))
     }
 
+    @Test
+    fun libraryResumeComboReturnsTheFirstNonEmptyLibraryBinding() {
+        assertNull("no LIBRARY action", libraryResumeCombo(emptyMap()))
+        assertNull("no bindings", libraryResumeCombo(mapOf(HotkeyAction.LIBRARY to emptyList())))
+        assertNull("only empty slots", libraryResumeCombo(mapOf(HotkeyAction.LIBRARY to listOf(emptyList(), emptyList()))))
+        assertEquals(listOf(BACK, Y), libraryResumeCombo(DEFAULT_HOTKEYS))
+        val multiple = mapOf(
+            HotkeyAction.LIBRARY to listOf(emptyList(), listOf(SELECT), listOf(MODE, Y)),
+        )
+        assertEquals(listOf(SELECT), libraryResumeCombo(multiple))
+    }
+
     companion object {
         // KeyEvent and MotionEvent constants (android.view).
         const val BACK = 4

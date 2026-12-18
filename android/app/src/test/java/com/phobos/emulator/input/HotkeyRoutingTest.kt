@@ -27,6 +27,7 @@ class HotkeyRoutingTest {
     private var hotkeys: Map<String, List<List<Int>>> = MODE_LED
     private var onScreen = true
     private var loaded = true
+    private var paused = true
     /** The page on show takes a Back (it has one to go back to); not on the Library's own. */
     private var pageTakesBack = true
     private lateinit var coreInput: GameInputState.CoreInput
@@ -65,7 +66,7 @@ class HotkeyRoutingTest {
     private val window = WindowKeys(object : WindowKeys.App {
         override fun gameKeys(): KeyHandler? = gameKeys.takeIf { onScreen && loaded }
         override fun gameKeysHolding(keyCode: Int): KeyHandler? = gameKeys.takeIf { onScreen && it.holdsKey(keyCode) }
-        override fun swappedAway() = loaded && !onScreen
+        override fun swappedAway() = loaded && paused && !onScreen
         override fun gameScreenShown() = onScreen
         override fun hotkeys() = hotkeys
         override fun heldAxes(): Set<Int> = GameInputState.hotkeyKeys
@@ -705,6 +706,61 @@ class HotkeyRoutingTest {
         assertTrue(key(BUTTON_Y, down = false))
         assertTrue(key(BACK, down = false))
         assertEquals(null, window.takeReplay())
+    }
+
+    @Test
+    fun defaultBackAndYResumesASuspendedGameAndConsumesItsRepeatsAndReleases() {
+        hotkeys = DEFAULT_HOTKEYS
+        loaded = true
+        paused = true
+        onScreen = false
+        assertTrue("Back starts the Library hotkey", key(BACK, down = true))
+        assertTrue("Y completes Back + Y", key(BUTTON_Y, down = true))
+        assertEquals(listOf("back to the game"), events)
+        assertTrue("Y's repeat is taken", key(BUTTON_Y, down = true, repeat = 1))
+        assertTrue("Y's release is taken", key(BUTTON_Y, down = false))
+        assertTrue("Back's release is taken too", key(BACK, down = false))
+        assertEquals("only the resume ran", listOf("back to the game"), events)
+        assertTrue("no game hotkey ran: $run", run.isEmpty())
+    }
+
+    @Test
+    fun loneYPassesThroughToThePagesWhileASuspendedGameWaits() {
+        hotkeys = DEFAULT_HOTKEYS
+        loaded = true
+        paused = true
+        onScreen = false
+        assertFalse("Y alone is not the Library hotkey", key(BUTTON_Y, down = true))
+        assertFalse(key(BUTTON_Y, down = false))
+        assertTrue("nothing resumed", events.isEmpty())
+    }
+
+    @Test
+    fun loadedButNotPausedDoesNotConsumeBackAndYOrResume() {
+        hotkeys = mapOf(HotkeyAction.LIBRARY to listOf(listOf(BACK, BUTTON_Y)))
+        loaded = true
+        paused = false
+        onScreen = false
+        assertFalse("Back is not watched", key(BACK, down = true))
+        assertFalse("Y is not watched", key(BUTTON_Y, down = true))
+        assertFalse(key(BUTTON_Y, down = false))
+        assertFalse(key(BACK, down = false))
+        assertTrue(events.isEmpty())
+    }
+
+    @Test
+    fun customRemappedLibraryComboResumesASuspendedGameIdentically() {
+        hotkeys = mapOf(HotkeyAction.LIBRARY to listOf(listOf(MODE, BUTTON_Y)))
+        loaded = true
+        paused = true
+        onScreen = false
+        assertTrue(key(MODE, down = true))
+        assertTrue(key(BUTTON_Y, down = true))
+        assertEquals(listOf("back to the game"), events)
+        assertTrue(key(BUTTON_Y, down = true, repeat = 1))
+        assertTrue(key(BUTTON_Y, down = false))
+        assertTrue(key(MODE, down = false))
+        assertTrue("no game hotkey ran: $run", run.isEmpty())
     }
 
     @Test

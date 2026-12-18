@@ -76,7 +76,7 @@ private fun screensaverBackdropNamed(name: String): CatalogBackdrop {
     return removed?.toCatalog() ?: enumOrDefault(name, CatalogBackdrop.MATCH_APP)
 }
 
-/** How the Library draws its consoles (Settings → Appearance → Platform icons). */
+/** How the Library draws its consoles (Settings → Dioramas & Carts). */
 enum class PlatformIconPack(val label: String, val description: String) {
     SYSTEMATIC("Systematic", "BAXY Square's top-down consoles (MIT) in their original colors, regardless of theme"),
     MATCH_STYLE("Match style", "The consoles in the style's own look: glass, neon, pixel art, 16-bit, glossy, ink or phosphor"),
@@ -158,6 +158,19 @@ enum class GameMediaDisplay(val label: String, val description: String) {
     CARTS_3D("3D Carts & Discs", "Interactive 3D cartridges and discs with real label scans"),
     BOXES_3D("3D Game Boxes", "Interactive 3D game cases and boxes wrapped in box artwork"),
     BOX_ART_2D("2D Box Artwork", "Flat 2D box art covers without 3D rendering"),
+}
+
+enum class DioramasPreset(val label: String, val consoleDioramas: Boolean, val gameMediaDisplay: GameMediaDisplay) {
+    ALL_2D("All 2D", false, GameMediaDisplay.BOX_ART_2D),
+    ICONS_AND_CARTS_3D("2D Icons + 3D Carts", false, GameMediaDisplay.CARTS_3D),
+    DIORAMA_AND_2D_ART("Diorama + 2D Art", true, GameMediaDisplay.BOX_ART_2D),
+    DIORAMA_AND_BOXES_3D("Diorama + 3D Boxes", true, GameMediaDisplay.BOXES_3D),
+    FULL_3D("Full 3D", true, GameMediaDisplay.CARTS_3D);
+
+    companion object {
+        fun match(consoleDioramas: Boolean, gameMediaDisplay: GameMediaDisplay): DioramasPreset? =
+            entries.firstOrNull { it.consoleDioramas == consoleDioramas && it.gameMediaDisplay == gameMediaDisplay }
+    }
 }
 
 data class EmulatorSettings(
@@ -933,6 +946,11 @@ class SettingsStore(private val dataStore: DataStore<Preferences>) {
     suspend fun setArtDownload(enabled: Boolean) = dataStore.edit { it[ART_DOWNLOAD] = enabled }
     suspend fun setArtExtras(enabled: Boolean) = dataStore.edit { it[ART_EXTRAS] = enabled }
     suspend fun setConsoleDioramas(enabled: Boolean) = dataStore.edit { it[CONSOLE_DIORAMAS] = enabled }
+    suspend fun applyDioramasPreset(preset: DioramasPreset) = dataStore.edit {
+        it[CONSOLE_DIORAMAS] = preset.consoleDioramas
+        it[GAME_MEDIA_DISPLAY] = preset.gameMediaDisplay.name
+        it[CARTS] = preset.gameMediaDisplay != GameMediaDisplay.BOX_ART_2D
+    }
     suspend fun setGameMediaDisplay(mode: GameMediaDisplay) = dataStore.edit {
         it[GAME_MEDIA_DISPLAY] = mode.name
         it[CARTS] = mode != GameMediaDisplay.BOX_ART_2D

@@ -40,6 +40,7 @@ import com.phobos.emulator.data.AspectRatioMode
 import com.phobos.emulator.data.CatalogBackdrop
 import com.phobos.emulator.data.CrtBackdropScene
 import com.phobos.emulator.data.ContentGameUris
+import com.phobos.emulator.data.DioramasPreset
 import com.phobos.emulator.data.EmulatorSettings
 import com.phobos.emulator.data.GameDisc
 import com.phobos.emulator.data.GameFiles
@@ -1760,6 +1761,8 @@ class MainViewModel(
 
     /** Whether a game is loaded (running or paused): the cart engine exists only while this is false. */
     val gameLoaded: StateFlow<Boolean> = _isLoaded
+    private val _engineAllowed = MutableStateFlow(true)
+    val engineAllowed: StateFlow<Boolean> = _engineAllowed.asStateFlow()
     val artLabels: StateFlow<Map<GameKey, File>> = art.labels
 
     /** How many pictures are kept and what they take, for the Artwork page. */
@@ -1777,12 +1780,14 @@ class MainViewModel(
                 .collect {
                     art.setPaused(it)
                     // Derived from real state: blocked while loaded OR while a load is starting, so a failed
-                    // fresh load releases the carts too (the old manual flag leaked true there).
-                    com.phobos.emulator.ui.carts.CartsEngine.gameResident =
-                        !com.phobos.emulator.ui.carts.CartLifetime.engineAllowed(
-                            gameLoaded = _isLoaded.value,
-                            loadsStarting = _loadsStarting.value,
-                        )
+                    // fresh load releases the carts too (the old manual flag leaked true there). Publish the
+                    // engine gate after gameResident so Compose never observes engineAllowed before the flag clears.
+                    val allowed = com.phobos.emulator.ui.carts.CartLifetime.engineAllowed(
+                        gameLoaded = _isLoaded.value,
+                        loadsStarting = _loadsStarting.value,
+                    )
+                    com.phobos.emulator.ui.carts.CartsEngine.gameResident = !allowed
+                    _engineAllowed.value = allowed
                 }
         }
         // What to download, and the games in the Library's rows: their pictures are looked for whatever system was
@@ -1827,6 +1832,7 @@ class MainViewModel(
     fun setArtDownload(enabled: Boolean) = viewModelScope.launch { settingsStore.setArtDownload(enabled) }
     fun setArtExtras(enabled: Boolean) = viewModelScope.launch { settingsStore.setArtExtras(enabled) }
     fun setConsoleDioramas(enabled: Boolean) = viewModelScope.launch { settingsStore.setConsoleDioramas(enabled) }
+    fun applyDioramasPreset(preset: DioramasPreset) = viewModelScope.launch { settingsStore.applyDioramasPreset(preset) }
     fun setCarts(enabled: Boolean) = viewModelScope.launch { settingsStore.setCarts(enabled) }
     fun setRealLabels(enabled: Boolean) = viewModelScope.launch { settingsStore.setRealLabels(enabled) }
     fun setCartsSpecialEditions(enabled: Boolean) = viewModelScope.launch { settingsStore.setCartsSpecialEditions(enabled) }
@@ -3130,6 +3136,7 @@ class MainViewModel(
         // The carts engine exists only while no game is loaded: release it before anything starts, and refuse to
         // create a new one from here on until the game is closed.
         com.phobos.emulator.ui.carts.CartsEngine.gameResident = true
+        _engineAllowed.value = false
         com.phobos.emulator.ui.carts.CartsEngine.releaseAll()
         _loadsStarting.update { it + 1 }
         viewModelScope.launch(Dispatchers.IO) {
