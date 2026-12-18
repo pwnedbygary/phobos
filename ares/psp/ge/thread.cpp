@@ -921,7 +921,6 @@ auto GeThread::replay(const Header& header, const u8* data) -> void {
     u64 counts[2];
     std::memcpy(counts, data, sizeof(counts));
     u64 words = counts[0], ramWords = counts[1];
-    render.runEnd();
     if(checking && words != runWords) {
       std::fprintf(stderr, "PSP GE thread: a run of %llu words counted %llu by the render GE, at record %llu\n",
                    (unsigned long long)words, (unsigned long long)runWords, (unsigned long long)header.serial);
@@ -941,6 +940,9 @@ auto GeThread::replay(const Header& header, const u8* data) -> void {
     render.owedPixels = render.owedPrimitives = 0;
     runsEnded.store(takenRuns, std::memory_order_release);
     runsEnded.notify_all();
+    //(the run's owed work is published before the render GE launches its batch or submits/finishes the GPU: GE::runEnd()
+    //touches none of the pipeline or owed fields above, and the GE's owner doesn't wait for the GPU here)
+    render.runEnd();
     break;
   }
   case Kind::Owe: {  //(Kernel::geOwe()'s pipeline begun afresh, with the list's own clocks ahead of its words)

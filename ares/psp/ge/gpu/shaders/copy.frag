@@ -22,6 +22,7 @@ layout(push_constant) uniform Push {
   ivec2 origin;  //where the rectangle starts in the target, in its own pixels
   uint scale;    //the target's resolution
   uint bit;      //MODE 2: the stencil's bit (ALPHA: the alpha's)
+  uint reciprocal;  //ceil(65536 / scale), for exact division of coordinates below 65536
 } push;
 
 layout(location = 0) out vec4 outColor;
@@ -34,7 +35,8 @@ void main() {
 layout(set = 0, binding = 0) uniform sampler2D picture;  //8888: the colors (the stencil the alpha), or the depths
 
 void main() {
-  ivec2 at = ivec2(gl_FragCoord.xy - vec2(push.origin)) / int(push.scale);
+  ivec2 g = ivec2(gl_FragCoord.xy - vec2(push.origin));
+  ivec2 at = ivec2(int(uint(g.x) * push.reciprocal >> 16), int(uint(g.y) * push.reciprocal >> 16));
   vec4 texel = texelFetch(picture, at, 0);
   outColor = texel;
 #if defined(EXPORT)

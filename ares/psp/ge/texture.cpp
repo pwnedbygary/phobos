@@ -209,6 +209,55 @@ static auto texelFrom(const GE::Sampler& t, const u8* clut, s32 u, s32 v, const 
 //host's memory, base being where address low is: each texel exactly as texelFrom() reads it, with what doesn't change
 //along a row worked out once a row, and what a palette's entry becomes once an entry (once an index, for indices of
 //4 or 8 bits).
+//decodeRows()'s rows for one format and swizzling, both chosen once for all rows.
+template<u32 Format, bool Swizzled>
+static auto decodeFormatRows(const GE::Sampler& t, const u8* first, u32 rowBytes, u32 width, u32 from, u32 rows,
+                             u32* out, u32 left, u32 right, u32 outTop, u32 outLeft, u32 limit, u32 offset,
+                             const u32* entries, const u32* indices) -> void {
+  for(u32 v = from; v < rows; v++) {
+    const u8* row;
+    if constexpr(Swizzled) row = first + v / 8 * (rowBytes / 16) * 128 + v % 8 * 16;
+    else row = first + v * rowBytes;
+    auto at = [&](u32 byte) -> const u8* {
+      if constexpr(Swizzled) return row + byte / 16 * 128 + byte % 16;
+      else return row + byte;
+    };
+    auto read16 = [&](u32 byte) { u16 value; std::memcpy(&value, at(byte), 2); return u32(value); };
+    auto read32 = [&](u32 byte) { u32 value; std::memcpy(&value, at(byte), 4); return value; };
+    u32* texels = out + (v - outTop) * width;
+    if constexpr(Format < 3) {
+      for(u32 u = left; u < right; u++) texels[u - outLeft] = widen16(read16(u * 2), Format);
+    } else if constexpr(Format == 3) {
+      for(u32 u = left; u < right; u++) texels[u - outLeft] = read32(u * 4);
+    } else if constexpr(Format == 4) {
+      for(u32 u = left; u < right; u++) texels[u - outLeft] = indices[*at(u / 2) >> (u & 1) * 4 & 15];
+    } else if constexpr(Format == 5) {
+      for(u32 u = left; u < right; u++) texels[u - outLeft] = indices[*at(u)];
+    } else {
+      for(u32 u = left; u < right; u++) {
+        u32 index;
+        if constexpr(Format == 6) index = read16(u * 2);
+        else index = read32(u * 4);
+        texels[u - outLeft] = entries[(((index >> t.clutShift) & t.clutMask) | offset) & limit];
+      }
+    }
+  }
+}
+template<bool Swizzled>
+static auto decodeRowsSwizzle(const GE::Sampler& t, const u8* first, u32 rowBytes, u32 width, u32 from, u32 rows,
+                              u32* out, u32 left, u32 right, u32 outTop, u32 outLeft, u32 limit, u32 offset,
+                              const u32* entries, const u32* indices) -> void {
+  switch(t.format) {
+  case 0: decodeFormatRows<0, Swizzled>(t, first, rowBytes, width, from, rows, out, left, right, outTop, outLeft, limit, offset, entries, indices); break;
+  case 1: decodeFormatRows<1, Swizzled>(t, first, rowBytes, width, from, rows, out, left, right, outTop, outLeft, limit, offset, entries, indices); break;
+  case 2: decodeFormatRows<2, Swizzled>(t, first, rowBytes, width, from, rows, out, left, right, outTop, outLeft, limit, offset, entries, indices); break;
+  case 3: decodeFormatRows<3, Swizzled>(t, first, rowBytes, width, from, rows, out, left, right, outTop, outLeft, limit, offset, entries, indices); break;
+  case 4: decodeFormatRows<4, Swizzled>(t, first, rowBytes, width, from, rows, out, left, right, outTop, outLeft, limit, offset, entries, indices); break;
+  case 5: decodeFormatRows<5, Swizzled>(t, first, rowBytes, width, from, rows, out, left, right, outTop, outLeft, limit, offset, entries, indices); break;
+  case 6: decodeFormatRows<6, Swizzled>(t, first, rowBytes, width, from, rows, out, left, right, outTop, outLeft, limit, offset, entries, indices); break;
+  case 7: decodeFormatRows<7, Swizzled>(t, first, rowBytes, width, from, rows, out, left, right, outTop, outLeft, limit, offset, entries, indices); break;
+  }
+}
 static auto decodeRows(const GE::Sampler& t, const u8* clut, const u8* base, u32 low, u32 width, u32 from, u32 rows,
                        u32* out, u32 left, u32 right, u32 outTop = 0, u32 outLeft = 0) -> void {
   u32 bits = TexelBits[t.format], rowBytes = t.bufferWidth * bits / 8;
@@ -225,27 +274,12 @@ static auto decodeRows(const GE::Sampler& t, const u8* clut, const u8* base, u32
       indices[index] = entries[(((index >> t.clutShift) & t.clutMask) | offset) & limit];
     }
   }
-  for(u32 v = from; v < rows; v++) {
-    //the row's first byte; then a texel's byte, byte, is that far along it, or through a swizzled texture's blocks
-    const u8* row = first + (!t.swizzled ? v * rowBytes : v / 8 * (rowBytes / 16) * 128 + v % 8 * 16);
-    auto at = [&](u32 byte) { return !t.swizzled ? row + byte : row + byte / 16 * 128 + byte % 16; };
-    auto read16 = [&](u32 byte) { u16 value; std::memcpy(&value, at(byte), 2); return u32(value); };
-    auto read32 = [&](u32 byte) { u32 value; std::memcpy(&value, at(byte), 4); return value; };
-    u32* texels = out + (v - outTop) * width;
-    switch(t.format) {
-    case 0: case 1: case 2:
-      for(u32 u = left; u < right; u++) texels[u - outLeft] = widen16(read16(u * 2), t.format);
-      break;
-    case 3: for(u32 u = left; u < right; u++) texels[u - outLeft] = read32(u * 4); break;
-    case 4: for(u32 u = left; u < right; u++) texels[u - outLeft] = indices[*at(u / 2) >> (u & 1) * 4 & 15]; break;
-    case 5: for(u32 u = left; u < right; u++) texels[u - outLeft] = indices[*at(u)]; break;
-    case 6: case 7:
-      for(u32 u = left; u < right; u++) {
-        u32 index = t.format == 6 ? read16(u * 2) : read32(u * 4);
-        texels[u - outLeft] = entries[(((index >> t.clutShift) & t.clutMask) | offset) & limit];
-      }
-      break;
-    }
+  if(t.swizzled) {
+    decodeRowsSwizzle<true>(t, first, rowBytes, width, from, rows, out, left, right, outTop, outLeft,
+                            limit, offset, entries, indices);
+  } else {
+    decodeRowsSwizzle<false>(t, first, rowBytes, width, from, rows, out, left, right, outTop, outLeft,
+                             limit, offset, entries, indices);
   }
 }
 

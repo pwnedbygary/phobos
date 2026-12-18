@@ -149,7 +149,14 @@ auto GE::pixelKept() -> const PixelState& {
     same = same && k.words[i] == w;
     k.words[i] = w;
   }
-  if(!same) k.state = pixelState(), k.valid = true;
+  if(!same) {
+    PixelState next = pixelState();
+    if(!k.valid || std::memcmp(&k.state, &next, sizeof(PixelState))) {
+      k.state = next;
+      k.version++;
+    }
+    k.valid = true;
+  }
   return k.state;
 }
 

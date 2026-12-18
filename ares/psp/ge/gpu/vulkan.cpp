@@ -105,10 +105,13 @@ struct VulkanBackend : GPU::Backend {
   struct Target {
     u32 width = 0, height = 0;  //the PSP's pixels it has room for
     u32 rows = 0;               //rows of them its pictures have (at a higher resolution, as many as reached: fit())
+    u32 format = 3;             //its GE format (5650: no stencil)
     Image color, depth;
     VkFramebuffer framebuffer = VK_NULL_HANDLE;  //(the no-reads pass: everything but shader blending's draws)
     VkFramebuffer readsFramebuffer = VK_NULL_HANDLE;  //(the reads pass, made when a pass first reads)
+    VkFramebuffer depthFramebuffer = VK_NULL_HANDLE;  //(the depth-only pass: parts 2 moves into the depth)
     VkDescriptorSet set = VK_NULL_HANDLE;  //(its colors sampled, to be presented: made when first presented)
+    VkDescriptorSet sampled = VK_NULL_HANDLE;  //(its colors sampled directly by draws into another target)
     VkDescriptorSet frame = VK_NULL_HANDLE;  //its colors as draw.frag's input attachment (shader blending)
     bool fresh = true;  //its pictures not yet in their layouts (the next run puts them there)
     bool undefined = false;  //(they were transitioned from UNDEFINED this run and nothing has written them)
@@ -130,6 +133,8 @@ struct VulkanBackend : GPU::Backend {
     VkFramebuffer framebuffer = VK_NULL_HANDLE;
     VkDescriptorSet set = VK_NULL_HANDLE, frame = VK_NULL_HANDLE;
     VkFramebuffer readsFramebuffer = VK_NULL_HANDLE;
+    VkDescriptorSet sampled = VK_NULL_HANDLE;
+    VkFramebuffer depthFramebuffer = VK_NULL_HANDLE;
   };
   struct Texture {
     u32 width = 0, height = 0;
@@ -192,9 +197,13 @@ struct VulkanBackend : GPU::Backend {
   std::string deviceName;
   VkPhysicalDeviceProperties chosen{};  //(the device's: a kept pipeline cache's owner, pipelineData())
   VkFormat depthFormat = VK_FORMAT_UNDEFINED;
-  //(the render passes: [reads family][color loadOp DONT_CARE][depth loadOp DONT_CARE]; every pass keeps its pixels
-  //stored, and a pass without reads has no input attachment, no rasterization-order flag and no self-dependency)
-  VkRenderPass renderPasses[2][2][2] = {};
+  //(the render passes: [reads family][color loadOp DONT_CARE][depth loadOp DONT_CARE][stencil store STORE]; every
+  //pass keeps its pixels stored, and a pass without reads has no input attachment, no rasterization-order flag and
+  //no self-dependency. A 5650 target has no stencil to keep: its stencil load/store ops are DONT_CARE.)
+  VkRenderPass renderPasses[2][2][2][2] = {};
+  //(the depth-only passes for parts 2 moves (no color attachment, depth loaded and stored, stencil loaded and stored
+  //where the target has it); the target's colors aren't an attachment and are neither loaded nor stored)
+  VkRenderPass depthPasses[2] = {};
   bool fast = false;  //(Vulkan (fast): its depth is the rasterizer's, not draw.frag's: part 124)
   VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
   VkDescriptorSetLayout frameLayout = VK_NULL_HANDLE;  //(set 1 of draws: a target's Target::frame)
@@ -235,6 +244,14 @@ struct VulkanBackend : GPU::Backend {
   //effect stalls its frame; the worker takes that out of the frame. The start-up check and the tests ask for them made
   //as they go (synchronousPipelines()), so their pictures and counts are the GPU's from the first draw.)
   bool synchronousPipelines_ = false;
+  //(a direct-mapped cache of the last pipelineFor() answers, checked on this thread before pipelineMutex_; pipelines
+  //are never destroyed until the device goes, and the cache is cleared there)
+  static constexpr u32 PipelineFastSize = 64;
+  struct PipelineFastEntry {
+    PipelineKey key{};
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    bool valid = false;
+  } pipelineFast_[PipelineFastSize]{};
   std::mutex pipelineMutex_;  //(pipelineCache_, depthBuilds, the queue: any thread)
   std::mutex pipelineCreateMutex_;  //(the VkPipelineCache is used by one thread at a time)
   std::condition_variable pipelineReady_;
@@ -250,6 +267,37 @@ struct VulkanBackend : GPU::Backend {
   std::condition_variable pipelineHeld_;
   std::unordered_map<u32, Target> targetImages;
   std::unordered_map<u32, Texture> textureImages;  //0: a blank one, bound for untextured draws
+  //(direct-mapped lookups for run()'s target and texture ids: cleared whenever the maps insert or erase, so the
+  //pointers can never be stale)
+  static constexpr u32 LookupFastSize = 64;
+  struct TargetFast { u32 id = 0; Target* target = nullptr; } targetFast_[LookupFastSize]{};
+  struct TextureFast { u32 id = 0; Texture* texture = nullptr; } textureFast_[LookupFastSize]{};
+  auto invalidateTargetFast() -> void { for(auto& e : targetFast_) e = {}; }
+  auto invalidateTextureFast() -> void { for(auto& e : textureFast_) e = {}; }
+  auto targetAt(u32 id) -> Target* {
+    if(!id) return nullptr;
+    auto& e = targetFast_[id & (LookupFastSize - 1)];
+    if(e.id == id && e.target) return e.target;
+    auto found = targetImages.find(id);
+    if(found == targetImages.end()) {
+      e = {};
+      return nullptr;
+    }
+    e = {id, &found->second};
+    return &found->second;
+  }
+  auto textureAt(u32 id) -> Texture* {
+    auto& e = textureFast_[id & (LookupFastSize - 1)];
+    if(e.id == id && e.texture) return e.texture;
+    auto found = textureImages.find(id);
+    if(found == textureImages.end()) {
+      e = {};
+      return nullptr;
+    }
+    e = {id, &found->second};
+    return &found->second;
+  }
+  auto clearPipelineFast() -> void { for(auto& e : pipelineFast_) e = {}; }
   //Textures let go of, once their runs are done, kept for a texture of their size to take (makeTexture()), rather
   //than a picture, its memory, view and set made and destroyed for each (a movie's every frame; each a call into the
   //driver's kernel on Android). At most MostSpares, SpareBytes of pictures in all, the one kept longest destroyed
@@ -362,6 +410,7 @@ struct VulkanBackend : GPU::Backend {
     pipelineReady_.notify_all();
     pipelineHeld_.notify_all();
     if(pipelineThread_.joinable()) pipelineThread_.join();
+    clearPipelineFast(), invalidateTargetFast(), invalidateTextureFast();
     if(!timedOut && device) {
       vk.vkDeviceWaitIdle(device);
       for(auto& [id, t] : targetImages) destroy(t);
@@ -423,10 +472,11 @@ struct VulkanBackend : GPU::Backend {
       if(frameLayout) vk.vkDestroyDescriptorSetLayout(device, frameLayout, nullptr);
       if(transformLayout) vk.vkDestroyDescriptorSetLayout(device, transformLayout, nullptr);
       for(auto& family : renderPasses) {
-        for(auto& color : family) for(auto& pass : color) {
+        for(auto& color : family) for(auto& depth : color) for(auto& pass : depth) {
           if(pass) vk.vkDestroyRenderPass(device, pass, nullptr);
         }
       }
+      for(auto& pass : depthPasses) if(pass) vk.vkDestroyRenderPass(device, pass, nullptr);
       vk.vkDestroyDevice(device, nullptr);
     } else if(device) {
       dropSurface(), releaseHeld();  //(the rest left as it is, but the window let go of where the runs have ended)
@@ -512,9 +562,11 @@ struct VulkanBackend : GPU::Backend {
   }
   auto destroy(Target& t) -> void {
     if(t.set) vk.vkFreeDescriptorSets(device, descriptorPool, 1, &t.set);
+    if(t.sampled) vk.vkFreeDescriptorSets(device, descriptorPool, 1, &t.sampled);
     if(t.frame) vk.vkFreeDescriptorSets(device, descriptorPool, 1, &t.frame);
     if(t.framebuffer) vk.vkDestroyFramebuffer(device, t.framebuffer, nullptr);
     if(t.readsFramebuffer) vk.vkDestroyFramebuffer(device, t.readsFramebuffer, nullptr);
+    if(t.depthFramebuffer) vk.vkDestroyFramebuffer(device, t.depthFramebuffer, nullptr);
     destroy(t.color), destroy(t.depth);
   }
   auto destroy(Texture& t) -> void {
@@ -524,7 +576,9 @@ struct VulkanBackend : GPU::Backend {
   auto destroy(Retired& r) -> void {
     if(r.framebuffer) vk.vkDestroyFramebuffer(device, r.framebuffer, nullptr);
     if(r.readsFramebuffer) vk.vkDestroyFramebuffer(device, r.readsFramebuffer, nullptr);
+    if(r.depthFramebuffer) vk.vkDestroyFramebuffer(device, r.depthFramebuffer, nullptr);
     if(r.set) vk.vkFreeDescriptorSets(device, descriptorPool, 1, &r.set);
+    if(r.sampled) vk.vkFreeDescriptorSets(device, descriptorPool, 1, &r.sampled);
     if(r.frame) vk.vkFreeDescriptorSets(device, descriptorPool, 1, &r.frame);
     destroy(r.color), destroy(r.depth);
   }
@@ -534,11 +588,12 @@ struct VulkanBackend : GPU::Backend {
     if(image.rendered) vk.vkDestroySemaphore(device, image.rendered, nullptr);
   }
 
-  //(the render pass for a pass: with or without shader blending's input attachment, and with each attachment's load
-  //op LOAD or DONT_CARE; store is STORE throughout. The families' subpasses differ (input attachment and dependency,
-  //rasterization order where the GPU has it), while within a family load ops don't affect compatibility.)
-  auto passFor(bool reads, bool colorDontCare, bool depthDontCare) -> VkRenderPass {
-    auto& renderPass = renderPasses[reads][colorDontCare][depthDontCare];
+  //(the render pass for a pass: with or without shader blending's input attachment, with each attachment's load op
+  //LOAD or DONT_CARE, and with the stencil stored or DONT_CARE (5650: no stencil). The families' subpasses differ
+  //(input attachment and dependency, rasterization order where the GPU has it), while within a family load/store ops
+  //don't affect compatibility.)
+  auto passFor(bool reads, bool colorDontCare, bool depthDontCare, bool stencilStore = true) -> VkRenderPass {
+    auto& renderPass = renderPasses[reads][colorDontCare][depthDontCare][stencilStore];
     if(renderPass) return renderPass;
     VkAttachmentDescription attachments[2] = {
       {0, VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_1_BIT,
@@ -546,7 +601,9 @@ struct VulkanBackend : GPU::Backend {
        VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE, ColorLayout, ColorLayout},
       {0, depthFormat, VK_SAMPLE_COUNT_1_BIT,
        depthDontCare ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE,
-       depthDontCare ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE,
+       !stencilStore ? VK_ATTACHMENT_LOAD_OP_DONT_CARE
+                     : depthDontCare ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD,
+       !stencilStore ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE,
        DepthLayout, DepthLayout}};
     VkAttachmentReference color{0, ColorLayout}, depth{1, DepthLayout};
     VkSubpassDescription subpass{};
@@ -558,14 +615,59 @@ struct VulkanBackend : GPU::Backend {
       if(readsInOrder) subpass.flags = VK_SUBPASS_DESCRIPTION_RASTERIZATION_ORDER_ATTACHMENT_COLOR_ACCESS_BIT_EXT;
     }
     VkSubpassDependency dependencies[2] = {
-      {VK_SUBPASS_EXTERNAL, 0, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
-       VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, 0},
+      //(the pass's attachments: what wrote them before this pass (transfers, earlier passes' color writes and
+      //depth/stencil writes) is made visible to its loads, stores, tests, blending and input reads)
+      {VK_SUBPASS_EXTERNAL, 0,
+       VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+       VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+         VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+       VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+         VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+       VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_INPUT_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+         VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+         VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+       0},
       {0, 0, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
        VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_INPUT_ATTACHMENT_READ_BIT, VK_DEPENDENCY_BY_REGION_BIT}};
     auto passInfo = made<VkRenderPassCreateInfo>(VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO);
     passInfo.attachmentCount = 2, passInfo.pAttachments = attachments;
     passInfo.subpassCount = 1, passInfo.pSubpasses = &subpass;
     passInfo.dependencyCount = reads ? 2 : 1, passInfo.pDependencies = dependencies;
+    if(vk.vkCreateRenderPass(device, &passInfo, nullptr, &renderPass) != VK_SUCCESS) renderPass = VK_NULL_HANDLE;
+    return renderPass;
+  }
+
+  //(the depth-only render pass for parts 2 moves: no color attachment, the depth loaded and stored, its stencil loaded
+  //and stored where the target keeps one (a 5650 target's is DONT_CARE))
+  auto depthPassFor(bool stencilStore) -> VkRenderPass {
+    auto& renderPass = depthPasses[stencilStore];
+    if(renderPass) return renderPass;
+    VkAttachmentDescription depth{0, depthFormat, VK_SAMPLE_COUNT_1_BIT, VK_ATTACHMENT_LOAD_OP_LOAD,
+                                  VK_ATTACHMENT_STORE_OP_STORE,
+                                  stencilStore ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                                  stencilStore ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                                  DepthLayout, DepthLayout};
+    VkAttachmentReference depthRef{0, DepthLayout};
+    VkSubpassDescription subpass{};
+    subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    subpass.colorAttachmentCount = 0, subpass.pColorAttachments = nullptr;
+    subpass.pDepthStencilAttachment = &depthRef;
+    VkSubpassDependency dependency{
+      VK_SUBPASS_EXTERNAL, 0,
+      VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+      VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+        VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+      VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+      VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+        VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, 0};
+    auto passInfo = made<VkRenderPassCreateInfo>(VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO);
+    passInfo.attachmentCount = 1, passInfo.pAttachments = &depth;
+    passInfo.subpassCount = 1, passInfo.pSubpasses = &subpass;
+    passInfo.dependencyCount = 1, passInfo.pDependencies = &dependency;
     if(vk.vkCreateRenderPass(device, &passInfo, nullptr, &renderPass) != VK_SUCCESS) renderPass = VK_NULL_HANDLE;
     return renderPass;
   }
@@ -579,6 +681,23 @@ struct VulkanBackend : GPU::Backend {
     info.width = width, info.height = height, info.layers = 1;
     return vk.vkCreateFramebuffer(device, &info, nullptr,
                                   reads ? &t.readsFramebuffer : &t.framebuffer) == VK_SUCCESS;
+  }
+
+  //(a target's depth-only framebuffer, made when a parts 2 move first draws into its depth and remade after fit())
+  auto makeDepthFramebuffer(Target& t) -> bool {
+    if(t.depthFramebuffer) return true;
+    //(depthPassFor(true) and depthPassFor(false) differ only in stencil load/store ops, so they're render-pass
+    //compatible; one framebuffer serves both, as passFor()'s variants do for the full passes)
+    auto renderPass = depthPassFor(true);
+    if(!renderPass) return false;
+    auto info = made<VkFramebufferCreateInfo>(VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO);
+    info.renderPass = renderPass, info.attachmentCount = 1, info.pAttachments = &t.depth.view;
+    info.width = t.width * scale, info.height = t.rows * scale, info.layers = 1;
+    if(vk.vkCreateFramebuffer(device, &info, nullptr, &t.depthFramebuffer) != VK_SUCCESS) {
+      t.depthFramebuffer = VK_NULL_HANDLE;
+      return false;
+    }
+    return true;
   }
 
   //A target's pictures, rows of the PSP's tall (and its width), at the scale: the colors (sampled too, to be shown,
@@ -599,6 +718,19 @@ struct VulkanBackend : GPU::Backend {
       setInfo.descriptorPool = descriptorPool, setInfo.descriptorSetCount = 1, setInfo.pSetLayouts = &frameLayout;
       ok = vk.vkAllocateDescriptorSets(device, &setInfo, &t.frame) == VK_SUCCESS;
       if(!ok) t.frame = VK_NULL_HANDLE;
+    }
+    if(ok && targetTextures) {
+      auto setInfo = made<VkDescriptorSetAllocateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO);
+      setInfo.descriptorPool = descriptorPool, setInfo.descriptorSetCount = 1, setInfo.pSetLayouts = &setLayout;
+      ok = vk.vkAllocateDescriptorSets(device, &setInfo, &t.sampled) == VK_SUCCESS;
+      if(!ok) t.sampled = VK_NULL_HANDLE;
+      if(ok) {
+        VkDescriptorImageInfo picture{sampler, t.color.view, ColorLayout};
+        auto write = made<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
+        write.dstSet = t.sampled, write.descriptorCount = 1;
+        write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, write.pImageInfo = &picture;
+        vk.vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
+      }
     }
     if(ok) {  //(and the palettes beside it)
       VkDescriptorImageInfo picture{VK_NULL_HANDLE, t.color.view, ColorLayout};
@@ -625,6 +757,7 @@ struct VulkanBackend : GPU::Backend {
     if(!makePictures(t, scale == 1 ? height : std::min(height, 288u))) return destroy(t), 0;
     u32 id = nextId++;
     targetImages[id] = t;
+    invalidateTargetFast();
     if(stamping) {
       targetsMade++;
       if(targetStatsCount < 64) targetStats[targetStatsCount++] = {width, height, id};
@@ -632,14 +765,16 @@ struct VulkanBackend : GPU::Backend {
     return id;
   }
 
-  //A target at a higher resolution made taller, before a command reaches rows past its pictures' (in steps of 32
-  //rows of the PSP's, at most its height): its pixels, colors, depth and stencil, copied into the taller pictures,
-  //and the shorter ones destroyed once the runs that use them are done. False where the GPU has no room.
+  //A target at a higher resolution made taller, before a command reaches rows past its pictures' (doubling its rows
+  //rounded up to 32, at most its height: 288 to 512 in one copy at 5x): its pixels, colors, depth and stencil,
+  //copied into the taller pictures, and the shorter ones destroyed once the runs that use them are done. False
+  //where the GPU has no room.
   auto fit(VkCommandBuffer commands, Target& t, u32 rows) -> bool {
     if(rows <= t.rows) return true;
     Target grown;
     grown.width = t.width, grown.height = t.height;
-    if(!makePictures(grown, std::min(t.height, (rows + 31) & ~31u))) return destroy(grown), false;
+    u32 grownRows = std::min(t.height, std::max((rows + 31) & ~31u, t.rows * 2));
+    if(!makePictures(grown, grownRows)) return destroy(grown), false;
     constexpr auto DepthStencil = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
     constexpr auto Source = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, Destination = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     transition(commands, grown.color.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, Destination);
@@ -653,10 +788,12 @@ struct VulkanBackend : GPU::Backend {
     vk.vkCmdCopyImage(commands, t.depth.image, Source, grown.depth.image, Destination, 1, &depth);
     transition(commands, grown.color.image, VK_IMAGE_ASPECT_COLOR_BIT, Destination, ColorLayout);
     transition(commands, grown.depth.image, DepthStencil, Destination, DepthLayout);
-    retired.push_back({submitted + 1, t.color, t.depth, t.framebuffer, t.set, t.frame, t.readsFramebuffer});
+    retired.push_back({submitted + 1, t.color, t.depth, t.framebuffer, t.set, t.frame, t.readsFramebuffer,
+                       t.sampled, t.depthFramebuffer});
     t.color = grown.color, t.depth = grown.depth, t.framebuffer = grown.framebuffer;
     t.readsFramebuffer = grown.readsFramebuffer, t.rows = grown.rows;
-    t.set = VK_NULL_HANDLE, t.frame = grown.frame;
+    t.set = VK_NULL_HANDLE, t.frame = grown.frame, t.sampled = grown.sampled;
+    t.depthFramebuffer = VK_NULL_HANDLE;
     return true;
   }
 
@@ -700,6 +837,10 @@ struct VulkanBackend : GPU::Backend {
     return false;
   }
   auto dropTarget(u32 id) -> void override { graves.push_back({submitted + 1, id, false}); }
+  auto setTargetFormat(u32 id, u32 format) -> void override {
+    auto found = targetImages.find(id);
+    if(found != targetImages.end()) found->second.format = format;
+  }
 
   auto makeTexture(u32 width, u32 height, const u32* texels, std::shared_ptr<const void> owner) -> u32 override {
     if(lost || !width || !height) return 0;
@@ -735,6 +876,7 @@ struct VulkanBackend : GPU::Backend {
       uploading.push_back(id);
     }
     textureImages[id] = std::move(t);
+    invalidateTextureFast();
     return id;
   }
   //(the part alone put on the GPU: its texels stay the owner's till then)
@@ -792,10 +934,10 @@ struct VulkanBackend : GPU::Backend {
       if(grave->serial > completed) { grave++; continue; }
       if(grave->texture) {
         auto t = textureImages.find(grave->id);
-        if(t != textureImages.end()) spare(std::move(t->second)), textureImages.erase(t);
+        if(t != textureImages.end()) spare(std::move(t->second)), textureImages.erase(t), invalidateTextureFast();
       } else {
         auto t = targetImages.find(grave->id);
-        if(t != targetImages.end()) destroy(t->second), targetImages.erase(t);
+        if(t != targetImages.end()) destroy(t->second), targetImages.erase(t), invalidateTargetFast();
       }
       grave = graves.erase(grave);
     }
@@ -940,11 +1082,20 @@ struct VulkanBackend : GPU::Backend {
   //software renderer's this frame.
   auto pipelineFor(const GPU::Pipeline& pipeline, bool readsPass, bool sync = false) -> VkPipeline {
     PipelineKey k{pipeline, readsPass};
+    auto& fast = pipelineFast_[PipelineKeyHash{}(k) & (PipelineFastSize - 1)];
+    if(fast.valid && fast.pipeline && fast.key == k) return fast.pipeline;
     {
       std::unique_lock lock{pipelineMutex_};
-      if(auto found = pipelineCache_.find(k); found != pipelineCache_.end()) return found->second;
+      if(auto found = pipelineCache_.find(k); found != pipelineCache_.end()) {
+        if(found->second) fast = {k, found->second, true};
+        return found->second;
+      }
       if(!synchronousPipelines_) {
-        if(pipeline.transformed && !transformModule) return pipelineCache_[k] = VK_NULL_HANDLE;
+        if(pipeline.transformed && !transformModule) {
+          pipelineCache_[k] = VK_NULL_HANDLE;
+          fast.valid = false;
+          return VK_NULL_HANDLE;
+        }
         if(!sync) {
           if(pipelineQueued_.insert(k).second) {
             pipelineQueue_.push_back(k);
@@ -960,7 +1111,10 @@ struct VulkanBackend : GPU::Backend {
           pipelineMade_.wait(lock, [&] {
             return !pipelineWorking_ || !(pipelineWorkingKey_ == k) || pipelineQuit_;
           });
-          if(auto found = pipelineCache_.find(k); found != pipelineCache_.end()) return found->second;
+          if(auto found = pipelineCache_.find(k); found != pipelineCache_.end()) {
+            if(found->second) fast = {k, found->second, true};
+            return found->second;
+          }
           if(pipelineQuit_) return VK_NULL_HANDLE;
         } else if(pipelineQueued_.find(k) != pipelineQueued_.end()) {
           auto it = std::find(pipelineQueue_.begin(), pipelineQueue_.end(), k);
@@ -969,7 +1123,10 @@ struct VulkanBackend : GPU::Backend {
         }
       }
     }
-    return makePipeline(k);
+    VkPipeline pipelineMade = makePipeline(k);
+    if(pipelineMade) fast = {k, pipelineMade, true};
+    else fast.valid = false;
+    return pipelineMade;
   }
 
   //(the pipeline itself, with the driver's cache: one thread at a time)
@@ -1130,7 +1287,8 @@ struct VulkanBackend : GPU::Backend {
   //copy.frag's ALPHA module's adds its alpha alone to the target's times the blend constant's alpha, where the stencil
   //under the compare mask is the reference, both dynamic: writes 4.)
   auto makeCopyPipeline(u32 mode, VkShaderModule fragment = VK_NULL_HANDLE, VkPipelineLayout layout = VK_NULL_HANDLE,
-                        u32 writes = ~0u) -> VkPipeline {
+                        u32 writes = ~0u, VkRenderPass renderPass = VK_NULL_HANDLE, bool colorAttachment = true)
+    -> VkPipeline {
     if(!fragment) fragment = copyFragmentModule, layout = copyLayout, writes = mode;
     VkSpecializationMapEntry entry{0, 0, 4};
     VkSpecializationInfo specialization{1, &entry, 4, &mode};
@@ -1172,7 +1330,7 @@ struct VulkanBackend : GPU::Backend {
       attachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_CONSTANT_ALPHA;
     }
     auto blend = made<VkPipelineColorBlendStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO);
-    blend.attachmentCount = 1, blend.pAttachments = &attachment;
+    blend.attachmentCount = colorAttachment ? 1 : 0, blend.pAttachments = colorAttachment ? &attachment : nullptr;
     VkDynamicState dynamics[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
       VK_DYNAMIC_STATE_STENCIL_WRITE_MASK};
     VkDynamicState alphas[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
@@ -1185,7 +1343,7 @@ struct VulkanBackend : GPU::Backend {
     info.pVertexInputState = &input, info.pInputAssemblyState = &assembly, info.pViewportState = &viewport;
     info.pRasterizationState = &raster, info.pMultisampleState = &multisample, info.pDepthStencilState = &depth;
     info.pColorBlendState = &blend, info.pDynamicState = &dynamic;
-    info.layout = layout, info.renderPass = passFor(false, false, false);
+    info.layout = layout, info.renderPass = renderPass ? renderPass : passFor(false, false, false);
     VkPipeline pipeline = VK_NULL_HANDLE;
     if(vk.vkCreateGraphicsPipelines(device, pipelineCache, 1, &info, nullptr, &pipeline) != VK_SUCCESS) {
       return VK_NULL_HANDLE;
@@ -1193,10 +1351,17 @@ struct VulkanBackend : GPU::Backend {
     return pipeline;
   }
 
-  //copy.frag's push constants, and move.frag's (address, low and high its DEPTH build's)
-  struct CopyPush { s32 origin[2]; u32 scale, bit; };
+  //copy.frag's push constants, and move.frag's (address, low and high its DEPTH build's); reciprocal and rowMagic
+  //are the shaders' exact integer divisors: 16 bits' reciprocal for the scale's coordinates (under 65536), and a
+  //row's 32-bit magic (the high 32 bits of offset times it, corrected once if the reciprocal rounded over)
+  static auto reciprocal16(u32 divisor) -> u32 { return (65536u + divisor - 1u) / divisor; }
+  static auto magic32(u32 divisor) -> u32 {
+    return divisor <= 1 ? 0xffffffffu : (0xffffffffu / divisor) + 1u;
+  }
+  struct CopyPush { s32 origin[2]; u32 scale, bit, reciprocal; };
   struct MovePush {
-    s32 origin[2]; u32 scale, bit, formats; s32 delta; u32 rowBytes, sourceRowBytes; s32 box[4]; u32 address, low, high;
+    s32 origin[2]; u32 scale, bit, formats; s32 delta; u32 rowBytes, sourceRowBytes; s32 box[4];
+    u32 reciprocal, rowMagic, address, low, high;
   };
 
   //move.frag's layout and pipelines, for moves (Backend::moves): false where the driver won't take them, and a
@@ -1230,7 +1395,8 @@ struct VulkanBackend : GPU::Backend {
     if(vk.vkCreateShaderModule(device, &moduleInfo, nullptr, &moveDepthModule) != VK_SUCCESS) {
       moveDepthModule = VK_NULL_HANDLE;
     } else {
-      moveDepthPipeline = makeCopyPipeline(0, moveDepthModule, moveLayout, 1);
+      //(the depth-only pass: move.frag's DEPTH build writes gl_FragDepth alone)
+      moveDepthPipeline = makeCopyPipeline(0, moveDepthModule, moveLayout, 1, depthPassFor(true), false);
     }
     return movePipelines[0] && movePipelines[1];
   }
@@ -1287,6 +1453,28 @@ struct VulkanBackend : GPU::Backend {
   //scale rows)
   auto movedPitch(const GPU::Command& c) const -> u32 { return (c.sourceWidth * scale + 3) & ~3u; }
   auto movedBytes(const GPU::Command& c) const -> u64 { return u64(movedPitch(c)) * c.sourceHeight * scale; }
+  //(a Move whose color and stencil can be copied image to image: same format and row width, same rectangle, and a
+  // stencil aspect copy that leaves the depth alone where it needs one)
+  auto directMovePossible(const GPU::Command& c) const -> bool {
+    return c.parts != 2 && c.sourceFormat == c.format && c.rowBytes == c.sourceRowBytes &&
+           c.width == c.sourceWidth && c.height == c.sourceHeight && (c.format == 0 || stencilAlone);
+  }
+  //(whether a Move's direct image copy can actually run for its targets: the same check sizes the staging buffer and
+  //decides execution, so a move that can't copy directly reserves its stencil staging bytes)
+  auto directMoveFits(const GPU::Command& c) -> bool {
+    if(!directMovePossible(c) || c.x < 0 || c.y < 0) return false;
+    Target* to = targetAt(c.target);
+    Target* from = targetAt(c.source);
+    if(!to || !from || to == from) return false;
+    const Target& t = *to;
+    const Target& src = *from;
+    return u32(c.sourceX) + c.sourceWidth <= src.width &&
+           u32(c.sourceY) + c.sourceHeight <= src.height &&
+           u32(c.x) + c.width <= t.width && u32(c.y) + c.height <= t.height;
+  }
+  auto needStencil(const GPU::Command& c) -> bool {
+    return c.sourceFormat != 0 && !directMoveFits(c);
+  }
 
   //The target's stencil over area set from its pixels' alphas, after their colors are drawn, where no shader gives
   //it with them (stencilExport): cleared, then draw(bit, mask) for each bit its GE format keeps apart, a draw that
@@ -1311,8 +1499,8 @@ struct VulkanBackend : GPU::Backend {
   //into the target's rectangle, each pixel the source's at its bytes (where they're the rectangle's): the colors
   //and the stencil at once (stencilExport), or the colors and then the stencil's bits (stencilBits()); or (parts 2)
   //into its depth, by the DEPTH module's pipeline, the depth alone written.
-  auto move(VkCommandBuffer commands, Slot& slot, Target& t, Target& from, const GPU::Command& c, u64 stencils)
-    -> void {
+  auto move(VkCommandBuffer commands, Slot& slot, Target& t, Target& from, const GPU::Command& c, u64 stencils,
+            bool stenciled) -> void {
     if(c.parts == 2 && !moveDepthPipeline) return;
     u32 width = c.sourceWidth, height = c.sourceHeight, pitch = movedPitch(c);
     if(!moveStage(width * scale, height * scale, pitch)) return void(lost = true);
@@ -1321,7 +1509,6 @@ struct VulkanBackend : GPU::Backend {
     constexpr auto Read = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     constexpr auto Color = VK_IMAGE_ASPECT_COLOR_BIT;
     VkOffset3D offset{c.sourceX * s32(scale), c.sourceY * s32(scale), 0};
-    bool stenciled = c.sourceFormat != 0;  //(a 5650 source's colors are all move.frag takes from it)
     if(stenciled) {
       transitions(commands, {{from.color.image, Color, ColorLayout, Source},
                              {moveColors.image, Color, VK_IMAGE_LAYOUT_UNDEFINED, Destination},
@@ -1356,14 +1543,20 @@ struct VulkanBackend : GPU::Backend {
     }
     VkRect2D area = scaled(t, c.x, c.y, c.width, c.height);
     if(!area.extent.width || !area.extent.height) return;
-    beginPass(commands, t, false, false, false, &area);  //(the rectangle alone loaded and stored: all it clears and draws)
+    if(c.parts == 2) {
+      //(depth alone: the depth-only pass loads and stores the target's depth, never touching its colors)
+      if(!makeDepthFramebuffer(t)) return void(lost = true);
+      beginPassDepth(commands, t, &area, t.format != 0);
+    } else {
+      beginPass(commands, t, false, false, false, &area, t.format != 0);
+    }
     VkViewport viewport{f32(c.x * scale), f32(c.y * scale), f32(c.width * scale), f32(c.height * scale), 0, 1};
     vk.vkCmdSetViewport(commands, 0, 1, &viewport);
     vk.vkCmdSetScissor(commands, 0, 1, &area);
     MovePush push{{c.x * s32(scale), c.y * s32(scale)}, scale, 0, u32(c.sourceFormat) | u32(c.format) << 8, c.delta,
                   c.rowBytes, c.sourceRowBytes,
-                  {c.sourceX, c.sourceY, c.sourceX + c.sourceWidth - 1, c.sourceY + c.sourceHeight - 1}, c.address,
-                  c.low, c.high};
+                  {c.sourceX, c.sourceY, c.sourceX + c.sourceWidth - 1, c.sourceY + c.sourceHeight - 1},
+                  reciprocal16(scale), magic32(c.sourceRowBytes), c.address, c.low, c.high};
     //(everything bound again for each draw, as upload()'s are: the stencil's clearing may be a draw of the driver's
     //own, which MoltenVK leaves the set unbound after)
     auto draw = [&](VkPipeline pipeline) {
@@ -1459,15 +1652,15 @@ struct VulkanBackend : GPU::Backend {
       if(c.kind == GPU::Command::Kind::Upload) size = aligned(size) + aligned(u64(c.width) * c.height * 4) * 2 +
                                                       aligned(u64(c.width) * c.height);
       if(c.kind == GPU::Command::Kind::Present && !c.target) size = aligned(size) + u64(c.width) * c.height * 4;
-      if(c.kind == GPU::Command::Kind::Move) size = aligned(size) + movedBytes(c);
+      if(c.kind == GPU::Command::Kind::Move && needStencil(c)) size = aligned(size) + movedBytes(c);
       if(c.kind == GPU::Command::Kind::Depth && !depthAlone) {
         size = aligned(size) + u64(c.width) * c.height * scale * scale * 4;
       }
     }
     for(u32 id : uploading) {
-      auto found = textureImages.find(id);
-      if(found != textureImages.end() && found->second.pending) {
-        size = aligned(size) + u64(found->second.partWidth) * found->second.partHeight * 4;
+      Texture* found = textureAt(id);
+      if(found && found->pending) {
+        size = aligned(size) + u64(found->partWidth) * found->partHeight * 4;
       }
     }
     size += pendingPalettes.size() * (512 * 4 + 16);
@@ -1531,9 +1724,9 @@ struct VulkanBackend : GPU::Backend {
       t.fresh = false, t.undefined = true;
     }
     for(u32 id : uploading) {
-      auto found = textureImages.find(id);
-      if(found == textureImages.end() || !found->second.pending) continue;
-      Texture& t = found->second;
+      Texture* found = textureAt(id);
+      if(!found || !found->pending) continue;
+      Texture& t = *found;
       u64 bytes = u64(t.partWidth) * t.partHeight * 4;
       at = aligned(at);
       std::memcpy(staging + at, t.pending, bytes);
@@ -1607,8 +1800,8 @@ struct VulkanBackend : GPU::Backend {
             auto& key = r.states[c.state].pipeline;
             PlayStationPortable::GPU::Backend::DrawRecord record;
             record.prims = c.count / 3, record.target = c.target, record.scale = scale;
-            auto openFound = targetImages.find(c.target);
-            bool beginsPass = !pass || openFound == targetImages.end() || &openFound->second != pass;
+            Target* openFound = targetAt(c.target);
+            bool beginsPass = !pass || !openFound || openFound != pass;
             record.pass = passSerial + (beginsPass ? 1 : 0);  //(a target change begins a pass, later in this iteration)
             record.pipeline = u64(key.depthTest) | u64(key.depthWrite) << 8 | u64(key.depthRange) << 16 |
                               u64(key.depthCompare) << 24 | u64(key.reads) << 32 | u64(key.blending) << 40 |
@@ -1616,9 +1809,9 @@ struct VulkanBackend : GPU::Backend {
                               u64(key.blend) << 58;
             //(the DEPTHS shader's: fast mode's depth is the rasterizer's, its shader writing none, part 124)
             record.writesDepth = !fast && key.depths();
-            auto foundTarget = targetImages.find(c.target);
-            if(foundTarget != targetImages.end()) {
-              record.shown = foundTarget->second.shown, record.copied = foundTarget->second.copied;
+            Target* foundTarget = targetAt(c.target);
+            if(foundTarget) {
+              record.shown = foundTarget->shown, record.copied = foundTarget->copied;
             }
             drawRecords.push_back(record);
             slot.drawRecordOpen = u32(drawRecords.size() - 1), slot.drawOpen = slot.stamps;
@@ -1659,21 +1852,21 @@ struct VulkanBackend : GPU::Backend {
         //(a target's pixels shown: on a window (Present), or as the host's picture read back (Readback))
         if(c.kind == GPU::Command::Kind::Present || c.kind == GPU::Command::Kind::Shot ||
            c.kind == GPU::Command::Kind::Readback) {
-          auto found = targetImages.find(c.target);
-          if(found != targetImages.end() && !found->second.shown) {
-            found->second.shown = true, targetsShown++;
+          Target* found = targetAt(c.target);
+          if(found && !found->shown) {
+            found->shown = true, targetsShown++;
             for(u32 n = 0; n < targetStatsCount; n++) if(targetStats[n].id == c.target) targetStats[n].shown = true;
-            shownArea += area(found->second);
-            if(!found->second.copied) shownOnlyArea += area(found->second);
+            shownArea += area(*found);
+            if(!found->copied) shownOnlyArea += area(*found);
           }
         }
         if(c.kind == GPU::Command::Kind::Copy) {  //(the target copied for draws to sample)
-          auto found = targetImages.find(c.target);
-          if(found != targetImages.end() && !found->second.copied) {
-            found->second.copied = true, targetsCopied++;
+          Target* found = targetAt(c.target);
+          if(found && !found->copied) {
+            found->copied = true, targetsCopied++;
             for(u32 n = 0; n < targetStatsCount; n++) if(targetStats[n].id == c.target) targetStats[n].copied = true;
-            copiedArea += area(found->second);
-            if(found->second.shown) shownOnlyArea -= area(found->second);
+            copiedArea += area(*found);
+            if(found->shown) shownOnlyArea -= area(*found);
           }
         }
       }
@@ -1686,16 +1879,23 @@ struct VulkanBackend : GPU::Backend {
         }
         if(image == NoImage || presenting) continue;
         endPass();
-        auto shown = targetImages.find(c.target);
-        present(commands, slot, c, c.target && shown != targetImages.end() ? &shown->second : nullptr, from, image);
+        Target* shown = targetAt(c.target);
+        present(commands, slot, c, c.target ? shown : nullptr, from, image);
         presenting = true;
         continue;
       }
-      auto found = targetImages.find(c.target);
-      if(found == targetImages.end()) continue;
-      Target& t = found->second;
+      Target* found = targetAt(c.target);
+      if(!found) continue;
+      Target& t = *found;
       if(c.kind == GPU::Command::Kind::Draw || c.kind == GPU::Command::Kind::Mesh) {
         const GPU::State& s = r.states[c.state];
+        if(s.sampledTarget) {
+          Target* sampled = targetAt(s.sampledTarget);
+          if(sampled && s.sampledRows > sampled->rows) {
+            endPass();
+            if(!fit(commands, *sampled, s.sampledRows)) return lost = true, false;
+          }
+        }
         if(u32(s.scissor[1] + s.scissor[3]) > t.rows) {  //(past its pictures' rows, at a higher resolution)
           endPass();
           if(!fit(commands, t, s.scissor[1] + s.scissor[3])) return lost = true, false;
@@ -1769,7 +1969,7 @@ struct VulkanBackend : GPU::Backend {
           }
           if(reads && !t.readsFramebuffer &&
              !makeTargetFramebuffer(t, true, t.width * scale, t.rows * scale)) return lost = true, false;
-          beginPass(commands, t, reads, colorDontCare, depthDontCare);
+          beginPass(commands, t, reads, colorDontCare, depthDontCare, nullptr, t.format != 0);
           VkViewport viewport{0, 0, f32(t.width * scale), f32(t.height * scale), 0, 1};
           vk.vkCmdSetViewport(commands, 0, 1, &viewport);
           pass = &t, passReads = reads, lastState = ~0u, set.known = false;
@@ -1778,7 +1978,8 @@ struct VulkanBackend : GPU::Backend {
           //undefined, and binding a lower set after a higher one through another layout would too: set 0 the blank
           //texture's until a draw's own, set 1 the target's colors for shader blending and the palettes, set 2 at
           //the first mesh)
-          VkDescriptorSet sets[2] = {textureImages.find(0)->second.set, t.frame};
+          Texture* blank = textureAt(0);
+          VkDescriptorSet sets[2] = {blank ? blank->set : VK_NULL_HANDLE, t.frame};
           vk.vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout, 0, 2, sets, 0,
                                      nullptr);
           boundSet = sets[0], transformsBound = false;
@@ -1793,10 +1994,18 @@ struct VulkanBackend : GPU::Backend {
           if(pipeline != boundPipeline) {
             vk.vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline), boundPipeline = pipeline;
           }
-          auto texture = textureImages.find(s.texture);
-          if(texture == textureImages.end()) texture = textureImages.find(0);
-          if(texture->second.set != boundSet) {
-            boundSet = texture->second.set;
+          VkDescriptorSet wanted = VK_NULL_HANDLE;
+          if(s.sampledTarget) {
+            Target* sampled = targetAt(s.sampledTarget);
+            if(sampled) wanted = sampled->sampled;
+          } else {
+            Texture* texture = textureAt(s.texture);
+            if(!texture) texture = textureAt(0);
+            if(texture) wanted = texture->set;
+          }
+          if(!wanted) { boundPipeline = VK_NULL_HANDLE; continue; }
+          if(wanted != boundSet) {
+            boundSet = wanted;
             vk.vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout, 0, 1, &boundSet,
                                        0, nullptr);
           }
@@ -1868,14 +2077,53 @@ struct VulkanBackend : GPU::Backend {
         continue;
       }
       if(c.kind == GPU::Command::Kind::Move) {
-        auto from = targetImages.find(c.source);
-        if(from == targetImages.end() || from == found) continue;
-        if(!fit(commands, t, c.y + c.height) || !fit(commands, from->second, c.sourceY + c.sourceHeight)) {
+        Target* from = targetAt(c.source);
+        if(!from || from == found) continue;
+        if(!fit(commands, t, c.y + c.height) || !fit(commands, *from, c.sourceY + c.sourceHeight)) {
           return lost = true, false;
         }
-        u64 stencils = aligned(at);
-        at = stencils + movedBytes(c);
-        move(commands, slot, t, from->second, c, stencils);
+        Target& src = *from;
+        bool direct = directMoveFits(c);
+        if(stamping) {
+          if(direct) directCopies++;
+          else if(c.parts == 2) depthPart2++;
+          else if(c.sourceFormat != c.format || c.rowBytes != c.sourceRowBytes || c.width != c.sourceWidth ||
+                  c.height != c.sourceHeight) fallbackFormatWidth++;
+          else if(c.format != 0 && !stencilAlone) fallbackStencilAlone++;
+          else fallbackFits++;
+        }
+        if(direct) {
+          constexpr auto Source = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+          constexpr auto Destination = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+          constexpr auto Color = VK_IMAGE_ASPECT_COLOR_BIT;
+          VkOffset3D sourceOffset{c.sourceX * s32(scale), c.sourceY * s32(scale), 0};
+          VkOffset3D targetOffset{c.x * s32(scale), c.y * s32(scale), 0};
+          VkExtent3D extent{c.width * scale, c.height * scale, 1};
+          VkImageCopy colorCopy{{Color, 0, 0, 1}, sourceOffset, {Color, 0, 0, 1}, targetOffset, extent};
+          transitions(commands, {{src.color.image, Color, ColorLayout, Source},
+                                 {t.color.image, Color, ColorLayout, Destination}});
+          vk.vkCmdCopyImage(commands, src.color.image, Source, t.color.image, Destination, 1, &colorCopy);
+          if(c.format != 0) {
+            VkImageCopy stencilCopy{{VK_IMAGE_ASPECT_STENCIL_BIT, 0, 0, 1}, sourceOffset,
+                                    {VK_IMAGE_ASPECT_STENCIL_BIT, 0, 0, 1}, targetOffset, extent};
+            transitions(commands, {{src.depth.image, DepthStencil, DepthLayout, Source},
+                                   {t.depth.image, DepthStencil, DepthLayout, Destination}});
+            vk.vkCmdCopyImage(commands, src.depth.image, Source, t.depth.image, Destination, 1, &stencilCopy);
+            transitions(commands, {{src.depth.image, DepthStencil, Source, DepthLayout},
+                                   {t.depth.image, DepthStencil, Destination, DepthLayout}});
+          }
+          transitions(commands, {{src.color.image, Color, Source, ColorLayout},
+                                 {t.color.image, Color, Destination, ColorLayout}});
+          boundPipeline = VK_NULL_HANDLE, boundSet = VK_NULL_HANDLE, lastState = ~0u, transformsBound = false;
+          continue;
+        }
+        bool stenciled = c.sourceFormat != 0;
+        u64 stencils = 0;
+        if(stenciled) {
+          stencils = aligned(at);
+          at = stencils + movedBytes(c);
+        }
+        move(commands, slot, t, src, c, stencils, stenciled);
         if(lost) return false;
         boundPipeline = VK_NULL_HANDLE, boundSet = VK_NULL_HANDLE, lastState = ~0u, transformsBound = false;
         continue;
@@ -1883,9 +2131,9 @@ struct VulkanBackend : GPU::Backend {
       //(the depth alone, the stencil being each frame buffer's own: from image to image where such a copy leaves the
       //stencil (depthAlone: depthAloneProbe()), else through the slot's staging buffer)
       if(c.kind == GPU::Command::Kind::Depth) {
-        auto from = targetImages.find(c.source);
-        if(from == targetImages.end() || from == found) continue;
-        if(!fit(commands, t, c.y + c.height) || !fit(commands, from->second, c.y + c.height)) {
+        Target* from = targetAt(c.source);
+        if(!from || from == found) continue;
+        if(!fit(commands, t, c.y + c.height) || !fit(commands, *from, c.y + c.height)) {
           return lost = true, false;
         }
         u64 depths = aligned(at);
@@ -1906,11 +2154,11 @@ struct VulkanBackend : GPU::Backend {
                          {across, down, 1}});
           end += u64(across) * down * 4;
         };
-        if(!c.runs) place(scaled(t, c.x, c.y, c.width, c.height), scaled(from->second, c.x, c.y, c.width, c.height));
+        if(!c.runs) place(scaled(t, c.x, c.y, c.width, c.height), scaled(*from, c.x, c.y, c.width, c.height));
         for(u32 n = 0; n < c.runs; n++) {
           auto& run = r.runs[c.firstRun + n];
           place(scaled(t, run.x, run.y, run.width, run.height),
-                scaled(from->second, run.sourceX, run.sourceY, run.width, run.height));
+                scaled(*from, run.sourceX, run.sourceY, run.width, run.height));
         }
         if(outs.empty()) continue;
         if(depthAlone) {
@@ -1921,18 +2169,18 @@ struct VulkanBackend : GPU::Backend {
             depthCopyAspects |= copies[n].srcSubresource.aspectMask | copies[n].dstSubresource.aspectMask;
           }
           depthCopies += copies.size();
-          transition(commands, from->second.depth.image, DepthStencil, DepthLayout, Source);
+          transition(commands, from->depth.image, DepthStencil, DepthLayout, Source);
           transition(commands, t.depth.image, DepthStencil, DepthLayout, Destination);
-          vk.vkCmdCopyImage(commands, from->second.depth.image, Source, t.depth.image, Destination, copies.size(),
+          vk.vkCmdCopyImage(commands, from->depth.image, Source, t.depth.image, Destination, copies.size(),
                             copies.data());
-          transition(commands, from->second.depth.image, DepthStencil, Source, DepthLayout);
+          transition(commands, from->depth.image, DepthStencil, Source, DepthLayout);
           transition(commands, t.depth.image, DepthStencil, Destination, DepthLayout);
           continue;
         }
-        transition(commands, from->second.depth.image, DepthStencil, DepthLayout, Source);
-        vk.vkCmdCopyImageToBuffer(commands, from->second.depth.image, Source, slot.staging.buffer, outs.size(),
+        transition(commands, from->depth.image, DepthStencil, DepthLayout, Source);
+        vk.vkCmdCopyImageToBuffer(commands, from->depth.image, Source, slot.staging.buffer, outs.size(),
                                   outs.data());
-        transition(commands, from->second.depth.image, DepthStencil, Source, DepthLayout);
+        transition(commands, from->depth.image, DepthStencil, Source, DepthLayout);
         auto copied = made<VkBufferMemoryBarrier>(VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER);
         copied.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, copied.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
         copied.srcQueueFamilyIndex = copied.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -1991,9 +2239,9 @@ struct VulkanBackend : GPU::Backend {
         transition(commands, t.color.image, VK_IMAGE_ASPECT_COLOR_BIT, Destination, ColorLayout);
         transition(commands, t.depth.image, DepthStencil, Destination, DepthLayout);
       } else if(c.kind == GPU::Command::Kind::Copy) {  //(a texture of the target's scale: GPU::textureFor())
-        auto found = textureImages.find(c.texture);
-        if(found == textureImages.end()) continue;
-        Texture& texture = found->second;
+        Texture* textureFound = textureAt(c.texture);
+        if(!textureFound) continue;
+        Texture& texture = *textureFound;
         VkImageLayout was = texture.fresh ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         texture.fresh = false;
         transition(commands, t.color.image, VK_IMAGE_ASPECT_COLOR_BIT, ColorLayout, Source);
@@ -2128,10 +2376,20 @@ struct VulkanBackend : GPU::Backend {
   //A target's render pass begun, over the whole of its pictures, or a rectangle of them (each kept as it is around
   //it: its pictures are loaded and stored)
   auto beginPass(VkCommandBuffer commands, Target& t, bool reads, bool colorDontCare = false,
-                 bool depthDontCare = false, const VkRect2D* area = nullptr) -> void {
-    auto renderPass = passFor(reads, colorDontCare, depthDontCare);
+                 bool depthDontCare = false, const VkRect2D* area = nullptr, bool stencilStore = true) -> void {
+    auto renderPass = passFor(reads, colorDontCare, depthDontCare, stencilStore);
     auto info = made<VkRenderPassBeginInfo>(VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO);
     info.renderPass = renderPass, info.framebuffer = reads ? t.readsFramebuffer : t.framebuffer;
+    info.renderArea = area ? *area : VkRect2D{{0, 0}, {t.width * scale, t.rows * scale}};
+    vk.vkCmdBeginRenderPass(commands, &info, VK_SUBPASS_CONTENTS_INLINE);
+    passes++, passSerial++;
+  }
+
+  //(the depth-only render pass begun over the target's depth framebuffer; its colors aren't an attachment)
+  auto beginPassDepth(VkCommandBuffer commands, Target& t, const VkRect2D* area, bool stencilStore) -> void {
+    auto renderPass = depthPassFor(stencilStore);
+    auto info = made<VkRenderPassBeginInfo>(VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO);
+    info.renderPass = renderPass, info.framebuffer = t.depthFramebuffer;
     info.renderArea = area ? *area : VkRect2D{{0, 0}, {t.width * scale, t.rows * scale}};
     vk.vkCmdBeginRenderPass(commands, &info, VK_SUBPASS_CONTENTS_INLINE);
     passes++, passSerial++;
@@ -2180,11 +2438,11 @@ struct VulkanBackend : GPU::Backend {
       vk.vkCmdCopyBufferToImage(commands, slot.staging.buffer, staged->image.image, Destination, 1, &copy);
       transition(commands, staged->image.image, VK_IMAGE_ASPECT_COLOR_BIT, Destination, Read);
     }
-    beginPass(commands, t, false);
+    beginPass(commands, t, false, false, false, nullptr, t.format != 0);
     VkViewport viewport{f32(c.x * scale), f32(c.y * scale), f32(c.width * scale), f32(c.height * scale), 0, 1};
     vk.vkCmdSetViewport(commands, 0, 1, &viewport);
     vk.vkCmdSetScissor(commands, 0, 1, &area);
-    CopyPush push{{c.x * s32(scale), c.y * s32(scale)}, scale, 0};
+    CopyPush push{{c.x * s32(scale), c.y * s32(scale)}, scale, 0, reciprocal16(scale)};
     auto draw = [&](VkPipeline pipeline, const Staged& staged) {
       vk.vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
       vk.vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, copyLayout, 0, 1, &staged.set, 0,
@@ -2215,14 +2473,14 @@ struct VulkanBackend : GPU::Backend {
   auto alphaFromStencil(VkCommandBuffer commands, Target& t, const GPU::Command& c) -> void {
     VkRect2D area = scaled(t, c.x, c.y, c.width, c.height);
     if(c.format == 0 || !area.extent.width || !area.extent.height) return;
-    beginPass(commands, t, false, false, false, &area);
+    beginPass(commands, t, false, false, false, &area, t.format != 0);
     VkViewport viewport{f32(area.offset.x), f32(area.offset.y), f32(area.extent.width), f32(area.extent.height), 0,
                         1};
     vk.vkCmdSetViewport(commands, 0, 1, &viewport);
     vk.vkCmdSetScissor(commands, 0, 1, &area);
     vk.vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, alphaPipeline);
     auto draw = [&](u32 tested, u32 added, f32 kept) {
-      CopyPush push{{0, 0}, scale, added};
+      CopyPush push{{0, 0}, scale, added, reciprocal16(scale)};
       f32 constant[4] = {0, 0, 0, kept};
       vk.vkCmdSetBlendConstants(commands, constant);
       vk.vkCmdSetStencilCompareMask(commands, VK_STENCIL_FACE_FRONT_AND_BACK, tested);
@@ -2788,6 +3046,11 @@ struct VulkanBackend : GPU::Backend {
       }
     }
     if(!depthFormat) return error = "no depth and stencil format", false;
+    VkFormatProperties colorProperties;
+    vk.vkGetPhysicalDeviceFormatProperties(physical, VK_FORMAT_R8G8B8A8_UNORM, &colorProperties);
+    targetTextures = (colorProperties.optimalTilingFeatures &
+                      (VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) ==
+                     (VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT);
 
     VkPhysicalDeviceFeatures has{}, wanted{};
     vk.vkGetPhysicalDeviceFeatures(physical, &has);
@@ -2886,9 +3149,14 @@ struct VulkanBackend : GPU::Backend {
     for(u32 reads = 0; reads < 2; reads++) {
       for(u32 colorDontCare = 0; colorDontCare < 2; colorDontCare++) {
         for(u32 depthDontCare = 0; depthDontCare < 2; depthDontCare++) {
-          if(!passFor(reads, colorDontCare, depthDontCare)) return error = "no render pass", false;
+          for(u32 stencilStore = 0; stencilStore < 2; stencilStore++) {
+            if(!passFor(reads, colorDontCare, depthDontCare, stencilStore)) return error = "no render pass", false;
+          }
         }
       }
+    }
+    for(u32 stencilStore = 0; stencilStore < 2; stencilStore++) {
+      if(!depthPassFor(stencilStore)) return error = "no depth-only render pass", false;
     }
 
     VkDescriptorSetLayoutBinding binding{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
@@ -3093,6 +3361,8 @@ struct VulkanBackend : GPU::Backend {
     if(!poolStamps) drawTiming = false, recordDraws = false;  //(no timestamps' pool or no period: no per-draw times)
     depthAlone = depthAloneProbe();
     if(lost) return error = "the device was lost", false;
+    stencilAlone = stencilAloneProbe();
+    if(lost) return error = "the device was lost", false;
     //the blank texture, texture 0
     u32 blank = 0;
     nextId = 0;
@@ -3212,6 +3482,106 @@ struct VulkanBackend : GPU::Backend {
     }
     vk.vkResetCommandBuffer(slot.commands, 0);
     destroy(from), destroy(whole), destroy(part), release(upload), release(read);
+    return alone;
+  }
+
+  //Whether a copy between two images of the depth format, of their stencil alone, leaves the depth of the one copied
+  //into: as depthAloneProbe() for the stencil aspect, a partial copy of its own, every depth bit and every stencil
+  //outside the part as it was (Command::Move's direct stencil copy).
+  auto stencilAloneProbe() -> bool {
+    constexpr u32 Wide = 64, Tall = 32, Pixels = Wide * Tall, PartWide = 29, PartTall = 17;
+    constexpr u32 FromX = 3, FromY = 5, IntoX = 21, IntoY = 7;
+    constexpr auto Source = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    constexpr auto Destination = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    constexpr auto Usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                           VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    constexpr VkImageAspectFlags Depth = VK_IMAGE_ASPECT_DEPTH_BIT, Stencil = VK_IMAGE_ASPECT_STENCIL_BIT;
+    constexpr VkImageAspectFlags Both = Depth | Stencil;
+    bool floats = depthFormat == VK_FORMAT_D32_SFLOAT_S8_UINT;
+    u32 keptMask = floats ? ~0u : 0xff'ffffu;
+    auto depth = [&](u32 n) -> u32 {
+      u32 bits = (n * 4u + 7u) * 0x85eb'ca6bu;
+      if(!floats) return bits >> 8;
+      f32 value = f32(bits >> 3) * (1.0f / 536870912.0f);
+      std::memcpy(&bits, &value, 4);
+      return bits;
+    };
+    auto stencil = [](u32 n) { return u8(n * 53 + (n >> 6) * 7 + 0x5a); };
+    Image from, into;
+    Buffer upload, read;
+    auto& slot = slots[0];
+    bool recorded = make(from, Wide, Tall, depthFormat, Usage, Both) &&
+                    make(into, Wide, Tall, depthFormat, Usage, Both) &&
+                    make(upload, Pixels * 10, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false) &&
+                    make(read, Pixels * 10, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
+    if(recorded) {
+      for(u32 n = 0; n < Pixels; n++) {
+        u32 d0 = depth(n), d1 = depth(n + 777);
+        std::memcpy(upload.mapped + n * 4, &d0, 4);
+        std::memcpy(upload.mapped + (Pixels + n) * 4, &d1, 4);
+        upload.mapped[Pixels * 8 + n] = stencil(n);
+        upload.mapped[Pixels * 9 + n] = stencil(n + 999);
+      }
+      auto begin = made<VkCommandBufferBeginInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
+      begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+      VkCommandBuffer commands = slot.commands;
+      recorded = vk.vkBeginCommandBuffer(commands, &begin) == VK_SUCCESS;
+      if(recorded) {
+        VkBufferImageCopy srcCopies[2] = {{0, 0, 0, {Depth, 0, 0, 1}, {0, 0, 0}, {Wide, Tall, 1}},
+                                          {Pixels * 8, 0, 0, {Stencil, 0, 0, 1}, {0, 0, 0}, {Wide, Tall, 1}}};
+        VkBufferImageCopy dstCopies[2] = {{Pixels * 4, 0, 0, {Depth, 0, 0, 1}, {0, 0, 0}, {Wide, Tall, 1}},
+                                          {Pixels * 9, 0, 0, {Stencil, 0, 0, 1}, {0, 0, 0}, {Wide, Tall, 1}}};
+        for(VkImage image : {from.image, into.image}) {
+          transition(commands, image, Both, VK_IMAGE_LAYOUT_UNDEFINED, Destination);
+        }
+        vk.vkCmdCopyBufferToImage(commands, upload.buffer, from.image, Destination, 2, srcCopies);
+        vk.vkCmdCopyBufferToImage(commands, upload.buffer, into.image, Destination, 2, dstCopies);
+        transition(commands, from.image, Both, Destination, Source);
+        transition(commands, into.image, Both, Destination, Destination);
+        VkImageCopy some{{Stencil, 0, 0, 1}, {FromX, FromY, 0}, {Stencil, 0, 0, 1}, {IntoX, IntoY, 0},
+                         {PartWide, PartTall, 1}};
+        vk.vkCmdCopyImage(commands, from.image, Source, into.image, Destination, 1, &some);
+        transition(commands, into.image, Both, Destination, Source);
+        vk.vkCmdCopyImageToBuffer(commands, into.image, Source, read.buffer, 2, dstCopies);
+        auto done = made<VkBufferMemoryBarrier>(VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER);
+        done.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, done.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        done.srcQueueFamilyIndex = done.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        done.buffer = read.buffer, done.size = VK_WHOLE_SIZE;
+        vk.vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0,
+                                nullptr, 1, &done, 0, nullptr);
+        recorded = vk.vkEndCommandBuffer(commands) == VK_SUCCESS;
+      }
+    }
+    bool alone = false;
+    if(recorded) {
+      auto submit = made<VkSubmitInfo>(VK_STRUCTURE_TYPE_SUBMIT_INFO);
+      submit.commandBufferCount = 1, submit.pCommandBuffers = &slot.commands;
+      if(vk.vkQueueSubmit(queue, 1, &submit, slot.fence) == VK_SUCCESS) {
+        VkResult waited = vk.vkWaitForFences(device, 1, &slot.fence, VK_TRUE, Timeout);
+        if(waited == VK_TIMEOUT) return lost = timedOut = true, false;
+        if(waited != VK_SUCCESS) {
+          destroy(from), destroy(into), release(upload), release(read);
+          return lost = true, false;
+        }
+        vk.vkResetFences(device, 1, &slot.fence);
+        if(!read.coherent) {
+          auto range = made<VkMappedMemoryRange>(VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE);
+          range.memory = read.memory, range.size = VK_WHOLE_SIZE;
+          vk.vkInvalidateMappedMemoryRanges(device, 1, &range);
+        }
+        alone = true;
+        for(u32 n = 0; n < Pixels; n++) {
+          u32 x = n % Wide, y = n / Wide, got;
+          bool inside = x - IntoX < PartWide && y - IntoY < PartTall;
+          u32 wanted = inside ? stencil((y - IntoY + FromY) * Wide + x - IntoX + FromX) : stencil(n + 999);
+          std::memcpy(&got, read.mapped + (Pixels + n) * 4, 4);
+          alone = alone && read.mapped[Pixels * 9 + n] == wanted &&
+                  ((got ^ depth(n + 777)) & keptMask) == 0;
+        }
+      }
+    }
+    vk.vkResetCommandBuffer(slot.commands, 0);
+    destroy(from), destroy(into), release(upload), release(read);
     return alone;
   }
 };

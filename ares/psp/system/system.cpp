@@ -29,8 +29,8 @@ auto load(Node::System& node, string name) -> bool {
 //Vulkan renderer's internal resolution: 1 (the default), the PSP's own, the exact native mode, to 10 times it each
 //way, taken at the next load. "Renderer Check", "Fail" to have the Vulkan renderer's start-up check fail as if the
 //GPU drew wrong (a front end's debug switch, to see the software renderer take over and the owner told). "Late
-//Frames", "true" for a host that reads the GPU's frames back to show them but can take them a frame or two late
-//(at 1x): nothing is waited for each frame, as when the GPU presents on Android's window (the runner, to time it so).
+//Frames", "true" for a host that reads the GPU's frames back to show them but can take them a frame or two late:
+//nothing is waited for each frame, as when the GPU presents on Android's window (the runner, to time it so).
 //"Pipeline Cache", a host file the Vulkan renderer keeps its pipelines in between sessions (none: made afresh each
 //game, a stutter the first time each is met). "Dialogs", "true" for a host that shows the system's dialogs itself
 //(dialogID(), dialog(), answer(); taken at the next power on): a message, the keyboard and the save dialogs that ask
@@ -271,8 +271,11 @@ auto System::endFrame(const Kernel::Shown& showing, FramePicture& picture, GE& d
     at = std::min(shown, gpu->resolution());
     if(physical >= Memory::VRAMBase && physical - Memory::VRAMBase < Memory::VRAMSize) {
       u32 offset = physical - Memory::VRAMBase, format = showing.pixelFormat & 3;
-      if(lateFrames && at == 1) {
+      if(lateFrames && !exactFrame) {
         drawn = late(offset, showing.bufferWidth, format, showing.width, showing.height, picture.pixels);
+        //(the GPU's shot is at the PSP's size: the screen enlarges it to its shown size, rather than waiting for a
+        //full-resolution read back each frame)
+        if(drawn) at = 1;
       } else {
         drawn = gpu->picture(offset, showing.bufferWidth, format, showing.width, showing.height, picture.pixels, at);
       }

@@ -208,8 +208,8 @@ static auto pixelsAcross(const s64 (&at)[3], s32 first, s32 last) -> s64 {
 
 //A triangle placed already (placedTriangle()), its texels where 3D's texture mapping doesn't take them from elsewhere
 //(mapped), as meshTriangles() counts them.
-static auto owePlacedTriangle(GE& ge, const GE::Look& look, const GE::Vertex& a, const GE::Vertex& b,
-                              const GE::Vertex& c, bool mapped, s64 area, const s64 (&x)[3],
+static auto owePlacedTriangle(GE& ge, const GE::Look& look, const GE::PrimTiming& pt, const GE::Vertex& a,
+                              const GE::Vertex& b, const GE::Vertex& c, bool mapped, s64 area, const s64 (&x)[3],
                               const s64 (&y)[3]) -> void {
   f64 texels = 1;
   GE::TexelsRead box;
@@ -219,12 +219,12 @@ static auto owePlacedTriangle(GE& ge, const GE::Look& look, const GE::Vertex& a,
     box = {std::min({a.u, b.u, c.u}), std::min({a.v, b.v, c.v}), std::max({a.u, b.u, c.u}), std::max({a.v, b.v, c.v})};
   }
   auto& r = look.pixel;
-  ge.owePrimitive(look, pixelsInside(x, y, r), pixelsAcross(y, r.top, r.bottom), pixelsAcross(x, r.left, r.right),
+  ge.owePrimitive(pt, pixelsInside(x, y, r), pixelsAcross(y, r.top, r.bottom), pixelsAcross(x, r.left, r.right),
                   texels, box, 4);
 }
 //A sprite (rectangle()): its texels a pixel its texture's area over its own.
-static auto oweSprite(GE& ge, const GE::Look& look, const GE::Vertex& from, const GE::Vertex& to,
-                      const GE::Job& job, bool covers) -> void {
+static auto oweSprite(GE& ge, const GE::Look& look, const GE::PrimTiming& pt, const GE::Vertex& from,
+                      const GE::Vertex& to, const GE::Job& job, bool covers) -> void {
   s64 columns = covers ? job.lastX - job.firstX + 1 : 0, rows = covers ? job.lastY - job.firstY + 1 : 0;
   f64 texels = 1;
   GE::TexelsRead box;
@@ -234,7 +234,7 @@ static auto oweSprite(GE& ge, const GE::Look& look, const GE::Vertex& from, cons
     f64 area = f64(job.sprite.right - job.sprite.left) * f64(job.sprite.bottom - job.sprite.top) / 256;
     texels = (box.u1 - box.u0) * (box.v1 - box.v0) / area;
   }
-  ge.owePrimitive(look, u64(columns * rows), rows, columns, texels, box, 3, true);
+  ge.owePrimitive(pt, u64(columns * rows), rows, columns, texels, box, 3);
 }
 
 auto GE::primTiming(const Look& look, bool sprite) const -> PrimTiming {
@@ -445,6 +445,7 @@ auto GE::oweTransfer(u32 width, u32 height, u32 bytes, u32 source, u32 destinati
 auto GE::lookFor(const PixelState& pixel, const Sampler* texture) const -> Look {
   Look look;
   look.pixel = pixel;
+  look.pixelVersion = keptPixel.version;
   look.textured = texture != nullptr;
   if(texture) look.texture = *texture;
   look.function = commands[TextureFunction] & 7;
@@ -465,6 +466,33 @@ static auto keep15(float coordinate) -> float {
   if((bits >> 23 & 255) != 255) bits &= ~0x1ffu;  //(infinities and not a number as they are)
   std::memcpy(&coordinate, &bits, 4);
   return coordinate;
+}
+
+//Where a run's bytes are side by side in the host's memory: main RAM, or VRAM through one of its two plain copies
+//(0 and 2: copies 1 and 3 rearrange each 32 bytes, so those take the per-vertex reads). nullptr if the range isn't
+//all inside one such area, wraps 32-bit addresses, crosses an address window, or is elsewhere (special memory); vram
+//tells whether drawnFirst() asks for it.
+static auto runBytes(Memory& memory, u32 address, u64 size, bool& vram) -> const u8* {
+  vram = false;
+  if(!size || size > 0xffff'ffffull) return nullptr;
+  u64 end = u64(address) + size;
+  if(end > 0x1'0000'0000ull) return nullptr;  //(32-bit addresses wrap)
+  if((address >> 29) != u32((end - 1) >> 29)) return nullptr;  //(one address window)
+  u32 physical = address & 0x1fff'ffff;
+  if(physical >= Memory::RAMBase && physical - Memory::RAMBase < memory.ram.size()) {
+    u64 offset = physical - Memory::RAMBase;
+    if(offset + size > memory.ram.size()) return nullptr;
+    return &memory.ram[offset];
+  }
+  if(physical >= Memory::VRAMBase && physical - Memory::VRAMBase < Memory::VRAMWindow) {
+    u32 relative = physical - Memory::VRAMBase;
+    if((relative / Memory::VRAMSize) & 1) return nullptr;  //(a copy that rearranges VRAM)
+    u32 offset = relative % Memory::VRAMSize;
+    if(size > Memory::VRAMSize - offset) return nullptr;
+    vram = true;
+    return &memory.vram[offset];
+  }
+  return nullptr;
 }
 
 //PRIM's (and BOUNDING_BOX's) count vertices into primitiveVertices, as the vertex type lays them out, from the vertex
@@ -488,31 +516,59 @@ auto GE::readVertices(u32 count, const VertexFormat& format) -> void {
                    inside(Memory::VRAMBase, Memory::VRAMWindow)));
   if(together) drawnFirst(vertexAddress, count * format.size);
   Memory::KnownDrawn known{together};
-  //(without morph targets, read part by part over all of them where their bytes are all in the host's memory: in a
-  //row, after the drawing above; or by indices, indices and vertices all in RAM, where drawnFirst() has nothing to
-  //ask and memory.read() takes the same bytes)
+  //(without morph targets, read in a run over all of them where their bytes are all side by side in the host's
+  //memory: in a row, after the drawing above; or by indices, the indices in a run (VRAM's waited for once) and the
+  //[least..most] vertex span in a run after its own drawnFirst())
   const u8* bytes = nullptr;
   bool contiguous = !format.indexFormat;
   if(vertexRuns && format.morphs == 1 && count && format.size) {
-    auto inRAM = [&](u32 address, u64 size) -> const u8* {
-      u32 physical = address & 0x1fff'ffff;
-      if(physical < Memory::RAMBase || physical - Memory::RAMBase + size > memory.ram.size()) return nullptr;
-      return &memory.ram[physical - Memory::RAMBase];
-    };
     if(contiguous) {
       if(together) bytes = memory.pointer(vertexAddress, count * format.size);
-    } else if(const u8* indices = inRAM(indexAddress, u64(count) * indexBytes)) {
-      auto& offsets = vertexOffsets;
-      offsets.resize(count);
-      u32 most = 0;
-      for(u32 n = 0; n < count; n++) {
-        u32 index;
-        if(indexBytes == 1) index = indices[n];
-        else if(indexBytes == 2) { u16 half; std::memcpy(&half, indices + n * 2, 2); index = half; }
-        else { std::memcpy(&index, indices + n * 4, 4); index &= 0xffff; }
-        offsets[n] = index * format.size, most = std::max(most, index);
+    } else {
+      u64 indexSize = u64(count) * indexBytes;
+      bool indexVram = false;
+      const u8* indices = runBytes(memory, indexAddress, indexSize, indexVram);
+      if(indices) {
+        if(indexVram) drawnFirst(indexAddress, u32(indexSize));
+        auto& offsets = vertexOffsets;
+        offsets.resize(count);
+        u32 least = ~0u, most = 0;
+        if(indexBytes == 1) {
+          for(u32 n = 0; n < count; n++) {
+            u32 index = indices[n];
+            offsets[n] = index;
+            least = std::min(least, index), most = std::max(most, index);
+          }
+        } else if(indexBytes == 2) {
+          for(u32 n = 0; n < count; n++) {
+            u16 half;
+            std::memcpy(&half, indices + n * 2, 2);
+            u32 index = half;
+            offsets[n] = index;
+            least = std::min(least, index), most = std::max(most, index);
+          }
+        } else {
+          for(u32 n = 0; n < count; n++) {
+            u32 index;
+            std::memcpy(&index, indices + n * 4, 4);
+            index &= 0xffff;
+            offsets[n] = index;
+            least = std::min(least, index), most = std::max(most, index);
+          }
+        }
+        //One range drawnFirst() for the [least..most] vertex span, then the same run readers as RAM gather them.
+        u64 scaled = u64(least) * format.size;
+        u64 base = u64(vertexAddress) + scaled;
+        u64 span = (u64(most) - least + 1) * format.size;
+        bool vertexVram = false;
+        const u8* vertexBytes = scaled <= 0xffff'ffffull && base <= 0xffff'ffffull
+                              ? runBytes(memory, u32(base), span, vertexVram) : nullptr;
+        if(vertexBytes) {
+          if(vertexVram) drawnFirst(u32(base), u32(span));
+          for(auto& offset : offsets) offset = (offset - least) * format.size;
+          bytes = vertexBytes;
+        }
       }
-      bytes = inRAM(vertexAddress, (u64(most) + 1) * format.size);
     }
   }
   if(bytes) {
@@ -702,6 +758,17 @@ auto GE::texelsReached(const Look& look, const Transform& t, u32 kind, u32 strip
   if(!inside(rows, texture.height, texture.clampV) || !inside(columns, texture.width, texture.clampU)) return none;
   return {columns[0], rows[0], columns[1], rows[1]};
 }
+
+static auto triangleWithTiming(GE& ge, const GE::Look& look, const GE::PrimTiming& pt, const GE::Vertex& a,
+                               const GE::Vertex& b, const GE::Vertex& c, s32 facing, bool perspective) -> void;
+static auto placedTriangleWithTiming(GE& ge, const GE::Look& look, const GE::PrimTiming& pt, const GE::Vertex& a,
+                                     const GE::Vertex& b, const GE::Vertex& c, s32 facing, bool perspective,
+                                     const s64 (&x)[3], const s64 (&y)[3]) -> void;
+static auto rectangleWithTiming(GE& ge, const GE::Look& look, const GE::PrimTiming& pt, const GE::Vertex& from,
+                                const GE::Vertex& to, bool perspective) -> void;
+static auto pointWithTiming(GE& ge, const GE::Look& look, const GE::PrimTiming& pt, const GE::Vertex& at) -> void;
+static auto lineWithTiming(GE& ge, const GE::Look& look, const GE::PrimTiming& pt, const GE::Vertex& from,
+                           const GE::Vertex& to, bool perspective) -> void;
 
 auto GE::drawVertices(u32 kind, const VertexFormat& format, std::vector<Vertex>& vertices, u32 strip) -> void {
   u32 count = vertices.size();
@@ -974,15 +1041,18 @@ auto GE::drawVertices(u32 kind, const VertexFormat& format, std::vector<Vertex>&
                    (v.clip[3] < 0 ? Behind : 0u) | (v.clip[2] + v.clip[3] >= 0 ? 0u : Cut)};
     }
   }
+  //(one PrimTiming for the PRIM's primitives: its settings don't change among them)
+  PrimTiming pt{};
+  if(pspTiming) pt = primTiming(drawn, kind == Sprites);
   auto drawTriangle = [&](u32 a, u32 b, u32 c, s32 facing) {
     auto &va = vertices[a], &vb = vertices[b], &vc = vertices[c];
-    if(format.through) return triangle(drawn, va, vb, vc, facing, false);
+    if(format.through) return triangleWithTiming(*this, drawn, pt, va, vb, vc, facing, false);
     auto &pa = placed[a], &pb = placed[b], &pc = placed[c];
     u32 any = pa.bits | pb.bits | pc.bits, all = pa.bits & pb.bits & pc.bits;
     if((any & Outside) || (t.depthClamp ? all & (Far | Near) : any & (Far | Near))) return;
     if(all & Behind) return;
     if(any & Cut) return clipTriangle(drawn, t, va, vb, vc, facing);
-    placedTriangle(drawn, va, vb, vc, facing, true, {pa.x, pb.x, pc.x}, {pa.y, pb.y, pc.y});
+    placedTriangleWithTiming(*this, drawn, pt, va, vb, vc, facing, true, {pa.x, pb.x, pc.x}, {pa.y, pb.y, pc.y});
   };
   touched = {};
   switch(kind) {
@@ -991,7 +1061,9 @@ auto GE::drawVertices(u32 kind, const VertexFormat& format, std::vector<Vertex>&
     //either, as a sprite's or a line's corners all past one end aren't (the PSP's 3d-rules pictures, measured in
     //round 3, come closer so: two fewer pixels apart)
     for(auto& vertex : vertices) {
-      if(format.through ? !vertex.outside : !outOfSight(t.depthClamp, {&vertex})) point(drawn, vertex);
+      if(format.through ? !vertex.outside : !outOfSight(t.depthClamp, {&vertex})) {
+        pointWithTiming(*this, drawn, pt, vertex);
+      }
     }
     break;
   case Lines:
@@ -999,8 +1071,17 @@ auto GE::drawVertices(u32 kind, const VertexFormat& format, std::vector<Vertex>&
     for(u32 first = 0; first < count; first += strip) {
       u32 end = std::min(first + strip, count);
       for(u32 n = first; n + 1 < end; n += kind == Lines ? 2 : 1) {
-        if(format.through) line(drawn, vertices[n], vertices[n + 1], false);
-        else clipLine(drawn, t, vertices[n], vertices[n + 1]);
+        if(format.through) {
+          lineWithTiming(*this, drawn, pt, vertices[n], vertices[n + 1], false);
+        } else {
+          auto &a = vertices[n], &b = vertices[n + 1];
+          if(outOfSight(t.depthClamp, {&a, &b}) || (a.clip[3] < 0 && b.clip[3] < 0)) continue;
+          if(a.clip[2] + a.clip[3] >= 0 && b.clip[2] + b.clip[3] >= 0) {
+            lineWithTiming(*this, drawn, pt, a, b, true);
+          } else {
+            clipLine(drawn, t, a, b);
+          }
+        }
       }
     }
     break;
@@ -1019,7 +1100,7 @@ auto GE::drawVertices(u32 kind, const VertexFormat& format, std::vector<Vertex>&
   case Sprites:
     for(u32 n = 0; n + 1 < count; n += 2) {
       if(!format.through && outOfSight(t.depthClamp, {&vertices[n], &vertices[n + 1]})) continue;
-      rectangle(drawn, vertices[n], vertices[n + 1], !format.through);
+      rectangleWithTiming(*this, drawn, pt, vertices[n], vertices[n + 1], !format.through);
     }
     break;
   }
@@ -1074,12 +1155,16 @@ auto GE::meshTriangles(const Look& look, const Transform& t, u32 kind, u32 strip
   //nearer than the near plane (z + w below 0)
   enum : u32 { Outside = 1, Far = 2, Near = 4, Behind = 8, NotAhead = 16, Nearer = 32 };
   //(four corners' clip positions, from the n-th on, onto the screen: their places and bits)
+  u32 clipBits = 0;
   auto placeFour = [&](u32 n, f32x4 cx, f32x4 cy, f32x4 cz, f32x4 cw) {
     auto screen = projectedFour(t, cx, cy, cz, cw);
     s32x4 across = fixedFour(screen.x), down = fixedFour(screen.y);
     s32x4 laneBits = (screen.outside & s32(Outside)) | (screen.far & s32(Far)) | (screen.near & s32(Near)) |
                      ((cw < 0) & s32(Behind)) | (~(cw > 0) & s32(NotAhead)) | ((cz + cw < 0) & s32(Nearer));
-    for(u32 k = 0; k < 4 && n + k < count; k++) placed[n + k] = {across[k], down[k], u32(laneBits[k])};
+    for(u32 k = 0; k < 4 && n + k < count; k++) {
+      placed[n + k] = {across[k], down[k], u32(laneBits[k])};
+      clipBits |= u32(laneBits[k]);
+    }
   };
   for(u32 first = 0; first < count && t.weights; first += 64) {
     u32 run = std::min(count - first, 64u);
@@ -1128,17 +1213,21 @@ auto GE::meshTriangles(const Look& look, const Transform& t, u32 kind, u32 strip
     handedOut = handed.data();
   };
   Sixteenths inside = sixteenthsOf(look.pixel);
-  const PrimTiming pt = pspTiming ? primTiming(look) : PrimTiming{};
-  const bool mapUv = look.textured && t.mapMode == 0;
-  const f64 uScale = f64(t.textureScale[0]) * t.textureWidth;
-  const f64 uOffset = f64(t.textureOffset[0]) * t.textureWidth;
-  const f64 vScale = f64(t.textureScale[1]) * t.textureHeight;
-  const f64 vOffset = f64(t.textureOffset[1]) * t.textureHeight;
+  const bool boxValid = inside.left < inside.right && inside.top < inside.bottom;
+  PrimTiming pt{};
+  bool mapUv = false;
+  f64 uScale = 0, uOffset = 0, vScale = 0, vOffset = 0;
   const auto& r = look.pixel;
   bool unmappedStream = false;
   f64 unmappedRate = 0;
   f64 vertexShare = 0;
   if(pspTiming) {
+    pt = primTiming(look);
+    mapUv = look.textured && t.mapMode == 0;
+    uScale = f64(t.textureScale[0]) * t.textureWidth;
+    uOffset = f64(t.textureOffset[0]) * t.textureWidth;
+    vScale = f64(t.textureScale[1]) * t.textureHeight;
+    vOffset = f64(t.textureOffset[1]) * t.textureHeight;
     if(wordsRun && *wordsRun != pipe.words) {
       u64 ram = ramWordsAt(*wordsRun);
       ramRead(1, f64(ram - pipe.ramWords) * Cost::Command);
@@ -1174,13 +1263,13 @@ auto GE::meshTriangles(const Look& look, const Transform& t, u32 kind, u32 strip
       }
     }
   }
-  const bool boxValid = inside.left < inside.right && inside.top < inside.bottom;
+  const bool anyClip = (clipBits & (Nearer | NotAhead)) != 0;
   auto consider = [&](u32 a, u32 b, u32 c, s32 facing) {
     const MeshCorner &pa = placed[a], &pb = placed[b], &pc = placed[c];
     u32 any = pa.bits | pb.bits | pc.bits, all = pa.bits & pb.bits & pc.bits;
     if((any & Outside) || (t.depthClamp ? all & (Far | Near) : any & (Far | Near))) return;  //(outOfSight())
     if(all & Behind) return;
-    if(any & (Nearer | NotAhead)) {
+    if(anyClip && (any & (Nearer | NotAhead))) {
       hand();
       Vertex corners[3] = {vertices[a], vertices[b], vertices[c]};  //(the vertices kept as they came, for the runs)
       for(auto& corner : corners) transform(corner, t);
@@ -1491,11 +1580,10 @@ static auto stepScale(s64 area) -> StepScale {
   u32 shift = 64 - __builtin_clzll(u64(area)) + 15;  //(area is above 0, and below 2^36: positions are held)
   return {shift, (s64(1) << shift) / area};
 }
-static auto stepped(const s64 (&x)[3], const s64 (&y)[3], StepScale scale, const s32 (&value)[3], s32 start)
-  -> GE::Job::Stepped {
+static alwaysinline auto steppedDeltas(s64 x1, s64 y1, s64 x2, s64 y2, StepScale scale,
+                                      const s32 (&value)[3], s32 start) -> GE::Job::Stepped {
   u32 shift = scale.shift;
   s64 reciprocal = scale.reciprocal;
-  s64 x1 = x[1] - x[0], y1 = y[1] - y[0], x2 = x[2] - x[0], y2 = y[2] - y[0];
   s64 across = s64(value[1] - value[0]) * y2 - s64(value[2] - value[0]) * y1;
   s64 down = s64(value[2] - value[0]) * x1 - s64(value[1] - value[0]) * x2;
   //(each below 2 * 65535 * 2^17, times the reciprocal's 2^16: below 2^51. Times 2^14 then down shift bits is down
@@ -1520,14 +1608,21 @@ static auto stepped(const s64 (&x)[3], const s64 (&y)[3], StepScale scale, const
 //    sprite isn't measured: its coordinate running across x is taken as u is, the one running down y as v is.
 //In 2D, texture coordinates are taken at each pixel's middle, stepped from the left (or top) edge's towards the
 //other's (raster.cpp).
-auto GE::rectangle(const Look& look, const Vertex& from, const Vertex& to, bool perspective) -> void {
-  Job job;
-  if(!spriteJob(look, from, to, perspective, job)) return;
+static auto rectangleWithTiming(GE& ge, const GE::Look& look, const GE::PrimTiming& pt, const GE::Vertex& from,
+                                const GE::Vertex& to, bool perspective) -> void {
+  GE::Job job;
+  if(!ge.spriteJob(look, from, to, perspective, job)) return;
   bool covers = job.firstX <= job.lastX && job.firstY <= job.lastY;
-  if(!pspTiming) owe(covers ? u64(job.lastX - job.firstX + 1) * u64(job.lastY - job.firstY + 1) : 0);
-  else oweSprite(*this, look, from, to, job, covers);
-  if(hardware) return renderer->sprite(job);  //(its pixels, and their coordinates' steps, worked out as here)
-  submit(job);
+  if(!ge.pspTiming) ge.owe(covers ? u64(job.lastX - job.firstX + 1) * u64(job.lastY - job.firstY + 1) : 0);
+  else oweSprite(ge, look, pt, from, to, job, covers);
+  if(ge.hardware) return ge.renderer->sprite(job);  //(its pixels, and their coordinates' steps, worked out as here)
+  ge.submit(job);
+}
+
+auto GE::rectangle(const Look& look, const Vertex& from, const Vertex& to, bool perspective) -> void {
+  PrimTiming pt{};
+  if(pspTiming) pt = primTiming(look, true);
+  rectangleWithTiming(*this, look, pt, from, to, perspective);
 }
 
 //Whether 2D sprites drawing over their own texture (texture.cpp's drawsOver()) come out the same drawn from a copy of
@@ -1756,32 +1851,50 @@ auto GE::spriteJob(const Look& look, const Vertex& from, const Vertex& to, bool 
   return true;
 }
 
+static auto triangleWithTiming(GE& ge, const GE::Look& look, const GE::PrimTiming& pt, const GE::Vertex& a,
+                               const GE::Vertex& b, const GE::Vertex& c, s32 facing, bool perspective) -> void {
+  placedTriangleWithTiming(ge, look, pt, a, b, c, facing, perspective, {fixed(a.x), fixed(b.x), fixed(c.x)},
+                           {fixed(a.y), fixed(b.y), fixed(c.y)});
+}
+
 //A triangle. facing: 0 draws it either way round; 1 only if its corners run clockwise on the screen (y down), -1
 //only counterclockwise. perspective: 3D, its texture coordinates blended as the perspective has them.
 auto GE::triangle(const Look& look, const Vertex& a, const Vertex& b, const Vertex& c, s32 facing,
                   bool perspective) -> void {
-  placedTriangle(look, a, b, c, facing, perspective, {fixed(a.x), fixed(b.x), fixed(c.x)},
-                 {fixed(a.y), fixed(b.y), fixed(c.y)});
+  PrimTiming pt{};
+  if(pspTiming) pt = primTiming(look);
+  triangleWithTiming(*this, look, pt, a, b, c, facing, perspective);
+}
+
+static auto placedTriangleWithTiming(GE& ge, const GE::Look& look, const GE::PrimTiming& pt, const GE::Vertex& a,
+                                     const GE::Vertex& b, const GE::Vertex& c, s32 facing, bool perspective,
+                                     const s64 (&x)[3], const s64 (&y)[3]) -> void {
+  s64 area = (x[1] - x[0]) * (y[2] - y[0]) - (y[1] - y[0]) * (x[2] - x[0]);  //above 0: clockwise
+  if(area == 0) return;
+  if(facing && (area > 0) != (facing > 0)) return;
+  if(!ge.pspTiming) ge.owe(pixelsInside(x, y, look.pixel));
+  else {
+    bool mapped = !perspective || (ge.commands[GE::TextureMapMode] & 3) == 0;
+    owePlacedTriangle(ge, look, pt, a, b, c, mapped, area, x, y);
+  }
+  if(ge.hardware) return ge.renderer->triangleAt(a, b, c, x, y);
+  if(ge.drawing.recording && !ge.skipping) {  //(set up where the batch keeps it, not copied there: a triangle's is 470 bytes)
+    auto& jobs = ge.drawing.batch->jobs;
+    ge.triangleJob(jobs.emplace_back(), look, a, b, c, x, y, area, perspective);
+    if(!ge.submit(jobs.back())) jobs.pop_back();
+    return;
+  }
+  GE::Job job{};
+  ge.triangleJob(job, look, a, b, c, x, y, area, perspective);
+  ge.submit(job);
 }
 
 //triangle() with its corners' places in sixteenths (x, y) worked out already.
 auto GE::placedTriangle(const Look& look, const Vertex& a, const Vertex& b, const Vertex& c, s32 facing,
                         bool perspective, const s64 (&x)[3], const s64 (&y)[3]) -> void {
-  s64 area = (x[1] - x[0]) * (y[2] - y[0]) - (y[1] - y[0]) * (x[2] - x[0]);  //above 0: clockwise
-  if(area == 0) return;
-  if(facing && (area > 0) != (facing > 0)) return;
-  if(!pspTiming) owe(pixelsInside(x, y, look.pixel));
-  else owePlacedTriangle(*this, look, a, b, c, !perspective || (commands[TextureMapMode] & 3) == 0, area, x, y);
-  if(hardware) return renderer->triangleAt(a, b, c, x, y);
-  if(drawing.recording && !skipping) {  //(set up where the batch keeps it, not copied there: a triangle's is 470 bytes)
-    auto& jobs = drawing.batch->jobs;
-    triangleJob(jobs.emplace_back(), look, a, b, c, x, y, area, perspective);
-    if(!submit(jobs.back())) jobs.pop_back();
-    return;
-  }
-  Job job{};
-  triangleJob(job, look, a, b, c, x, y, area, perspective);
-  submit(job);
+  PrimTiming pt{};
+  if(pspTiming) pt = primTiming(look);
+  placedTriangleWithTiming(*this, look, pt, a, b, c, facing, perspective, x, y);
 }
 
 //The job of a triangle triangle() draws, set up in job (Job{}, all 0, as it comes): its corners (sixteenths) and area
@@ -1815,9 +1928,10 @@ auto GE::triangleJob(Job& job, const Look& look, const Vertex& a, const Vertex& 
   for(u32 k = 0; k < 3; k++) r.x[k] = p[k].x, r.y[k] = p[k].y;
   //Without perspective, texture coordinates are stepped from the leftmost corner (see shortStep): its value, then a
   //step per pixel across and down, from the plane through the three corners.
+  s64 dx1 = p[1].x - p[0].x, dy1 = p[1].y - p[0].y, dx2 = p[2].x - p[0].x, dy2 = p[2].y - p[0].y;
   struct Steps { f64 start, across, down; };
   auto stepsFor = [&](f64 first, f64 second, f64 third, f64 last) -> Steps {
-    f64 x1 = f64(p[1].x - p[0].x), y1 = f64(p[1].y - p[0].y), x2 = f64(p[2].x - p[0].x), y2 = f64(p[2].y - p[0].y);
+    f64 x1 = f64(dx1), y1 = f64(dy1), x2 = f64(dx2), y2 = f64(dy2);
     f64 across = ((second - first) * y2 - (third - first) * y1) / f64(area);
     f64 down = ((third - first) * x1 - (second - first) * x2) / f64(area);
     return {last, shortStep(16 * across), shortStep(16 * down)};
@@ -1832,7 +1946,7 @@ auto GE::triangleJob(Job& job, const Look& look, const Vertex& a, const Vertex& 
   auto scale = stepScale(area);
   auto steps = [&](auto&& of) {
     s32 value[3] = {s32(of(*p[0].vertex)), s32(of(*p[1].vertex)), s32(of(*p[2].vertex))};
-    return stepped(r.x, r.y, scale, value, value[leftmost]);
+    return steppedDeltas(dx1, dy1, dx2, dy2, scale, value, value[leftmost]);
   };
   //Only those its pixels use (as triangleRows() and triangleFours() choose them); the rest are left 0.
   bool needsZ = pixel.depthRange || (pixel.clear ? pixel.clearDepth : pixel.depthTest);
@@ -1861,9 +1975,9 @@ auto GE::triangleJob(Job& job, const Look& look, const Vertex& a, const Vertex& 
     }
     s32 si[3], ti[3], qi[3];
     r.sUnit = quantize15(ss, si), r.tUnit = quantize15(ts, ti), r.qUnit = quantize15(qs, qi);
-    r.texS = stepped(r.x, r.y, scale, si, si[leftmost]);
-    r.texT = stepped(r.x, r.y, scale, ti, ti[leftmost]);
-    r.texQ = stepped(r.x, r.y, scale, qi, qi[leftmost]);
+    r.texS = steppedDeltas(dx1, dy1, dx2, dy2, scale, si, si[leftmost]);
+    r.texT = steppedDeltas(dx1, dy1, dx2, dy2, scale, ti, ti[leftmost]);
+    r.texQ = steppedDeltas(dx1, dy1, dx2, dy2, scale, qi, qi[leftmost]);
   }
   if(look.textured && !perspective) {
     const Vertex& start = *p[leftmost].vertex;
@@ -1873,20 +1987,26 @@ auto GE::triangleJob(Job& job, const Look& look, const Vertex& a, const Vertex& 
   }
 }
 
-auto GE::point(const Look& look, const Vertex& at) -> void {
+static auto pointWithTiming(GE& ge, const GE::Look& look, const GE::PrimTiming& pt, const GE::Vertex& at) -> void {
   auto& pixel = look.pixel;
   s32 x = fixed(at.x) >> 4, y = fixed(at.y) >> 4;
   if(x < pixel.left || x > pixel.right || y < pixel.top || y > pixel.bottom) return;
-  if(!pspTiming) owe(1);
-  else owePrimitive(look, 1, 1, 1, 1, {}, 2);
-  if(hardware) return renderer->point(at);
-  Job job{};
-  job.kind = Job::Kind::Point;
+  if(!ge.pspTiming) ge.owe(1);
+  else ge.owePrimitive(pt, 1, 1, 1, 1, {}, 2);
+  if(ge.hardware) return ge.renderer->point(at);
+  GE::Job job{};
+  job.kind = GE::Job::Kind::Point;
   job.look = &look;
   job.firstX = job.lastX = x, job.firstY = job.lastY = y;
-  if(look.textured) job.linear = chooseFilter(commands[TextureFilter], 1.0f);
+  if(look.textured) job.linear = chooseFilter(ge.commands[GE::TextureFilter], 1.0f);
   job.point = {x, y, u32(std::clamp(at.z, 0.0f, 65535.0f)), at.color, at.specular, fogAmount(at.fog), at.u, at.v};
-  submit(job);
+  ge.submit(job);
+}
+
+auto GE::point(const Look& look, const Vertex& at) -> void {
+  PrimTiming pt{};
+  if(pspTiming) pt = primTiming(look);
+  pointWithTiming(*this, look, pt, at);
 }
 
 //Whether the line from (ax, ay) to (bx, by) leaves the diamond around (x, y), all in sixteenths: it meets the diamond
@@ -1938,7 +2058,8 @@ static auto leavesDiamond(s64 ax, s64 ay, s64 bx, s64 by, s64 x, s64 y) -> bool 
 //pspautotests' gpu/exact/lines checks lines by CRCs of whole pictures, which this rule doesn't meet: the PSP's rule
 //differs somewhere it doesn't say. Anti-aliased lines (ANTI_ALIAS_ENABLE) light the same pixels, each with its
 //coverage for its alpha (raster.cpp's linePixels()).
-auto GE::line(const Look& look, const Vertex& from, const Vertex& to, bool perspective) -> void {
+static auto lineWithTiming(GE& ge, const GE::Look& look, const GE::PrimTiming& pt, const GE::Vertex& from,
+                           const GE::Vertex& to, bool perspective) -> void {
   auto& pixel = look.pixel;
   s64 x0 = fixed(from.x), y0 = fixed(from.y), x1 = fixed(to.x), y1 = fixed(to.y);
   if(x0 == x1 && y0 == y1) return;  //(it leaves no diamond)
@@ -1988,18 +2109,18 @@ auto GE::line(const Look& look, const Vertex& from, const Vertex& to, bool persp
     return rising ? row > highAcross : row < lowAcross;
   });
   s64 lit = std::max<s64>(0, end - start);  //(its pixels inside: a column, or a row when steep, apiece)
-  if(!pspTiming) owe(u64(lit));
-  else owePrimitive(look, u64(lit), steep ? lit : 1, steep ? 1 : lit, 1, {}, 3);
-  Job job{};
-  job.kind = Job::Kind::Line;
+  if(!ge.pspTiming) ge.owe(u64(lit));
+  else ge.owePrimitive(pt, u64(lit), steep ? lit : 1, steep ? 1 : lit, 1, {}, 3);
+  GE::Job job{};
+  job.kind = GE::Job::Kind::Line;
   job.look = &look;
   job.line = {};
   auto& l = job.line;
-  const Vertex* ends[2] = {&from, &to};
+  const GE::Vertex* ends[2] = {&from, &to};
   if(along < 0) std::swap(x0, x1), std::swap(y0, y1), std::swap(ends[0], ends[1]), along = -along, rise = -rise;
   l.x[0] = x0, l.x[1] = x1, l.y[0] = y0, l.y[1] = y1, l.along = along, l.rise = rise;
   l.steep = steep;
-  l.smooth = (commands[AntiAliasEnable] & 1) && !pixel.clear;
+  l.smooth = (ge.commands[GE::AntiAliasEnable] & 1) && !pixel.clear;
   l.slope = rise * 65536 / along;  //(C++'s division cuts toward zero)
   l.first = s32(first), l.last = s32(last);
   s64 acrossFirst = acrossAt(first), acrossLast = acrossAt(last);
@@ -2009,7 +2130,7 @@ auto GE::line(const Look& look, const Vertex& from, const Vertex& to, bool persp
   job.firstX = std::max(firstX, pixel.left), job.lastX = std::min(lastX, pixel.right);
   job.firstY = std::max(firstY, pixel.top), job.lastY = std::min(lastY, pixel.bottom);
 
-  l.flat = !(commands[ShadeMode] & 1);
+  l.flat = !(ge.commands[GE::ShadeMode] & 1);
   l.flatColor = to.color, l.flatSpecular = to.specular;  //flat shading: the second vertex's
   l.shines = from.specular || to.specular;
   l.perspective = perspective;
@@ -2021,18 +2142,24 @@ auto GE::line(const Look& look, const Vertex& from, const Vertex& to, bool persp
   }
   if(look.textured) {
     float du = l.u[1] - l.u[0], dv = l.v[1] - l.v[0];
-    job.linear = chooseFilter(commands[TextureFilter], std::sqrt(du * du + dv * dv) / (along / 16.0f));
+    job.linear = chooseFilter(ge.commands[GE::TextureFilter], std::sqrt(du * du + dv * dv) / (along / 16.0f));
     if(!perspective) {
       l.uStep = shortStep(16 * (f64(l.u[1]) - f64(l.u[0])) / f64(along));
       l.vStep = shortStep(16 * (f64(l.v[1]) - f64(l.v[0])) / f64(along));
     }
   }
-  if(hardware) {  //(the pixels it lights, each the hardware renderer's to draw as a square)
+  if(ge.hardware) {  //(the pixels it lights, each the hardware renderer's to draw as a square)
     if(job.firstX > job.lastX || job.firstY > job.lastY) return;
-    linePixels(job, job.firstY, job.lastY, hardwareLine);
-    return renderer->line(job, hardwareLine);
+    ge.linePixels(job, job.firstY, job.lastY, ge.hardwareLine);
+    return ge.renderer->line(job, ge.hardwareLine);
   }
-  submit(job);
+  ge.submit(job);
+}
+
+auto GE::line(const Look& look, const Vertex& from, const Vertex& to, bool perspective) -> void {
+  PrimTiming pt{};
+  if(pspTiming) pt = primTiming(look);
+  lineWithTiming(*this, look, pt, from, to, perspective);
 }
 
 //BOUNDING_BOX: whether the count vertices at the vertex address (or by the indices at the index address), the corners

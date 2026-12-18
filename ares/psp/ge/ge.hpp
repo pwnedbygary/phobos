@@ -177,6 +177,7 @@ struct GE {
     bool directionalOnly;        //every enabled light is directional: light() takes the faster path
     Light lights[4];
     u32 shadeU, shadeV;          //TEXTURE_SHADE_MAPPING: the lights environment mapping takes u and v from
+    u64 serial;                  //(zero-initialized with Transform{}); goes up whenever any of the above changes (transformKept())
   };
 
   //A texture as the commands describe it, gathered once a primitive (texture.cpp).
@@ -307,6 +308,7 @@ struct GE {
   //with the texture function's (or none), all taken from the commands as the primitive met them.
   struct Look {
     PixelState pixel;
+    u64 pixelVersion = 0;    //keptPixel's version of pixel, for a renderer's cached pipeline state
     bool textured = false;
     Sampler texture{};       //its filter (linear) is each job's own
     u32 function = 0, environment = 0;  //TEXTURE_FUNCTION's bits 0-2, and TEXTURE_ENVIRONMENT_COLOR
@@ -500,11 +502,13 @@ struct GE {
   };
   auto fourFriendly(const Job& job) const -> bool;
   template<u32 Format> auto depthFirst(const PixelState& p, s32 x, s32 y, Four& four) -> bool;
-  auto texelsFour(const Look& look, bool linear, s32x4 live, const s32x4 (&u)[3], const s32x4 (&v)[3],
-                  s32x4 (&texel)[4]) const -> void;
+  template<bool Linear, bool Coalesce>
+  auto texelsFour(const Look& look, s32x4 live, const s32x4 (&u)[3], const s32x4 (&v)[3], s32x4 (&texel)[4]) const
+    -> void;
   auto combineFour(const Look& look, s32x4 (&color)[4], const s32x4 (&texel)[4]) const -> void;
   template<u32 Format, FourBlend Blend, bool Stencil, bool Clear, bool Fast>
-  auto pixelsFour(const PixelState& p, s32 x, s32 y, Four& four) -> void;
+  auto pixelsFour(const PixelState& p, s32 x, s32 y, Four& four, const s32x4 (&fogColor)[3],
+                  const s32x4 (&fixedA)[3], const s32x4 (&fixedB)[3], const s32x4& ditherRow) -> void;
   template<u32 Format, FourBlend Blend, bool Stencil, bool Clear, bool Fast>
   auto spriteFoursAs(const Job& job, s32 fromY, s32 toY) -> void;
   template<u32 Format, FourBlend Blend, bool Stencil, bool Clear, bool Fast>
@@ -635,6 +639,7 @@ struct GE {
     bool valid = false;
     u32 words[Words]{};
     PixelState state{};
+    u64 version = 0;
   } keptPixel;
 
   struct KeptSampler {

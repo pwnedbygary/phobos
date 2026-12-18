@@ -480,7 +480,10 @@ auto Allegrex::Recompiler::emitBranch(u32 address, u32 instruction) -> Branch {
       mov32(reg(0), Rs);
       mov32(PC, reg(0));
       add32(PD, reg(0), imm(4));
-      return {Branch::Register};
+      Branch branch;
+      branch.kind = Branch::Register;
+      branch.cache = (jumpCacheUsed++) & (JumpCacheCount - 1);
+      return branch;
     }
     //JALR Rd,Rs (the target is read before rd is written, in case they're the same register)
     if((instruction & 0x3f) == 0x09) {
@@ -488,7 +491,10 @@ auto Allegrex::Recompiler::emitBranch(u32 address, u32 instruction) -> Branch {
       if(RDn) mov32(gpr(RDn), imm(address + 8)), forget(RDn);
       mov32(PC, reg(0));
       add32(PD, reg(0), imm(4));
-      return {Branch::Register};
+      Branch branch;
+      branch.kind = Branch::Register;
+      branch.cache = (jumpCacheUsed++) & (JumpCacheCount - 1);
+      return branch;
     }
     return {};
   }
@@ -541,21 +547,23 @@ auto Allegrex::Recompiler::emitBranch(u32 address, u32 instruction) -> Branch {
 //the block goes where pc and pd say (a syscall there may have switched threads), as after a jump to a register.
 auto Allegrex::Recompiler::emitDelaySlot(u32 address, const Branch& branch, u32 count) -> void {
   u32 instruction = self.read(Word, address + 4);
-  auto way = [&](bool known, u32 target) {
+  auto way = [&](bool known, u32 target, s32 cache = -1) {
     destination = {known, target};
     //(a branch in a delay slot has no defined meaning on MIPS; the interpreter's is used)
     bool native = !isBranch(instruction) && emitInstruction(address + 4, instruction, count + 1, true);
     if(!native) emitInterpreter(address + 4, instruction, count + 1, true);
     destination = {};
+    if(cache >= 0 && chains) return emitChainRegister(count + 1, u32(cache));
     emitEnd(count + 1, known && native, target);
   };
   if(branch.kind == Branch::Jump) return way(true, branch.target);
-  if(branch.kind == Branch::Register) return way(false, 0);
+  if(branch.kind == Branch::Register) return way(false, 0, branch.cache);
   auto held = holding;
   auto known = prefixes;
+  auto checked = fpuModeChecked;
   if(branch.likely) emitEnd(count, true, address + 8);
   else way(true, address + 8);
-  holding = held, prefixes = known;
+  holding = held, prefixes = known, fpuModeChecked = checked;
   setLabel(branch.taken);
   way(true, branch.target);
 }

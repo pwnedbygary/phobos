@@ -34,6 +34,8 @@ layout(push_constant) uniform Push {
   uint rowBytes;         //the bytes of a row of the target's (DEPTH: of its depth buffer's)
   uint sourceRowBytes;   //and of the source's
   ivec4 box;             //the source's rectangle (left, top, right, bottom in its pixels), whose pictures these are
+  uint reciprocal;       //ceil(65536 / scale), for exact division of coordinates below 65536
+  uint rowMagic;         //ceil(2^32 / sourceRowBytes), the high 32 bits of offset times it
 #if defined(DEPTH)
   uint address;          //the source's first byte in VRAM
   uint low, high;        //the bytes of VRAM its pixels are taken from (inclusive)
@@ -59,9 +61,18 @@ uint narrowed(int column, int row, ivec2 sub) {
 
 uint widened(uint value, uint bits) { return value << (8u - bits) | value >> (2u * bits - 8u); }
 
+//(the high 32 bits of a * b, in 16-bit pieces)
+uint highMultiply(uint a, uint b) {
+  uint aLow = a & 0xffffu, aHigh = a >> 16, bLow = b & 0xffffu, bHigh = b >> 16;
+  uint low = aLow * bLow;
+  uint crossLow = aLow * bHigh, crossHigh = aHigh * bLow;
+  uint mid = (low >> 16) + (crossLow & 0xffffu) + (crossHigh & 0xffffu);
+  return aHigh * bHigh + (crossLow >> 16) + (crossHigh >> 16) + (mid >> 16);
+}
+
 void main() {
   ivec2 g = ivec2(gl_FragCoord.xy - vec2(push.origin));
-  ivec2 at = g / int(push.scale);
+  ivec2 at = ivec2(int(uint(g.x) * push.reciprocal >> 16), int(uint(g.y) * push.reciprocal >> 16));
   ivec2 sub = g - at * int(push.scale);
   uint from = push.formats & 255u, to = push.formats >> 8;
   int bytes = to == 3u ? 4 : 2, sourceBytes = from == 3u ? 4 : 2;
@@ -78,8 +89,11 @@ void main() {
   int offset = push.delta + at.y * int(push.rowBytes) + at.x * bytes;
   if(offset < 0) discard;
 #endif
-  int row = offset / int(push.sourceRowBytes), inRow = offset - row * int(push.sourceRowBytes);
-  int column = inRow / sourceBytes;
+  uint offsetU = uint(offset), sourceRow = push.sourceRowBytes;
+  uint rowU = sourceRow > 1u ? highMultiply(offsetU, push.rowMagic) : offsetU;
+  if(rowU * sourceRow > offsetU) rowU--;
+  int row = int(rowU), inRow = offset - int(rowU * sourceRow);
+  int column = inRow >> (sourceBytes == 4 ? 2 : 1);
   if(column < push.box.x || column > push.box.z || row < push.box.y || row > push.box.w) discard;
   column -= push.box.x, row -= push.box.y;
 #if defined(DEPTH)

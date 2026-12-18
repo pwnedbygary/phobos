@@ -183,8 +183,11 @@ struct GPU : GE::Renderer {
     //palette's row (Backend::makePalette()) in bits 0-9, CLUT_FORMAT's shift in 10-14, its mask in 15-22, its
     //offset's 5 bits in 23-27, and in 28 a 16-bit palette's 512 entries (else 256)
     u32 palette = 0;
+    u32 textureOrigin = 0;  //(direct target sampling) the target texel the texture's first is, x | y << 16
+    u32 textureExtent = 0;  //(direct target sampling) its width x height in texels, w | h << 16 (0: a copy)
     auto operator==(const Push&) const -> bool = default;
   };
+  static_assert(sizeof(Push) == 88);
   //A draw's settings, all of them
   struct State {
     Pipeline pipeline{};
@@ -193,6 +196,8 @@ struct GPU : GE::Renderer {
     u32 blendConstant = 0;  //8888 (Constant's)
     s32 scissor[4] = {};    //left, top, width, height
     u32 texture = 0;        //the backend's (0: none)
+    u32 sampledTarget = 0;  //(the backend's target sampled directly, 0: texture)
+    u32 sampledRows = 0;    //(rows of it the sample reaches: fit before the pass)
     u32 target = 0;
     auto operator==(const State&) const -> bool = default;
   };
@@ -310,6 +315,8 @@ struct GPU : GE::Renderer {
     //into another's depth (parts 2: move.frag's DEPTH build's; else a finish puts them in memory first, for the depth
     //to be filled from there: GPU::begin(). System::startRenderer() turns it off as the start-up check fails it.)
     bool moves = false, depthMoves = false;
+    //Whether draws may sample another target's colors directly (render to texture without a copy: Target::sampled)
+    bool targetTextures = false;
     //Whether it looks palettes up in the shader (makePalette(): a texture of palette indices from a frame buffer,
     //Pipeline::indexed)
     bool palettes = false;
@@ -330,8 +337,13 @@ struct GPU : GE::Renderer {
     //the staging buffer. (Those copies' regions made, and the aspects they named, Vulkan's: 2 the depth, 4 the
     //stencil, which they mustn't name: the tests')
     bool depthAlone = false;
+    //Whether a stencil-aspect image copy leaves the depth (vulkan.cpp's stencilAloneProbe(): Command::Move's direct
+    //copy of the stencil with the colors)
+    bool stencilAlone = false;
     u64 depthCopies = 0;
     u32 depthCopyAspects = 0;
+    //(PHOBOS_GPU_STATS diagnostics: each path a Command::Move took, or why it fell back from a direct image copy)
+    u64 directCopies = 0, depthPart2 = 0, fallbackFormatWidth = 0, fallbackStencilAlone = 0, fallbackFits = 0;
     u64 texturesKept = 0;  //textures made from one let go of (makeTexture(): the tests')
     //Whether the last run put a picture on the window: a Present's swapchain image acquired and presented (not
     //where there's no window, or the acquiring timed out: the host shows the frame itself then)
@@ -382,6 +394,7 @@ struct GPU : GE::Renderer {
     u64 passes = 0;                                  //render passes begun
     virtual auto name() const -> std::string = 0;
     virtual auto makeTarget(u32 width, u32 height) -> u32 = 0;  //0: it couldn't
+    virtual auto setTargetFormat(u32 target, u32 format) -> void { (void)target, (void)format; }
     virtual auto dropTarget(u32 target) -> void = 0;
     //(texels: none for one a Copy fills; kept, not copied, until they're on the GPU, by owner where one is given,
     //which they mustn't change under) 0: it couldn't
@@ -526,6 +539,8 @@ struct GPU : GE::Renderer {
     u64 depthsCovered = 0;  //depth fills those moves put pixels in all of, none of it taken from memory (fill())
     u64 alphas = 0;    //rectangles of targets' colors whose alpha was set from their stencil (catchAlpha())
     u64 waiting = 0;   //nanoseconds the CPU waited in finish(), picture() and putDepth()
+    //(PHOBOS_GPU_STATS diagnostics: direct target sampling hits and why a held texture fell back to a copy)
+    u64 directHits = 0, skipDisabled = 0, skipTwoPart = 0, skipPalette = 0, skipSelf = 0, skipBounds = 0;
   } statistics;
 
   std::unique_ptr<Backend> backend;
@@ -686,6 +701,7 @@ private:
   //anything is drawn or owned afresh: God of War's GE reads 700,000 vertices a frame from VRAM's busy pages)
   u64 clean[GE::VRAMPages] = {}, drawnSerial = 1;
   u64 uses = 0;
+  bool statsEnabled = false;  //(PHOBOS_GPU_STATS: the textureFor() fallback counters are on)
   //A texture in a target the GPU has drawn (holds()), for the next PRIM: where, and the texture it's copied into
   //(one for each place and size, kept with the target); its rows from split on in next, from that one's first, where
   //it runs on into the frame buffer below; palette indices' palette (paletteFor(), 0 for a texture of colors); and
@@ -791,7 +807,16 @@ private:
   bool lagging = false;
   auto catchAlpha(Target& t, s32 left, s32 top, s32 right, s32 bottom) -> void;
   auto own(Target& t, s32 left, s32 top, s32 right, s32 bottom) -> void;
-  auto textureFor(const GE::Look& look, u8& texels, u32& scale, u32& taken, u8& indexed, u32& palette) -> u32;
+  //(the direct target sampling a Held texture can use, or why it can't: gpu.cpp's textureFor() and kept())
+  enum class DirectSkip : u8 { None, Disabled, TwoPart, Palette, Self, Bounds };
+  struct DirectSample {
+    u32 target = 0, origin = 0, extent = 0, rows = 0, taken = 0;
+    DirectSkip skip = DirectSkip::None;
+    auto ok() const -> bool { return target != 0; }
+  };
+  auto directSample(const Held& h) const -> DirectSample;
+  auto textureFor(const GE::Look& look, u8& texels, u32& scale, u32& taken, u8& indexed, u32& palette,
+                  u32& sampledTarget, u32& textureOrigin, u32& textureExtent, u32& sampledRows) -> u32;
   NALL_NOINLINE auto settings(const GE::Look& look) -> void;
   //(settings()' inputs as the last PRIM had them, where its state is kept for the next with the same: its pixel
   //pipeline's, its texture's (the copy alive still: lastDecoded's), the write masks, its target and place in it, and
@@ -800,15 +825,17 @@ private:
   //they start zeroed)
   struct KeptSettings {
     GE::PixelState pixel;
+    u64 pixelVersion;
     u32 width, height, function, environment, maskColor, maskAlpha, target, stride, rows, column, row, shade, filter;
+    u32 sampledTarget, textureOrigin, textureExtent;  //(direct target sampling, compared in kept() not invalidated)
     bool valid = false;
     bool textured, clampU, clampV, withAlpha, doubled, reads, readsBlending, dualSource, logicOps;
   } keptSettings{};
   //(kept() compares each field by name and settings() records each: a field added must be in both, and these the new
   //size and last place. A bool added last fits the padding, but settings()' list then misses it: -Wextra says so.)
-  static_assert(sizeof(KeptSettings) == sizeof(GE::PixelState) + 13 * 4 + 12 &&
-                offsetof(KeptSettings, logicOps) == sizeof(GE::PixelState) + 13 * 4 + 9);
-  auto kept(const GE::Look& look) const -> bool;
+  static_assert(sizeof(KeptSettings) == sizeof(GE::PixelState) + 16 * 4 + 24 &&
+                offsetof(KeptSettings, logicOps) == sizeof(GE::PixelState) + 16 * 4 + 17);
+  auto kept(const GE::Look& look) -> bool;
   bool blendsByAlpha = false;  //(the PRIM blends by the frame buffer's alpha: settings(), for begin())
   auto clearStencil(u32 color) -> void;
   auto emit(const Vertex* vertices, u32 count) -> void;
@@ -828,6 +855,7 @@ private:
   auto transformed(const GE::Transform& t) -> u32;  //(mesh()'s Transformed block for t: its index in transforms)
   GE::Transform lastTransform{};                    //(the last one's settings, where its frame buffer was, and the
   u32 lastColumn = 0, lastRow = 0, lastTaken = 0;   //texels it took)
+  u64 lastTransformSerial = 0;                      //(the serial of the Transform that block was built from)
   std::array<std::optional<Pipeline>, 64> drawables;  //(pipelines meshDrawable() found drawable, by their hash)
   u32 meshFirst = 0;                                //(the last PRIM's first model, in recorded's, and its
   u64 meshGeneration = ~0ull;                       //generation then)
