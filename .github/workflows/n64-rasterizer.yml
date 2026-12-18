@@ -22,9 +22,8 @@ on:
   workflow_dispatch:
 
 concurrency:
-  # (a PR's newer push replaces its run; every other run is a group of its own: see psp-core.yml)
-  group: n64-rasterizer-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: true
+  group: n64-rasterizer-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 permissions:
   contents: read

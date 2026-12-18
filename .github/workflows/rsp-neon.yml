@@ -8,16 +8,14 @@ name: N64 RSP NEON Tests
 on:
   push:
     branches: [ master ]
-    tags: [ 'v*' ]
     paths: [ 'ares/n64/rsp/**', 'tests/rsp-vu-neon/**', 'thirdparty/sse2neon.h', '.github/workflows/rsp-neon.yml' ]
   pull_request:
     paths: [ 'ares/n64/rsp/**', 'tests/rsp-vu-neon/**', 'thirdparty/sse2neon.h', '.github/workflows/rsp-neon.yml' ]
   workflow_dispatch:
 
 concurrency:
-  # (a PR's newer push replaces its run; every other run is a group of its own: see psp-core.yml)
-  group: rsp-neon-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: true
+  group: rsp-neon-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 permissions:
   contents: read
