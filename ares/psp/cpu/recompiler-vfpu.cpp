@@ -303,6 +303,80 @@ template<u32 Op> auto Allegrex::vfpuRestPack(u32 d, u32 s, u32 size) -> void {
   for(u32 i : range(lanes)) vfpu.r[laneOf(d, i)] = out[i];
 }
 
+//vt4444.q, vt5551.q and vt5650.q (Op 0, 1, 2): VT4444() and the rest with the prefixes at rest. Every input lane is
+//read before any result is written.
+template<u32 Op> auto Allegrex::vfpuRestTile(u32 d, u32 s, u32) -> void {
+  u32 in[4], out[2];
+  for(u32 i : range(4)) in[i] = vfpu.r[laneOf(s, i)];
+  auto pack = [](u32 c) -> u32 {
+    if constexpr(Op == 0) return (c >> 4 & 0xf) | (c >> 8 & 0xf0) | (c >> 12 & 0xf00) | (c >> 16 & 0xf000);
+    if constexpr(Op == 1) return (c >> 3 & 0x1f) | (c >> 6 & 0x3e0) | (c >> 9 & 0x7c00) | (c >> 16 & 0x8000);
+    return (c >> 3 & 0x1f) | (c >> 5 & 0x7e0) | (c >> 8 & 0xf800);
+  };
+  out[0] = pack(in[0]) | pack(in[1]) << 16;
+  out[1] = pack(in[2]) | pack(in[3]) << 16;
+  for(u32 i : range(2)) vfpu.r[laneOf(d, i)] = out[i];
+}
+
+//vsat0 and vsat1 (OneNeg false and true): VSAT0() and VSAT1() with the prefixes at rest.
+template<u32 Size, bool OneNeg> auto Allegrex::vfpuRestSaturate(u32 d, u32 s, u32) -> void {
+  u32 in[Size], out[Size];
+  for(u32 i : range(Size)) in[i] = vfpu.r[laneOf(s, i)];
+  for(u32 i : range(Size)) {
+    u32 x = in[i];
+    if(FloatParts{x}.nan()) out[i] = x;
+    else if(!OneNeg) out[i] = x >> 31 ? 0 : vfpuOrder(x) > vfpuOrder(One) ? One : x;
+    else if(vfpuOrder(x) > vfpuOrder(One)) out[i] = One;
+    else if(vfpuOrder(x) < -vfpuOrder(One)) out[i] = One | 0x8000'0000;
+    else out[i] = x;
+  }
+  for(u32 i : range(Size)) vfpu.r[laneOf(d, i)] = out[i];
+}
+
+//vsgn: VSGN() with the prefixes at rest.
+template<u32 Size> auto Allegrex::vfpuRestSign(u32 d, u32 s, u32) -> void {
+  u32 in[Size], out[Size];
+  for(u32 i : range(Size)) in[i] = vfpu.r[laneOf(s, i)];
+  for(u32 i : range(Size)) {
+    s64 a = vfpuOrder(in[i]);
+    out[i] = a > 0 ? One : a < 0 ? One | 0x8000'0000 : 0;
+  }
+  for(u32 i : range(Size)) vfpu.r[laneOf(d, i)] = out[i];
+}
+
+//vsrt1-vsrt4.q (Op 1-4): VSRT() with the prefixes at rest.
+template<u32 Op> auto Allegrex::vfpuRestSort(u32 d, u32 s, u32) -> void {
+  u32 x[4], out[4];
+  for(u32 i : range(4)) x[i] = vfpu.r[laneOf(s, i)];
+  auto lower = [](u32 a, u32 b) { return vfpuOrder(b) < vfpuOrder(a) ? b : a; };
+  auto upper = [](u32 a, u32 b) { return vfpuOrder(a) < vfpuOrder(b) ? b : a; };
+  if constexpr(Op == 1) out[0] = lower(x[0], x[1]), out[1] = upper(x[0], x[1]), out[2] = lower(x[2], x[3]), out[3] = upper(x[2], x[3]);
+  if constexpr(Op == 2) out[0] = lower(x[0], x[3]), out[1] = lower(x[1], x[2]), out[2] = upper(x[1], x[2]), out[3] = upper(x[0], x[3]);
+  if constexpr(Op == 3) out[0] = upper(x[1], x[0]), out[1] = lower(x[1], x[0]), out[2] = upper(x[3], x[2]), out[3] = lower(x[3], x[2]);
+  if constexpr(Op == 4) out[0] = upper(x[3], x[0]), out[1] = upper(x[2], x[1]), out[2] = lower(x[2], x[1]), out[3] = lower(x[3], x[0]);
+  for(u32 i : range(4)) vfpu.r[laneOf(d, i)] = out[i];
+}
+
+//vsbz.s: VSBZ() with the prefixes at rest.
+auto Allegrex::vfpuRestSbz(u32 d, u32 s, u32) -> void {
+  u32 x = vfpu.r[laneOf(s, 0)];
+  u32 exponent = x >> 23 & 0xff;
+  bool keep = exponent == 0 || (exponent == 0xff && (x & 0x7f'ffff));
+  vfpu.r[laneOf(d, 0)] = keep ? x : (x & 0x007f'ffff) | One;
+}
+
+//vlgb: VLGB() with the prefixes at rest.
+template<u32 Size> auto Allegrex::vfpuRestLgb(u32 d, u32 s, u32) -> void {
+  u32 in[Size], out[Size];
+  for(u32 i : range(Size)) in[i] = vfpu.r[laneOf(s, i)];
+  for(u32 i : range(Size)) {
+    u32 x = in[i];
+    if(FloatParts{x}.nan()) out[i] = (x & 0x8000'0000) | 0x7f80'0000 | (x & 0xff) << 16;
+    else out[i] = vfpuBits(std::logb(vfpuFloat(x)));
+  }
+  for(u32 i : range(Size)) vfpu.r[laneOf(d, i)] = out[i];
+}
+
 //vcmovt and vcmovf: VCMOV() with the prefixes at rest, which, in the condition codes' bit 0-5 or each lane's own (6),
 //and whether on false (bit 3) in the last argument.
 template<u32 Size> auto Allegrex::vfpuRestConditionalMove(u32 d, u32 s, u32 which) -> void {
@@ -643,8 +717,24 @@ auto Allegrex::Recompiler::emitVFPU(u32 address, u32 instruction, u32 count, boo
     if(vt <= 0x02) each = 20 + vt;
     //vrcp, vrsq, vsin, vcos, vexp2, vlog2, vsqrt, vasin, vnrcp, vnsin, vrexp2
     if((vt >= 0x10 && vt <= 0x18) || vt == 0x1a || vt == 0x1c) each = 40 + vt - 0x10, restOnly = true;
+    if(vt == 0x04) helper = Sized(vfpuRestSaturate, false);  //vsat0
+    if(vt == 0x05) helper = Sized(vfpuRestSaturate, true);   //vsat1
     if(vt == 0x06) constant = true;                   //vzero
     if(vt == 0x07) constant = true, constants.fill(One);  //vone
+    if(vt == 0x36) helper = &Allegrex::vfpuRestSbz;   //vsbz
+    if(vt == 0x37) helper = Sized(vfpuRestLgb);       //vlgb
+    if(vt == 0x4a) helper = Sized(vfpuRestSign);      //vsgn
+    if(size == 4 && vt == 0x40) helper = &Allegrex::vfpuRestSort<1>;
+    if(size == 4 && vt == 0x41) helper = &Allegrex::vfpuRestSort<2>;
+    if(size == 4 && vt == 0x48) helper = &Allegrex::vfpuRestSort<3>;
+    if(size == 4 && vt == 0x49) helper = &Allegrex::vfpuRestSort<4>;
+    if(size == 4 && (vt == 0x59 || vt == 0x5a || vt == 0x5b)) {  //vt4444, vt5551, vt5650
+      if(vt == 0x59) helper = &Allegrex::vfpuRestTile<0>;
+      if(vt == 0x5a) helper = &Allegrex::vfpuRestTile<1>;
+      if(vt == 0x5b) helper = &Allegrex::vfpuRestTile<2>;
+      first = packLanes(self.vfpuLine(vd, 2));
+      second = packLanes(self.vfpuLine(vs, 4));
+    }
     if(vt == 0x03 && (size == 2 || size == 4)) {      //vidt (other sizes are reserved)
       constant = true;
       u32 position = vd & 3, start = lineOffset(vd, size);

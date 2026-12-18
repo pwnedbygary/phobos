@@ -105,10 +105,12 @@ static_assert(commandsIn(LightingCommands) == GE::KeptTransform::Lighting);
 auto GE::transformKept(bool skinned) -> Transform& {
   auto& k = keptTransform;
   auto& t = k.transform;
+  bool changed = !k.valid;
   auto renew = [&](u32* kept, const u32* now, u32 count, float* floats, bool valid) {
     if(valid && !std::memcmp(kept, now, count * 4)) return false;
     std::memcpy(kept, now, count * 4);
     toFloats(now, floats, count);
+    changed = true;
     return true;
   };
   auto gathered = [&](const auto& ranges, u32* kept) {
@@ -118,6 +120,7 @@ auto GE::transformKept(bool skinned) -> Transform& {
         same &= *kept == commands[command], *kept = commands[command];
       }
     }
+    if(!same) changed = true;
     return !same;
   };
   bool worldMoved = renew(k.world, world, 12, t.world, k.valid);
@@ -142,6 +145,7 @@ auto GE::transformKept(bool skinned) -> Transform& {
   if(gathered(SettingsCommands, k.settings)) settingsState(t);
   if(gathered(LightingCommands, k.lighting) || viewed) lightingState(t);
   k.valid = true;
+  if(changed) t.serial++;
   return t;
 }
 
@@ -322,7 +326,8 @@ static alwaysinline auto projectedFour(const GE::Transform& t, GE::f32x4 cx, GE:
   using s32x2 = s32 __attribute__((vector_size(8)));
   f32x4 x = cx * t.scale[0] / cw + t.center[0];
   f32x4 y = cy * t.scale[1] / cw + t.center[1];
-  f32x4 z = cz * t.scale[2] / cw + t.center[2];
+  f32x4 z = {};
+  if(!t.depthClamp) z = cz * t.scale[2] / cw + t.center[2];
   f32x4 depth = cz / cw;
   //(projected()'s cut, its test for the screen and pixels() for half the lanes: 0 and 1, or 2 and 3)
   auto cut = [](f32x4 position, u32 half) -> f64x2 {

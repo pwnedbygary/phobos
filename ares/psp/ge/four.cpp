@@ -31,25 +31,76 @@
 //pixels, in its own row, which only this thread draws meanwhile); one that isn't, each lane inside it by itself.
 //What isn't drawn here (points, lines, the jobs fourFriendly() turns down) is drawn a pixel at a time, as before.
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 static constexpr GE::s32x4 Lanes = {0, 1, 2, 3};
+
+#if defined(__aarch64__)
+static alwaysinline auto toNeon(GE::s32x4 v) -> int32x4_t {
+  int32x4_t r;
+  std::memcpy(&r, &v, sizeof(r));
+  return r;
+}
+static alwaysinline auto fromNeon(int32x4_t v) -> GE::s32x4 {
+  GE::s32x4 r;
+  std::memcpy(&r, &v, sizeof(r));
+  return r;
+}
+static alwaysinline auto toNeon(GE::u32x4 v) -> uint32x4_t {
+  uint32x4_t r;
+  std::memcpy(&r, &v, sizeof(r));
+  return r;
+}
+static alwaysinline auto fromNeon(uint32x4_t v) -> GE::u32x4 {
+  GE::u32x4 r;
+  std::memcpy(&r, &v, sizeof(r));
+  return r;
+}
+static alwaysinline auto toNeonF(GE::f32x4 v) -> float32x4_t {
+  float32x4_t r;
+  std::memcpy(&r, &v, sizeof(r));
+  return r;
+}
+static alwaysinline auto loadHalf4(const u8* p) -> GE::s32x4 {
+  uint16x4_t half = vld1_u16(reinterpret_cast<const u16*>(p));
+  return fromNeon(vreinterpretq_s32_u32(vmovl_u16(half)));
+}
+static alwaysinline auto storeHalf4(u8* p, GE::u32x4 v) -> void {
+  vst1_u16(reinterpret_cast<u16*>(p), vmovn_u32(toNeon(v)));
+}
+#endif
 
 static alwaysinline auto splatLanes(s32 value) -> GE::s32x4 { return GE::s32x4{} + value; }
 static alwaysinline auto anyLane(GE::s32x4 mask) -> bool {
+#if defined(__aarch64__)
+  return vmaxvq_u32(vreinterpretq_u32_s32(toNeon(mask))) != 0;
+#else
   u64 halves[2];
   std::memcpy(halves, &mask, sizeof(halves));
   return (halves[0] | halves[1]) != 0;
+#endif
 }
 //Lane by lane, yes where the mask's lane is set (all bits), else no.
 static alwaysinline auto pickLanes(GE::s32x4 mask, GE::s32x4 yes, GE::s32x4 no) -> GE::s32x4 {
+#if defined(__aarch64__)
+  return fromNeon(vbslq_s32(vreinterpretq_u32_s32(toNeon(mask)), toNeon(yes), toNeon(no)));
+#else
   return (yes & mask) | (no & ~mask);
+#endif
 }
 static alwaysinline auto pickLanes(GE::s32x4 mask, GE::f32x4 yes, GE::f32x4 no) -> GE::f32x4 {
   return (GE::f32x4)pickLanes(mask, (GE::s32x4)yes, (GE::s32x4)no);
 }
 //std::clamp() of each lane (whole numbers).
 static alwaysinline auto heldLanes(GE::s32x4 value, s32 low, s32 high) -> GE::s32x4 {
+#if defined(__aarch64__)
+  return fromNeon(vminq_s32(vmaxq_s32(toNeon(value), vdupq_n_s32(low)), vdupq_n_s32(high)));
+#else
   value = pickLanes(value < low, splatLanes(low), value);
   return pickLanes(value > high, splatLanes(high), value);
+#endif
 }
 //std::clamp() of each lane, as it treats floats: (value < low) ? low : (high < value) ? high : value, so that a lane
 //that isn't a number stays one.
@@ -60,9 +111,33 @@ static alwaysinline auto heldLanes(GE::f32x4 value, float low, float high) -> GE
 //s32(std::floor(value)) of each lane, for values within 2^31 of zero (texelAxis() holds them to 2^30). Cut toward
 //zero, then one less where that went up: the conversions are exact there, so this is the floor.
 static alwaysinline auto floorLanes(GE::f32x4 value) -> GE::s32x4 {
+#if defined(__aarch64__)
+  return fromNeon(vcvtq_s32_f32(vrndmq_f32(toNeonF(value))));
+#else
   GE::s32x4 cut = __builtin_convertvector(value, GE::s32x4);
   return cut + (__builtin_convertvector(cut, GE::f32x4) > value);  //(a comparison that holds is -1)
+#endif
 }
+
+//Pass 5: a sprite's per-column texture setup is the same for every band of rows it draws, so keep it per worker
+//thread and recompute it only when the job or any coordinate/axis input changes.
+namespace {
+struct SpriteColumns {
+  const GE::Job* job = nullptr;
+  const GE::Look* look = nullptr;
+  s32 firstX = 0, lastX = 0;
+  u32 width = 0, height = 0;
+  bool linear = false, divided = false, turned = false, clampU = false, clampV = false;
+  s32 columnStart = 0;
+  f64 columnFirst = 0, columnStep = 0;
+  s32 left = 0, right = 0, leftS = 0, rightS = 0, leftQ = 0, rightQ = 0;
+  float sUnit = 0, qUnit = 0;
+  alignas(16) s32 acrossFirst[1032], acrossSecond[1032], acrossFraction[1032], heldColumns[1032];
+  alignas(16) float reciprocals[1032];
+};
+}
+static thread_local SpriteColumns spriteColumnCache;
+
 //geReciprocal() (draw.cpp) of each lane, the same numbers, four at once but for the chords' table, read a lane at a
 //time. (Reading it once when all four lanes share a chord was slower on the RP6: the test costs more than it saves.)
 static alwaysinline auto reciprocalLanes(GE::f32x4 x) -> GE::f32x4 {
@@ -204,10 +279,20 @@ alwaysinline auto GE::depthFirst(const PixelState& p, s32 x, s32 y, Four& four) 
     //multiple of 4), and either rearrangement leaves an offset's low 5 bits as they are (memory.hpp).
     u32 at = Memory::vramOffset(Memory::depthCopy(Format),
                                 (p.depthBuffer + (y * p.depthStride + x) * 2) & (Memory::VRAMSize - 1));
+#if defined(__aarch64__)
+    if(four.full) {
+      four.depth = loadHalf4(memory.vram.data() + at);
+    } else {
+      u16 depths[4] = {};
+      for(u32 n = 0; n < 4; n++) if(four.inside[n]) std::memcpy(&depths[n], memory.vram.data() + at + n * 2, 2);
+      four.depth = GE::s32x4{depths[0], depths[1], depths[2], depths[3]};
+    }
+#else
     u16 depths[4] = {};
     if(four.full) std::memcpy(depths, memory.vram.data() + at, sizeof(depths));
     else for(u32 n = 0; n < 4; n++) if(four.inside[n]) std::memcpy(&depths[n], memory.vram.data() + at + n * 2, 2);
     four.depth = GE::s32x4{depths[0], depths[1], depths[2], depths[3]};
+#endif
     if(!p.clear) four.passed = passesLanes(p.depthFunction, four.z, four.depth);
     if(!p.clear && !p.stencilTest) four.live &= four.passed;
   }
@@ -232,7 +317,8 @@ static alwaysinline auto texelAxisLanes(GE::f32x4 coordinate, u32 size, bool cla
 //The texels at four pixels' texel axes (u and v: first, second, fraction), filtered or not, as sampleWith() takes
 //them, as four lanes each of red, green, blue and alpha. The texture is kept decoded (fourFriendly()); lanes not
 //live take the texture's first texel, as theirs may lie past the rows kept.
-alwaysinline auto GE::texelsFour(const Look& look, bool linear, s32x4 live, const s32x4 (&u)[3], const s32x4 (&v)[3],
+template<bool Linear, bool Coalesce>
+alwaysinline auto GE::texelsFour(const Look& look, s32x4 live, const s32x4 (&u)[3], const s32x4 (&v)[3],
                                  s32x4 (&texel)[4]) const -> void {
   auto& t = look.texture;
   s32 width = t.decodedWidth;
@@ -240,26 +326,59 @@ alwaysinline auto GE::texelsFour(const Look& look, bool linear, s32x4 live, cons
     s32x4 at = pickLanes(live, y * width + x, s32x4{});
     return u32x4{t.decoded[at[0]], t.decoded[at[1]], t.decoded[at[2]], t.decoded[at[3]]};
   };
-  if(!linear) {
+  if constexpr(!Linear) {
+    if constexpr(Coalesce) {
+      s32 x0 = u[0][0], y0 = v[0][0];
+      //Pass 5: all four lanes live, same row, four consecutive columns: one 16-byte load instead of four gathers.
+      s32x4 bad = (~live) | (u[0] != (x0 + Lanes)) | (v[0] != splatLanes(y0));
+      if(!anyLane(bad) && x0 >= 0 && x0 + 3 < width && u32(y0) < t.decodedRows) {
+        u32x4 texels;
+        std::memcpy(&texels, t.decoded + y0 * width + x0, sizeof(texels));
+        for(u32 n = 0; n < 4; n++) texel[n] = s32x4(texels >> n * 8 & 0xff);
+        return;
+      }
+    }
     u32x4 texels = gather(u[0], v[0]);
     for(u32 n = 0; n < 4; n++) texel[n] = s32x4(texels >> n * 8 & 0xff);
     return;
   }
   u32x4 topLeft, topRight, bottomLeft, bottomRight;
-  if(width >= 2 && !anyLane(live & (u[1] != u[0] + 1))) {
-    //Each right texel just after its left one (not repeated round, nor held at the edge): the two read at once.
-    //(Lanes not live read the first two texels, which a texture at least two wide has.)
-    s32x4 top = pickLanes(live, v[0] * width + u[0], s32x4{}), bottom = pickLanes(live, v[1] * width + u[0], s32x4{});
-    //(each lane's two texels read where they are: a lane not live reads the first two, which a texture two wide has)
-    topLeft = u32x4{t.decoded[top[0]], t.decoded[top[1]], t.decoded[top[2]], t.decoded[top[3]]};
-    topRight = u32x4{t.decoded[top[0] + 1], t.decoded[top[1] + 1], t.decoded[top[2] + 1], t.decoded[top[3] + 1]};
-    bottomLeft = u32x4{t.decoded[bottom[0]], t.decoded[bottom[1]], t.decoded[bottom[2]], t.decoded[bottom[3]]};
-    bottomRight = u32x4{t.decoded[bottom[0] + 1], t.decoded[bottom[1] + 1], t.decoded[bottom[2] + 1],
-                        t.decoded[bottom[3] + 1]};
-  } else {
-    topLeft = gather(u[0], v[0]), topRight = gather(u[1], v[0]);
-    bottomLeft = gather(u[0], v[1]), bottomRight = gather(u[1], v[1]);
+  auto fallback = [&] {
+    if(width >= 2 && !anyLane(live & (u[1] != u[0] + 1))) {
+      //Each right texel just after its left one (not repeated round, nor held at the edge): the two read at once.
+      //(Lanes not live read the first two texels, which a texture at least two wide has.)
+      s32x4 top = pickLanes(live, v[0] * width + u[0], s32x4{}), bottom = pickLanes(live, v[1] * width + u[0], s32x4{});
+      //(each lane's two texels read where they are: a lane not live reads the first two, which a texture two wide has)
+      topLeft = u32x4{t.decoded[top[0]], t.decoded[top[1]], t.decoded[top[2]], t.decoded[top[3]]};
+      topRight = u32x4{t.decoded[top[0] + 1], t.decoded[top[1] + 1], t.decoded[top[2] + 1], t.decoded[top[3] + 1]};
+      bottomLeft = u32x4{t.decoded[bottom[0]], t.decoded[bottom[1]], t.decoded[bottom[2]], t.decoded[bottom[3]]};
+      bottomRight = u32x4{t.decoded[bottom[0] + 1], t.decoded[bottom[1] + 1], t.decoded[bottom[2] + 1],
+                          t.decoded[bottom[3] + 1]};
+    } else {
+      topLeft = gather(u[0], v[0]), topRight = gather(u[1], v[0]);
+      bottomLeft = gather(u[0], v[1]), bottomRight = gather(u[1], v[1]);
+    }
+  };
+  bool coalesced = false;
+  if constexpr(Coalesce) {
+    //Pass 5: all four lanes live and their texels span five consecutive columns on two fixed rows: two 16-byte loads
+    //per row (at +0 and +1) give left and right texels, cutting sixteen scalar loads to four vector loads.
+    s32 ux = u[0][0], vy0 = v[0][0], vy1 = v[1][0];
+    s32x4 bad = (~live) | (u[0] != (ux + Lanes)) | (u[1] != (ux + 1 + Lanes)) |
+                (v[0] != splatLanes(vy0)) | (v[1] != splatLanes(vy1));
+    if(!anyLane(bad) && ux >= 0 && ux + 4 < width && u32(vy0) < t.decodedRows && u32(vy1) < t.decodedRows) {
+      auto load4 = [&](s32 at) -> u32x4 {
+        u32x4 value;
+        std::memcpy(&value, t.decoded + at, sizeof(value));
+        return value;
+      };
+      s32 topAt = vy0 * width + ux, bottomAt = vy1 * width + ux;
+      topLeft = load4(topAt), topRight = load4(topAt + 1);
+      bottomLeft = load4(bottomAt), bottomRight = load4(bottomAt + 1);
+      coalesced = true;
+    }
   }
+  if(!coalesced) fallback();
   //filtered(): the top two blended across, then the bottom two, then those two down, each step dropping its
   //fraction; two channels side by side in each lane's 32 bits (red and blue, then green and alpha), 16 bits each, as
   //filtered() has four in 64: a channel times sixteenths stays below 4096, so none spills into the next, and each
@@ -293,11 +412,13 @@ alwaysinline auto GE::texelsFour(const Look& look, bool linear, s32x4 live, cons
 
 //The texture function (textureFunctionWith(), texture.cpp) lane by lane, on the pixels' colors and their texels,
 //each channel held to 0-255 at the end as pack() holds it. (Every sum stays below 2^18.)
-alwaysinline auto GE::combineFour(const Look& look, s32x4 (&color)[4], const s32x4 (&texel)[4]) const -> void {
-  s32x4 fragmentAlpha = color[3], texelAlpha = texel[3];
-  s32x4 alpha = look.withAlpha ? (fragmentAlpha + 1) * texelAlpha >> 8 : fragmentAlpha;
+//All other texture functions and doubled modes: kept out of line so the hot MODULATE/REPLACE paths stay tiny.
+[[gnu::noinline]] static auto combineFourOther(const GE::Look& look, GE::s32x4 (&color)[4],
+                                               const GE::s32x4 (&texel)[4]) -> void {
+  GE::s32x4 fragmentAlpha = color[3], texelAlpha = texel[3];
+  GE::s32x4 alpha = look.withAlpha ? (fragmentAlpha + 1) * texelAlpha >> 8 : fragmentAlpha;
   s32 twice = look.doubled ? 2 : 1, down = look.doubled ? 7 : 8;
-  s32x4 out[3];
+  GE::s32x4 out[3];
   switch(look.function) {
   case 0:
     //(the doubled texture's own scaling is the shift's (down is 7 then, 8 otherwise): a shift, not a multiply)
@@ -327,12 +448,32 @@ alwaysinline auto GE::combineFour(const Look& look, s32x4 (&color)[4], const s32
   color[3] = heldLanes(alpha, 0, 255);
 }
 
+//The texture function (textureFunctionWith(), texture.cpp) lane by lane, on the pixels' colors and their texels,
+//each channel held to 0-255 at the end as pack() holds it. (Every sum stays below 2^18.) Inlines MODULATE and
+//REPLACE, the two dominant PSP modes, with no indirect call; everything else is out of line.
+alwaysinline auto GE::combineFour(const Look& look, s32x4 (&color)[4], const s32x4 (&texel)[4]) const -> void {
+  if(look.function == 0 && !look.doubled) {
+    s32x4 fragmentAlpha = color[3], texelAlpha = texel[3];
+    s32x4 alpha = look.withAlpha ? (fragmentAlpha + 1) * texelAlpha >> 8 : fragmentAlpha;
+    s32x4 out[3];
+    for(u32 n = 0; n < 3; n++) out[n] = (color[n] + 1) * texel[n] >> 8;
+    for(u32 n = 0; n < 3; n++) color[n] = heldLanes(out[n], 0, 255);
+    color[3] = heldLanes(alpha, 0, 255);
+  } else if(look.function == 3 && !look.doubled) {
+    for(u32 n = 0; n < 3; n++) color[n] = texel[n];
+    color[3] = look.withAlpha ? texel[3] : color[3];
+  } else {
+    combineFourOther(look, color, texel);
+  }
+}
+
 //The pixel pipeline (drawPixelAs(), pixel.cpp) for four pixels whose color, depth and fog are worked out, and which
 //depthFirst() has seen: the alpha test, fog, the color test, the stencil test, the depth written, blending, dithering,
 //the logic operation and the frame buffer written, lane by lane. All four lanes are written at once, those dropped with the very bytes
 //they had (or their stencil changed, by the stencil test).
 template<u32 Format, GE::FourBlend Blend, bool Stencil, bool Clear, bool Fast>
-alwaysinline auto GE::pixelsFour(const PixelState& p, s32 x, s32 y, Four& four) -> void {
+alwaysinline auto GE::pixelsFour(const PixelState& p, s32 x, s32 y, Four& four, const s32x4 (&fogColor)[3],
+                                 const s32x4 (&fixedA)[3], const s32x4 (&fixedB)[3], const s32x4& ditherRow) -> void {
   constexpr u32 bytes = Format == 3 ? 4 : 2;
   constexpr u32 colorBits = Format == 0 ? 0xffff : Format == 1 ? 0x7fff : Format == 2 ? 0x0fff : 0x00ff'ffff;
   constexpr u32 stencilBits = (Format == 3 ? 0xffff'ffff : 0xffff) & ~colorBits;
@@ -344,6 +485,12 @@ alwaysinline auto GE::pixelsFour(const PixelState& p, s32 x, s32 y, Four& four) 
     u32 offset = Memory::vramOffset(Memory::depthCopy(Format),
                                     (p.depthBuffer + (y * p.depthStride + x) * 2) & (Memory::VRAMSize - 1));
     s32x4 depth = pickLanes(four.live, four.z, four.depth);
+#if defined(__aarch64__)
+    if(four.full) {
+      storeHalf4(vram + offset, u32x4(depth));
+      return;
+    }
+#endif
     u16 depths[4] = {u16(depth[0]), u16(depth[1]), u16(depth[2]), u16(depth[3])};
     if(four.full) std::memcpy(vram + offset, depths, sizeof(depths));
     else for(u32 n = 0; n < 4; n++) if(four.live[n]) std::memcpy(vram + offset + n * 2, &depths[n], 2);
@@ -361,9 +508,13 @@ alwaysinline auto GE::pixelsFour(const PixelState& p, s32 x, s32 y, Four& four) 
     if(four.full && bytes == 4) {
       std::memcpy(&old, vram + at, 16);
     } else if(four.full) {
+#if defined(__aarch64__)
+      old = u32x4(loadHalf4(vram + at));
+#else
       u16 halves[4];
       std::memcpy(halves, vram + at, 8);
       old = u32x4{halves[0], halves[1], halves[2], halves[3]};
+#endif
     } else {
       u32 pixels[4] = {};
       for(u32 n = 0; n < 4; n++) {
@@ -379,8 +530,12 @@ alwaysinline auto GE::pixelsFour(const PixelState& p, s32 x, s32 y, Four& four) 
     if(four.full) {
       if constexpr(bytes == 4) std::memcpy(vram + at, &pixel, 16);
       else {
+#if defined(__aarch64__)
+        storeHalf4(vram + at, pixel);
+#else
         u16 halves[4] = {u16(pixel[0]), u16(pixel[1]), u16(pixel[2]), u16(pixel[3])};
         std::memcpy(vram + at, halves, 8);
+#endif
       }
       return;
     }
@@ -418,6 +573,7 @@ alwaysinline auto GE::pixelsFour(const PixelState& p, s32 x, s32 y, Four& four) 
       if(p.clearDepth) writeDepth();
       u32 keep = p.writeMask | (p.clearColor ? 0 : colorBits) | (p.clearAlpha ? 0 : stencilBits);
       if(keep == (bytes == 4 ? u32(0xffff'ffff) : u32(0xffff))) return;  //all bits kept: the pixels stay as they were
+      if(keep == 0 && (!four.full || !anyLane(~four.live))) return storePixels(narrow(color), four.live);
       u32x4 old = loadOld(four.inside);
       u32x4 pixel = (narrow(color) & ~keep) | (old & keep);
       pixel = u32x4(pickLanes(four.live, s32x4(pixel), s32x4(old)));
@@ -430,7 +586,7 @@ alwaysinline auto GE::pixelsFour(const PixelState& p, s32 x, s32 y, Four& four) 
     if(!anyLane(four.live)) return;
     if(p.fog) {
       for(u32 n = 0; n < 3; n++) {
-        color[n] = (color[n] * four.fog + s32(channel(p.fogColor, n)) * (255 - four.fog) + 255) >> 8;
+        color[n] = (color[n] * four.fog + fogColor[n] * (255 - four.fog) + 255) >> 8;
       }
     }
     //The frame buffer's old pixels are loaded only where this path reads them: blending, the stencil test and
@@ -461,35 +617,35 @@ alwaysinline auto GE::pixelsFour(const PixelState& p, s32 x, s32 y, Four& four) 
       rgb[3] = stencil;
     }
     if constexpr(Blend != FourBlend::None) {
+      [[maybe_unused]] s32x4 alpha2 = alpha * 2 + 1, invAlpha2 = (255 - alpha) * 2 + 1;
       for(u32 n = 0; n < 3; n++) {
         s32x4 s = color[n], d = oldRgb[n];
         s32x4 sourceTerm, destinationTerm;
         if constexpr(Blend == FourBlend::SrcAlpha) {
-          s32x4 sAlpha2 = alpha * 2 + 1, dAlpha2 = (255 - alpha) * 2 + 1;
-          sourceTerm = (s * 2 + 1) * sAlpha2 >> 10;
-          destinationTerm = (d * 2 + 1) * dAlpha2 >> 10;
+          sourceTerm = (s * 2 + 1) * alpha2 >> 10;
+          destinationTerm = (d * 2 + 1) * invAlpha2 >> 10;
         } else if constexpr(Blend == FourBlend::FixedFixedAdd) {
-          s32x4 fA = splatLanes(channel(p.fixedA, n)), fB = splatLanes(channel(p.fixedB, n));
+          s32x4 fA = fixedA[n], fB = fixedB[n];
           sourceTerm = (s * 2 + 1) * (fA * 2 + 1) >> 10;
           destinationTerm = (d * 2 + 1) * (fB * 2 + 1) >> 10;
         } else if constexpr(Blend == FourBlend::SrcAlphaFixedAdd) {
-          s32x4 fB = splatLanes(channel(p.fixedB, n));
-          sourceTerm = (s * 2 + 1) * (alpha * 2 + 1) >> 10;
+          s32x4 fB = fixedB[n];
+          sourceTerm = (s * 2 + 1) * alpha2 >> 10;
           destinationTerm = (d * 2 + 1) * (fB * 2 + 1) >> 10;
         } else if constexpr(Blend == FourBlend::FixedInvSrcColorAdd) {
-          s32x4 fA = splatLanes(channel(p.fixedA, n));
+          s32x4 fA = fixedA[n];
           sourceTerm = (s * 2 + 1) * (fA * 2 + 1) >> 10;
           destinationTerm = (d * 2 + 1) * ((255 - s) * 2 + 1) >> 10;
         } else if constexpr(Blend == FourBlend::FixedSrcAlphaAdd) {
-          s32x4 fA = splatLanes(channel(p.fixedA, n));
+          s32x4 fA = fixedA[n];
           sourceTerm = (s * 2 + 1) * (fA * 2 + 1) >> 10;
-          destinationTerm = (d * 2 + 1) * (alpha * 2 + 1) >> 10;
+          destinationTerm = (d * 2 + 1) * alpha2 >> 10;
         } else if constexpr(Blend == FourBlend::FixedInvSrcAlphaAdd) {
-          s32x4 fA = splatLanes(channel(p.fixedA, n));
+          s32x4 fA = fixedA[n];
           sourceTerm = (s * 2 + 1) * (fA * 2 + 1) >> 10;
-          destinationTerm = (d * 2 + 1) * ((255 - alpha) * 2 + 1) >> 10;
+          destinationTerm = (d * 2 + 1) * invAlpha2 >> 10;
         } else if constexpr(Blend == FourBlend::DstColorFixedAdd) {
-          s32x4 fB = splatLanes(channel(p.fixedB, n));
+          s32x4 fB = fixedB[n];
           sourceTerm = (s * 2 + 1) * (d * 2 + 1) >> 10;
           destinationTerm = (d * 2 + 1) * (fB * 2 + 1) >> 10;
         } else {  //DstColorSrcColorAdd
@@ -500,9 +656,7 @@ alwaysinline auto GE::pixelsFour(const PixelState& p, s32 x, s32 y, Four& four) 
       }
     }
     if(p.dither) {
-      const s32* row = &p.ditherMatrix[(y & 3) * 4];
-      s32x4 dither = {row[0], row[1], row[2], row[3]};
-      for(u32 n = 0; n < 3; n++) rgb[n] += dither;
+      for(u32 n = 0; n < 3; n++) rgb[n] += ditherRow;
     }
     if(Blend != FourBlend::None || p.dither) {
       for(u32 n = 0; n < 3; n++) rgb[n] = heldLanes(rgb[n], 0, 255);
@@ -532,7 +686,7 @@ alwaysinline auto GE::pixelsFour(const PixelState& p, s32 x, s32 y, Four& four) 
   }
   if(p.fog) {  //(color * fog + fog color * (255 - fog) + 255 stays below 65536, and shifted, below 256)
     for(u32 n = 0; n < 3; n++) {
-      color[n] = (color[n] * four.fog + s32(channel(p.fogColor, n)) * (255 - four.fog) + 255) >> 8;
+      color[n] = (color[n] * four.fog + fogColor[n] * (255 - four.fog) + 255) >> 8;
     }
   }
   if(p.colorTest && p.colorFunction != 1) {
@@ -579,7 +733,7 @@ alwaysinline auto GE::pixelsFour(const PixelState& p, s32 x, s32 y, Four& four) 
   s32x4 rgb[4] = {color[0], color[1], color[2], stencil};
   if(p.blend) {
     s32x4 sourceAlpha = alpha, destinationAlpha = oldColor[3];
-    auto factors = [&](u32 which, const s32x4 (&other)[4], u32 fixed, s32x4 (&factor)[3]) {
+    auto factors = [&](u32 which, const s32x4 (&other)[4], const s32x4 (&fixed)[3], s32x4 (&factor)[3]) {
       switch(which) {
       case 0: for(u32 n = 0; n < 3; n++) factor[n] = other[n]; return;
       case 1: for(u32 n = 0; n < 3; n++) factor[n] = 255 - other[n]; return;
@@ -592,11 +746,11 @@ alwaysinline auto GE::pixelsFour(const PixelState& p, s32 x, s32 y, Four& four) 
       case 8: factor[0] = factor[1] = factor[2] = 2 * destinationAlpha; return;
       case 9: factor[0] = factor[1] = factor[2] = 255 - heldLanes(2 * destinationAlpha, 0, 255); return;
       }
-      for(u32 n = 0; n < 3; n++) factor[n] = splatLanes(channel(fixed, n));
+      for(u32 n = 0; n < 3; n++) factor[n] = fixed[n];
     };
     s32x4 sourceFactor[3], destinationFactor[3];
-    factors(p.blendSource, oldColor, p.fixedA, sourceFactor);
-    factors(p.blendDestination, color, p.fixedB, destinationFactor);
+    factors(p.blendSource, oldColor, fixedA, sourceFactor);
+    factors(p.blendDestination, color, fixedB, destinationFactor);
     //(each term's product is at most 511 * 1021, well inside 32 bits)
     for(u32 n = 0; n < 3; n++) {
       s32x4 s = color[n], d = oldColor[n];
@@ -614,9 +768,7 @@ alwaysinline auto GE::pixelsFour(const PixelState& p, s32 x, s32 y, Four& four) 
     }
   }
   if(p.dither) {  //(the four starts on a multiple of four: lane n is column n of the matrix)
-    const s32* row = &p.ditherMatrix[(y & 3) * 4];
-    s32x4 dither = {row[0], row[1], row[2], row[3]};
-    for(u32 n = 0; n < 3; n++) rgb[n] += dither;
+    for(u32 n = 0; n < 3; n++) rgb[n] += ditherRow;
   }
   for(u32 n = 0; n < 3; n++) rgb[n] = heldLanes(rgb[n], 0, 255);
   if(p.logicOp) for(u32 n = 0; n < 3; n++) rgb[n] = logicLanes(p.logic, rgb[n], oldColor[n]);
@@ -638,27 +790,42 @@ auto GE::spriteFoursAs(const Job& job, s32 fromY, s32 toY) -> void {
   s32 firstX = job.firstX & ~3, columns = ((job.lastX | 3) - firstX + 1);  //(the fours' columns)
   bool textured = look.textured, divided = s.divided && textured;
   //the columns' texel axes across x, and in 3D their R(q) and whether it's held (as spriteRows() works them out,
-  //for the extra columns of the first and last fours too)
-  alignas(16) s32 acrossFirst[1032], acrossSecond[1032], acrossFraction[1032], heldColumns[1032];
-  alignas(16) float reciprocals[1032];
+  //for the extra columns of the first and last fours too); kept per thread across bands when nothing changed
   if(textured) {
-    for(s32 x = firstX; x < firstX + columns; x++) {
-      TexelAxis axis;
-      if(divided) {
-        s32 q = spriteAt(s.leftQ, s.rightQ, x, s.left, s.right);
-        float reciprocal = q > 0 ? geReciprocal(float(q) * s.qUnit) : 0.0f;
-        float acrossX = q > 0 ? trunc24(f64(spriteAt(s.leftS, s.rightS, x, s.left, s.right)) * s.sUnit * reciprocal)
-                              : HeldCoordinate;
-        axis = s.turned ? texelAxis(acrossX, t.height, t.clampV, job.linear)
-                        : texelAxis(acrossX, t.width, t.clampU, job.linear);
-        reciprocals[x - firstX] = reciprocal, heldColumns[x - firstX] = q <= 0 ? -1 : 0;
-      } else {
-        float column = spriteAxis(s.columnFirst, s.columnStep, s.columnStart, x);
-        axis = s.turned ? texelAxis(column, t.height, t.clampV, job.linear)
-                        : texelAxis(column, t.width, t.clampU, job.linear);
+    auto& cache = spriteColumnCache;
+    bool reuse = cache.job == &job && cache.look == &look && cache.firstX == firstX && cache.lastX == job.lastX &&
+                 cache.linear == job.linear && cache.divided == divided && cache.turned == s.turned &&
+                 cache.width == t.width && cache.height == t.height && cache.clampU == t.clampU &&
+                 cache.clampV == t.clampV && cache.columnFirst == s.columnFirst &&
+                 cache.columnStep == s.columnStep && cache.columnStart == s.columnStart && cache.left == s.left &&
+                 cache.right == s.right && cache.leftS == s.leftS && cache.rightS == s.rightS &&
+                 cache.leftQ == s.leftQ && cache.rightQ == s.rightQ && cache.sUnit == s.sUnit &&
+                 cache.qUnit == s.qUnit;
+    if(!reuse) {
+      cache.job = &job, cache.look = &look, cache.firstX = firstX, cache.lastX = job.lastX;
+      cache.linear = job.linear, cache.divided = divided, cache.turned = s.turned;
+      cache.width = t.width, cache.height = t.height, cache.clampU = t.clampU, cache.clampV = t.clampV;
+      cache.columnFirst = s.columnFirst, cache.columnStep = s.columnStep, cache.columnStart = s.columnStart;
+      cache.left = s.left, cache.right = s.right, cache.leftS = s.leftS, cache.rightS = s.rightS;
+      cache.leftQ = s.leftQ, cache.rightQ = s.rightQ, cache.sUnit = s.sUnit, cache.qUnit = s.qUnit;
+      for(s32 x = firstX; x < firstX + columns; x++) {
+        TexelAxis axis;
+        if(divided) {
+          s32 q = spriteAt(s.leftQ, s.rightQ, x, s.left, s.right);
+          float reciprocal = q > 0 ? geReciprocal(float(q) * s.qUnit) : 0.0f;
+          float acrossX = q > 0 ? trunc24(f64(spriteAt(s.leftS, s.rightS, x, s.left, s.right)) * s.sUnit * reciprocal)
+                                : HeldCoordinate;
+          axis = s.turned ? texelAxis(acrossX, t.height, t.clampV, job.linear)
+                          : texelAxis(acrossX, t.width, t.clampU, job.linear);
+          cache.reciprocals[x - firstX] = reciprocal, cache.heldColumns[x - firstX] = q <= 0 ? -1 : 0;
+        } else {
+          float column = spriteAxis(s.columnFirst, s.columnStep, s.columnStart, x);
+          axis = s.turned ? texelAxis(column, t.height, t.clampV, job.linear)
+                          : texelAxis(column, t.width, t.clampU, job.linear);
+        }
+        cache.acrossFirst[x - firstX] = axis.first, cache.acrossSecond[x - firstX] = axis.second;
+        cache.acrossFraction[x - firstX] = axis.fraction;
       }
-      acrossFirst[x - firstX] = axis.first, acrossSecond[x - firstX] = axis.second;
-      acrossFraction[x - firstX] = axis.fraction;
     }
   }
   s32x4 baseColor[4], shine[3];
@@ -666,6 +833,101 @@ auto GE::spriteFoursAs(const Job& job, s32 fromY, s32 toY) -> void {
   for(u32 n = 0; n < 3; n++) shine[n] = splatLanes(channel(s.specular, n));
   u32 downSize = s.turned ? t.width : t.height;
   bool downClamp = s.turned ? t.clampU : t.clampV;
+  //Pass 5: constant-color rectangle row fill (clear or opaque full-write, no tests/blend/dither/logic/fog): fill
+  //aligned four/eight-pixel runs with wide stores, scalar at the left/right edges, and depth per four-aligned group.
+  constexpr u32 colorBits = Format == 0 ? 0xffff : Format == 1 ? 0x7fff : Format == 2 ? 0x0fff : 0x00ff'ffff;
+  constexpr u32 stencilBits = (Format == 3 ? 0xffff'ffff : 0xffff) & ~colorBits;
+  constexpr u32 bytes = Format == 3 ? 4 : 2;
+  bool fillRow = !textured && p.writeMask == 0 &&
+                 (p.clear ? (p.clearColor && (p.clearAlpha || stencilBits == 0) && !p.depthRange)
+                          : (!p.dither && !p.logicOp && !p.alphaTest && !p.colorTest && !p.stencilTest &&
+                             !p.blend && !p.fog && !p.depthRange && !p.depthTest && stencilBits == 0));
+  bool fillDepth = p.clear ? p.clearDepth : p.depthWrite;
+  if(fillRow && fillDepth) {
+    u64 colorLow = p.frameBuffer + (u64(job.firstY) * p.stride + job.firstX) * bytes;
+    u64 colorHigh = p.frameBuffer + (u64(job.lastY) * p.stride + job.lastX) * bytes + bytes - 1;
+    u64 depthLow = p.depthBuffer + (u64(job.firstY) * p.depthStride + job.firstX) * 2;
+    u64 depthHigh = p.depthBuffer + (u64(job.lastY) * p.depthStride + job.lastX) * 2 + 1;
+    depthLow &= ~0x3fffull, depthHigh |= 0x3fff;  //(each 16 KiB rearranged: memory.hpp)
+    if(depthHigh >= Memory::VRAMSize || (depthLow <= colorHigh && colorLow <= depthHigh)) fillRow = false;
+  }
+  if(fillRow) {
+    s32 fillRgb[4];
+    for(u32 n = 0; n < 4; n++) fillRgb[n] = channel(s.color, n);
+    if(s.specular) for(u32 n = 0; n < 3; n++) fillRgb[n] = std::min(255, fillRgb[n] + channel(s.specular, n));
+    u32 fillPixel;
+    if constexpr(Format == 0) {
+      fillPixel = u32(fillRgb[0]) >> 3 | u32(fillRgb[1]) >> 2 << 5 | u32(fillRgb[2]) >> 3 << 11;
+    } else if constexpr(Format == 1) {
+      fillPixel = u32(fillRgb[0]) >> 3 | u32(fillRgb[1]) >> 3 << 5 | u32(fillRgb[2]) >> 3 << 10 |
+                  u32(fillRgb[3]) >> 7 << 15;
+    } else if constexpr(Format == 2) {
+      fillPixel = u32(fillRgb[0]) >> 4 | u32(fillRgb[1]) >> 4 << 4 | u32(fillRgb[2]) >> 4 << 8 |
+                  u32(fillRgb[3]) >> 4 << 12;
+    } else {
+      fillPixel = u32(fillRgb[0]) | u32(fillRgb[1]) << 8 | u32(fillRgb[2]) << 16 | u32(fillRgb[3]) << 24;
+    }
+    u16 fillZ = u16(s.z);
+    u8* vram = memory.vram.data();
+    for(s32 y = firstY; y <= lastY; y++) {
+      s32 x = job.firstX;
+      auto putColor = [&](s32 px) {
+        u32 at = (p.frameBuffer + (y * p.stride + px) * bytes) & (Memory::VRAMSize - 1);
+        if constexpr(bytes == 4) std::memcpy(vram + at, &fillPixel, 4);
+        else { u16 half = u16(fillPixel); std::memcpy(vram + at, &half, 2); }
+      };
+      auto putDepth = [&](s32 px) {
+        s32 group = px & ~3;
+        u32 offset = Memory::vramOffset(Memory::depthCopy(Format),
+                                        (p.depthBuffer + (y * p.depthStride + group) * 2) & (Memory::VRAMSize - 1));
+        offset += u32(px - group) * 2;
+        std::memcpy(vram + offset, &fillZ, 2);
+      };
+      auto putDepth4 = [&](s32 px) {
+        u32 offset = Memory::vramOffset(Memory::depthCopy(Format),
+                                        (p.depthBuffer + (y * p.depthStride + px) * 2) & (Memory::VRAMSize - 1));
+        u16 depths[4] = {fillZ, fillZ, fillZ, fillZ};
+        std::memcpy(vram + offset, depths, sizeof(depths));
+      };
+      for(; x <= job.lastX && (x & 3); x++) {
+        putColor(x);
+        if(fillDepth) putDepth(x);
+      }
+      for(; x + 3 <= job.lastX; x += 4) {
+        if constexpr(bytes == 2) {
+          if(x + 7 <= job.lastX) {
+            u32 at = (p.frameBuffer + (y * p.stride + x) * 2) & (Memory::VRAMSize - 1);
+            u16 halves[8] = {u16(fillPixel), u16(fillPixel), u16(fillPixel), u16(fillPixel),
+                             u16(fillPixel), u16(fillPixel), u16(fillPixel), u16(fillPixel)};
+            std::memcpy(vram + at, halves, 16);
+            if(fillDepth) { putDepth4(x); putDepth4(x + 4); }
+            x += 4;
+          } else {
+            u32 at = (p.frameBuffer + (y * p.stride + x) * 2) & (Memory::VRAMSize - 1);
+            u16 halves[4] = {u16(fillPixel), u16(fillPixel), u16(fillPixel), u16(fillPixel)};
+            std::memcpy(vram + at, halves, 8);
+            if(fillDepth) putDepth4(x);
+          }
+        } else {
+          u32 at = (p.frameBuffer + (y * p.stride + x) * 4) & (Memory::VRAMSize - 1);
+          u32 words[4] = {fillPixel, fillPixel, fillPixel, fillPixel};
+          std::memcpy(vram + at, words, 16);
+          if(fillDepth) putDepth4(x);
+        }
+      }
+      for(; x <= job.lastX; x++) {
+        putColor(x);
+        if(fillDepth) putDepth(x);
+      }
+    }
+    return;
+  }
+  s32x4 fogColor[3] = {}, fixedA[3] = {}, fixedB[3] = {};
+  if(p.fog) for(u32 n = 0; n < 3; n++) fogColor[n] = splatLanes(channel(p.fogColor, n));
+  if(p.blend) for(u32 n = 0; n < 3; n++) {
+    fixedA[n] = splatLanes(channel(p.fixedA, n));
+    fixedB[n] = splatLanes(channel(p.fixedB, n));
+  }
   for(s32 y = firstY; y <= lastY; y++) {
     s32x4 downAxis[3] = {};
     s32 downT = 0;
@@ -676,6 +938,11 @@ auto GE::spriteFoursAs(const Job& job, s32 fromY, s32 toY) -> void {
       TexelAxis axis = texelAxis(row, downSize, downClamp, job.linear);
       downAxis[0] = splatLanes(axis.first), downAxis[1] = splatLanes(axis.second);
       downAxis[2] = splatLanes(axis.fraction);
+    }
+    s32x4 ditherRow{};
+    if(p.dither) {
+      const s32* row = &p.ditherMatrix[(y & 3) * 4];
+      ditherRow = s32x4{row[0], row[1], row[2], row[3]};
     }
     for(s32 x = firstX; x <= job.lastX; x += 4) {
       Four four;
@@ -696,20 +963,25 @@ auto GE::spriteFoursAs(const Job& job, s32 fromY, s32 toY) -> void {
       if(textured) {
         u32 at = x - firstX;
         s32x4 acrossAxis[3];
-        std::memcpy(&acrossAxis[0], acrossFirst + at, 16);
-        std::memcpy(&acrossAxis[1], acrossSecond + at, 16);
-        std::memcpy(&acrossAxis[2], acrossFraction + at, 16);
+        std::memcpy(&acrossAxis[0], spriteColumnCache.acrossFirst + at, 16);
+        std::memcpy(&acrossAxis[1], spriteColumnCache.acrossSecond + at, 16);
+        std::memcpy(&acrossAxis[2], spriteColumnCache.acrossFraction + at, 16);
         if(divided) {  //t times each column's R(q), or held (spriteRows())
           f32x4 reciprocal;
           s32x4 held;
-          std::memcpy(&reciprocal, reciprocals + at, 16);
-          std::memcpy(&held, heldColumns + at, 16);
+          std::memcpy(&reciprocal, spriteColumnCache.reciprocals + at, 16);
+          std::memcpy(&held, spriteColumnCache.heldColumns + at, 16);
           f32x4 downY = pickLanes(held, f32x4{} + HeldCoordinate, productLanes(splatLanes(downT), s.tUnit, reciprocal));
           texelAxisLanes(downY, downSize, downClamp, job.linear, downAxis);
         }
         s32x4 texel[4];
-        if(s.turned) texelsFour(look, job.linear, four.live, downAxis, acrossAxis, texel);
-        else texelsFour(look, job.linear, four.live, acrossAxis, downAxis, texel);
+        if(s.turned) {
+          if(job.linear) texelsFour<true, true>(look, four.live, downAxis, acrossAxis, texel);
+          else texelsFour<false, true>(look, four.live, downAxis, acrossAxis, texel);
+        } else {
+          if(job.linear) texelsFour<true, true>(look, four.live, acrossAxis, downAxis, texel);
+          else texelsFour<false, true>(look, four.live, acrossAxis, downAxis, texel);
+        }
         combineFour(look, four.color, texel);
       }
       if(s.specular) {
@@ -718,7 +990,7 @@ auto GE::spriteFoursAs(const Job& job, s32 fromY, s32 toY) -> void {
       if(p.fog) {  //fogAt(): the right half's fog from the middle column on
         four.fog = pickLanes(column * 16 + 8 + 1 >= s.middle, splatLanes(s.rightFog), splatLanes(s.leftFog));
       }
-      pixelsFour<Format, Blend, Stencil, Clear, Fast>(p, x, y, four);
+      pixelsFour<Format, Blend, Stencil, Clear, Fast>(p, x, y, four, fogColor, fixedA, fixedB, ditherRow);
     }
   }
 }
@@ -743,13 +1015,14 @@ alwaysinline auto GE::foursDispatch(const Job& job, s32 fromY, s32 toY) -> void 
   if(p.blendOperation == 0) {
     u32 source = p.blendSource, destination = p.blendDestination;
     if(source == 2 && destination == 3) {
-      if(!p.stencilTest) return run(FourChoice<FourBlend::SrcAlpha, false, false, true>{});
+      if(p.stencilTest) return run(FourChoice<FourBlend::SrcAlpha, true, false, true>{});
+      return run(FourChoice<FourBlend::SrcAlpha, false, false, true>{});
     } else if(source >= 10 && destination >= 10) {
-      if(!p.stencilTest) return run(FourChoice<FourBlend::FixedFixedAdd, false, false, true>{});
-      return run(FourChoice<FourBlend::FixedFixedAdd, true, false, true>{});
+      if(p.stencilTest) return run(FourChoice<FourBlend::FixedFixedAdd, true, false, true>{});
+      return run(FourChoice<FourBlend::FixedFixedAdd, false, false, true>{});
     } else if(source == 2 && destination >= 10) {
-      if(!p.stencilTest) return run(FourChoice<FourBlend::SrcAlphaFixedAdd, false, false, true>{});
-      return run(FourChoice<FourBlend::SrcAlphaFixedAdd, true, false, true>{});
+      if(p.stencilTest) return run(FourChoice<FourBlend::SrcAlphaFixedAdd, true, false, true>{});
+      return run(FourChoice<FourBlend::SrcAlphaFixedAdd, false, false, true>{});
     } else if(!p.stencilTest) {
       if(source >= 10 && destination == 1) return run(FourChoice<FourBlend::FixedInvSrcColorAdd, false, false, true>{});
       if(source >= 10 && destination == 2) return run(FourChoice<FourBlend::FixedSrcAlphaAdd, false, false, true>{});
@@ -800,6 +1073,12 @@ auto GE::triangleFoursAs(const Job& job, s32 fromY, s32 toY) -> void {
   for(u32 n = 0; n < 3; n++) flatShine[n] = splatLanes(channel(r.flatSpecular, n));
   //(shadeAs() adds a shine only where it isn't 0; adding 0 changes nothing, so a lane adds whatever it has)
   bool addsShine = shining || r.flatSpecular;
+  s32x4 fogColor[3] = {}, fixedA[3] = {}, fixedB[3] = {};
+  if(p.fog) for(u32 n = 0; n < 3; n++) fogColor[n] = splatLanes(channel(p.fogColor, n));
+  if(p.blend) for(u32 n = 0; n < 3; n++) {
+    fixedA[n] = splatLanes(channel(p.fixedA, n));
+    fixedB[n] = splatLanes(channel(p.fixedB, n));
+  }
   for(s32 y = std::max(job.firstY, fromY); y <= std::min(job.lastY, toY); y++) {
     s64 sampleY = s64(y) * 16 + 8;
     s64 sampleX = s64(job.firstX) * 16 + 8;
@@ -811,6 +1090,11 @@ auto GE::triangleFoursAs(const Job& job, s32 fromY, s32 toY) -> void {
       if(step == 0 && have < 0) stop = -1;
     }
     if(start > stop) continue;
+    s32x4 ditherRow{};
+    if(p.dither) {
+      const s32* row = &p.ditherMatrix[(y & 3) * 4];
+      ditherRow = s32x4{row[0], row[1], row[2], row[3]};
+    }
     s32 first = s32(start) & ~3;
     for(u32 k = 0; k < uses; k++) {
       auto& c = *stepped[used[k]];
@@ -893,7 +1177,8 @@ auto GE::triangleFoursAs(const Job& job, s32 fromY, s32 toY) -> void {
         else for(u32 c = 0; c < 4; c++) four.color[c] = flatColor[c];
         if(look.textured) {
           s32x4 texel[4];
-          texelsFour(look, job.linear, four.live, uAxes[n], vAxes[n], texel);
+          if(job.linear) texelsFour<true, false>(look, four.live, uAxes[n], vAxes[n], texel);
+          else texelsFour<false, false>(look, four.live, uAxes[n], vAxes[n], texel);
           combineFour(look, four.color, texel);
         }
         if(addsShine) {
@@ -902,7 +1187,7 @@ auto GE::triangleFoursAs(const Job& job, s32 fromY, s32 toY) -> void {
           }
         }
         if(p.fog) four.fog = levelsAt(7, k);
-        pixelsFour<Format, Blend, Stencil, Clear, Fast>(p, x, y, four);
+        pixelsFour<Format, Blend, Stencil, Clear, Fast>(p, x, y, four, fogColor, fixedA, fixedB, ditherRow);
       }
     }
   }

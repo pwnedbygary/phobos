@@ -83,6 +83,8 @@ layout(push_constant) uniform Push {
   uint origin;          //the target's row the frame buffer's first is, where the dither matrix starts
   uint palette;         //(INDEXED) the palette's row in bits 0-9; the shift (10-14), mask (15-22) and offset's five
                         //bits (23-27); 512 entries where bit 28 is set (a 16-bit palette's), else 256
+  uint textureOrigin;   //(direct target sampling) the target texel the texture's first is, x | y << 16
+  uint textureExtent;   //(direct target sampling) its width x height in texels, w | h << 16 (0: a copy)
 } push;
 
 layout(set = 0, binding = 0) uniform sampler2D texels;  //8888, red in the low byte (as the GE's decoded copies)
@@ -140,7 +142,7 @@ bool passes(uint comparison, uint a, uint b) {
 uint inside(int c, uint size, bool held) {
   int last = int(size) - 1;
   if(held) return uint(clamp(c, 0, last));
-  if((size & (size - 1u)) == 0u) return uint(c & last);
+  if((size & (size - 1u)) == 0u) return uint(c) & (size - 1u);
   return uint(c - int(size) * int(floor(float(c) / float(size))));
 }
 
@@ -155,11 +157,8 @@ uint narrowed(uint value, uint bits) {
 //(Held inside the picture on the GPU, which may have only the rows and columns the GE's pixels reach: above 1x a
 //pixel between two of the GE's may sample a little past them. A copy with more than those is held inside those:
 //vertexFlags' bits 8-17 the columns taken, 18-27 the rows, 0 all of the copy's.)
-uvec4 fetch(uint u, uint v) {
-  ivec2 size = textureSize(texels, 0);
-  uint taken = vertexFlags >> 8 & 0xfffffu;
-  if(taken != 0u) size = min(size, ivec2(taken & 1023u, taken >> 10) * int(push.textureScale));
-  ivec2 at = min(ivec2(u, v), size - 1);
+uvec4 fetch(uint u, uint v, ivec2 origin, ivec2 size) {
+  ivec2 at = origin + min(ivec2(u, v), size - 1);
   uvec4 t = uvec4(texelFetch(texels, at, 0) * 255.0 + 0.5);
   if(INDEXED != 0u) {
     uint index = INDEXED == 2u ? t.r | t.g << 8 | t.b << 16 | t.a << 24
@@ -182,33 +181,39 @@ uvec4 sampleTexture(vec2 at, bool linear) {
   if(push.textureScale > 1u) {
     at *= float(push.textureScale), width *= push.textureScale, height *= push.textureScale;
   }
+  ivec2 texSize = textureSize(texels, 0), origin = ivec2(0), valid = texSize;
+  if(push.textureExtent != 0u) {
+    origin = ivec2(int(push.textureOrigin & 0xffffu), int(push.textureOrigin >> 16));
+    valid = min(texSize - origin, ivec2(int(push.textureExtent & 0xffffu), int(push.textureExtent >> 16)));
+  }
+  uint taken = vertexFlags >> 8 & 0xfffffu;
+  if(taken != 0u) valid = min(valid, ivec2(taken & 1023u, taken >> 10) * int(push.textureScale));
   bool heldU = (CLAMP & 1u) != 0u, heldV = (CLAMP & 2u) != 0u;
   vec2 held = clamp(at, vec2(-4194304.0), vec2(4194304.0));  //(as texelSpot() holds them, at 1x)
   if(isnan(at.x)) held.x = 0.0;
   if(isnan(at.y)) held.y = 0.0;
-  if(!linear) return fetch(inside(int(floor(held.x)), width, heldU), inside(int(floor(held.y)), height, heldV));
+  if(!linear) return fetch(inside(int(floor(held.x)), width, heldU), inside(int(floor(held.y)), height, heldV),
+                           origin, valid);
   //(fast mode's above 1x: the GPU's own linear filtering, fast mode's approximation of the GE's - held where the GE
   //holds, wrapped where it wraps, so the sampler's repeat only ever wraps a four's own taps. The picture the GPU keeps
   //must be the GE's whole texture (textureSize): a decode may hold fewer rows than the GE's texture has
   //(texture.cpp's decoded->rows, the rows memory has), and the sampler would then read the wrong rows; fetch() clamps to the
   //picture's size for the exact path. A texture taken from a frame buffer (TEXELS, INDEXED) and a copy's rows and
   //columns (taken) keep the GE's texelFetch path)
-  if(FASTFILTER != 0u && TEXELS == 4u && INDEXED == 0u && push.textureScale == 1u
-     && push.resolution > 1u) {
-    ivec2 texSize = textureSize(texels, 0);
-    uint taken = vertexFlags >> 8 & 0xfffffu;
-    ivec2 valid = taken != 0u ? min(texSize, ivec2(taken & 1023u, taken >> 10)) : texSize;
+  if(FASTFILTER != 0u && TEXELS == 4u && INDEXED == 0u && push.resolution > 1u) {
     if(valid.x > 0 && valid.y > 0) {
       vec2 size = vec2(float(width), float(height));
       if(heldU) held.x = clamp(held.x, 0.5, float(valid.x) - 0.5);
       else held.x -= size.x * floor(held.x / size.x);
       if(heldV) held.y = clamp(held.y, 0.5, float(valid.y) - 0.5);
       else held.y -= size.y * floor(held.y / size.y);
-      if((heldU || (valid.x == int(width) && texSize.x == int(width)) || (held.x >= 0.5 && held.x <= float(valid.x) - 0.5))
-         && (heldV || (valid.y == int(height) && texSize.y == int(height)) || (held.y >= 0.5 && held.y <= float(valid.y) - 0.5))) {
+      if((heldU || (origin.x == 0 && valid.x == int(width) && texSize.x == int(width)) ||
+          (held.x >= 0.5 && held.x <= float(valid.x) - 0.5))
+         && (heldV || (origin.y == 0 && valid.y == int(height) && texSize.y == int(height)) ||
+             (held.y >= 0.5 && held.y <= float(valid.y) - 0.5))) {
         //(a level of detail said outright: the DEPTH_RANGE discard above has already split the control flow, and the
         //implicit derivatives of a plain texture() need not be defined there. The sampler clamps to the base level.)
-        return uvec4(textureLod(texels, held / vec2(texSize), 0.0) * 255.0 + 0.5);
+        return uvec4(textureLod(texels, (held + vec2(origin)) / vec2(texSize), 0.0) * 255.0 + 0.5);
       }
     }
   }
@@ -216,8 +221,8 @@ uvec4 sampleTexture(vec2 at, bool linear) {
   uint u0 = inside(base.x >> 8, width, heldU), u1 = inside((base.x >> 8) + 1, width, heldU);
   uint v0 = inside(base.y >> 8, height, heldV), v1 = inside((base.y >> 8) + 1, height, heldV);
   uint across = uint(base.x >> 4) & 15u, down = uint(base.y >> 4) & 15u;
-  uvec4 upper = (fetch(u0, v0) * (16u - across) + fetch(u1, v0) * across) >> 4;
-  uvec4 lower = (fetch(u0, v1) * (16u - across) + fetch(u1, v1) * across) >> 4;
+  uvec4 upper = (fetch(u0, v0, origin, valid) * (16u - across) + fetch(u1, v0, origin, valid) * across) >> 4;
+  uvec4 lower = (fetch(u0, v1, origin, valid) * (16u - across) + fetch(u1, v1, origin, valid) * across) >> 4;
   return (upper * (16u - down) + lower * down) >> 4;
 }
 
@@ -359,7 +364,7 @@ void main() {
     return;
   }
   if(TEXTURED != 0u) {
-    vec2 at = vertexCoordinates.xy / vertexCoordinates.z;
+    vec2 at = vertexCoordinates.z == 1.0 ? vertexCoordinates.xy : vertexCoordinates.xy / vertexCoordinates.z;
     if((vertexFlags & 2u) != 0u) {
       //a 2D sprite's, stepped from its edge as the GE steps them (raster.cpp's spriteRows()): the pixel's middle
       //in sixteenths from the start (exact), times the step, plus the first, rounded once as the GE's doubles are.

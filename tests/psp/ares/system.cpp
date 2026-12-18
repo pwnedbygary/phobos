@@ -1437,6 +1437,224 @@ auto frontDialogs(const fs::path& programs) -> void {
   PlayStationPortable::option("Dialogs", "false");
 }
 
+//The CPU's JIT fast paths on the system's own CPU and memory: sqrt.s and several FPU instructions in one block,
+//then jr/jalr's inline target cache across a section invalidation (a cached target must miss and run the new code).
+auto cpuJitRegressions(const fs::path& programs) -> void {
+  std::printf("the CPU's compiled sqrt.s, FPU blocks and jr/jalr cache across an invalidation\n");
+  host.game = programPak(programs / "hello.elf", "program.elf");
+  Node::System root;
+  if(!CHECK(start(root), "the PSP starts for the CPU's checks")) return;
+  auto writeWord = [](u32 address, u32 word) { psp.memory.write(4, address, word); };
+  constexpr u32 Base = 0x0880'0000, Target = 0x0880'1000;
+  //sqrt.s f1,f0 (4.0 -> 2.0), add.s f2,f1,f1 (4.0), mul.s f3,f2,f1 (8.0), moved to r2-r4, then halt
+  writeWord(Base + 0x00, 0x3c01'4080);  //lui r1, 0x4080
+  writeWord(Base + 0x04, 0x4481'0000);  //mtc1 r1, f0
+  writeWord(Base + 0x08, 0x4600'0044);  //sqrt.s f1, f0
+  writeWord(Base + 0x0c, 0x4601'0880);  //add.s f2, f1, f1
+  writeWord(Base + 0x10, 0x4602'08c2);  //mul.s f3, f2, f1
+  writeWord(Base + 0x14, 0x4402'0800);  //mfc1 r2, f1
+  writeWord(Base + 0x18, 0x4403'1000);  //mfc1 r3, f2
+  writeWord(Base + 0x1c, 0x4404'1800);  //mfc1 r4, f3
+  writeWord(Base + 0x20, 0x7000'0000);  //halt
+  psp.cpu.power(Base);
+  psp.cpu.recompiler.enabled = true;
+  psp.cpu.run(10000);
+  CHECK(psp.cpu.ipu.r[2] == 0x4000'0000 && psp.cpu.ipu.r[3] == 0x4080'0000 && psp.cpu.ipu.r[4] == 0x4100'0000,
+        "sqrt.s and the FPU block give 2, 4 and 8");
+  //jalr t0 (into another section) and jr ra, both with delay slots; a dropped section must flush the target caches
+  writeWord(Base + 0x00, 0x3c08'0880);  //lui t0, 0x0880
+  writeWord(Base + 0x04, 0x3508'1000);  //ori t0, t0, 0x1000
+  writeWord(Base + 0x08, 0x0100'f809);  //jalr ra, t0
+  writeWord(Base + 0x0c, 0x2442'0001);  //addiu r2, r2, 1
+  writeWord(Base + 0x10, 0x7000'0000);  //halt
+  writeWord(Target + 0x00, 0x03e0'0008);  //jr ra
+  writeWord(Target + 0x04, 0x2463'0001);  //addiu r3, r3, 1
+  psp.cpu.power(Base);
+  psp.cpu.recompiler.enabled = true;
+  psp.cpu.run(10000);
+  CHECK(psp.cpu.ipu.r[2] == 1 && psp.cpu.ipu.r[3] == 1, "jalr and jr run their targets");
+  writeWord(Target + 0x04, 0x2463'0005);  //addiu r3, r3, 5
+  psp.cpu.recompiler.invalidateRange(Target + 0x04, 4);
+  psp.cpu.ipu.r[2] = psp.cpu.ipu.r[3] = 0;
+  psp.cpu.ipu.pc = Base, psp.cpu.ipu.pd = Base + 4;
+  psp.cpu.scc.halted = 0;
+  psp.cpu.run(10000);
+  CHECK(psp.cpu.ipu.r[2] == 1 && psp.cpu.ipu.r[3] == 5, "a cached jalr target misses after its section is dropped");
+  writeWord(Base + 0x0c, 0x2442'0003);  //addiu r2, r2, 3
+  psp.cpu.recompiler.invalidateRange(Base + 0x0c, 4);
+  psp.cpu.ipu.r[2] = psp.cpu.ipu.r[3] = 0;
+  psp.cpu.ipu.pc = Base, psp.cpu.ipu.pd = Base + 4;
+  psp.cpu.scc.halted = 0;
+  psp.cpu.run(10000);
+  CHECK(psp.cpu.ipu.r[2] == 3 && psp.cpu.ipu.r[3] == 5, "a cached jr target misses after its section is dropped");
+  root->unload();
+}
+
+//The CPU's native ROUND.W.S, CEIL.W.S, FLOOR.W.S and CVT.W.S (and TRUNC.W.S), bit for bit against the interpreter:
+//positive and negative values, exact halfways, -0.0, subnormals with and without flush-to-zero, +/-2^31, overflow,
+//infinities, NaN, every FCSR rounding mode, and an FCSR change after the block was compiled.
+auto cpuFpuToWordRegressions() -> void {
+  std::printf("the CPU's compiled FPU conversions to integers\n");
+  host.game.reset();
+  PlayStationPortable::option("Recompiler", "true");
+  Node::System root;
+  if(!CHECK(start(root), "the PSP starts for the FPU's integer conversions")) return;
+  constexpr u32 Base = 0x0880'0000;
+  auto writeWord = [](u32 address, u32 word) { psp.memory.write(4, address, word); };
+  auto bitsOf = [](float value) { u32 bits; std::memcpy(&bits, &value, 4); return bits; };
+  auto fop = [](u32 funct, u32 fs, u32 fd) -> u32 {
+    return 0x4600'0000 | fs << 11 | fd << 6 | funct;
+  };
+  auto mtc1 = [](u32 rt, u32 fs) -> u32 { return 0x4480'0000 | rt << 16 | fs << 11; };
+  auto mfc1 = [](u32 rt, u32 fs) -> u32 { return 0x4400'0000 | rt << 16 | fs << 11; };
+  auto ctc1 = [](u32 rt) -> u32 { return 0x44c0'f800 | rt << 16; };
+  auto lui = [](u32 rt, u32 imm) -> u32 { return 0x3c00'0000 | rt << 16 | (imm & 0xffff); };
+  auto ori = [](u32 rt, u32 rs, u32 imm) -> u32 { return 0x3400'0000 | rs << 21 | rt << 16 | (imm & 0xffff); };
+
+  struct Result { u32 word = 0, fp = 0; };
+  auto run = [&](bool recompile, u32 csr, u32 source) -> Result {
+    auto& cpu = psp.cpu;
+    cpu.recompiler.enabled = recompile;
+    cpu.scc.halted = 0;
+    cpu.ipu.pc = Base, cpu.ipu.pd = Base + 4;
+    cpu.ipu.r[1] = cpu.ipu.r[2] = cpu.ipu.r[3] = 0;
+    cpu.fpu.r[0] = source, cpu.fpu.r[2] = 0;
+    cpu.fpu.csr = csr;
+    cpu.instructionsRun = 0;
+    cpu.runLimit = 0;
+    cpu.run(1000);
+    return {cpu.ipu.r[2], cpu.fpu.r[2]};
+  };
+
+  struct Value { const char* name; u32 bits; };
+  const Value values[] = {
+    {"+0.0", 0x0000'0000}, {"-0.0", 0x8000'0000},
+    {"+0.5", bitsOf(0.5f)}, {"-0.5", bitsOf(-0.5f)},
+    {"+1.0", bitsOf(1.0f)}, {"-1.0", bitsOf(-1.0f)},
+    {"+1.5", bitsOf(1.5f)}, {"-1.5", bitsOf(-1.5f)},
+    {"+2.5", bitsOf(2.5f)}, {"-2.5", bitsOf(-2.5f)},
+    {"+3.5", bitsOf(3.5f)}, {"-3.5", bitsOf(-3.5f)},
+    {"+0.25", bitsOf(0.25f)}, {"-0.25", bitsOf(-0.25f)},
+    {"+1.25", bitsOf(1.25f)}, {"-1.25", bitsOf(-1.25f)},
+    {"+subnormal", 0x0000'0001}, {"-subnormal", 0x8000'0001},
+    {"+max subnormal", 0x007f'ffff}, {"-max subnormal", 0x807f'ffff},
+    {"+2^31", 0x4f00'0000}, {"-2^31", 0xcf00'0000},
+    {"+2^31+128", 0x4f00'0001}, {"-2^31-128", 0xcf00'0001},
+    {"+1e30", bitsOf(1.0e30f)}, {"-1e30", bitsOf(-1.0e30f)},
+    {"+inf", 0x7f80'0000}, {"-inf", 0xff80'0000},
+    {"qNaN", 0x7fc0'0000}, {"sNaN", 0x7f80'0001},
+  };
+  struct Op { const char* name; u32 funct; };
+  const Op ops[] = {
+    {"round.w.s", 0x0c}, {"trunc.w.s", 0x0d}, {"ceil.w.s", 0x0e}, {"floor.w.s", 0x0f}, {"cvt.w.s", 0x24},
+  };
+  u32 cases = 0, mismatches = 0;
+  for(auto& op : ops) {
+    for(bool flush : {false, true}) {
+      u32 code[] = {fop(op.funct, 0, 2), mfc1(2, 2), 0x7000'0000};
+      for(u32 n = 0; n < 3; n++) writeWord(Base + n * 4, code[n]);
+      u32 compileCsr = flush ? 0x0100'0000 : 0;
+      for(u32 mode : {0u, 1u, 2u, 3u}) {
+        u32 csr = compileCsr | mode;
+        for(auto& value : values) {
+          auto jit = run(true, csr, value.bits);
+          auto interp = run(false, csr, value.bits);
+          cases++;
+          if(jit.word != interp.word || jit.fp != interp.fp) {
+            if(mismatches++ < 8) {
+              std::printf("  %s flush %u csr %08x %s (%08x): jit %08x/%08x, interpreter %08x/%08x\n",
+                          op.name, u32(flush), csr, value.name, value.bits, jit.word, jit.fp, interp.word, interp.fp);
+            }
+          }
+        }
+      }
+    }
+  }
+  CHECK(mismatches == 0, "all FPU to-integer conversions match the interpreter");
+  CHECK(cases >= 1200, "the FPU to-integer checks covered every value, mode and flush setting");
+
+  auto one = [&](const char* what, u32 funct, u32 csr, u32 bits, u32 expected) {
+    u32 code[] = {fop(funct, 0, 2), mfc1(2, 2), 0x7000'0000};
+    for(u32 n = 0; n < 3; n++) writeWord(Base + n * 4, code[n]);
+    auto jit = run(true, csr, bits);
+    auto interp = run(false, csr, bits);
+    bool same = jit.word == interp.word && jit.fp == interp.fp;
+    bool got = jit.word == expected && jit.fp == expected;
+    if(!same || !got) {
+      std::printf("  %s: jit %08x/%08x, interpreter %08x/%08x, expected %08x\n",
+                  what, jit.word, jit.fp, interp.word, interp.fp, expected);
+    }
+    CHECK(same && got, std::string{what} + ": JIT and interpreter agree on the expected result");
+  };
+  const u32 Ftz = 0x0100'0000;
+  one("round.w.s 2.5", 0x0c, 0, bitsOf(2.5f), 2);
+  one("round.w.s 3.5", 0x0c, 0, bitsOf(3.5f), 4);
+  one("round.w.s -2.5", 0x0c, 0, bitsOf(-2.5f), u32(-2));
+  one("round.w.s -3.5", 0x0c, 0, bitsOf(-3.5f), u32(-4));
+  one("round.w.s 0.5", 0x0c, 0, bitsOf(0.5f), 0);
+  one("round.w.s -0.5", 0x0c, 0, bitsOf(-0.5f), 0);
+  one("round.w.s 1.5", 0x0c, 0, bitsOf(1.5f), 2);
+  one("round.w.s -1.5", 0x0c, 0, bitsOf(-1.5f), u32(-2));
+  one("round.w.s ignores FCSR down", 0x0c, 3, bitsOf(3.5f), 4);
+  one("round.w.s -0.0", 0x0c, 0, 0x8000'0000, 0);
+  one("ceil.w.s 0.5", 0x0e, 0, bitsOf(0.5f), 1);
+  one("ceil.w.s -0.5", 0x0e, 0, bitsOf(-0.5f), 0);
+  one("ceil.w.s +subnormal", 0x0e, 0, 0x0000'0001, 1);
+  one("ceil.w.s -subnormal", 0x0e, 0, 0x8000'0001, 0);
+  one("ceil.w.s +subnormal FTZ", 0x0e, Ftz, 0x0000'0001, 0);
+  one("ceil.w.s ignores FCSR down", 0x0e, 3, bitsOf(1.25f), 2);
+  one("floor.w.s -0.5", 0x0f, 0, bitsOf(-0.5f), u32(-1));
+  one("floor.w.s +subnormal", 0x0f, 0, 0x0000'0001, 0);
+  one("floor.w.s -subnormal", 0x0f, 0, 0x8000'0001, u32(-1));
+  one("floor.w.s -subnormal FTZ", 0x0f, Ftz, 0x8000'0001, 0);
+  one("floor.w.s ignores FCSR up", 0x0f, 2, bitsOf(-1.25f), u32(-2));
+  one("cvt.w.s nearest 2.5", 0x24, 0, bitsOf(2.5f), 2);
+  one("cvt.w.s nearest -2.5", 0x24, 0, bitsOf(-2.5f), u32(-2));
+  one("cvt.w.s toward zero 1.5", 0x24, 1, bitsOf(1.5f), 1);
+  one("cvt.w.s up -1.5", 0x24, 2, bitsOf(-1.5f), u32(-1));
+  one("cvt.w.s down -1.5", 0x24, 3, bitsOf(-1.5f), u32(-2));
+  one("cvt.w.s down 1.5", 0x24, 3, bitsOf(1.5f), 1);
+  for(auto& op : ops) {
+    auto name = std::string{op.name};
+    one((name + " +inf").c_str(), op.funct, 0, 0x7f80'0000, 0x7fff'ffff);
+    one((name + " -inf").c_str(), op.funct, 0, 0xff80'0000, 0x8000'0000);
+    one((name + " qNaN").c_str(), op.funct, 0, 0x7fc0'0000, 0x7fff'ffff);
+    one((name + " sNaN").c_str(), op.funct, 0, 0x7f80'0001, 0x7fff'ffff);
+    one((name + " +2^31").c_str(), op.funct, 0, 0x4f00'0000, 0x7fff'ffff);
+    one((name + " -2^31").c_str(), op.funct, 0, 0xcf00'0000, 0x8000'0000);
+    one((name + " +2^31+128").c_str(), op.funct, 0, 0x4f00'0001, 0x7fff'ffff);
+    one((name + " -2^31-128").c_str(), op.funct, 0, 0xcf00'0001, 0x8000'0000);
+    one((name + " overflow").c_str(), op.funct, 0, bitsOf(1.0e30f), 0x7fff'ffff);
+  }
+
+  //An FCSR change by CTC1 inside the block, after the block was compiled with 0: the mode guard must send these to
+  //the interpreter (CEIL of a subnormal with FTZ set is 0, rather than native 1; CVT.W.S follows the new mode).
+  auto guarded = [&](const char* what, u32 funct, u32 csrInProgram, u32 source, u32 expected) {
+    std::vector<u32> code = {
+      lui(3, csrInProgram >> 16), ori(3, 3, csrInProgram & 0xffff), ctc1(3),
+      lui(1, source >> 16), ori(1, 1, source & 0xffff), mtc1(1, 0),
+      fop(funct, 0, 2), mfc1(2, 2), 0x7000'0000,
+    };
+    for(u32 n = 0; n < code.size(); n++) writeWord(Base + n * 4, code[n]);
+    auto jit = run(true, 0, 0);
+    auto interp = run(false, 0, 0);
+    bool same = jit.word == interp.word && jit.fp == interp.fp;
+    bool got = jit.word == expected && jit.fp == expected;
+    if(!same || !got) {
+      std::printf("  %s: jit %08x/%08x, interpreter %08x/%08x, expected %08x\n",
+                  what, jit.word, jit.fp, interp.word, interp.fp, expected);
+    }
+    CHECK(same && got, std::string{what} + ": CTC1 mode change takes the interpreter's result");
+  };
+  guarded("ceil.w.s +subnormal, CTC1 FTZ", 0x0e, Ftz, 0x0000'0001, 0);
+  guarded("cvt.w.s 1.5, CTC1 toward zero", 0x24, 1, bitsOf(1.5f), 1);
+  guarded("cvt.w.s 1.5, CTC1 up", 0x24, 2, bitsOf(1.5f), 2);
+  guarded("cvt.w.s -1.5, CTC1 down", 0x24, 3, bitsOf(-1.5f), u32(-2));
+  psp.cpu.recompiler.enabled = true;
+  psp.cpu.power(0);  //(clear the compiled sections so the tests after this start from a fresh recompiler)
+  root->unload();
+}
+
 }
 
 auto main() -> int {
@@ -1451,6 +1669,7 @@ auto main() -> int {
   std::printf("the GE timed as the PSP's by default\n");
   CHECK(psp.gePspTiming, "GE Timing PSP by default");
   PlayStationPortable::option("GE Timing", "Fast");
+  cpuFpuToWordRegressions();
   names();
   nodeTree();
   fileIoOption();
@@ -1463,6 +1682,7 @@ auto main() -> int {
   bool programsRun = false;
   if(auto programs = std::getenv("PSP_TEST_PROGRAMS"); programs && fs::exists(fs::path{programs} / "hello.elf")) {
     programsRun = true;
+    cpuJitRegressions(fs::path{programs});
     //on the recompiler (as the front ends run it) and on the interpreter, its fallback
     for(bool recompile : {true, false}) {
       std::printf("[%s]\n", recompile ? "recompiler" : "interpreter");

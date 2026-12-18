@@ -172,6 +172,31 @@ auto Kernel::geResume() -> void {
 //GE gets busy: geSeeCaches()).
 auto Kernel::geContend(u64 from, u64 to, u64 instructions) -> void {
   geInstructions += instructions;  //(every stretch of the CPU's comes here: the runner's report, spinRefused())
+  //With the CPU's cache timing off (the default), its cache counts don't move, so a busy window with no lines yet
+  //owes the GE nothing: keep its sums, the busy time and the idle reset exact, but skip the counts, owing and push.
+  //(A state loaded with counts unseen, a window already holding lines, or the GE on its thread takes the ordinary
+  //way, preserving everything exactly.)
+  if(!ge.thread && !cpu.dataCache.enabled && !cpu.instructionCache.enabled) [[likely]] {
+    auto& data = cpu.dataCache;
+    auto& w = geWindow;
+    if(data.fills == geCacheSeen[0] && data.writebacks == geCacheSeen[1] && data.uncached == geCacheSeen[2] &&
+       cpu.instructionCache.fills == geCacheSeen[3] &&
+       (!(ge.allClocks > 0) || (!w.fills && !w.writebacks && !w.uncached))) {
+      if(geDoneAt <= from) {
+        w = {};
+        return;
+      }
+      u64 overlap = std::min(geDoneAt, to) - from;
+      u64 added = instructions;
+      if(overlap < to - from) {
+        f64 share = f64(overlap) / f64(to - from);
+        added = u64(f64(added) * share);
+      }
+      w.passed += overlap, w.instructions += added;
+      geBusyCycles += f64(overlap);
+      return;
+    }
+  }
   if(ge.thread) [[unlikely]] return geContendThreaded(from, to, instructions);
   if(geDoneAt <= from) {
     geWindow = {};

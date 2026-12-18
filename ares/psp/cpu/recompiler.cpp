@@ -15,8 +15,17 @@
 //Most of this is plain MIPS, and would serve any MIPS CPU without a TLB (the PS1's R3000A, for one): the cache by
 //physical address, the delay slots, the calls into the interpreter. Only the native instructions are Allegrex's.
 
+auto Allegrex::Recompiler::bumpJumpEpoch() -> void {
+  if(++jumpEpoch == 0) {
+    jumpEpoch = 1;
+    for(auto& entry : jumpCache) entry = {};
+  }
+}
+
 //Throws away every compiled block and starts the code memory afresh.
 auto Allegrex::Recompiler::reset() -> void {
+  jumpCacheUsed = 0;
+  bumpJumpEpoch();
   exits.clear(), into.clear(), waiting.clear(), outOf.clear();
   sections.clear();
   writePages.clear();
@@ -86,6 +95,7 @@ auto Allegrex::Recompiler::invalidateRange(u32 address, u32 size) -> void {
 //dead code (a block still running from a section that went runs on to its end), and the live ones wait for those
 //blocks to be compiled again.
 auto Allegrex::Recompiler::drop(u32 index) -> void {
+  bumpJumpEpoch();
   if(auto own = outOf.find(index); own != outOf.end()) {
     for(u32 exit : own->second) exits[exit].live = false;
     outOf.erase(own);
@@ -202,6 +212,7 @@ auto Allegrex::Recompiler::emit(u32 address, u8*& body) -> u8* {
   linking.clear();
   destination = {};
   prefixes = {};  //(not known as a block starts: recompiler-vfpu.cpp)
+  fpuModeChecked = 0;  //(the FPU's mode is checked once before its first native use in this block)
   forgetAll();  //(nor is anything held: a block before it may have left anything in those registers)
   u32 count = 0;       //instructions in the block so far
   bool ended = false;  //it ends at an instruction after which run() and the HLE kernel take over (endsBlock())
@@ -341,6 +352,79 @@ auto Allegrex::Recompiler::emitChain(u32 count) -> void {
 
 //The end of a block of count instructions that goes on to target, pc and pd not stored for it yet (known), or to
 //wherever pc and pd say. With chains off (the tests' comparison) it leaves for run() instead.
+//emitChain() for jr/jalr, with its per-site inline target cache: a hit compares the runtime (epoch, pc) key with the
+//slot's and jumps straight to the cached body after the same count/halt checks. Misses fall through to the full
+//lookup, which fills the slot before jumping; count exhaustion and failed checks leave for run() as emitChain() does.
+auto Allegrex::Recompiler::emitChainRegister(u32 count, u32 slotIndex) -> void {
+  std::vector<sljit_jump*> leave, miss;
+  emitCounted(count, leave);
+  auto slotKey = field(&self.recompiler.jumpCache[slotIndex].key);
+  auto slotBody = field(&self.recompiler.jumpCache[slotIndex].body);
+  mov32(reg(0), field(&self.ipu.pc));
+  if(calls) {
+    mov32(reg(1), field(&self.ipu.pd));
+    add32(reg(1), reg(1), imm(-4));
+    miss.push_back(cmp32_jump(reg(1), reg(0), flag_ne));
+  }
+  mov32(reg(1), field(&self.recompiler.jumpEpoch));
+  shl64(reg(1), reg(1), imm(32));
+  mov64_u32(reg(2), reg(0));
+  or64(reg(1), reg(1), reg(2));
+  mov64(reg(2), slotKey);
+  miss.push_back(sljit_emit_cmp(compiler, SLJIT_NOT_EQUAL, reg(1).fst, reg(1).snd, reg(2).fst, reg(2).snd));
+  if(self.pages) {
+    and32(reg(2), reg(0), imm(0x1fff'ffff));
+    lshr32(reg(2), reg(2), imm(12));
+    mov64_u32(reg(2), reg(2));
+    mov64(reg(3), mem(SLJIT_MEM2(SLJIT_S1, SLJIT_R2), 3));
+    miss.push_back(sljit_emit_cmp(compiler, SLJIT_EQUAL, reg(3).fst, reg(3).snd, SLJIT_IMM, 0));
+  }
+  mov64(reg(1), slotBody);
+  miss.push_back(sljit_emit_cmp(compiler, SLJIT_EQUAL, reg(1).fst, reg(1).snd, SLJIT_IMM, 0));
+  sljit_emit_ijump(compiler, SLJIT_JUMP, SLJIT_R1, 0);
+
+  auto slow = sljit_emit_label(compiler);
+  for(auto jump : miss) sljit_set_label(jump, slow);
+  mov32(reg(0), field(&self.ipu.pc));
+  mov32(reg(1), field(&self.ipu.pd));
+  add32(reg(2), reg(0), imm(4));
+  leave.push_back(cmp32_jump(reg(1), reg(2), flag_ne));
+  test32(reg(0), imm(3), set_z);
+  leave.push_back(jump(flag_nz));
+  and32(reg(1), reg(0), imm(0x1fff'ffff));
+  lshr32(reg(1), reg(1), imm(12));
+  mov64_u32(reg(1), reg(1));
+  if(self.pages) {
+    mov64(reg(2), mem(SLJIT_MEM2(SLJIT_S1, SLJIT_R1), 3));
+    leave.push_back(sljit_emit_cmp(compiler, SLJIT_EQUAL, reg(2).fst, reg(2).snd, SLJIT_IMM, 0));
+  }
+  mov64(reg(2), field(&table));
+  mov64(reg(2), mem(SLJIT_MEM2(SLJIT_R2, SLJIT_R1), 3));
+  leave.push_back(sljit_emit_cmp(compiler, SLJIT_EQUAL, reg(2).fst, reg(2).snd, SLJIT_IMM, 0));
+  mov32(reg(3), mem(reg(2), offsetof(Section, mirror)));
+  lshr32(reg(1), reg(0), imm(29));
+  leave.push_back(cmp32_jump(reg(3), reg(1), flag_ne));
+  lshr32(reg(1), reg(0), imm(2));
+  and32(reg(1), reg(1), imm(SectionWords - 1));
+  mov64_u32(reg(1), reg(1));
+  add64(reg(2), reg(2), imm(offsetof(Section, bodies)));
+  mov64(reg(3), mem(SLJIT_MEM2(SLJIT_R2, SLJIT_R1), 3));
+  leave.push_back(sljit_emit_cmp(compiler, SLJIT_EQUAL, reg(3).fst, reg(3).snd, SLJIT_IMM, 0));
+  mov32(reg(1), field(&self.recompiler.jumpEpoch));
+  shl64(reg(1), reg(1), imm(32));
+  mov64_u32(reg(2), reg(0));
+  or64(reg(1), reg(1), reg(2));
+  mov64(slotKey, reg(1));
+  mov64(slotBody, reg(3));
+  sljit_emit_ijump(compiler, SLJIT_JUMP, SLJIT_R3, 0);
+
+  auto here = sljit_emit_label(compiler);
+  for(auto jump : leave) sljit_set_label(jump, here);
+  storeCount();
+  mov32(field(&executed), imm(0));
+  jumpEpilog();
+}
+
 auto Allegrex::Recompiler::emitEnd(u32 count, bool known, u32 target) -> void {
   if(!chains) {
     if(known) {
@@ -516,6 +600,7 @@ auto Allegrex::Recompiler::emitInterpreter(u32 address, u32 instruction, u32 cou
   testJumpEpilog();
   loadCount();
   forgetAll();  //(it may have written any register)
+  fpuModeChecked = 0;  //(an interpreted instruction, ctc1 among them, may have changed FCSR)
 }
 
 //emitInterpreter() for a native instruction's side path (a load's page without an entry, an overflow), where the

@@ -67,6 +67,8 @@ auto GE::power() -> void {
   boneIndex = worldIndex = viewIndex = projectionIndex = textureIndex = 0;
   pending = Stop::Ended;
   owedPixels = owedPrimitives = 0;
+  keptTransform.valid = false, keptTransform.bonesValid = false, keptTransform.transform.serial++;
+  keptPixel.valid = false, keptPixel.version = 0;
   pipeStart(), texelCache = {};
   noted.clear();
   flush();
@@ -102,6 +104,8 @@ auto GE::serialize(serializer& s) -> bool {
   if(s.reading()) {
     dropTextures(), paletteChanged();
     if(renderer) renderer->forget(*this);
+    keptTransform.valid = false, keptTransform.bonesValid = false, keptTransform.transform.serial++;
+    keptPixel.valid = false, keptPixel.version = 0;
   }
   s(list);
   s(vertexAddress);

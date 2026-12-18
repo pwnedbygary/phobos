@@ -38,7 +38,13 @@ void main() {
   vec2 taken = whole + (apart - clamp(apart, -alone, alone)) * enlarged;  //(a pixel's middle: whole, here)
   ivec2 first = ivec2(floor(taken));
   vec2 weight = taken - floor(taken);
-  vec3 top = mix(pixel(first), pixel(first + ivec2(1, 0)), weight.x);
-  vec3 bottom = mix(pixel(first + ivec2(0, 1)), pixel(first + ivec2(1, 1)), weight.x);
+  vec3 top = pixel(first);
+  if(weight.x > 0.0) top = mix(top, pixel(first + ivec2(1, 0)), weight.x);
+  if(weight.y <= 0.0) {
+    outColor = vec4(top, 1.0);
+    return;
+  }
+  vec3 bottom = pixel(first + ivec2(0, 1));
+  if(weight.x > 0.0) bottom = mix(bottom, pixel(first + ivec2(1, 1)), weight.x);
   outColor = vec4(mix(top, bottom, weight.y), 1.0);
 }

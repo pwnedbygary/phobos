@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <string_view>
@@ -103,10 +104,27 @@ static auto widenRows(const u8* vram, u32 at, u32 stride, u32 width, u32 height,
   }
 }
 
-GPU::GPU(std::unique_ptr<Backend> backend) : backend(std::move(backend)) {}
+GPU::GPU(std::unique_ptr<Backend> backend) : backend(std::move(backend)) {
+  const char* stats = std::getenv("PHOBOS_GPU_STATS");
+  statsEnabled = stats && *stats;
+}
 
 GPU::~GPU() {
   if(!backend) return;
+  if(statsEnabled) {
+    std::fprintf(stderr,
+                 "PHOBOS_GPU_STATS: stencilAlone=%d stencilExport=%d depthAlone=%d "
+                 "textureFor directHits=%llu skipDisabled=%llu skipTwoPart=%llu skipPalette=%llu skipSelf=%llu "
+                 "skipBounds=%llu moves directCopies=%llu depthPart2=%llu fallbackFormatWidth=%llu "
+                 "fallbackStencilAlone=%llu fallbackFits=%llu\n",
+                 int(backend->stencilAlone), int(backend->stencilExport), int(backend->depthAlone),
+                 (unsigned long long)statistics.directHits, (unsigned long long)statistics.skipDisabled,
+                 (unsigned long long)statistics.skipTwoPart, (unsigned long long)statistics.skipPalette,
+                 (unsigned long long)statistics.skipSelf, (unsigned long long)statistics.skipBounds,
+                 (unsigned long long)backend->directCopies, (unsigned long long)backend->depthPart2,
+                 (unsigned long long)backend->fallbackFormatWidth,
+                 (unsigned long long)backend->fallbackStencilAlone, (unsigned long long)backend->fallbackFits);
+  }
   for(auto& t : targets) backend->dropTarget(t->id);
   for(auto& [decoded, texture] : textures) backend->dropTexture(texture.id);
   for(auto& p : palettes) backend->dropPalette(p.id);
@@ -166,6 +184,7 @@ auto GPU::targetFor(const GE::PixelState& p, const GE::Region& region, u32& colu
   }
   u32 id = backend->makeTarget(p.stride, height);
   if(!id) return roomless = true, nullptr;
+  backend->setTargetFormat(id, p.format);
   auto t = std::make_unique<Target>();
   t->address = address, t->stride = p.stride, t->format = p.format;
   t->id = id, t->height = height, t->used = ++uses;
@@ -808,6 +827,30 @@ auto GPU::reached() -> void {
   reach = {};
 }
 
+//(the direct target sampling a Held texture can use, or why it can't: a target's colors sampled without a copy, from
+//one target other than the one drawn into, or from a two-part texture's first target when the PRIM's texels stop
+//before the split; the two-part case clamps the sampled rows and textureExtent height to the first part, so no fetch
+//can reach into the second target)
+auto GPU::directSample(const Held& h) const -> DirectSample {
+  DirectSample d;
+  if(!backend->targetTextures) return d.skip = DirectSkip::Disabled, d;
+  if(h.next && !(h.takes[3] < h.y + s32(h.split))) return d.skip = DirectSkip::TwoPart, d;
+  if(h.palette) return d.skip = DirectSkip::Palette, d;
+  if(!target || h.target->id == target->id) return d.skip = DirectSkip::Self, d;
+  u32 rows = h.next ? std::min(h.rows, h.split) : h.rows;
+  if(h.x < 0 || h.y < 0 || !h.width || !h.rows || !rows ||
+     h.x + s32(h.width) > s32(h.target->stride) || h.y + s32(rows) > s32(h.target->height) ||
+     h.y + s32(rows) > s32(h.target->rows)) return d.skip = DirectSkip::Bounds, d;
+  d.target = h.target->id;
+  d.origin = u32(h.x * s32(backend->scale)) | u32(h.y * s32(backend->scale)) << 16;
+  u32 extentRows = h.next ? rows : h.target->height - u32(h.y);
+  d.extent = u32((h.target->stride - u32(h.x)) * backend->scale) |
+             u32(extentRows * backend->scale) << 16;
+  d.rows = h.next ? std::min<u32>(h.target->rows, h.y + rows) : h.target->rows;
+  d.taken = Vertex::taken(h.width, rows);
+  return d;
+}
+
 //The PRIM's texture on the GPU: one taken from a target (holds()), copied out of it now, its texels then read as
 //the target's format keeps them, at the target's resolution (scale: each texel scale x scale of the copy's), held
 //inside those the PRIM takes where the copy has more (taken: Vertex::taken()); or the GPU's copy of a decoded texture
@@ -815,8 +858,10 @@ auto GPU::reached() -> void {
 //none decoded (it then draws untextured, which the design's accuracy notes count). A texture of palette indices
 //taken from a target (CLUT16 from a 16-bit one, CLUT32 from an 8888 one: holds()) is the same copy, its texels the
 //indices (indexed: Pipeline::indexed) looked up in the palette (palette: Push::palette, CLUT_FORMAT's with it).
-auto GPU::textureFor(const GE::Look& look, u8& texels, u32& scale, u32& taken, u8& indexed, u32& palette) -> u32 {
+auto GPU::textureFor(const GE::Look& look, u8& texels, u32& scale, u32& taken, u8& indexed, u32& palette,
+                     u32& sampledTarget, u32& textureOrigin, u32& textureExtent, u32& sampledRows) -> u32 {
   texels = 4, scale = 1, taken = 0, indexed = 0, palette = 0;
+  sampledTarget = 0, textureOrigin = 0, textureExtent = 0, sampledRows = 0;
   if(held && look.textured) {  //(copied from its target, in order with what's drawn)
     Held h = *held;
     held.reset();
@@ -863,6 +908,27 @@ auto GPU::textureFor(const GE::Look& look, u8& texels, u32& scale, u32& taken, u
     };
     hear(*h.target);
     if(h.next) hear(*h.next);
+    //(a target sampled directly from its colors, no copy: only from a single target other than the one drawn into, or
+    //a two-part target's first rows when all the PRIM takes is before the split)
+    DirectSample direct = directSample(h);
+    if(direct.ok()) {
+      sampledTarget = direct.target, sampledRows = direct.rows;
+      textureOrigin = direct.origin, textureExtent = direct.extent;
+      taken = direct.taken;
+      scale = backend->scale;
+      if(statsEnabled) statistics.directHits++;
+      return 0;
+    }
+    if(statsEnabled) {
+      switch(direct.skip) {
+      case DirectSkip::Disabled: statistics.skipDisabled++; break;
+      case DirectSkip::TwoPart: statistics.skipTwoPart++; break;
+      case DirectSkip::Palette: statistics.skipPalette++; break;
+      case DirectSkip::Self: statistics.skipSelf++; break;
+      case DirectSkip::Bounds: statistics.skipBounds++; break;
+      case DirectSkip::None: break;
+      }
+    }
     scale = backend->scale;
     auto key = std::make_tuple(h.target->id, h.x, h.y);
     auto found = copies.find(key);
@@ -974,33 +1040,62 @@ auto GPU::textureFor(const GE::Look& look, u8& texels, u32& scale, u32& taken, u
 //joining the last's without comparing them again where it's still the last recorded: Super Monkey Ball draws 50,000
 //PRIMs a frame, a world matrix between each two and its settings changed for one in fifty. Not in clear mode, where
 //each primitive sets the stencil (clearStencil()), nor for a copy of a target, which textureFor() takes again for
-//each. (Every input compared where it is, the pixel pipeline's bytes all of them, as they're laid out, with a branch
-//at the end alone: a copy of them, a call to compare it and a branch a field cost the RP6's Cortex-X3 more.)
-alwaysinline auto GPU::kept(const GE::Look& look) const -> bool {
+//each (a direct-sampled target, with no copy, is kept: its sampled target and rect are compared here). (Every input
+//compared where it is, the pixel pipeline's bytes all of them, as they're laid out, with a branch at the end alone:
+//a copy of them, a call to compare it and a branch a field cost the RP6's Cortex-X3 more.)
+alwaysinline auto GPU::kept(const GE::Look& look) -> bool {
   auto& p = look.pixel;
   auto& t = look.texture;
   auto& c = ge->commands;
   auto& k = keptSettings;
   static_assert(sizeof(GE::PixelState) % 16 == 0);
   GE::u64x2 bytes{};
-  for(u32 n = 0; n < sizeof(GE::PixelState); n += 16) {
-    GE::u64x2 now, then;
-    std::memcpy(&now, reinterpret_cast<const u8*>(&p) + n, 16);
-    std::memcpy(&then, reinterpret_cast<const u8*>(&k.pixel) + n, 16);
-    bytes |= now ^ then;
+  if(!look.pixelVersion || look.pixelVersion != k.pixelVersion) {
+    for(u32 n = 0; n < sizeof(GE::PixelState); n += 16) {
+      GE::u64x2 now, then;
+      std::memcpy(&now, reinterpret_cast<const u8*>(&p) + n, 16);
+      std::memcpy(&then, reinterpret_cast<const u8*>(&k.pixel) + n, 16);
+      bytes |= now ^ then;
+    }
   }
+  //(the current direct target sample, if this PRIM's held texture would use one, compared with the last state's: a
+  //normal texture's fields are zero, so switching between direct sampling and a texture, or to another target or
+  //rect, never matches)
+  DirectSample direct;
+  if(held && look.textured) direct = directSample(*held);
+  u32 sampledTarget = direct.ok() ? direct.target : 0, textureOrigin = direct.ok() ? direct.origin : 0;
+  u32 textureExtent = direct.ok() ? direct.extent : 0;
   u32 words = (t.width ^ k.width) | (t.height ^ k.height) | (look.function ^ k.function) |
               (look.environment ^ k.environment) | (c[GE::MaskColor] ^ k.maskColor) |
               (c[GE::MaskAlpha] ^ k.maskAlpha) | (target->id ^ k.target) | (target->stride ^ k.stride) |
               (target->height ^ k.rows) | (column ^ k.column) | (row ^ k.row) | (shade ^ k.shade) |
-              (filter ^ k.filter);
+              (filter ^ k.filter) | (sampledTarget ^ k.sampledTarget) | (textureOrigin ^ k.textureOrigin) |
+              (textureExtent ^ k.textureExtent);
   //(fast mode's reads16 needs no field of its own: the frame buffer's format is in the pixel state the bytes above
   //compare, and the rest of its condition (fast, the resolution) doesn't change between two PRIMs)
   u32 flags = u32(look.textured != k.textured) | u32(t.clampU != k.clampU) | u32(t.clampV != k.clampV) |
               u32(look.withAlpha != k.withAlpha) | u32(look.doubled != k.doubled) | u32(backend->reads != k.reads) |
               u32(backend->readsBlending != k.readsBlending) | u32(backend->dualSource != k.dualSource) |
               u32(backend->logicOps != k.logicOps);
-  if((bytes[0] | bytes[1] | words | flags) || !k.valid || p.clear || held) return false;
+  if((bytes[0] | bytes[1] | words | flags) || !k.valid || p.clear) return false;
+  if(held) {
+    if(!look.textured || !direct.ok()) return false;  //(a copy or decode must take textureFor()'s held texture)
+    Held h = *held;
+    if((h.target->format < 3 ? h.target->format : 4) != state.pipeline.texels) return false;
+    held.reset();
+    takenFlags = direct.taken;  //(the PRIM's own taken texels ride in its vertices)
+    if(direct.rows > state.sampledRows) state.sampledRows = direct.rows, stateKept = false;
+    //(the target's colors' alpha caught up with its stencil where the PRIM reads it; a two-part direct hit never
+    //samples h.next)
+    auto bySource = [](u32 factor) { return factor == 2 || factor == 3 || factor == 6 || factor == 7; };
+    bool blendsBySource = p.blend && p.blendOperation < 3 &&
+                          (bySource(p.blendSource) || bySource(p.blendDestination));
+    if(look.withAlpha && (p.alphaTest || blendsBySource)) {
+      catchAlpha(*h.target, h.x, h.y, h.x + h.width - 1, h.y + h.split - 1);
+    }
+    if(statsEnabled) statistics.directHits++;
+    return true;
+  }
   return !look.textured || (look.decoded.get() == lastDecoded && !lastTexture.decoded.expired());
 }
 
@@ -1010,9 +1105,9 @@ auto GPU::settings(const GE::Look& look) -> void {
   auto& p = look.pixel;
   auto& c = ge->commands;
   auto& t = look.texture;
-  keptSettings = {p, t.width, t.height, look.function, look.environment, c[GE::MaskColor], c[GE::MaskAlpha],
-                  target->id, target->stride, target->height, column, row, shade, filter, !p.clear && !held,
-                  look.textured, t.clampU, t.clampV, look.withAlpha, look.doubled, backend->reads,
+  keptSettings = {p, look.pixelVersion, t.width, t.height, look.function, look.environment, c[GE::MaskColor],
+                  c[GE::MaskAlpha], target->id, target->stride, target->height, column, row, shade, filter, 0, 0, 0,
+                  !p.clear && !held, look.textured, t.clampU, t.clampV, look.withAlpha, look.doubled, backend->reads,
                   backend->readsBlending, backend->dualSource, backend->logicOps};
   textured = false;
   State& s = state;
@@ -1067,8 +1162,17 @@ auto GPU::settings(const GE::Look& look) -> void {
       k.stencilTest = 1, k.stencilCompare = 1, k.stencilPass = Replace;  //(the reference: the vertex's alpha)
     }
   } else {
-    textured = look.textured &&
-               (s.texture = textureFor(look, k.texels, s.push.textureScale, takenFlags, k.indexed, s.push.palette));
+    u32 sampledTarget = 0, textureOrigin = 0, textureExtent = 0, sampledRows = 0;
+    s.texture = textureFor(look, k.texels, s.push.textureScale, takenFlags, k.indexed, s.push.palette,
+                           sampledTarget, textureOrigin, textureExtent, sampledRows);
+    textured = look.textured && (s.texture || sampledTarget);
+    s.sampledTarget = sampledTarget, s.sampledRows = sampledRows;
+    s.push.textureOrigin = textureOrigin, s.push.textureExtent = textureExtent;
+    keptSettings.sampledTarget = sampledTarget, keptSettings.textureOrigin = textureOrigin;
+    keptSettings.textureExtent = textureExtent;
+    //(direct target sampling is kept as any other state, its target and rect compared in kept(); a copy of a target,
+    //held set when settings() began, stays unkept)
+    if(sampledTarget) keptSettings.valid = !p.clear;
     //(a texture the backend couldn't make leaves lastDecoded another's, which the next PRIM's mustn't be taken for)
     if(look.textured && !textured) keptSettings.valid = false;
     k.textured = textured;
@@ -1712,9 +1816,10 @@ auto GPU::line(const GE::Job& job, const std::vector<GE::LinePixel>& pixels) -> 
 auto GPU::meshes(GE&, const GE::Transform&, u32 count) -> bool {
   if(!fast || !backend->transforms || count < MeshLeast) return false;
   if(!drawing) return true;
-  //(16-bit targets keep the GE's CPU transform and joined draws: fast mode's meshes there were never taken (reads16),
-  //and hardware-blended meshes on a 5551/4444 scene (CMR) leave it black)
-  if(state.pipeline.clear || target->format < 3) return false;
+  //(a 16-bit target whose draws read the frame buffer in the shader (reads16) keeps the GE's CPU transform and
+  //joined draws: one mesh draw's triangles aren't ordered by a shader read without rasterization order; hardware-
+  //blended and unblended 16-bit draws read nothing and mesh as any 8888 scene's do)
+  if(state.pipeline.clear || (target->format < 3 && state.pipeline.reads)) return false;
   return meshDrawable();
 }
 
@@ -1834,8 +1939,14 @@ static auto sameTransform(const GE::Transform& a, const GE::Transform& b) -> boo
 auto GPU::transformed(const GE::Transform& t) -> u32 {
   auto& transforms = recorded.transforms;
   u32 taken = textured ? takenFlags : 0;
+  if(transforms.empty()) lastTransformSerial = 0;
+  if(!transforms.empty() && t.serial != 0 && t.serial == lastTransformSerial && column == lastColumn &&
+     row == lastRow && taken == lastTaken) {
+    return transforms.size() - 1;
+  }
   if(!transforms.empty() && sameTransform(t, lastTransform) && column == lastColumn && row == lastRow &&
      taken == lastTaken) {
+    lastTransformSerial = t.serial;
     return transforms.size() - 1;
   }
   std::memcpy(&lastTransform, &t, offsetof(GE::Transform, bones));
@@ -1845,6 +1956,7 @@ auto GPU::transformed(const GE::Transform& t) -> u32 {
   bool needLights = t.lighting || t.mapMode == 2;
   if(needLights) std::memcpy(lastTransform.lights, t.lights, sizeof(t.lights));
   lastColumn = column, lastRow = row, lastTaken = taken;
+  lastTransformSerial = t.serial;
   Transformed b;
   std::memset(&b, 0, offsetof(Transformed, lights));
   auto columns43 = [](const float* m, float (&out)[4][4]) {

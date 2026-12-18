@@ -33,6 +33,57 @@
 #define Csr field(&self.fpu.csr)
 
 auto Allegrex::Recompiler::emitFPU(u32 address, u32 instruction, u32 count, bool delaySlot) -> bool {
+  //ROUND.W.S, CEIL.W.S, FLOOR.W.S and CVT.W.S: the interpreter's toWord(). Values that fit an s32 (magnitude's bits
+  //below 0x4f000000) convert natively; larger ones, -2^31 itself, infinities and NaNs go to the interpreter for its
+  //clamping (and NaN payload rules). ROUND, CEIL and FLOOR fix their rounding mode (nearest even, up, down) whatever
+  //FCSR's mode says, so only the flush-to-zero bit is guarded; CVT.W.S follows FCSR's rounding mode and is native
+  //only at the nearest (the interpreter handles the other modes). With flush-to-zero set, a subnormal input is made
+  //the zero of its sign first (CEIL and FLOOR depend on it for subnormals).
+  auto emitToWord = [&](u32 mode, bool fixed) -> bool {
+#if !defined(ARCHITECTURE_ARM64) && !defined(ARCHITECTURE_AMD64)
+    (void)mode, (void)fixed;
+    return false;
+#else
+    bool flushing = fixed && self.fpu.csr.bit(24);
+    auto other = emitFPUModeGuard(fixed ? 0x0100'0000 : 0x0000'0003);
+    mov32(reg(0), Fs);
+    and32(reg(1), reg(0), imm(0x7fff'ffff));
+    cmp32(reg(1), imm(0x4f00'0000), set_uge);
+    auto outside = jump(flag_uge);
+    if(flushing) {
+      mov32(reg(1), Fs);
+      emitFlush(reg(1), reg(3));
+      mov32(freg(0), reg(1));
+    } else {
+      sljit_emit_fop1(compiler, SLJIT_MOV_F32, SLJIT_FR0, 0, Fs.fst, Fs.snd);
+    }
+    #if defined(ARCHITECTURE_ARM64)
+    arm64FcvtS32FromF32(reg(1), freg(0), mode);
+    #else
+    if(mode == 0) {
+      //(nearest even; the host's default rounding mode, as the arithmetic instructions assume)
+      amd64Cvtss2si32(reg(1), freg(0));
+    } else {
+      //(SSE2: truncate toward zero, convert back to float, and step in the one direction the fraction needs)
+      sljit_emit_fop1(compiler, SLJIT_CONV_S32_FROM_F32, SLJIT_R1, 0, SLJIT_FR0, 0);
+      sljit_emit_fop1(compiler, SLJIT_CONV_F32_FROM_S32, SLJIT_FR1, 0, SLJIT_R1, 0);
+      if(mode == 2) {
+        auto skip = sljit_emit_fcmp(compiler, SLJIT_ORDERED_LESS_EQUAL | SLJIT_32, SLJIT_FR0, 0, SLJIT_FR1, 0);
+        add32(reg(1), reg(1), imm(1));
+        setLabel(skip);
+      } else {
+        auto skip = sljit_emit_fcmp(compiler, SLJIT_ORDERED_GREATER_EQUAL | SLJIT_32, SLJIT_FR0, 0, SLJIT_FR1, 0);
+        add32(reg(1), reg(1), imm(-1));
+        setLabel(skip);
+      }
+    }
+    #endif
+    mov32(Fd, reg(1));
+    emitFPUModeExit(other, address, instruction, count, delaySlot);
+    emitColdFallback({outside}, address, instruction, count, delaySlot);
+    return true;
+#endif
+  };
   switch(instruction >> 21 & 31) {
 
   //MFC1 Rt,Fs: the bits as they are
@@ -57,11 +108,17 @@ auto Allegrex::Recompiler::emitFPU(u32 address, u32 instruction, u32 count, bool
     case 0x01: emitFPUArithmetic(address, instruction, count, delaySlot, SLJIT_SUB_F32); return true;  //SUB.S
     case 0x02: emitFPUArithmetic(address, instruction, count, delaySlot, SLJIT_MUL_F32); return true;  //MUL.S
     case 0x03: emitFPUArithmetic(address, instruction, count, delaySlot, SLJIT_DIV_F32); return true;  //DIV.S
+    case 0x04: emitFPUSqrt(address, instruction, count, delaySlot); return true;                      //SQRT.S
 
     //ABS.S, MOV.S and NEG.S only touch bits (the sign, or nothing), as the interpreter's do
     case 0x05: and32(Fd, Fs, imm(0x7fff'ffff)); return true;
     case 0x06: mov32(reg(0), Fs); mov32(Fd, reg(0)); return true;
     case 0x07: xor32(Fd, Fs, imm(s32(0x8000'0000))); return true;
+
+    //ROUND.W.S, CEIL.W.S and FLOOR.W.S: fixed rounding, independent of FCSR's rounding mode
+    case 0x0c: return emitToWord(0, true);  //ROUND.W.S (nearest, ties to even)
+    case 0x0e: return emitToWord(2, true);  //CEIL.W.S (toward +infinity)
+    case 0x0f: return emitToWord(3, true);  //FLOOR.W.S (toward -infinity)
 
     //TRUNC.W.S: below 2^31 in size (the exponent's and the significand's bits under 0x4f000000), the host's
     //conversion toward zero gives exactly what toWord() does (a subnormal, flushed or not, truncates to 0). The
@@ -77,6 +134,9 @@ auto Allegrex::Recompiler::emitFPU(u32 address, u32 instruction, u32 count, bool
       emitColdFallback({outside}, address, instruction, count, delaySlot);
       return true;
     }
+
+    //CVT.W.S follows FCSR's rounding mode: native at the nearest, the interpreter otherwise (emitFPUModeGuard())
+    case 0x24: return emitToWord(0, false);  //CVT.W.S
     }
     if((instruction & 0x3f) >= 0x30) {
       emitFPUCompare(address, instruction, count, delaySlot);
@@ -89,12 +149,10 @@ auto Allegrex::Recompiler::emitFPU(u32 address, u32 instruction, u32 count, bool
   //is never subnormal, so the flush-to-zero bit changes nothing); the other rounding modes go to the interpreter
   case 0x14: {
     if((instruction & 0x3f) != 0x20) return false;
-    mov32(reg(0), Csr);
-    test32(reg(0), imm(3), set_z);
-    auto other = jump(flag_nz);
+    auto other = emitFPUModeGuard(0x0000'0003);
     sljit_emit_fop1(compiler, SLJIT_CONV_F32_FROM_S32, SLJIT_FR0, 0, Fs.fst, Fs.snd);
     sljit_emit_fop1(compiler, SLJIT_MOV_F32, Fd.fst, Fd.snd, SLJIT_FR0, 0);
-    emitColdFallback({other}, address, instruction, count, delaySlot);
+    emitFPUModeExit(other, address, instruction, count, delaySlot);
     return true;
   }
 
@@ -120,19 +178,64 @@ auto Allegrex::Recompiler::emitFlushedInputs(u32 instruction) -> void {
   mov32(freg(1), reg(2));
 }
 
+//Runs, once per block (and after any interpreter call), the check that FCSR's rounding and flush-to-zero bits are
+//still as this block compiles FPU arithmetic for: the rounding bits are 0 and bit 24 is the compile-time bit. The
+//check is skipped once every bit in mask has passed. A failure is a jump to emitFPUModeExit(), which runs the
+//instruction interpreted and leaves the block (the rest of this block assumes the check passed).
+auto Allegrex::Recompiler::emitFPUModeGuard(u32 mask) -> sljit_jump* {
+  u32 missing = mask & ~fpuModeChecked;
+  if(!missing) return nullptr;
+  fpuModeChecked |= mask;
+  mov32(reg(0), Csr);
+  and32(reg(0), reg(0), imm(missing));
+  u32 expected = (self.fpu.csr.bit(24) ? 0x0100'0000 : 0) & missing;
+  return cmp32_jump(reg(0), imm(expected), flag_ne);
+}
+
+auto Allegrex::Recompiler::emitFPUModeExit(sljit_jump* mismatch, u32 address, u32 instruction, u32 count,
+                                           bool delaySlot) -> void {
+  if(!mismatch) return;
+  emitCold({mismatch}, [=, this] {
+    emitFallback(address, instruction, count, delaySlot);
+    storeCount();
+    mov32(field(&executed), imm(count));
+    jumpEpilog();
+  });
+}
+
+//SQRT.S Fd,Fs: the host's square root, with the same flush-to-zero and NaN fallback as the arithmetic above. Only
+//the nearest rounding mode is native; another mode goes through emitFPUModeGuard() to the interpreter.
+auto Allegrex::Recompiler::emitFPUSqrt(u32 address, u32 instruction, u32 count, bool delaySlot) -> void {
+  bool flushing = self.fpu.csr.bit(24);
+  auto other = emitFPUModeGuard(0x0100'0003);
+  if(!flushing) {
+    sljit_emit_fop1(compiler, SLJIT_MOV_F32, SLJIT_FR0, 0, Fs.fst, Fs.snd);
+  } else {
+    mov32(reg(1), Fs);
+    emitFlush(reg(1), reg(3));
+    mov32(freg(0), reg(1));
+  }
+  fsqrt32_f0();
+  auto notNumber = sljit_emit_fcmp(compiler, SLJIT_UNORDERED | SLJIT_32, SLJIT_FR0, 0, SLJIT_FR0, 0);
+  if(!flushing) {
+    sljit_emit_fop1(compiler, SLJIT_MOV_F32, Fd.fst, Fd.snd, SLJIT_FR0, 0);
+  } else {
+    mov32(reg(1), freg(0));
+    emitFlush(reg(1), reg(3));
+    mov32(Fd, reg(1));
+  }
+  emitFPUModeExit(other, address, instruction, count, delaySlot);
+  emitColdFallback({notNumber}, address, instruction, count, delaySlot);
+}
+
 //ADD.S, SUB.S, MUL.S, DIV.S Fd,Fs,Ft: see the top of this file.
 auto Allegrex::Recompiler::emitFPUArithmetic(u32 address, u32 instruction, u32 count, bool delaySlot, s32 op)
   -> void {
   bool flushing = self.fpu.csr.bit(24);
-  mov32(reg(0), Csr);
-  sljit_jump* other;
+  auto other = emitFPUModeGuard(0x0100'0003);
   if(!flushing) {
-    test32(reg(0), imm(0x0100'0003), set_z);
-    other = jump(flag_nz);
     sljit_emit_fop2(compiler, op, SLJIT_FR0, 0, Fs.fst, Fs.snd, Ft.fst, Ft.snd);
   } else {
-    and32(reg(0), reg(0), imm(0x0100'0003));
-    other = cmp32_jump(reg(0), imm(0x0100'0000), flag_ne);
     emitFlushedInputs(instruction);
     sljit_emit_fop2(compiler, op, SLJIT_FR0, 0, SLJIT_FR0, 0, SLJIT_FR1, 0);
   }
@@ -144,7 +247,8 @@ auto Allegrex::Recompiler::emitFPUArithmetic(u32 address, u32 instruction, u32 c
     emitFlush(reg(1), reg(3));
     mov32(Fd, reg(1));
   }
-  emitColdFallback({other, notNumber}, address, instruction, count, delaySlot);
+  emitFPUModeExit(other, address, instruction, count, delaySlot);
+  emitColdFallback({notNumber}, address, instruction, count, delaySlot);
 }
 
 //C.cond.S Fs,Ft: FCSR bit 23 becomes the comparison's answer. The condition's low three bits are the outcomes that
@@ -158,9 +262,8 @@ auto Allegrex::Recompiler::emitFPUCompare(u32 address, u32 instruction, u32 coun
     SLJIT_ORDERED_LESS, SLJIT_UNORDERED_OR_LESS, SLJIT_ORDERED_LESS_EQUAL, SLJIT_UNORDERED_OR_LESS_EQUAL,
   };
   bool flushing = self.fpu.csr.bit(24);
+  auto other = emitFPUModeGuard(0x0100'0000);
   mov32(reg(0), Csr);
-  test32(reg(0), imm(0x0100'0000), set_z);
-  auto other = jump(flushing ? flag_z : flag_nz);
   and32(reg(0), reg(0), imm(~(1 << 23)));
   if(u32 condition = instruction & 7) {
     //(each sljit comparison and its opposite differ in the lowest bit)
@@ -175,7 +278,7 @@ auto Allegrex::Recompiler::emitFPUCompare(u32 address, u32 instruction, u32 coun
     setLabel(fails);
   }
   mov32(Csr, reg(0));
-  emitColdFallback({other}, address, instruction, count, delaySlot);
+  emitFPUModeExit(other, address, instruction, count, delaySlot);
 }
 
 //Coprocessor 2's moves: MFV and MTV copy a VFPU register's bits to or from an integer register, as the interpreter

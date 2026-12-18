@@ -513,6 +513,12 @@ struct Allegrex {
   template<u32 Size, bool Less> auto vfpuRestSet(u32 vd, u32 vs, u32 vt) -> void;
   template<u32 Size> auto vfpuRestHalfDot(u32 vd, u32 vs, u32 vt) -> void;
   template<u32 Op> auto vfpuRestPack(u32 d, u32 s, u32 size) -> void;
+  template<u32 Op> auto vfpuRestTile(u32 d, u32 s, u32) -> void;
+  template<u32 Size, bool OneNeg> auto vfpuRestSaturate(u32 d, u32 s, u32) -> void;
+  template<u32 Size> auto vfpuRestSign(u32 d, u32 s, u32) -> void;
+  template<u32 Op> auto vfpuRestSort(u32 d, u32 s, u32) -> void;
+  auto vfpuRestSbz(u32 d, u32 s, u32) -> void;
+  template<u32 Size> auto vfpuRestLgb(u32 d, u32 s, u32) -> void;
   template<u32 Size> auto vfpuRestConditionalMove(u32 d, u32 s, u32 which) -> void;
   template<u32 Op> auto vfpuRestCross(u32 d, u32 s, u32 t) -> void;
   template<u32 Size> auto vfpuRestRotate(u32 d, u32 s, u32 placement) -> void;
@@ -575,6 +581,7 @@ struct Allegrex {
     auto emitEnd(u32 count, bool known, u32 target) -> void;
     auto emitChain(u32 count) -> void;
     auto emitChainTo(u32 count, u32 target) -> void;
+    auto emitChainRegister(u32 count, u32 slot) -> void;
     auto emitCounted(u32 count, std::vector<sljit_jump*>& leave) -> void;
     //Direct links (emitChainTo()): a block's way on to a block it knows as it's compiled is a jump that goes to the
     //code after it (the lookup) until that block is compiled, then straight to its body, and back to the lookup when
@@ -664,6 +671,7 @@ struct Allegrex {
       u32 target = 0;
       sljit_jump* taken = nullptr;
       bool likely = false;
+      s32 cache = -1;  //jr/jalr: its inline target-cache slot, or -1
     };
     auto emitBranch(u32 address, u32 instruction) -> Branch;
     auto emitDelaySlot(u32 address, const Branch& branch, u32 count) -> void;
@@ -673,9 +681,16 @@ struct Allegrex {
     auto emitFPU(u32 address, u32 instruction, u32 count, bool delaySlot) -> bool;
     auto emitFlush(reg r, reg scratch) -> void;
     auto emitFlushedInputs(u32 instruction) -> void;
+    auto emitFPUModeGuard(u32 mask) -> sljit_jump*;
+    auto emitFPUModeExit(sljit_jump* mismatch, u32 address, u32 instruction, u32 count, bool delaySlot) -> void;
     auto emitFPUArithmetic(u32 address, u32 instruction, u32 count, bool delaySlot, s32 op) -> void;
     auto emitFPUCompare(u32 address, u32 instruction, u32 count, bool delaySlot) -> void;
+    auto emitFPUSqrt(u32 address, u32 instruction, u32 count, bool delaySlot) -> void;
     auto emitCOP2(u32 instruction) -> bool;
+
+    //The FPU mode bits (0x0100'0003) already checked for this block: a guard runs once per block (and after any
+    //interpreter call), and its failure leaves the block after running that one instruction interpreted.
+    u32 fpuModeChecked = 0;
 
     //recompiler-vfpu.cpp
     auto emitVFPU(u32 address, u32 instruction, u32 count, bool delaySlot) -> bool;
@@ -722,6 +737,14 @@ struct Allegrex {
     //A bit for each section there is (sections[index] set), 64 to a word: the only ones invalidateRange() visits.
     std::vector<u64> compiled;
     Section** table = nullptr;
+    //Inline target cache for jr/jalr (emitChainRegister()): a per-site (epoch, target PC) key and body pointer. The
+    //epoch changes whenever a section is dropped or the code memory resets, so every stale entry misses at once.
+    struct JumpCache { u64 key = 0; u8* body = nullptr; };
+    static constexpr u32 JumpCacheCount = 1024;
+    std::array<JumpCache, JumpCacheCount> jumpCache{};
+    u32 jumpCacheUsed = 0;
+    u32 jumpEpoch = 1;
+    auto bumpJumpEpoch() -> void;
 
     //The page table compiled stores use: the CPU's (pages above), except that pages holding compiled code are
     //left out, so stores there go through write() instead, whose owner then drops that code (invalidate()); and

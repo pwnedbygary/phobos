@@ -188,11 +188,21 @@ template<typename Body> static alwaysinline auto byFormat(u32 format, bool isSig
   }
 }
 
+template<u32 P> static auto dispatchIndexedTexture(const u8* bytes, const u32* offsets, u32 count,
+                                                   const GE::VertexFormat& f, GE::Vertex* out) -> void;
+
 //count vertices without morph targets into out, which holds count Vertex{}: the n-th from the host's bytes at bytes
 //+ offsets[n], all of its bytes there, as readTarget() reads it (through readVertex(), which takes them the same way),
 //but a part at a time over all of them, each loop made for its part's format. (Army of Two reads 650,000 vertices a
-//frame, a hundred or so to a PRIM.)
+//frame, a hundred or so to a PRIM.) The hottest indexed 3D layouts take the same single-pass readers as a row of
+//vertices (readIndexedHot()).
 auto GE::readVerticesFrom(const u8* bytes, const u32* offsets, u32 count, const VertexFormat& f, Vertex* out) -> void {
+  if(!f.through && !f.weightFormat && (f.colorFormat == 0 || f.colorFormat == 7) &&
+     (f.positionFormat == 2 || f.positionFormat == 3)) {
+    if(f.positionFormat == 2) dispatchIndexedTexture<2>(bytes, offsets, count, f, out);
+    else dispatchIndexedTexture<3>(bytes, offsets, count, f, out);
+    return;
+  }
   if(f.weightFormat) {
     float scale = unit(f.weightFormat, f.through);
     u32 size = numberSize(f.weightFormat);
@@ -256,74 +266,221 @@ auto GE::readVerticesFrom(const u8* bytes, const u32* offsets, u32 count, const 
   }
 }
 
-static alwaysinline auto readNumberPtr(const u8* at, u32 format, bool isSigned) -> float {
-  if(format == 1) return isSigned ? float(s8(at[0])) : float(at[0]);
-  if(format == 2) {
-    u16 value;
-    std::memcpy(&value, at, 2);
-    return isSigned ? float(s16(value)) : float(value);
-  }
-  #if defined(__GNUC__) && !defined(__clang__)
+//A float from four bytes of a vertex, a signaling not-a-number quieted as readNumber() does.
+static alwaysinline auto readVertexFloat(const u8* at) -> float {
   u32 bits;
   std::memcpy(&bits, at, 4);
-  return vertexFloat(bits);
-  #else
+  bits |= u32((bits << 1) > 0xff00'0000) << 22;
   float value;
-  std::memcpy(&value, at, 4);
+  std::memcpy(&value, &bits, sizeof(value));
   return value;
-  #endif
+}
+template<u32 Format> static alwaysinline auto readUnsignedValue(const u8* at) -> float {
+  if constexpr(Format == 1) return float(at[0]);
+  else if constexpr(Format == 2) {
+    u16 value;
+    std::memcpy(&value, at, 2);
+    return float(value);
+  } else return readVertexFloat(at);
+}
+template<u32 Format> static alwaysinline auto readSignedValue(const u8* at) -> float {
+  if constexpr(Format == 1) return float(s8(at[0]));
+  else if constexpr(Format == 2) {
+    u16 value;
+    std::memcpy(&value, at, 2);
+    return float(s16(value));
+  } else return readVertexFloat(at);
 }
 
-static alwaysinline auto readColorPtr(const u8* at, u32 format) -> u32 {
-  if(format == 7) {
-    u32 value;
-    std::memcpy(&value, at, 4);
-    return value;
-  }
-  u16 c;
-  std::memcpy(&c, at, 2);
-  u32 r, g, b, a;
-  if(format == 4) r = widen(c & 31, 5), g = widen(c >> 5 & 63, 6), b = widen(c >> 11 & 31, 5), a = 255;
-  else if(format == 5) r = widen(c & 31, 5), g = widen(c >> 5 & 31, 5), b = widen(c >> 10 & 31, 5), a = c >> 15 ? 255 : 0;
-  else r = widen(c & 15, 4), g = widen(c >> 4 & 15, 4), b = widen(c >> 8 & 15, 4), a = widen(c >> 12, 4);
-  return r | g << 8 | b << 16 | a << 24;
-}
-
-//Single-pass contiguous stride vertex reader for non-indexed PRIMs without morph targets.
-auto GE::readVerticesFrom(const u8* bytes, u32 stride, u32 count, const VertexFormat& f, Vertex* out) -> void {
-  const float wScale = unit(f.weightFormat, f.through);
-  const u32 wSize = numberSize(f.weightFormat);
-  const float tScale = unit(f.textureFormat, f.through);
-  const u32 tSize = numberSize(f.textureFormat);
-  const float nScale = unit(f.normalFormat, f.through);
-  const u32 nSize = numberSize(f.normalFormat);
-  const bool hasPos = f.positionFormat && !(f.through && f.positionFormat == 1);
-  const float pScale = unit(f.positionFormat, f.through);
-  const u32 pSize = numberSize(f.positionFormat);
-  const bool zSigned = !f.through;
-
+//Single-pass reader for the hot 3D unskinned layouts: 16-bit or float positions, optional 8/16-bit or float texture
+//coordinates, optional 8888 color, optional 8/16-bit or float normal. Formats chosen outside the vertex loop.
+template<u32 PositionFormat, u32 TextureFormat, u32 ColorFormat, u32 NormalFormat>
+[[gnu::noinline]] static auto readContiguousHot(const u8* bytes, u32 stride, u32 count,
+                                                const GE::VertexFormat& f, GE::Vertex* out) -> void {
+  constexpr u32 pSize = PositionFormat == 2 ? 2 : 4;
+  constexpr float pScale = PositionFormat == 2 ? 1.0f / 32768 : 1.0f;
   for(u32 n = 0; n < count; n++, bytes += stride) {
-    Vertex& v = out[n];
-    if(f.weightFormat) {
-      const u8* at = bytes + f.weightOffset;
-      for(u32 k = 0; k < f.weights; k++) v.weights[k] = readNumberPtr(at + k * wSize, f.weightFormat, false) * wScale;
-    }
-    if(f.textureFormat) {
+    GE::Vertex& v = out[n];
+    if constexpr(TextureFormat != 0) {
+      constexpr u32 tSize = TextureFormat == 1 ? 1 : TextureFormat == 2 ? 2 : 4;
+      constexpr float tScale = TextureFormat == 1 ? 1.0f / 128 : TextureFormat == 2 ? 1.0f / 32768 : 1.0f;
       const u8* at = bytes + f.textureOffset;
-      v.u = readNumberPtr(at, f.textureFormat, false) * tScale;
-      v.v = readNumberPtr(at + tSize, f.textureFormat, false) * tScale;
+      v.u = readUnsignedValue<TextureFormat>(at) * tScale;
+      v.v = readUnsignedValue<TextureFormat>(at + tSize) * tScale;
     }
-    if(f.colorFormat) v.color = readColorPtr(bytes + f.colorOffset, f.colorFormat);
-    if(f.normalFormat) {
+    if constexpr(ColorFormat != 0) {
+      u32 color;
+      std::memcpy(&color, bytes + f.colorOffset, 4);
+      v.color = color;
+    }
+    if constexpr(NormalFormat != 0) {
+      constexpr u32 nSize = NormalFormat == 1 ? 1 : NormalFormat == 2 ? 2 : 4;
+      constexpr float nScale = NormalFormat == 1 ? 1.0f / 128 : NormalFormat == 2 ? 1.0f / 32768 : 1.0f;
       const u8* at = bytes + f.normalOffset;
-      for(u32 k = 0; k < 3; k++) v.normal[k] = readNumberPtr(at + k * nSize, f.normalFormat, true) * nScale;
+      for(u32 k = 0; k < 3; k++) v.normal[k] = readSignedValue<NormalFormat>(at + k * nSize) * nScale;
     }
-    if(hasPos) {
-      const u8* at = bytes + f.positionOffset;
-      v.x = readNumberPtr(at, f.positionFormat, true) * pScale;
-      v.y = readNumberPtr(at + pSize, f.positionFormat, true) * pScale;
-      v.z = readNumberPtr(at + pSize * 2, f.positionFormat, zSigned) * pScale;
+    const u8* at = bytes + f.positionOffset;
+    v.x = readSignedValue<PositionFormat>(at) * pScale;
+    v.y = readSignedValue<PositionFormat>(at + pSize) * pScale;
+    v.z = readSignedValue<PositionFormat>(at + pSize * 2) * pScale;
+  }
+}
+template<u32 P, u32 T, u32 C> static auto dispatchNormal(const u8* bytes, u32 stride, u32 count,
+                                                         const GE::VertexFormat& f, GE::Vertex* out) -> void {
+  switch(f.normalFormat) {
+  case 0: readContiguousHot<P, T, C, 0>(bytes, stride, count, f, out); break;
+  case 1: readContiguousHot<P, T, C, 1>(bytes, stride, count, f, out); break;
+  case 2: readContiguousHot<P, T, C, 2>(bytes, stride, count, f, out); break;
+  case 3: readContiguousHot<P, T, C, 3>(bytes, stride, count, f, out); break;
+  }
+}
+template<u32 P, u32 T> static auto dispatchColor(const u8* bytes, u32 stride, u32 count,
+                                                 const GE::VertexFormat& f, GE::Vertex* out) -> void {
+  if(f.colorFormat == 7) dispatchNormal<P, T, 7>(bytes, stride, count, f, out);
+  else dispatchNormal<P, T, 0>(bytes, stride, count, f, out);
+}
+template<u32 P> static auto dispatchTexture(const u8* bytes, u32 stride, u32 count,
+                                            const GE::VertexFormat& f, GE::Vertex* out) -> void {
+  switch(f.textureFormat) {
+  case 0: dispatchColor<P, 0>(bytes, stride, count, f, out); break;
+  case 1: dispatchColor<P, 1>(bytes, stride, count, f, out); break;
+  case 2: dispatchColor<P, 2>(bytes, stride, count, f, out); break;
+  case 3: dispatchColor<P, 3>(bytes, stride, count, f, out); break;
+  }
+}
+
+//The same single-pass reader for the hot indexed layouts: each vertex at bytes + offsets[n], formats chosen outside
+//the loop.
+template<u32 PositionFormat, u32 TextureFormat, u32 ColorFormat, u32 NormalFormat>
+[[gnu::noinline]] static auto readIndexedHot(const u8* bytes, const u32* offsets, u32 count,
+                                             const GE::VertexFormat& f, GE::Vertex* out) -> void {
+  constexpr u32 pSize = PositionFormat == 2 ? 2 : 4;
+  constexpr float pScale = PositionFormat == 2 ? 1.0f / 32768 : 1.0f;
+  for(u32 n = 0; n < count; n++) {
+    const u8* at0 = bytes + offsets[n];
+    GE::Vertex& v = out[n];
+    if constexpr(TextureFormat != 0) {
+      constexpr u32 tSize = TextureFormat == 1 ? 1 : TextureFormat == 2 ? 2 : 4;
+      constexpr float tScale = TextureFormat == 1 ? 1.0f / 128 : TextureFormat == 2 ? 1.0f / 32768 : 1.0f;
+      const u8* at = at0 + f.textureOffset;
+      v.u = readUnsignedValue<TextureFormat>(at) * tScale;
+      v.v = readUnsignedValue<TextureFormat>(at + tSize) * tScale;
     }
+    if constexpr(ColorFormat != 0) {
+      u32 color;
+      std::memcpy(&color, at0 + f.colorOffset, 4);
+      v.color = color;
+    }
+    if constexpr(NormalFormat != 0) {
+      constexpr u32 nSize = NormalFormat == 1 ? 1 : NormalFormat == 2 ? 2 : 4;
+      constexpr float nScale = NormalFormat == 1 ? 1.0f / 128 : NormalFormat == 2 ? 1.0f / 32768 : 1.0f;
+      const u8* at = at0 + f.normalOffset;
+      for(u32 k = 0; k < 3; k++) v.normal[k] = readSignedValue<NormalFormat>(at + k * nSize) * nScale;
+    }
+    const u8* at = at0 + f.positionOffset;
+    v.x = readSignedValue<PositionFormat>(at) * pScale;
+    v.y = readSignedValue<PositionFormat>(at + pSize) * pScale;
+    v.z = readSignedValue<PositionFormat>(at + pSize * 2) * pScale;
+  }
+}
+template<u32 P, u32 T, u32 C> static auto dispatchIndexedNormal(const u8* bytes, const u32* offsets, u32 count,
+                                                                 const GE::VertexFormat& f, GE::Vertex* out) -> void {
+  switch(f.normalFormat) {
+  case 0: readIndexedHot<P, T, C, 0>(bytes, offsets, count, f, out); break;
+  case 1: readIndexedHot<P, T, C, 1>(bytes, offsets, count, f, out); break;
+  case 2: readIndexedHot<P, T, C, 2>(bytes, offsets, count, f, out); break;
+  case 3: readIndexedHot<P, T, C, 3>(bytes, offsets, count, f, out); break;
+  }
+}
+template<u32 P, u32 T> static auto dispatchIndexedColor(const u8* bytes, const u32* offsets, u32 count,
+                                                         const GE::VertexFormat& f, GE::Vertex* out) -> void {
+  if(f.colorFormat == 7) dispatchIndexedNormal<P, T, 7>(bytes, offsets, count, f, out);
+  else dispatchIndexedNormal<P, T, 0>(bytes, offsets, count, f, out);
+}
+template<u32 P> static auto dispatchIndexedTexture(const u8* bytes, const u32* offsets, u32 count,
+                                                   const GE::VertexFormat& f, GE::Vertex* out) -> void {
+  switch(f.textureFormat) {
+  case 0: dispatchIndexedColor<P, 0>(bytes, offsets, count, f, out); break;
+  case 1: dispatchIndexedColor<P, 1>(bytes, offsets, count, f, out); break;
+  case 2: dispatchIndexedColor<P, 2>(bytes, offsets, count, f, out); break;
+  case 3: dispatchIndexedColor<P, 3>(bytes, offsets, count, f, out); break;
+  }
+}
+
+//Single-pass contiguous stride vertex reader for non-indexed PRIMs without morph targets: the hottest 3D layouts
+//touch each vertex once; every other layout hoists each field's format outside its vertex loop.
+auto GE::readVerticesFrom(const u8* bytes, u32 stride, u32 count, const VertexFormat& f, Vertex* out) -> void {
+  if(!f.through && !f.weightFormat && (f.colorFormat == 0 || f.colorFormat == 7) &&
+     (f.positionFormat == 2 || f.positionFormat == 3)) {
+    if(f.positionFormat == 2) dispatchTexture<2>(bytes, stride, count, f, out);
+    else dispatchTexture<3>(bytes, stride, count, f, out);
+    return;
+  }
+  if(f.weightFormat) {
+    float scale = unit(f.weightFormat, f.through);
+    u32 size = numberSize(f.weightFormat);
+    byFormat(f.weightFormat, false, [&](auto number) {
+      const u8* row = bytes;
+      for(u32 n = 0; n < count; n++, row += stride) {
+        const u8* at = row + f.weightOffset;
+        for(u32 k = 0; k < f.weights; k++) out[n].weights[k] = number(at + k * size) * scale;
+      }
+    });
+  }
+  if(f.textureFormat) {
+    float scale = unit(f.textureFormat, f.through);
+    u32 size = numberSize(f.textureFormat);
+    byFormat(f.textureFormat, false, [&](auto number) {
+      const u8* row = bytes;
+      for(u32 n = 0; n < count; n++, row += stride) {
+        const u8* at = row + f.textureOffset;
+        out[n].u = number(at) * scale;
+        out[n].v = number(at + size) * scale;
+      }
+    });
+  }
+  if(f.colorFormat) {
+    auto read = [](u32 size, const u8* at) -> u32 {
+      u32 value = 0;
+      std::memcpy(&value, at, size);
+      return value;
+    };
+    auto colors = [&](auto color) {
+      const u8* row = bytes;
+      for(u32 n = 0; n < count; n++, row += stride) out[n].color = color(row + f.colorOffset);
+    };
+    switch(f.colorFormat) {
+    case 7: colors([&](const u8* at) { return read(4, at); }); break;
+    case 4: colors([&](const u8* at) { return readColor([&](u32 size, u32) { return read(size, at); }, 0, 4); }); break;
+    case 5: colors([&](const u8* at) { return readColor([&](u32 size, u32) { return read(size, at); }, 0, 5); }); break;
+    default: colors([&](const u8* at) { return readColor([&](u32 size, u32) { return read(size, at); }, 0, 6); });
+    }
+  }
+  if(f.normalFormat) {
+    float scale = unit(f.normalFormat, f.through);
+    u32 size = numberSize(f.normalFormat);
+    byFormat(f.normalFormat, true, [&](auto number) {
+      const u8* row = bytes;
+      for(u32 n = 0; n < count; n++, row += stride) {
+        const u8* at = row + f.normalOffset;
+        for(u32 k = 0; k < 3; k++) out[n].normal[k] = number(at + k * size) * scale;
+      }
+    });
+  }
+  if(f.positionFormat && !(f.through && f.positionFormat == 1)) {
+    float scale = unit(f.positionFormat, f.through);
+    u32 size = numberSize(f.positionFormat);
+    byFormat(f.positionFormat, true, [&](auto number) {
+      byFormat(f.positionFormat, !f.through, [&](auto depth) {
+        const u8* row = bytes;
+        for(u32 n = 0; n < count; n++, row += stride) {
+          const u8* at = row + f.positionOffset;
+          out[n].x = number(at) * scale;
+          out[n].y = number(at + size) * scale;
+          out[n].z = depth(at + size * 2) * scale;
+        }
+      });
+    });
   }
 }
 
