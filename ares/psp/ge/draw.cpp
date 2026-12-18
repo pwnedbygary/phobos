@@ -1580,11 +1580,10 @@ static auto stepScale(s64 area) -> StepScale {
   u32 shift = 64 - __builtin_clzll(u64(area)) + 15;  //(area is above 0, and below 2^36: positions are held)
   return {shift, (s64(1) << shift) / area};
 }
-static auto stepped(const s64 (&x)[3], const s64 (&y)[3], StepScale scale, const s32 (&value)[3], s32 start)
-  -> GE::Job::Stepped {
+static alwaysinline auto steppedDeltas(s64 x1, s64 y1, s64 x2, s64 y2, StepScale scale,
+                                      const s32 (&value)[3], s32 start) -> GE::Job::Stepped {
   u32 shift = scale.shift;
   s64 reciprocal = scale.reciprocal;
-  s64 x1 = x[1] - x[0], y1 = y[1] - y[0], x2 = x[2] - x[0], y2 = y[2] - y[0];
   s64 across = s64(value[1] - value[0]) * y2 - s64(value[2] - value[0]) * y1;
   s64 down = s64(value[2] - value[0]) * x1 - s64(value[1] - value[0]) * x2;
   //(each below 2 * 65535 * 2^17, times the reciprocal's 2^16: below 2^51. Times 2^14 then down shift bits is down
@@ -1929,9 +1928,10 @@ auto GE::triangleJob(Job& job, const Look& look, const Vertex& a, const Vertex& 
   for(u32 k = 0; k < 3; k++) r.x[k] = p[k].x, r.y[k] = p[k].y;
   //Without perspective, texture coordinates are stepped from the leftmost corner (see shortStep): its value, then a
   //step per pixel across and down, from the plane through the three corners.
+  s64 dx1 = p[1].x - p[0].x, dy1 = p[1].y - p[0].y, dx2 = p[2].x - p[0].x, dy2 = p[2].y - p[0].y;
   struct Steps { f64 start, across, down; };
   auto stepsFor = [&](f64 first, f64 second, f64 third, f64 last) -> Steps {
-    f64 x1 = f64(p[1].x - p[0].x), y1 = f64(p[1].y - p[0].y), x2 = f64(p[2].x - p[0].x), y2 = f64(p[2].y - p[0].y);
+    f64 x1 = f64(dx1), y1 = f64(dy1), x2 = f64(dx2), y2 = f64(dy2);
     f64 across = ((second - first) * y2 - (third - first) * y1) / f64(area);
     f64 down = ((third - first) * x1 - (second - first) * x2) / f64(area);
     return {last, shortStep(16 * across), shortStep(16 * down)};
@@ -1946,7 +1946,7 @@ auto GE::triangleJob(Job& job, const Look& look, const Vertex& a, const Vertex& 
   auto scale = stepScale(area);
   auto steps = [&](auto&& of) {
     s32 value[3] = {s32(of(*p[0].vertex)), s32(of(*p[1].vertex)), s32(of(*p[2].vertex))};
-    return stepped(r.x, r.y, scale, value, value[leftmost]);
+    return steppedDeltas(dx1, dy1, dx2, dy2, scale, value, value[leftmost]);
   };
   //Only those its pixels use (as triangleRows() and triangleFours() choose them); the rest are left 0.
   bool needsZ = pixel.depthRange || (pixel.clear ? pixel.clearDepth : pixel.depthTest);
@@ -1975,9 +1975,9 @@ auto GE::triangleJob(Job& job, const Look& look, const Vertex& a, const Vertex& 
     }
     s32 si[3], ti[3], qi[3];
     r.sUnit = quantize15(ss, si), r.tUnit = quantize15(ts, ti), r.qUnit = quantize15(qs, qi);
-    r.texS = stepped(r.x, r.y, scale, si, si[leftmost]);
-    r.texT = stepped(r.x, r.y, scale, ti, ti[leftmost]);
-    r.texQ = stepped(r.x, r.y, scale, qi, qi[leftmost]);
+    r.texS = steppedDeltas(dx1, dy1, dx2, dy2, scale, si, si[leftmost]);
+    r.texT = steppedDeltas(dx1, dy1, dx2, dy2, scale, ti, ti[leftmost]);
+    r.texQ = steppedDeltas(dx1, dy1, dx2, dy2, scale, qi, qi[leftmost]);
   }
   if(look.textured && !perspective) {
     const Vertex& start = *p[leftmost].vertex;
