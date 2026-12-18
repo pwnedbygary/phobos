@@ -48,7 +48,8 @@
 
 static alwaysinline auto spinPause() -> void {
   #if defined(__aarch64__)
-  asm volatile("isb" ::: "memory");
+  //A yield hint: lighter than isb, which drains the pipeline, for a worker spinning briefly before it sleeps.
+  asm volatile("yield" ::: "memory");
   #elif defined(__x86_64__) || defined(__i386__)
   __builtin_ia32_pause();
   #else
@@ -99,7 +100,7 @@ auto GE::worker() -> void {
   #endif
   u64 seen = drawing.round.load(std::memory_order_acquire);
   while(true) {
-    for(u32 spin = 0; spin < 512; spin++) {
+    for(u32 spin = 0; spin < 64; spin++) {
       if(drawing.quit.load(std::memory_order_acquire) ||
          drawing.round.load(std::memory_order_acquire) != seen) break;
       spinPause();

@@ -1035,15 +1035,21 @@ auto GPU::settings(const GE::Look& look) -> void {
   bool partial = false;
   for(u32 n = 0; n < 3; n++) partial |= (maskColor >> n * 8 & 0xff) != 0 && (maskColor >> n * 8 & 0xff) != 0xff;
   auto doubled = [](u32 factor) { return factor == 6 || factor == 8 || factor == 9; };
-  bool unlike = p.blend && (p.blendOperation == 5 || p.format < 3 ||
-                            (p.blendOperation < 3 && (doubled(p.blendSource) || doubled(p.blendDestination))));
-  //(Fast mode's 16-bit frame buffers are read in the shader too: the GPU's blending keeps 8 bits between blends and
-  //doesn't dither, so on a 5551 or 4444 picture (Peace Walker's title and cutscenes among them) its noise came out as
-  //speckle, worse the higher the resolution. Everything else in fast mode still blends with the GPU's units: an 8888
-  //frame buffer, most 3D games' scenes, is unchanged.)
+  //(Fast mode's 16-bit frame buffers are read in the shader where the GPU keeps rasterization order (Turnip): the
+  //GPU's blending keeps 8 bits between blends and doesn't dither, so on a 5551 or 4444 picture (Peace Walker's title
+  //and cutscenes among them) its noise came out as speckle, worse the higher the resolution. Without rasterization
+  //order every overlapping primitive that reads gets a barrier and its own draw (a 16-bit 3D scene's thousands of
+  //triangles a frame): there fast mode blends ordinary 16-bit blends with the GPU's own units (PPSSPP's approach),
+  //and reads still where the GPU's units can't do it: part of a channel kept (partial), a logic operation, the
+  //absolute difference or doubled alphas. A 8888 frame buffer, most 3D games' scenes, is unchanged.)
   bool reads16 = fast && p.format < 3;
+  bool ordered16 = reads16 && backend->readsInOrder;
+  bool gpu16 = reads16 && !backend->readsInOrder && p.blend && p.blendOperation < 3 &&
+               !doubled(p.blendSource) && !doubled(p.blendDestination) && !partial && !(p.logicOp && p.logic != 3);
+  bool unlike = p.blend && (p.blendOperation == 5 || (p.format < 3 && !gpu16) ||
+                            (p.blendOperation < 3 && (doubled(p.blendSource) || doubled(p.blendDestination))));
   bool reading = (backend->reads || reads16) && (partial || (!p.clear && ((p.logicOp && p.logic != 3) || unlike ||
-                                                                        (p.blend && (backend->readsBlending || reads16)))));
+                    (p.blend && (backend->readsBlending || ordered16)))));
   if(reading) {
     k.reads = 1, k.blending = 8, s.push.writeMask = p.writeMask;
     k.quantize = p.format < 3 ? p.format : 4;  //(each write narrowed to the format, so what's read is memory's)
@@ -1706,7 +1712,9 @@ auto GPU::line(const GE::Job& job, const std::vector<GE::LinePixel>& pixels) -> 
 auto GPU::meshes(GE&, const GE::Transform&, u32 count) -> bool {
   if(!fast || !backend->transforms || count < MeshLeast) return false;
   if(!drawing) return true;
-  if(state.pipeline.clear || (target->format < 3 && state.pipeline.reads)) return false;
+  //(16-bit targets keep the GE's CPU transform and joined draws: fast mode's meshes there were never taken (reads16),
+  //and hardware-blended meshes on a 5551/4444 scene (CMR) leave it black)
+  if(state.pipeline.clear || target->format < 3) return false;
   return meshDrawable();
 }
 
