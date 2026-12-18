@@ -62,6 +62,7 @@ import com.phobos.emulator.data.ScreensaverDelay
 import com.phobos.emulator.data.SettingsStore
 import com.phobos.emulator.data.UiEffects
 import com.phobos.emulator.data.XmbBackdropScene
+import com.phobos.emulator.data.XmbToneMotion
 import com.phobos.emulator.launch.LaunchRequest
 import com.phobos.emulator.launch.LaunchSystems
 import com.phobos.emulator.launch.LaunchTarget
@@ -386,6 +387,7 @@ class MainViewModel(
     fun setCrtBackdrop(scene: CrtBackdropScene) = viewModelScope.launch { settingsStore.setCrtBackdrop(scene) }
     fun setGlassBackdrop(scene: GlassBackdropScene) = viewModelScope.launch { settingsStore.setGlassBackdrop(scene) }
     fun setXmbBackdrop(scene: XmbBackdropScene) = viewModelScope.launch { settingsStore.setXmbBackdrop(scene) }
+    fun setXmbToneMotion(motion: XmbToneMotion) = viewModelScope.launch { settingsStore.setXmbToneMotion(motion) }
     fun setPlatformIconPack(pack: PlatformIconPack) = viewModelScope.launch { settingsStore.setPlatformIconPack(pack) }
     fun setGameTitleDisplay(mode: GameTitleDisplay) = viewModelScope.launch { settingsStore.setGameTitleDisplay(mode) }
     fun setGameMediaDisplay(mode: GameMediaDisplay) = viewModelScope.launch { settingsStore.setGameMediaDisplay(mode) }

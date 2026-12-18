@@ -172,7 +172,7 @@ class AppearanceSettingsTest {
         val theme = stringPreferencesKey("ui_theme")
         val expected = mapOf(
             "system" to "phobos",
-            "catppuccin_mocha" to "phobos",
+            "catppuccin_mocha" to "catppuccin_mocha",
             "one_light" to "phobos",
             "phobos" to "phobos",
             "dracula" to "dracula",
@@ -309,6 +309,27 @@ class AppearanceSettingsTest {
                 assertEquals(preset.gameMediaDisplay.name, raw[SettingsStore.GAME_MEDIA_DISPLAY])
                 assertEquals(preset.gameMediaDisplay != GameMediaDisplay.BOX_ART_2D, raw[SettingsStore.CARTS])
             }
+        }
+    }
+
+    @Test
+    fun xmbToneMotionDefaultsToTransitioningAndPersistsAcrossStarts() {
+        assertEquals("Slowly transition", XmbToneMotion.TRANSITIONING.label)
+        assertEquals("Static", XmbToneMotion.STATIC.label)
+        withStore { store, dataStore ->
+            assertEquals("the default", XmbToneMotion.TRANSITIONING, store.settings.first().xmbToneMotion)
+            dataStore.edit { it[SettingsStore.XMB_TONE_MOTION] = "SOME_FUTURE_MOTION" }
+            assertEquals("unknown stored value", XmbToneMotion.TRANSITIONING, store.settings.first().xmbToneMotion)
+            store.setXmbToneMotion(XmbToneMotion.STATIC)
+            assertEquals(XmbToneMotion.STATIC, store.settings.first().xmbToneMotion)
+            assertEquals("STATIC", dataStore.data.first()[stringPreferencesKey("xmb_tone_motion")])
+        }
+        withStore { store, _ ->
+            assertEquals("persisted across starts", XmbToneMotion.STATIC, store.settings.first().xmbToneMotion)
+            store.setXmbToneMotion(XmbToneMotion.TRANSITIONING)
+        }
+        withStore { store, _ ->
+            assertEquals(XmbToneMotion.TRANSITIONING, store.settings.first().xmbToneMotion)
         }
     }
 }

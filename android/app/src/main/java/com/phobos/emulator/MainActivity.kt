@@ -41,6 +41,7 @@ import com.phobos.emulator.data.RpgBackdropScene
 import com.phobos.emulator.data.SettingsStore
 import com.phobos.emulator.data.UiEffects
 import com.phobos.emulator.data.XmbBackdropScene
+import com.phobos.emulator.data.XmbToneMotion
 import com.phobos.emulator.input.FallbackKeys
 import com.phobos.emulator.input.GameInputState
 import com.phobos.emulator.input.HotkeyAction
@@ -82,11 +83,12 @@ private data class ThemeSelection(
     val crtBackdrop: CrtBackdropScene,
     val glassBackdrop: GlassBackdropScene,
     val xmbBackdrop: XmbBackdropScene,
+    val xmbToneMotion: XmbToneMotion,
 )
 
 private fun EmulatorSettings.themeSelection() = ThemeSelection(
     themeId, uiEffects, glassEffects,
-    pixelBackdrop, mangaBackdrop, rpgBackdrop, retrowaveBackdrop, crtBackdrop, glassBackdrop, xmbBackdrop,
+    pixelBackdrop, mangaBackdrop, rpgBackdrop, retrowaveBackdrop, crtBackdrop, glassBackdrop, xmbBackdrop, xmbToneMotion,
 )
 
 private const val STARTUP_SETTINGS_TIMEOUT_MS = 500L
@@ -201,6 +203,7 @@ class MainActivity : ComponentActivity() {
                         crtBackdrop = it.crtBackdrop,
                         glassBackdrop = it.glassBackdrop,
                         xmbBackdrop = it.xmbBackdrop,
+                        xmbToneMotion = it.xmbToneMotion,
                     ) {
                         MainScaffold(viewModel = viewModel, introPlaying = { introPlaying })
                     }
