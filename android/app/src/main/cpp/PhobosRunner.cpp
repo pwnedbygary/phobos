@@ -1031,6 +1031,23 @@ namespace ares {
   // File requests at the host's speed rather than the PSP's disc's and memory stick's (the core's "File I/O" "Fast",
   // experimental; Settings' "PSP Fast File I/O", off by default).
   static std::atomic<bool> pspFastFileIo{false};
+  // Live PSP graphics settings: set by the setters from any thread, applied at a frame boundary on the emulation
+  // thread under runMutex (Resolution, Drawing Threads and Graphics Overlap don't need a game restart).
+  static std::atomic<bool> pspResolutionDirty{false};
+  static std::atomic<bool> pspDrawingThreadsDirty{false};
+  static std::atomic<bool> pspGraphicsOverlapDirty{false};
+
+  // Applies pending live PSP graphics changes at a frame boundary, on the emulation thread (runMutex held), only
+  // with a PSP loaded: overlap first (the GE thread settled before threads or resolution change), then the drawing
+  // threads, then resolution (which drains the active GE and lets the GPU's targets go).
+  static auto applyPendingPspGraphicsSettings() -> void {
+    if (pspGraphicsOverlapDirty.exchange(false, std::memory_order_acq_rel))
+      ::ares::PlayStationPortable::applyGraphicsOverlap(pspGraphicsOverlap.load() == 1);
+    if (pspDrawingThreadsDirty.exchange(false, std::memory_order_acq_rel))
+      ::ares::PlayStationPortable::applyDrawingThreads((u32)std::max(0, pspDrawingThreads.load()));
+    if (pspResolutionDirty.exchange(false, std::memory_order_acq_rel))
+      ::ares::PlayStationPortable::applyResolution((u32)std::clamp(pspResolution.load(), 1, 10));
+  }
   // The whole multiple video() draws the PSP's picture at, from the view's size (Kotlin's pictureMultiple()).
   static std::atomic<s32> pictureMultiple{1};
   static std::map<string, string> firmwareMap;
@@ -1495,6 +1512,9 @@ namespace ares {
                 // Set before the frame, so a change made in the pause menu applies from the first frame after it.
                 bool zx = isZxKeyboardSystem(localRoot->name());
                 if (zx) ::ares::ZXSpectrum::tapeDeck.autoControl = zxTapeAuto.load(std::memory_order_relaxed);
+                // Live PSP graphics settings, applied at the frame boundary before the frame is drawn (and right
+                // after Resume from the pause menu, when this loop resumes).
+                if (localRoot->name() == "PlayStation Portable") applyPendingPspGraphicsSettings();
                 localRoot->run();
                 if (localRoot->name() == "PlayStation") checkPs1MemoryCards();
                 if (ngcdLoadSpeed.load(std::memory_order_relaxed) > 1 && localRoot->name() == "Neo Geo CD") {
@@ -3792,6 +3812,10 @@ else if (port->type() == "Keyboard") {
       ::ares::PlayStationPortable::option("Renderer Check", failCheck ? "Fail" : "Pass");
       // The system's dialogs (messages, the keyboard, saving and loading) wait for the app's own (pspDialog()).
       ::ares::PlayStationPortable::option("Dialogs", "true");
+      // The options above are applied as the game loads: nothing pending to re-apply on its first frame.
+      pspResolutionDirty = false;
+      pspDrawingThreadsDirty = false;
+      pspGraphicsOverlapDirty = false;
       success = ::ares::PlayStationPortable::load(root, "[Sony] PlayStation Portable");
     } else if (identifiedSystem == "Game Boy Advance") {
       success = ::ares::GameBoyAdvance::load(root, "[Nintendo] Game Boy Advance");
@@ -4223,7 +4247,10 @@ else if (port->type() == "Keyboard") {
     if (!root) return;
     pausedFramesToDraw += steppedSincePause.exchange(true) ? 1 : 2;
     bool psp = root->name() == "PlayStation Portable";
-    if (psp) ::ares::PlayStationPortable::system.exactFrame = true;
+    if (psp) {
+      applyPendingPspGraphicsSettings();
+      ::ares::PlayStationPortable::system.exactFrame = true;
+    }
     root->run();
     if (psp) ::ares::PlayStationPortable::system.exactFrame = false;
   }
@@ -4904,12 +4931,22 @@ else if (port->type() == "Keyboard") {
   auto setPspFontsPath(const char* path) -> void {
     pspFontsPath = path ? (string)path : "";
   }
-  auto setPspDrawingThreads(s32 threads) -> void { pspDrawingThreads = std::max(0, threads); }
+  // These three take effect live, at the next frame boundary of the running PSP game (applyPendingPspGraphicsSettings).
+  auto setPspDrawingThreads(s32 threads) -> void {
+    pspDrawingThreads = std::max(0, threads);
+    pspDrawingThreadsDirty = true;
+  }
   //(0: the software renderer; anything else: Vulkan, the core's fast mode. A saved 1 meant the accurate mode before
   //the app had one Vulkan; it is the fast one now. The accurate mode is asked for by a developer property only.)
   auto setPspRenderer(s32 renderer) -> void { pspRenderer = renderer == 0 ? 0 : 2; }
-  auto setPspResolution(s32 scale) -> void { pspResolution = std::clamp(scale, 1, 10); }
-  auto setPspGraphicsOverlap(s32 mode) -> void { pspGraphicsOverlap = mode == 1 ? 1 : 0; }
+  auto setPspResolution(s32 scale) -> void {
+    pspResolution = std::clamp(scale, 1, 10);
+    pspResolutionDirty = true;
+  }
+  auto setPspGraphicsOverlap(s32 mode) -> void {
+    pspGraphicsOverlap = mode == 1 ? 1 : 0;
+    pspGraphicsOverlapDirty = true;
+  }
   auto setPspThreadPlacement(bool enabled) -> void { pspThreadPlacement = enabled; }
   auto setPspGeTiming(bool psp) -> void { pspGeTiming = psp; }
   auto setPspFastFileIo(bool fast) -> void { pspFastFileIo = fast; }

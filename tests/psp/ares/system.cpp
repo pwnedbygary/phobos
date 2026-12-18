@@ -848,6 +848,82 @@ auto drawingThreads() -> void {
   PlayStationPortable::option("GE Threads", "0");
 }
 
+//Live graphics settings for a running game (PlayStationPortable::applyResolution, applyDrawingThreads,
+//applyGraphicsOverlap): called on the emulation thread between frames, they store the setting and apply it at once
+//where they can: the drawing threads of the active GE (the render GE with "GE Thread" On), the GE thread on and off
+//(settling the active GE and finishing the GPU first), and the resolution of a ready Vulkan renderer (draining the
+//GE thread and finishing the active GE before the GPU draws at the new scale; stored alone in Software mode).
+auto liveGraphicsSettings() -> void {
+  std::printf("the PSP's graphics settings applied live\n");
+  using ares::PlayStationPortable::GPU;
+  struct Pretend : GPU::Backend {
+    auto name() const -> std::string override { return "pretend"; }
+    auto makeTarget(u32, u32) -> u32 override { return 1; }
+    auto dropTarget(u32) -> void override {}
+    auto makeTexture(u32, u32, const u32*, std::shared_ptr<const void>) -> u32 override { return 1; }
+    auto dropTexture(u32) -> void override {}
+    auto submit(const GPU::Recorded&) -> bool override { return true; }
+    auto finish(const GPU::Recorded&) -> bool override { return true; }
+    auto read(u32, const u32*&, const u8*&) -> bool override { return false; }
+    auto presents() const -> bool override { return false; }
+  };
+  host.game.reset();
+  PlayStationPortable::option("GE Thread", "Off");
+  PlayStationPortable::option("GE Threads", "0");
+  PlayStationPortable::option("Resolution", "1");
+  Node::System root;
+  reports([&] {
+    if(!CHECK(start(root), "the PSP starts")) return;
+    //In Software mode (no GPU), the resolution is stored for the next Vulkan load alone, clamped 1-10.
+    PlayStationPortable::applyResolution(4);
+    CHECK(psp.resolution == 4 && !psp.gpu, "resolution 4x stored live, no GPU in Software mode");
+    PlayStationPortable::applyResolution(99);
+    CHECK(psp.resolution == 10, "resolution clamped to 10x live");
+    PlayStationPortable::applyResolution(0);
+    CHECK(psp.resolution == 1, "resolution clamped to 1x live");
+    //Drawing threads: stored (capped at MostGeThreads), counted as power() does, applied to the active GE.
+    u32 cores = std::thread::hardware_concurrency();
+    u32 most = std::min(cores ? 2 * cores : 64u, 64u);
+    PlayStationPortable::applyDrawingThreads(2);
+    CHECK(psp.geThreads == 2 && psp.ge.drawing.threads == std::min(2u, most), "drawing threads 2 applied live");
+    PlayStationPortable::applyDrawingThreads(1000);
+    CHECK(psp.geThreads == 64 && psp.ge.drawing.threads == most, "drawing threads capped live");
+    PlayStationPortable::applyDrawingThreads(0);
+    CHECK(psp.geThreads == 0 && psp.ge.drawing.threads == std::max(1u, cores ? cores - 1 : 1),
+          "drawing threads Auto applied live");
+    //Graphics overlap: the GE thread on and off at once; drawing threads go to the render GE when it's on.
+    PlayStationPortable::applyGraphicsOverlap(true);
+    CHECK((bool)psp.geThreading && psp.geThread == "On", "graphics overlap On turns the GE thread on live");
+    PlayStationPortable::applyDrawingThreads(1);
+    CHECK(psp.renderGE.drawing.threads == 1, "drawing threads 1 applied live to the render GE");
+    PlayStationPortable::applyDrawingThreads(0);
+    CHECK(psp.renderGE.drawing.threads == std::max(1u, cores ? cores - 1 : 1),
+          "drawing threads Auto applied live to the render GE");
+    PlayStationPortable::applyGraphicsOverlap(true);
+    CHECK((bool)psp.geThreading, "graphics overlap On again is a no-op");
+    PlayStationPortable::applyGraphicsOverlap(false);
+    CHECK(!psp.geThreading && psp.geThread == "Off", "graphics overlap Off turns the GE thread off live");
+    //Resolution with a ready GPU: the active GE drained and finished, the GPU's targets let go, the new scale taken.
+    auto backend = std::make_unique<Pretend>();
+    backend->mostScale = 4;
+    psp.gpu = std::make_unique<GPU>(std::move(backend));
+    psp.ge.setRenderer(psp.gpu.get());
+    PlayStationPortable::applyResolution(2);
+    CHECK(psp.resolution == 2 && psp.gpu->resolution() == 2, "resolution 2x applied live to the ready GPU");
+    PlayStationPortable::applyGraphicsOverlap(true);
+    PlayStationPortable::applyResolution(1);
+    CHECK(psp.gpu->resolution() == 1 && (bool)psp.geThreading, "resolution changed live with the GE thread on");
+    std::vector<u32> shotPixels;
+    u32 shotWidth = 0, shotHeight = 0;
+    CHECK(!PlayStationPortable::shot(shotPixels, shotWidth, shotHeight),
+          "no stale screenshot after a live resolution change");
+    root->unload();
+  });
+  PlayStationPortable::option("GE Thread", "Off");
+  PlayStationPortable::option("GE Threads", "0");
+  PlayStationPortable::option("Resolution", "1");
+}
+
 //The GE on a thread of its own and the PSP's GE timing (docs/psp-core.md, parts 106 and 111): the GE thread keeps the
 //GE's pipeline and the emulation thread its times (kernel.hpp's GeRun), so "GE Thread" On starts the thread with
 //either "GE Timing", and off and on again it keeps the list's pipeline (System::threadGE()).
@@ -1379,6 +1455,7 @@ auto main() -> int {
   nodeTree();
   fileIoOption();
   drawingThreads();
+  liveGraphicsSettings();
   geThreadAndPspTiming();
   presentedFrame();
   lostGpuLetsGoOfTheWindow();

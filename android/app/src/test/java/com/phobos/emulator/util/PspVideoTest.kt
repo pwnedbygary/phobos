@@ -71,27 +71,33 @@ class PspVideoTest {
     }
 
     @Test
-    fun aGameStartedWithOtherSettingsRunsDifferently() {
+    fun liveSettingsDoNotNeedARestartButStartSettingsDo() {
+        val base = PspStartSettings.of(PspRenderer.VULKAN, 2, 4, graphicsOverlap = PspGraphicsOverlap.OFF, fastFileIo = false)
+        assertTrue(base.runsAs(PspStartSettings.of(PspRenderer.VULKAN, 2, 4, graphicsOverlap = PspGraphicsOverlap.OFF, fastFileIo = false)))
+        // Resolution, drawing threads and graphics overlap apply immediately: changing them never needs a restart.
+        assertTrue(base.runsAs(PspStartSettings.of(PspRenderer.VULKAN, 7, 4, graphicsOverlap = PspGraphicsOverlap.OFF, fastFileIo = false)))
+        assertTrue(base.runsAs(PspStartSettings.of(PspRenderer.VULKAN, 2, 0, graphicsOverlap = PspGraphicsOverlap.OFF, fastFileIo = false)))
+        assertTrue(base.runsAs(PspStartSettings.of(PspRenderer.VULKAN, 2, 4, graphicsOverlap = PspGraphicsOverlap.ON, fastFileIo = false)))
+        assertTrue(base.runsAs(PspStartSettings.of(PspRenderer.VULKAN, 10, 8, graphicsOverlap = PspGraphicsOverlap.ON, fastFileIo = false)))
+        // Renderer, GE timing and file I/O are taken as the game starts: changing any of them needs a restart.
+        assertFalse(base.runsAs(PspStartSettings.of(PspRenderer.SOFTWARE, 2, 4, fastFileIo = false)))
+        assertFalse(base.runsAs(PspStartSettings.of(PspRenderer.VULKAN, 2, 4, geTiming = false, fastFileIo = false)))
+        assertFalse(base.runsAs(PspStartSettings.of(PspRenderer.VULKAN, 2, 4, fastFileIo = true)))
+        // The software renderer draws at Native whatever the resolution; a saved fast choice (2) and a saved accurate
+        // one (1) are both Vulkan now: the same game.
         val software = PspStartSettings.of(PspRenderer.SOFTWARE, 1, 0)
         assertTrue(software.runsAs(PspStartSettings.of(PspRenderer.SOFTWARE, 1, 0)))
         assertFalse(software.runsAs(PspStartSettings.of(PspRenderer.VULKAN, 1, 0)))
-        assertFalse(software.runsAs(PspStartSettings.of(PspRenderer.SOFTWARE, 1, 4)))
-        // The software renderer draws at Native whatever the resolution.
         assertTrue(software.runsAs(PspStartSettings.of(PspRenderer.SOFTWARE, 4, 0)))
+        assertTrue(software.runsAs(PspStartSettings.of(PspRenderer.SOFTWARE, 1, 4)))
+        assertTrue(software.runsAs(PspStartSettings.of(PspRenderer.SOFTWARE, 1, 0, graphicsOverlap = PspGraphicsOverlap.ON)))
         val vulkan = PspStartSettings.of(PspRenderer.VULKAN, 2, 0)
-        assertFalse(vulkan.runsAs(PspStartSettings.of(PspRenderer.VULKAN, 3, 0)))
-        // A saved fast choice (2) and a saved accurate one (1) are both Vulkan now: the same game.
-        assertTrue(vulkan.runsAs(PspStartSettings.of(PspRenderer.VULKAN_FAST, 2, 0)))
-        // Graphics overlap: another way to run, with any renderer.
-        val overlapped = PspStartSettings.of(PspRenderer.VULKAN, 2, 0, graphicsOverlap = PspGraphicsOverlap.ON)
-        assertFalse(software.runsAs(PspStartSettings.of(PspRenderer.SOFTWARE, 1, 0, graphicsOverlap = PspGraphicsOverlap.ON)))
-        assertFalse(vulkan.runsAs(overlapped))
-        assertTrue(overlapped.runsAs(PspStartSettings.of(PspRenderer.VULKAN, 2, 0, graphicsOverlap = PspGraphicsOverlap.ON)))
+        assertTrue(vulkan.runsAs(PspStartSettings.of(PspRenderer.VULKAN_FAST, 3, 1, graphicsOverlap = PspGraphicsOverlap.ON)))
         // As the core is told them: a value from elsewhere is its default.
         assertEquals(PspStartSettings(PspRenderer.SOFTWARE, PspResolution.NATIVE, PspDrawingThreads.AUTO), PspStartSettings.of(7, 0, 3))
         assertEquals(PspStartSettings(PspRenderer.SOFTWARE, PspResolution.NATIVE, PspDrawingThreads.AUTO, graphicsOverlap = PspGraphicsOverlap.OFF),
             PspStartSettings.of(7, 0, 3, graphicsOverlap = 9))
-        // The GE timed as a PSP's unless Fast is chosen, and a game started with the other timing runs differently.
+        // The GE timed as a PSP's unless Fast is chosen.
         assertTrue(PspStartSettings.of(PspRenderer.SOFTWARE, 1, 0).geTiming)
         assertFalse(software.runsAs(PspStartSettings.of(PspRenderer.SOFTWARE, 1, 0, geTiming = false)))
         assertTrue(software.runsAs(PspStartSettings.of(9, 1, 5)))

@@ -4,9 +4,9 @@ import kotlin.math.roundToInt
 
 /**
  * The PSP's "Drawing threads" setting: how many threads draw a PSP game's pictures, handed to the core as its option
- * "GE Threads" as a game starts. Auto, the default (the owner's choice), is all the device's cores but one, as the
- * core counts them; a count of 1 draws on the emulation thread alone. Every choice draws the very same pictures:
- * more threads only draw them sooner.
+ * "GE Threads". Auto, the default (the owner's choice), is all the device's cores but one, as the core counts them; a
+ * count of 1 draws on the emulation thread alone. Every choice draws the very same pictures: more threads only draw
+ * them sooner. Applies immediately to a running game (the core's applyDrawingThreads()).
  */
 object PspDrawingThreads {
     const val AUTO = 0
@@ -74,7 +74,8 @@ object PspRenderer {
 
 /**
  * The PSP's "Resolution" setting: the Vulkan renderer's internal resolution, handed to the core as its option
- * "Resolution" as a game starts. Native, the default, draws the PSP's own 480x272 pixels, each alone (the exact
+ * "Resolution". Applies immediately to a running Vulkan game (the core's applyResolution()); in Software mode it is
+ * kept for the next Vulkan load. Native, the default, draws the PSP's own 480x272 pixels, each alone (the exact
  * native mode); 2x to 10x draw each of them 2 to 10 times over each way, sharper on a large screen, while what the
  * game reads back of its pictures stays the PSP's pixels. The core holds it to what the GPU takes. The software
  * renderer always draws at Native.
@@ -93,9 +94,10 @@ object PspResolution {
 }
 
 /**
- * The PSP's "Graphics overlap" setting, handed to the core as its option "GE Thread" as a game starts: Off, the
- * default, draws a frame's pictures in turn with the game's own work, as the PSP's GE and CPU share one thread; On
- * draws them on a thread of their own while the game goes on with the next frame, so the two overlap. The pictures and
+ * The PSP's "Graphics overlap" setting, handed to the core as its option "GE Thread". Applies immediately to a
+ * running game (the core's applyGraphicsOverlap()): Off, the default, draws a frame's pictures in turn with the
+ * game's own work, as the PSP's GE and CPU share one thread; On draws them on a thread of their own while the game
+ * goes on with the next frame, so the two overlap. The pictures and
  * everything the game sees are the same either way; whether On is faster depends on the game (it's slower in some that
  * write a lot to the PSP's video memory each frame). What On costs: each picture reaches the screen a frame later (at
  * a frame's end the screen shows the frame before, the next still being drawn), about 17 ms more at 60 frames a second
@@ -128,10 +130,11 @@ object PspGraphicsOverlap {
 }
 
 /**
- * The PSP's settings a game takes as it starts, as the core is told them: kept for the running game. [geTiming]: the
- * GE timed as a real PSP's (the core's "GE Timing"), which paces the game as a PSP does, not by Sony's peak rates.
- * [fastFileIo]: file requests at the host's speed rather than a PSP's devices' (the core's "File I/O" "Fast",
- * experimental), which shortens loads, saves and installs.
+ * The PSP's settings, as the core is told them. [renderer], [geTiming] and [fastFileIo] are taken as a game starts
+ * (changing them needs a restart); [resolution], [drawingThreads] and [graphicsOverlap] apply immediately to a
+ * running game. [geTiming]: the GE timed as a real PSP's (the core's "GE Timing"), which paces the game as a PSP
+ * does, not by Sony's peak rates. [fastFileIo]: file requests at the host's speed rather than a PSP's devices' (the
+ * core's "File I/O" "Fast", experimental), which shortens loads, saves and installs.
  */
 data class PspStartSettings(
     val renderer: Int,
@@ -141,11 +144,11 @@ data class PspStartSettings(
     val graphicsOverlap: Int = PspGraphicsOverlap.OFF,
     val fastFileIo: Boolean = false,
 ) {
-    /** Whether a game started with these runs as one started with [other] would: Resolution is the Vulkan renderer's alone. */
+    /** Whether a game started with these runs as one started with [other] would. Only the settings taken as a game
+     * starts count (renderer, GE timing and file I/O): resolution, drawing threads and graphics overlap apply
+     * immediately while it runs, so changing them never needs a restart. */
     fun runsAs(other: PspStartSettings): Boolean =
-        renderer == other.renderer && drawingThreads == other.drawingThreads && geTiming == other.geTiming &&
-            graphicsOverlap == other.graphicsOverlap && fastFileIo == other.fastFileIo &&
-            (renderer == PspRenderer.SOFTWARE || resolution == other.resolution)
+        renderer == other.renderer && geTiming == other.geTiming && fastFileIo == other.fastFileIo
 
     companion object {
         fun of(
