@@ -1,11 +1,7 @@
 package com.phobos.emulator.ui
 
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.GridItemSpan
-import androidx.compose.foundation.lazy.grid.LazyGridScope
-import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -14,41 +10,43 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.phobos.emulator.data.CatalogBackdrop
-import com.phobos.emulator.data.CrtBackdropScene
 import com.phobos.emulator.data.EmulatorSettings
 import com.phobos.emulator.data.GlassBackdropScene
 import com.phobos.emulator.data.GlassEffects
-import com.phobos.emulator.data.MangaBackdropScene
 import com.phobos.emulator.data.PixelBackdropScene
 import com.phobos.emulator.data.RetrowaveBackdropScene
-import com.phobos.emulator.data.RpgBackdropScene
 import com.phobos.emulator.data.ScreensaverDelay
 import com.phobos.emulator.data.UiEffects
 import com.phobos.emulator.data.XmbBackdropScene
+import com.phobos.emulator.data.XmbToneMotion
 import com.phobos.emulator.ui.theme.LocalPhobosTheme
-import com.phobos.emulator.ui.theme.ThemeGroup
 import com.phobos.emulator.ui.theme.ThemeRegistry
 import com.phobos.emulator.ui.theme.SolidUi
 import com.phobos.emulator.ui.theme.pillShape
 import com.phobos.emulator.ui.theme.style
 
+private val XMB_SCREENSAVER_BACKDROPS = setOf(
+    CatalogBackdrop.XMB_WAVES,
+    CatalogBackdrop.XMB_CALM,
+    CatalogBackdrop.XMB_DEEP,
+)
+
 @Composable
 fun AppearanceSettingsScreen(viewModel: MainViewModel, onBack: () -> Unit) {
     val settings by viewModel.settings.collectAsState()
     val shown = LocalPhobosTheme.current
+    var showPicker by remember { mutableStateOf(false) }
 
     PhobosScaffold(title = "Appearance", onBack = onBack) { innerPadding ->
-        LazyVerticalGrid(
-            columns = GridCells.Adaptive(minSize = 156.dp),
+        LazyColumn(
             modifier = Modifier.padding(innerPadding).fillMaxSize(),
             contentPadding = pageContentPadding(),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            fullWidth {
-                CurrentThemeCard()
+            item {
+                CurrentThemeCard(onBrowse = { showPicker = true })
             }
-            fullWidth {
+            item {
                 SettingsCategory("Effects") {
                     SettingsDropdownItem(
                         title = "Style effects",
@@ -59,6 +57,16 @@ fun AppearanceSettingsScreen(viewModel: MainViewModel, onBack: () -> Unit) {
                         onSelect = { viewModel.setUiEffects(it) },
                     )
                     BackdropDropdown(settings, viewModel)
+                    if (settings.uiEffects == UiEffects.XMB || settings.screensaverBackdrop in XMB_SCREENSAVER_BACKDROPS) {
+                        SettingsDropdownItem(
+                            title = "XMB colors",
+                            description = settings.xmbToneMotion.description,
+                            current = settings.xmbToneMotion,
+                            options = XmbToneMotion.entries,
+                            label = { it.label },
+                            onSelect = { viewModel.setXmbToneMotion(it) },
+                        )
+                    }
                     SettingsSwitchItem(
                         title = "Intro",
                         description = "Mars and its moon as Phobos opens. Any button or a tap skips it.",
@@ -99,33 +107,18 @@ fun AppearanceSettingsScreen(viewModel: MainViewModel, onBack: () -> Unit) {
                     )
                 }
             }
-            ThemeGroup.entries.forEach { group ->
-                val themes = ThemeRegistry.all.filter { it.group == group }
-                fullWidth {
-                    SectionHeader(
-                        title = "${group.title} · ${themes.size}",
-                        modifier = Modifier.padding(top = 12.dp),
-                        trailing = if (group == ThemeGroup.RETROWAVE && settings.uiEffects != UiEffects.RETROWAVE) {
-                            {
-                                FilledTonalButton(onClick = { viewModel.setUiEffects(UiEffects.RETROWAVE) }, shape = pillShape()) {
-                                    Icon(Icons.Rounded.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
-                                    Spacer(Modifier.width(6.dp))
-                                    Text(if (settings.uiEffects == UiEffects.NONE) "Turn on effects" else "Switch to Retrowave")
-                                }
-                            }
-                        } else null,
-                    )
-                }
-                items(themes, key = { it.id }) { theme ->
-                    ThemeSwatchCard(
-                        theme = theme,
-                        scheme = theme.colors.scheme,
-                        selected = theme.id == shown.theme.id,
-                        onClick = { viewModel.setTheme(theme.id) },
-                    )
-                }
-            }
         }
+    }
+
+    if (showPicker) {
+        ColorschemePickerDialog(
+            selectedId = shown.theme.id,
+            onSelect = {
+                viewModel.setTheme(it)
+                showPicker = false
+            },
+            onDismiss = { showPicker = false },
+        )
     }
 }
 
@@ -167,13 +160,9 @@ private fun BackdropDropdown(settings: EmulatorSettings, viewModel: MainViewMode
     }
 }
 
-private fun LazyGridScope.fullWidth(content: @Composable () -> Unit) {
-    item(span = { GridItemSpan(maxLineSpan) }) { content() }
-}
-
-/** The active theme with its palette. */
+/** The active theme with its palette and the entry point to the dark-only color scheme browser. */
 @Composable
-private fun CurrentThemeCard() {
+private fun CurrentThemeCard(onBrowse: () -> Unit) {
     val info = LocalPhobosTheme.current
     val subtitle = info.theme.tagline ?: if (info.isDark) "Dark theme" else "Light theme"
     Column {
@@ -185,6 +174,15 @@ private fun CurrentThemeCard() {
                     Text(subtitle, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 PaletteStrip(MaterialTheme.colorScheme, info.success, info.warning)
+                FilledTonalButton(
+                    onClick = onBrowse,
+                    shape = pillShape(),
+                    modifier = Modifier.fillMaxWidth().focusRing(MaterialTheme.colorScheme.primary, pillShape()),
+                ) {
+                    Icon(Icons.Rounded.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Browse Color Schemes (${ThemeRegistry.darkThemes.size} dark themes)")
+                }
             }
         }
     }

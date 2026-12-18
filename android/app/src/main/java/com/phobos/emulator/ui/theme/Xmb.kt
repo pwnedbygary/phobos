@@ -21,6 +21,7 @@ import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.text.ExperimentalTextApi
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.Font
@@ -31,10 +32,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.phobos.emulator.R
 import com.phobos.emulator.data.XmbBackdropScene
+import com.phobos.emulator.data.XmbToneMotion
 import kotlinx.coroutines.delay
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.sin
 
@@ -82,50 +85,68 @@ val XmbTypography = with(PhobosTypography) {
 }
 
 /** The XMB [scene]'s colors, shared with the glass panels' contrast search ([GlassStyle]). */
-internal class WaveColors(scheme: ColorScheme, isDark: Boolean, scene: XmbBackdropScene = XmbBackdropScene.WAVES) {
-    /** Tints of the primary color at no less contrast with the text than the background has, like the glass glows. */
-    val top = tintKeepingContrast(scheme.background, scheme.primary, 0.4f, isDark)
-    val middle = tintKeepingContrast(scheme.background, scheme.primary, 0.2f, isDark)
+internal class WaveColors private constructor(
+    val isDark: Boolean,
+    val scene: XmbBackdropScene,
+    val top: Color,
+    val middle: Color,
+    val bottom: Color,
+    /** The ribbons', strands' and sparkles' light: a contrasting accent from the scheme, not white. */
+    val waveAccent: Color,
+) {
+    constructor(
+        scheme: ColorScheme,
+        isDark: Boolean,
+        scene: XmbBackdropScene = XmbBackdropScene.WAVES,
+        phase: Int = 0,
+    ) : this(isDark, scene, render(scheme, isDark, scene, phase))
 
-    /** Deeper in dark themes, deeper still for Deep, and paler in light ones, away from the text. */
-    val bottom = when {
-        !isDark -> lerp(scheme.background, Color.White, 0.5f)
-        scene == XmbBackdropScene.DEEP -> lerp(lerp(scheme.background, Color.Black, 0.35f), Color.Black, 0.35f)
-        else -> lerp(scheme.background, Color.Black, 0.35f)
-    }
-
-    /** The ribbons', strands' and sparkles' light: white on dark themes, and the primary color on light ones, where white wouldn't show. */
-    private val light = if (isDark) Color.White else scheme.primary
+    private constructor(isDark: Boolean, scene: XmbBackdropScene, colors: Rendered) : this(
+        isDark, scene, colors.top, colors.middle, colors.bottom, colors.waveAccent,
+    )
 
     /** How strongly the ribbons show: fainter when Calm. Deep draws strands instead. */
     private val strength = if (scene == XmbBackdropScene.CALM) 0.5f else 1f
 
     /** A ribbon's see-through fill. */
-    val ribbon = light.copy(alpha = 0.06f * strength)
+    val ribbon = waveAccent.copy(alpha = (if (isDark) 0.09f else 0.06f) * strength)
 
     /** The soft glow along each edge of a ribbon, a wide stroke under [crest]. */
-    val crestGlow = light.copy(alpha = 0.05f * strength)
+    val crestGlow = waveAccent.copy(alpha = (if (isDark) 0.07f else 0.05f) * strength)
 
     /** The bright line along each edge of a ribbon. */
-    val crest = light.copy(alpha = (if (isDark) 0.24f else 0.3f) * strength)
+    val crest = waveAccent.copy(alpha = 0.30f * strength)
 
     /** Deep's strands where their sheet lies flat; they fade as it turns edge on ([Sheet.fade]). */
-    val strand = light.copy(alpha = if (isDark) 0.2f else 0.24f)
+    val strand = waveAccent.copy(alpha = 0.24f)
 
     /** A sparkle drifting up through Deep's sheets, at its brightest. */
-    val sparkle = light.copy(alpha = if (isDark) 0.42f else 0.5f)
+    val sparkle = waveAccent.copy(alpha = if (isDark) 0.42f else 0.5f)
 
     /** The soft pool of light behind Deep's sheets, at its middle. */
-    val pool = light.copy(alpha = if (isDark) 0.08f else 0.1f)
+    val pool = waveAccent.copy(alpha = if (isDark) 0.08f else 0.1f)
 
     /** The gradient at [fraction] of the height, blended per sRGB channel as the screen blends it. */
     fun skyAt(fraction: Float): Color =
         if (fraction <= MIDDLE) middle.copy(alpha = fraction / MIDDLE).compositeOver(top)
         else bottom.copy(alpha = ((fraction - MIDDLE) / (1 - MIDDLE)).coerceIn(0f, 1f)).compositeOver(middle)
 
+    private data class Rendered(val top: Color, val middle: Color, val bottom: Color, val waveAccent: Color)
+
     companion object {
         /** Where the gradient passes through [middle]. */
         const val MIDDLE = 0.45f
+
+        /** How many contrast-safe tone phases each scheme cycles through. */
+        const val PHASES = 3
+
+        /** One full trip through the three phases, slow enough to read as a gentle drift. */
+        const val TONE_CYCLE_MS = 52_000L
+
+        /** The contrast a wave accent keeps against the sky above, middle and below it. */
+        private const val WAVE_CONTRAST = 3f
+        private const val MARGIN = 0.05f
+        private const val SEARCH_STEPS = 80
 
         /** The most ribbons that ever lie over one point: all of [WAVES]. */
         val MAX_OVERLAP = WAVES.size
@@ -143,6 +164,87 @@ internal class WaveColors(scheme: ColorScheme, isDark: Boolean, scene: XmbBackdr
          * path, so its own strands don't add up where they gather, and the two sheets can cross.
          */
         val STRAND_STACK: Float = SHEETS.size.toFloat()
+
+        /** Where in the three-phase cycle [millis] sits, from 0 to [PHASES]. */
+        fun tonePosition(millis: Long): Float =
+            Math.floorMod(millis, TONE_CYCLE_MS).toFloat() / TONE_CYCLE_MS * PHASES
+
+        /**
+         * One contrast-safe phase of the cycle whose sky tint and wave accent always come from contrasting
+         * scheme tokens: phase 0 tints with secondary and leads with a primary/tertiary wave (Phobos's deep
+         * purple sky with vivid Mars orange waves), phase 1 tints with tertiary and leads with secondary/primary,
+         * phase 2 tints with primary and leads with tertiary/secondary. Every wave accent is chosen for
+         * sufficient contrast against the scheme background and then lifted just enough to clear 3:1 against
+         * the sky.
+         */
+        private fun render(scheme: ColorScheme, isDark: Boolean, scene: XmbBackdropScene, phase: Int): Rendered {
+            val skyAccent: Color
+            val candidates: List<Color>
+            when (((phase % PHASES) + PHASES) % PHASES) {
+                0 -> {
+                    skyAccent = scheme.secondary
+                    candidates = listOf(scheme.primary, scheme.tertiary, scheme.secondary)
+                }
+                1 -> {
+                    skyAccent = scheme.tertiary
+                    candidates = listOf(scheme.secondary, scheme.primary, scheme.tertiary)
+                }
+                else -> {
+                    skyAccent = scheme.primary
+                    candidates = listOf(scheme.tertiary, scheme.secondary, scheme.primary)
+                }
+            }
+            val top = tintKeepingContrast(scheme.background, skyAccent, 0.4f, isDark)
+            val middle = tintKeepingContrast(scheme.background, skyAccent, 0.2f, isDark)
+            val bottom = when {
+                !isDark -> lerp(scheme.background, Color.White, 0.5f)
+                scene == XmbBackdropScene.DEEP -> lerp(lerp(scheme.background, Color.Black, 0.35f), Color.Black, 0.35f)
+                else -> lerp(scheme.background, Color.Black, 0.35f)
+            }
+            val preferred = candidates.first()
+            val accent = if (contrastRatio(preferred, scheme.background) >= WAVE_CONTRAST) preferred
+            else candidates.maxByOrNull { contrastRatio(it, scheme.background) } ?: preferred
+            val waveAccent = liftAccent(accent, listOf(top, middle, bottom), isDark)
+            return Rendered(top, middle, bottom, waveAccent)
+        }
+
+        /** Lifts [color] away from the sky just enough to clear [WAVE_CONTRAST], keeping its hue. */
+        private fun liftAccent(color: Color, sky: List<Color>, isDark: Boolean): Color {
+            val away = if (isDark) Color.White else Color.Black
+            val base = Color(color.toArgb())
+            fun clears(candidate: Color) = sky.all { contrastRatio(candidate, it) >= WAVE_CONTRAST + MARGIN }
+            if (clears(base)) return base
+            for (step in 1..SEARCH_STEPS) {
+                val candidate = Color(lerp(base, away, step / SEARCH_STEPS.toFloat()).toArgb())
+                if (clears(candidate)) return candidate
+            }
+            return away
+        }
+
+        /** Cross-fades two contrast-safe palettes while keeping the accent clear of the blended sky. */
+        fun blend(from: WaveColors, to: WaveColors, fraction: Float): WaveColors {
+            val t = fraction.coerceIn(0f, 1f)
+            if (t <= 0f) return from
+            if (t >= 1f) return to
+            val top = lerp(from.top, to.top, t)
+            val middle = lerp(from.middle, to.middle, t)
+            val bottom = lerp(from.bottom, to.bottom, t)
+            val accent = liftAccent(lerp(from.waveAccent, to.waveAccent, t), listOf(top, middle, bottom), from.isDark)
+            return WaveColors(from.isDark, from.scene, top, middle, bottom, accent)
+        }
+
+        /** The palette [toneMotion] shows at [millis]: phase 0 when static, otherwise the eased adjacent blend. */
+        fun at(scheme: ColorScheme, isDark: Boolean, scene: XmbBackdropScene, toneMotion: XmbToneMotion, millis: Long): WaveColors {
+            if (toneMotion == XmbToneMotion.STATIC) return WaveColors(scheme, isDark, scene, phase = 0)
+            val position = tonePosition(millis)
+            val baseFloat = floor(position)
+            val base = baseFloat.toInt() % PHASES
+            val local = position - baseFloat
+            val eased = 0.5f - 0.5f * cos(PI * local).toFloat()
+            val from = WaveColors(scheme, isDark, scene, base)
+            val to = WaveColors(scheme, isDark, scene, (base + 1) % PHASES)
+            return blend(from, to, eased)
+        }
     }
 }
 
@@ -286,32 +388,58 @@ fun XmbBackdrop(
     isDark: Boolean,
     scene: XmbBackdropScene = XmbBackdropScene.WAVES,
     modifier: Modifier = Modifier,
+    toneMotion: XmbToneMotion = XmbToneMotion.TRANSITIONING,
 ) {
     // Frame times are on the monotonic clock, so starting from it keeps the first animated frame from jumping.
     val time = remember { mutableFloatStateOf(wavePhase(System.nanoTime() / 1_000_000)) }
-    LaunchedEffect(Unit) {
+    val tone = remember(toneMotion) {
+        mutableFloatStateOf(if (toneMotion == XmbToneMotion.TRANSITIONING) WaveColors.tonePosition(System.nanoTime() / 1_000_000) else 0f)
+    }
+    val palettes = remember(scheme, isDark, scene) {
+        List(WaveColors.PHASES) { phase -> WaveColors(scheme, isDark, scene, phase) }
+    }
+    LaunchedEffect(toneMotion) {
         if (!ValueAnimator.areAnimatorsEnabled()) return@LaunchedEffect
         // The waves drift slowly: about 30 frames a second looks as smooth as every vsync, at a fraction of the cost.
         while (true) {
             delay(WAVE_FRAME_MS)
-            withFrameMillis { now -> time.floatValue = wavePhase(now) }
+            withFrameMillis { now ->
+                time.floatValue = wavePhase(now)
+                tone.floatValue = if (toneMotion == XmbToneMotion.TRANSITIONING) WaveColors.tonePosition(now) else 0f
+            }
         }
     }
     Spacer(
         modifier.drawWithCache {
-            val colors = WaveColors(scheme, isDark, scene)
-            val sky = Brush.verticalGradient(0f to colors.top, WaveColors.MIDDLE to colors.middle, 1f to colors.bottom)
-            if (scene == XmbBackdropScene.DEEP) {
-                val pool = Brush.radialGradient(
-                    listOf(colors.pool, colors.pool.copy(alpha = 0f)),
-                    center = Offset(size.width * 0.5f, size.height * 0.62f),
-                    radius = size.maxDimension * 0.55f,
-                )
-                val line = Stroke(1.dp.toPx())
-                val sparkle = 1.6.dp.toPx()
-                val strands = Path()
-                val at = FloatArray(3)
-                onDrawBehind {
+            val line = Stroke(1.dp.toPx())
+            val sparkle = 1.6.dp.toPx()
+            val glow = Stroke(6.dp.toPx())
+            val crest = Stroke(1.5.dp.toPx())
+            val strands = Path()
+            val fill = Path()
+            val upper = Path()
+            val lower = Path()
+            val at = FloatArray(3)
+            fun currentColors(): WaveColors {
+                if (toneMotion != XmbToneMotion.TRANSITIONING || !ValueAnimator.areAnimatorsEnabled()) return palettes[0]
+                val position = tone.floatValue
+                val baseFloat = floor(position)
+                val base = baseFloat.toInt()
+                val local = position - baseFloat
+                val eased = 0.5f - 0.5f * cos(PI * local).toFloat()
+                val from = palettes[base % WaveColors.PHASES]
+                val to = palettes[(base + 1) % WaveColors.PHASES]
+                return WaveColors.blend(from, to, eased)
+            }
+            onDrawBehind {
+                val colors = currentColors()
+                val sky = Brush.verticalGradient(0f to colors.top, WaveColors.MIDDLE to colors.middle, 1f to colors.bottom)
+                if (scene == XmbBackdropScene.DEEP) {
+                    val pool = Brush.radialGradient(
+                        listOf(colors.pool, colors.pool.copy(alpha = 0f)),
+                        center = Offset(size.width * 0.5f, size.height * 0.62f),
+                        radius = size.maxDimension * 0.55f,
+                    )
                     drawRect(sky)
                     drawRect(pool)
                     val now = time.floatValue
@@ -339,14 +467,7 @@ fun XmbBackdrop(
                         drawCircle(colors.sparkle, radius * 2.5f, center, alpha = colors.sparkle.alpha * at[2] * 0.25f)
                         drawCircle(colors.sparkle, radius, center, alpha = colors.sparkle.alpha * at[2])
                     }
-                }
-            } else {
-                val glow = Stroke(6.dp.toPx())
-                val crest = Stroke(1.5.dp.toPx())
-                val fill = Path()
-                val upper = Path()
-                val lower = Path()
-                onDrawBehind {
+                } else {
                     drawRect(sky)
                     val now = time.floatValue
                     val waves = if (scene == XmbBackdropScene.CALM) WAVES.take(1) else WAVES
@@ -376,6 +497,11 @@ object XmbUi : UiStyle() {
     override val ownBackdrop: Boolean get() = true
 
     @Composable
-    override fun Backdrop(modifier: Modifier) =
-        XmbBackdrop(MaterialTheme.colorScheme, LocalPhobosTheme.current.isDark, LocalPhobosTheme.current.xmbBackdrop, modifier)
+    override fun Backdrop(modifier: Modifier) = XmbBackdrop(
+        MaterialTheme.colorScheme,
+        LocalPhobosTheme.current.isDark,
+        LocalPhobosTheme.current.xmbBackdrop,
+        modifier,
+        LocalPhobosTheme.current.xmbToneMotion,
+    )
 }

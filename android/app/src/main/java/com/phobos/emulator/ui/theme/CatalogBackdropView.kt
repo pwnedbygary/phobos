@@ -80,9 +80,9 @@ fun CatalogBackdropView(
         CatalogBackdrop.GLASS_AURORA -> GlassCatalogBackdrop(scheme, theme.isDark, GlassBackdropScene.AURORA, modifier)
         CatalogBackdrop.GLASS_MESH -> GlassCatalogBackdrop(scheme, theme.isDark, GlassBackdropScene.MESH, modifier)
 
-        CatalogBackdrop.XMB_WAVES -> XmbBackdrop(scheme, theme.isDark, XmbBackdropScene.WAVES, modifier)
-        CatalogBackdrop.XMB_CALM -> XmbBackdrop(scheme, theme.isDark, XmbBackdropScene.CALM, modifier)
-        CatalogBackdrop.XMB_DEEP -> XmbBackdrop(scheme, theme.isDark, XmbBackdropScene.DEEP, modifier)
+        CatalogBackdrop.XMB_WAVES -> XmbBackdrop(scheme, theme.isDark, XmbBackdropScene.WAVES, modifier, settings.xmbToneMotion)
+        CatalogBackdrop.XMB_CALM -> XmbBackdrop(scheme, theme.isDark, XmbBackdropScene.CALM, modifier, settings.xmbToneMotion)
+        CatalogBackdrop.XMB_DEEP -> XmbBackdrop(scheme, theme.isDark, XmbBackdropScene.DEEP, modifier, settings.xmbToneMotion)
     }
 }
 

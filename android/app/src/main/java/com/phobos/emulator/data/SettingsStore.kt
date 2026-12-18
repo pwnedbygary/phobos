@@ -125,6 +125,12 @@ enum class XmbBackdropScene(val label: String, val description: String) {
     DEEP("Deep", "Sheets of fine strands turning over a darker depth, with sparkles drifting up"),
 }
 
+/** How XMB colors change over time (Settings → Appearance → XMB colors). */
+enum class XmbToneMotion(val label: String, val description: String) {
+    TRANSITIONING("Slowly transition", "Gradually shifts background and wave colors across your color scheme"),
+    STATIC("Static", "Keeps background and wave colors fixed on your color scheme"),
+}
+
 /** Idle screensaver that shows only the current backdrop until interrupted. */
 enum class ScreensaverDelay(val label: String, val description: String, val millis: Long?) {
     OFF("Off", "No screensaver", null),
@@ -183,6 +189,7 @@ data class EmulatorSettings(
     val crtBackdrop: CrtBackdropScene = CrtBackdropScene.GREEN,
     val glassBackdrop: GlassBackdropScene = GlassBackdropScene.GLOWS,
     val xmbBackdrop: XmbBackdropScene = XmbBackdropScene.WAVES,
+    val xmbToneMotion: XmbToneMotion = XmbToneMotion.TRANSITIONING,
     val platformIconPack: PlatformIconPack = PlatformIconPack.SYSTEMATIC,
     val gameTitleDisplay: GameTitleDisplay = GameTitleDisplay.ENGLISH,
     val screensaverDelay: ScreensaverDelay = ScreensaverDelay.OFF,
@@ -361,6 +368,7 @@ class SettingsStore(private val dataStore: DataStore<Preferences>) {
         val CRT_BACKDROP = stringPreferencesKey("crt_backdrop")
         val GLASS_BACKDROP = stringPreferencesKey("glass_backdrop")
         val XMB_BACKDROP = stringPreferencesKey("xmb_backdrop")
+        val XMB_TONE_MOTION = stringPreferencesKey("xmb_tone_motion")
         val PLATFORM_ICON_PACK = stringPreferencesKey("platform_icon_pack")
         val GAME_TITLE_DISPLAY = stringPreferencesKey("game_title_display")
         val GAME_MEDIA_DISPLAY = stringPreferencesKey("game_media_display")
@@ -618,6 +626,7 @@ class SettingsStore(private val dataStore: DataStore<Preferences>) {
             crtBackdrop = enumOrDefault(safeGetString(CRT_BACKDROP, ""), CrtBackdropScene.GREEN),
             glassBackdrop = enumOrDefault(safeGetString(GLASS_BACKDROP, ""), GlassBackdropScene.GLOWS),
             xmbBackdrop = enumOrDefault(safeGetString(XMB_BACKDROP, ""), XmbBackdropScene.WAVES),
+            xmbToneMotion = enumOrDefault(safeGetString(XMB_TONE_MOTION, ""), XmbToneMotion.TRANSITIONING),
             // The Phobos, Pixel and Manga packs, since removed, read as Systematic.
             platformIconPack = enumOrDefault(safeGetString(PLATFORM_ICON_PACK, ""), PlatformIconPack.SYSTEMATIC),
             gameTitleDisplay = enumOrDefault(safeGetString(GAME_TITLE_DISPLAY, ""), GameTitleDisplay.ENGLISH),
@@ -799,6 +808,7 @@ class SettingsStore(private val dataStore: DataStore<Preferences>) {
     suspend fun setCrtBackdrop(scene: CrtBackdropScene) = dataStore.edit { it[CRT_BACKDROP] = scene.name }
     suspend fun setGlassBackdrop(scene: GlassBackdropScene) = dataStore.edit { it[GLASS_BACKDROP] = scene.name }
     suspend fun setXmbBackdrop(scene: XmbBackdropScene) = dataStore.edit { it[XMB_BACKDROP] = scene.name }
+    suspend fun setXmbToneMotion(motion: XmbToneMotion) = dataStore.edit { it[XMB_TONE_MOTION] = motion.name }
     suspend fun setPlatformIconPack(pack: PlatformIconPack) = dataStore.edit { it[PLATFORM_ICON_PACK] = pack.name }
     suspend fun setGameTitleDisplay(mode: GameTitleDisplay) = dataStore.edit { it[GAME_TITLE_DISPLAY] = mode.name }
     suspend fun setScreensaverDelay(delay: ScreensaverDelay) = dataStore.edit { it[SCREENSAVER_DELAY] = delay.name }

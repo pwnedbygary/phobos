@@ -31,6 +31,7 @@ import com.phobos.emulator.data.RetrowaveBackdropScene
 import com.phobos.emulator.data.RpgBackdropScene
 import com.phobos.emulator.data.UiEffects
 import com.phobos.emulator.data.XmbBackdropScene
+import com.phobos.emulator.data.XmbToneMotion
 
 /** What screens need to know about the active theme beyond [MaterialTheme]. */
 @Immutable
@@ -54,6 +55,7 @@ data class PhobosThemeInfo(
     val crtBackdrop: CrtBackdropScene = CrtBackdropScene.GREEN,
     val glassBackdrop: GlassBackdropScene = GlassBackdropScene.GLOWS,
     val xmbBackdrop: XmbBackdropScene = XmbBackdropScene.WAVES,
+    val xmbToneMotion: XmbToneMotion = XmbToneMotion.TRANSITIONING,
 ) {
     val retrowave: Boolean get() = effects == UiEffects.RETROWAVE
 
@@ -85,6 +87,7 @@ fun PhobosTheme(
     crtBackdrop: CrtBackdropScene = CrtBackdropScene.GREEN,
     glassBackdrop: GlassBackdropScene = GlassBackdropScene.GLOWS,
     xmbBackdrop: XmbBackdropScene = XmbBackdropScene.WAVES,
+    xmbToneMotion: XmbToneMotion = XmbToneMotion.TRANSITIONING,
     content: @Composable () -> Unit,
 ) {
     val scene = glassScene(effects, glassBackdrop, retrowaveBackdrop, xmbBackdrop)
@@ -98,7 +101,7 @@ fun PhobosTheme(
 
     val info = PhobosThemeInfo(
         theme, theme.isDark, effects, colors.success, colors.warning, colors.scheme, glass,
-        pixelBackdrop, mangaBackdrop, rpgBackdrop, retrowaveBackdrop, crtBackdrop, glassBackdrop, xmbBackdrop,
+        pixelBackdrop, mangaBackdrop, rpgBackdrop, retrowaveBackdrop, crtBackdrop, glassBackdrop, xmbBackdrop, xmbToneMotion,
     )
     CompositionLocalProvider(LocalPhobosTheme provides info) {
         MaterialTheme(
