@@ -164,6 +164,9 @@ private:
   friend auto presenting() -> bool;
   friend auto settle() -> void;
   friend auto shot(std::vector<u32>& pixels, u32& width, u32& height) -> bool;
+  friend auto applyResolution(u32 scale) -> void;
+  friend auto applyDrawingThreads(u32 threads) -> void;
+  friend auto applyGraphicsOverlap(bool on) -> void;
   //(unload()) A GE thread left stuck, kept till it has come back (unwedge()); the machine under it left as it was
   std::unique_ptr<GeThread> stuckGE;
   auto unwedge(u32 milliseconds) -> bool;

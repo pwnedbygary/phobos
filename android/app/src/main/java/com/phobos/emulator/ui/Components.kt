@@ -571,7 +571,7 @@ fun PspRendererItem(current: Int, onSelect: (Int) -> Unit) {
 fun PspResolutionItem(current: Int, onSelect: (Int) -> Unit) {
     SettingsDropdownItem(
         title = "PSP Resolution",
-        description = "How many times over the Vulkan renderer draws each of the PSP's pixels. Native is the PSP's own, exact; higher is sharper on a large screen and costs the GPU more. What games read back stays exact. Applies when a game starts.",
+        description = "How many times over the Vulkan renderer draws each of the PSP's pixels. Native is the PSP's own, exact; higher is sharper on a large screen and costs the GPU more. What games read back stays exact. Applies immediately.",
         current = PspResolution.forCore(current),
         options = PspResolution.choices,
         label = PspResolution::label,
@@ -583,7 +583,7 @@ fun PspResolutionItem(current: Int, onSelect: (Int) -> Unit) {
 fun PspDrawingThreadsItem(current: Int, onSelect: (Int) -> Unit) {
     SettingsDropdownItem(
         title = "PSP Drawing Threads",
-        description = "How many of the device's cores draw a PSP game's pictures. Every choice draws the very same picture; more draw it sooner. Applies when a game starts.",
+        description = "How many of the device's cores draw a PSP game's pictures. Every choice draws the very same picture; more draw it sooner. Applies immediately.",
         current = PspDrawingThreads.forCore(current),
         options = PspDrawingThreads.choices,
         label = PspDrawingThreads::label,
@@ -595,7 +595,7 @@ fun PspDrawingThreadsItem(current: Int, onSelect: (Int) -> Unit) {
 fun PspGraphicsOverlapItem(current: Int, onSelect: (Int) -> Unit) {
     SettingsDropdownItem(
         title = "PSP Graphics Overlap",
-        description = "Whether a PSP game's pictures are drawn on a thread of their own while the game goes on with the next frame. ${PspGraphicsOverlap.description(PspGraphicsOverlap.forCore(current))} With On, each picture reaches the screen a frame later: about 17 ms more between pressing a button and seeing what it did, at 60 frames a second. The pictures and everything the game sees are the same either way. Applies when a game starts.",
+        description = "Whether a PSP game's pictures are drawn on a thread of their own while the game goes on with the next frame. ${PspGraphicsOverlap.description(PspGraphicsOverlap.forCore(current))} With On, each picture reaches the screen a frame later: about 17 ms more between pressing a button and seeing what it did, at 60 frames a second. The pictures and everything the game sees are the same either way. Applies immediately.",
         current = PspGraphicsOverlap.forCore(current),
         options = PspGraphicsOverlap.choices,
         label = PspGraphicsOverlap::label,

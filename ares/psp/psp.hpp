@@ -21,6 +21,17 @@ namespace ares::PlayStationPortable {
   auto enumerate() -> std::vector<string>;
   auto load(Node::System& node, string name) -> bool;
   auto option(string name, string value) -> bool;
+  //Live graphics settings for a running game: called on the emulation thread between frames (the host holding the
+  //core, as for settle()), e.g. from the pause menu; they take effect from the next frame. applyResolution(): stores
+  //the scale (1-10, clamped) and, with the Vulkan renderer ready, drains the GE thread and GPU, lets the GPU's
+  //pictures go and draws at the new scale from the next frame (nothing changes in Software mode, where the scale is
+  //kept for the next Vulkan load). The screen's size (shown) is left as it is: System::show() keeps every picture
+  //within it, so a live change never overruns its pixels. applyDrawingThreads(): stores the count (at most
+  //System::MostGeThreads) and reconfigures the active GE's drawing threads. applyGraphicsOverlap(): stores the
+  //option "GE Thread" and starts or stops the GE thread, settling the active GE and finishing the GPU first.
+  auto applyResolution(u32 scale) -> void;
+  auto applyDrawingThreads(u32 threads) -> void;
+  auto applyGraphicsOverlap(bool on) -> void;
   //The host's vkGetInstanceProcAddr, for the Vulkan renderer: the loader or the driver the host has loaded (a custom
   //one included), none for the system's own. Set before loading.
   auto vulkanLoader(void* getInstanceProcAddr) -> void;

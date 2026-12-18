@@ -452,9 +452,9 @@ private fun N64Section(viewModel: MainViewModel, settings: EmulatorSettings, onO
 }
 
 /**
- * Settings → Emulation's PSP settings. The core takes the renderer, resolution, drawing threads, GE timing and
- * graphics overlap as the game starts, so once they differ from those the running game started with, a row offers
- * to restart it with them ([onRestart]).
+ * Settings → Emulation's PSP settings. Resolution, drawing threads and graphics overlap apply immediately to a
+ * running game; the core takes the renderer, GE timing and file I/O as the game starts, so once they differ from
+ * those the running game started with, a row offers to restart it with them ([onRestart]).
  */
 @Composable
 private fun PspSection(viewModel: MainViewModel, settings: EmulatorSettings, onRestart: () -> Unit) {
@@ -488,7 +488,7 @@ private fun PspRestartDialog(fullScreen: Boolean, onDismiss: () -> Unit, onResta
     PhobosAlertDialog(
         onDismissRequest = onDismiss,
         title = { DialogSystemBars(fullScreen, inGame = true); Text("Restart the game?") },
-        text = { Text("It starts over with the new renderer, resolution and drawing threads. Progress since your last save is lost.") },
+        text = { Text("It starts over with the new renderer, GE timing and file I/O settings. Progress since your last save is lost.") },
         confirmButton = {
             TextButton(
                 onClick = onRestart,

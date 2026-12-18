@@ -608,7 +608,7 @@ class MainViewModel(
         settingsStore.setMsxLoadSpeed(speed)
         PhobosCore.setMsxLoadSpeed(speed)
     }
-    /** How many threads draw a PSP game's pictures: [PspDrawingThreads], taken by the core as a game starts. */
+    /** How many threads draw a PSP game's pictures: [PspDrawingThreads], applied immediately to a running game. */
     fun setPspDrawingThreads(threads: Int) = viewModelScope.launch {
         settingsStore.setPspDrawingThreads(threads)
         PhobosCore.setPspDrawingThreads(PspDrawingThreads.forCore(threads))
@@ -619,12 +619,12 @@ class MainViewModel(
         settingsStore.setPspRenderer(renderer)
         PhobosCore.setPspRenderer(PspRenderer.forCore(renderer))
     }
-    /** The Vulkan renderer's internal resolution: [PspResolution], taken by the core as a game starts. */
+    /** The Vulkan renderer's internal resolution: [PspResolution], applied immediately to a running Vulkan game. */
     fun setPspResolution(scale: Int) = viewModelScope.launch {
         settingsStore.setPspResolution(scale)
         PhobosCore.setPspResolution(PspResolution.forCore(scale))
     }
-    /** Whether a PSP game's pictures are drawn alongside its own work: [PspGraphicsOverlap], taken as a game starts. */
+    /** Whether a PSP game's pictures are drawn alongside its own work: [PspGraphicsOverlap], applied immediately. */
     fun setPspGraphicsOverlap(mode: Int) = viewModelScope.launch {
         settingsStore.setPspGraphicsOverlap(mode)
         PhobosCore.setPspGraphicsOverlap(PspGraphicsOverlap.forCore(mode))
@@ -3339,7 +3339,7 @@ class MainViewModel(
             PhobosCore.setPspRenderer(pspStart.renderer)
             // How many times over it draws each pixel (Vulkan's alone): Native, or 2x to 10x.
             PhobosCore.setPspResolution(pspStart.resolution)
-            // Whether its pictures are drawn alongside its own work, the core's "GE Thread" as the game starts.
+            // Whether its pictures are drawn alongside its own work, the core's "GE Thread" (applied live).
             PhobosCore.setPspGraphicsOverlap(pspStart.graphicsOverlap)
             // And where that thread and the game's run, on a phone whose cores aren't alike (each frame).
             PhobosCore.setPspThreadPlacement(currentSettings.pspThreadPlacement)

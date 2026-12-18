@@ -107,6 +107,58 @@ auto shot(std::vector<u32>& pixels, u32& width, u32& height) -> bool {
   return true;
 }
 
+//Live graphics settings for a running game (PlayStationPortable::applyResolution, applyDrawingThreads,
+//applyGraphicsOverlap): called on the emulation thread between frames (the host holding the core), they take effect
+//from the next frame. The screen's size (shown) is kept as it is: System::show() lays every picture out within
+//480x272 times shown (at = min(shown, gpu->resolution())), so a new resolution never overruns its pixels.
+auto applyResolution(u32 scale) -> void {
+  scale = std::clamp<u32>(scale, 1, 10);
+  system.resolution = scale;
+  if(!system.gpu || !system.gpu->ready() || !system.gpu->backend) return;
+  u32 wanted = std::clamp<u32>(scale, 1, system.gpu->backend->mostScale);
+  if(system.gpu->resolution() == wanted) return;
+  if(system.geThreading) system.geThreading->drain();
+  auto& active = system.geThreading ? system.renderGE : system.ge;
+  active.settleAll();
+  system.gpu->finish(active);
+  system.gpu->resolution(scale);
+  //The screenshot kept for shot() was in the old resolution's target: let it go so a paused shot can't return it.
+  {
+    std::lock_guard lock{system.shotMutex};
+    system.shotPixels.clear();
+    system.shotWidth = 0;
+    system.shotHeight = 0;
+    system.presentedFromTarget = false;
+  }
+  system.report(false, "the PSP's resolution changed live to " + std::to_string(system.gpu->resolution()) + "x" +
+                (system.gpu->resolution() < scale ? " (the most this GPU takes)" : ""));
+}
+
+auto applyDrawingThreads(u32 threads) -> void {
+  system.geThreads = std::min(threads, System::MostGeThreads);
+  u32 cores = std::thread::hardware_concurrency();  //(0 where the host can't tell)
+  u32 most = std::min(cores ? 2 * cores : System::MostGeThreads, System::MostGeThreads);
+  u32 count = system.geThreads ? std::min(system.geThreads, most) : std::max(1u, cores ? cores - 1 : 1);
+  if(system.geThreading) {
+    system.geThreading->drain();
+    system.renderGE.setThreads(count);
+  } else {
+    system.ge.setThreads(count);
+  }
+  system.report(false, "the PSP's drawing threads changed live to " + std::to_string(count));
+}
+
+auto applyGraphicsOverlap(bool on) -> void {
+  system.geThread = on ? "On" : "Off";
+  if(on == (bool)system.geThreading) return;
+  if(system.geThreading) system.geThreading->drain();
+  auto& active = system.geThreading ? system.renderGE : system.ge;
+  active.settleAll();
+  if(system.gpu && system.gpu->ready()) system.gpu->finish(active);
+  system.threadGE(on);
+  system.report(false, on ? "the PSP's GE thread turned on live" : "the PSP's GE thread turned off live");
+}
+
 //A reference to the host's window taken (held) or let go of (Android's ANativeWindow; elsewhere there's none).
 auto System::hold(void* window, bool held) -> void {
   if(!window) return;
