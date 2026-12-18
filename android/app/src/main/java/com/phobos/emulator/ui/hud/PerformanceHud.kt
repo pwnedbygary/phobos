@@ -41,7 +41,6 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
-import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -49,8 +48,11 @@ import androidx.compose.ui.input.pointer.PointerEvent
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerId
 import androidx.compose.ui.input.pointer.changedToDownIgnoreConsumed
+import androidx.compose.ui.layout.AlignmentLine
+import androidx.compose.ui.layout.FirstBaseline
 import androidx.compose.ui.layout.IntrinsicMeasurable
 import androidx.compose.ui.layout.IntrinsicMeasureScope
+import androidx.compose.ui.layout.LastBaseline
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.Measurable
 import androidx.compose.ui.layout.MeasurePolicy
@@ -263,19 +265,72 @@ private fun clockSegs(sessionSeconds: Long): List<Seg> =
 private fun hudStyle(size: TextUnit): TextStyle = TextStyle(
     fontSize = size,
     fontFeatureSettings = "tnum",
-    shadow = Shadow(Color.Black.copy(alpha = 0.85f), Offset(0f, 1.5f), 3f),
 )
 
-private fun segsText(segs: List<Seg>, base: TextUnit): AnnotatedString = buildAnnotatedString {
+private fun segsText(segs: List<Seg>, base: TextUnit, overrideColor: Color? = null): AnnotatedString = buildAnnotatedString {
     for (s in segs) {
         withStyle(
             SpanStyle(
-                color = s.color,
+                color = overrideColor ?: s.color,
                 fontWeight = if (s.bold) FontWeight.Bold else FontWeight.Medium,
                 fontSize = if (s.small) base * 0.74f else base,
             )
         ) { append(s.text) }
     }
+}
+
+/**
+ * HUD text with a crisp, unblurred drop-shadow underlay for contrast at any opacity.
+ * A 1dp placement offset keeps the underlay off a separate graphics layer, and the
+ * foreground text's baselines and intrinsics are forwarded unchanged.
+ */
+@Composable
+private fun HudText(segs: List<Seg>, base: TextUnit, maxLines: Int, softWrap: Boolean, modifier: Modifier = Modifier) {
+    Layout(
+        content = {
+            Text(
+                segsText(segs, base, overrideColor = Color.Black.copy(alpha = 0.85f)),
+                style = hudStyle(base),
+                maxLines = maxLines,
+                softWrap = softWrap,
+            )
+            Text(
+                segsText(segs, base),
+                style = hudStyle(base),
+                maxLines = maxLines,
+                softWrap = softWrap,
+            )
+        },
+        modifier = modifier,
+        measurePolicy = HudTextMeasurePolicy,
+    )
+}
+
+private object HudTextMeasurePolicy : MeasurePolicy {
+    override fun MeasureScope.measure(measurables: List<Measurable>, constraints: Constraints): MeasureResult {
+        val shadowPlaceable = measurables[0].measure(constraints)
+        val fgPlaceable = measurables[1].measure(constraints)
+        val alignmentLines = buildMap<AlignmentLine, Int> {
+            fgPlaceable[FirstBaseline].takeIf { it != AlignmentLine.Unspecified }?.let { put(FirstBaseline, it) }
+            fgPlaceable[LastBaseline].takeIf { it != AlignmentLine.Unspecified }?.let { put(LastBaseline, it) }
+        }
+        return layout(fgPlaceable.width, fgPlaceable.height, alignmentLines) {
+            shadowPlaceable.place(0, 1.dp.roundToPx().coerceAtLeast(1))
+            fgPlaceable.place(0, 0)
+        }
+    }
+
+    override fun IntrinsicMeasureScope.minIntrinsicWidth(measurables: List<IntrinsicMeasurable>, height: Int): Int =
+        measurables[1].minIntrinsicWidth(height)
+
+    override fun IntrinsicMeasureScope.maxIntrinsicWidth(measurables: List<IntrinsicMeasurable>, height: Int): Int =
+        measurables[1].maxIntrinsicWidth(height)
+
+    override fun IntrinsicMeasureScope.minIntrinsicHeight(measurables: List<IntrinsicMeasurable>, width: Int): Int =
+        measurables[1].minIntrinsicHeight(width)
+
+    override fun IntrinsicMeasureScope.maxIntrinsicHeight(measurables: List<IntrinsicMeasurable>, width: Int): Int =
+        measurables[1].maxIntrinsicHeight(width)
 }
 
 /** Average of the most recent frame intervals, or null without enough samples. */
@@ -340,26 +395,32 @@ fun PerformanceHud(
         fun Items(item: Modifier) {
             for (entry in shown) {
                 when (entry) {
-                    HudItem.FPS -> Text(
-                        segsText(
+                    HudItem.FPS -> {
+                        val fpsSize = base * 1.15f
+                        HudText(
                             listOf(Seg(if (stats.fps > 0) fmt1(stats.fps) else "--", color = fpsColor(stats.fps, target), bold = true), unit(" FPS")),
-                            base * 1.15f,
-                        ),
-                        style = hudStyle(base),
-                        maxLines = lines,
-                        softWrap = fill,
-                        modifier = item,
-                    )
+                            fpsSize,
+                            maxLines = lines,
+                            softWrap = fill,
+                            modifier = item,
+                        )
+                    }
                     HudItem.FRAME_TIME -> if (intervalMs != null) {
-                        Text(segsText(listOf(value(fmt1(intervalMs)), unit("ms")), base), style = hudStyle(base), maxLines = lines, softWrap = fill, modifier = item)
+                        HudText(
+                            listOf(value(fmt1(intervalMs)), unit("ms")),
+                            base,
+                            maxLines = lines,
+                            softWrap = fill,
+                            modifier = item,
+                        )
                     }
                     HudItem.GRAPH -> if (frameTimes.size >= 2) {
                         Box(item) { FrameTimeGraph(frameTimes, targetMs, Modifier.size((64 * s).dp, (16 * s).dp)) }
                     }
                     else -> row(entry)?.let { (label, color, segs) ->
-                        Text(
-                            segsText(listOf(Seg("$label ", color = color, bold = true)) + segs, base),
-                            style = hudStyle(base),
+                        HudText(
+                            listOf(Seg("$label ", color = color, bold = true)) + segs,
+                            base,
                             maxLines = lines,
                             softWrap = fill,
                             modifier = item,
@@ -368,9 +429,9 @@ fun PerformanceHud(
                 }
             }
             if (shaderWarning) {
-                Text(
-                    segsText(listOf(Seg("\u26A0 ${stats.pipelineFailures}", color = HudColors.bad, bold = true)), base),
-                    style = hudStyle(base),
+                HudText(
+                    listOf(Seg("\u26A0 ${stats.pipelineFailures}", color = HudColors.bad, bold = true)),
+                    base,
                     maxLines = lines,
                     softWrap = fill,
                     modifier = item,
@@ -422,26 +483,28 @@ fun PerformanceHud(
                     }
                     if (segs.isNotEmpty()) {
                         Row(verticalAlignment = Alignment.Bottom) {
-                            Text(segsText(segs, base * 1.25f), style = hudStyle(base * 1.25f), maxLines = lines, softWrap = fill)
+                            HudText(segs, base * 1.25f, maxLines = lines, softWrap = fill)
                         }
                     }
                     i += if (paired) 2 else 1
                 }
                 HudItem.GRAPH -> {
                     if (frameTimes.size >= 2) {
-                        val title = segsText(listOf(Seg("frametime", color = HudColors.frametime.copy(alpha = 0.85f), small = true)), base)
-                        val peak = frameTimes.maxOrNull()?.let { segsText(listOf(Seg("max ${fmt1(it)} ms", color = HudColors.dim, small = true)), base) }
+                        val titleSegs = listOf(Seg("frametime", color = HudColors.frametime.copy(alpha = 0.85f), small = true))
+                        val peakSegs = frameTimes.maxOrNull()?.let { listOf(Seg("max ${fmt1(it)} ms", color = HudColors.dim, small = true)) }
                         if (fill) {
                             // Too narrow for both, the peak takes a line of its own rather than breaking.
                             HudFlow(Arrangement.SpaceBetween, 0.dp, Modifier.fillMaxWidth()) {
-                                Text(title, style = hudStyle(base))
-                                if (peak != null) Text(peak, style = hudStyle(base), modifier = Modifier.padding(start = (6 * s).dp))
+                                HudText(titleSegs, base, maxLines = Int.MAX_VALUE, softWrap = true)
+                                if (peakSegs != null) {
+                                    HudText(peakSegs, base, maxLines = Int.MAX_VALUE, softWrap = true, modifier = Modifier.padding(start = (6 * s).dp))
+                                }
                             }
                         } else {
                             Row(Modifier.width(graphWidth), verticalAlignment = Alignment.CenterVertically) {
-                                Text(title, style = hudStyle(base))
+                                HudText(titleSegs, base, maxLines = Int.MAX_VALUE, softWrap = true)
                                 Spacer(Modifier.weight(1f))
-                                if (peak != null) Text(peak, style = hudStyle(base))
+                                if (peakSegs != null) HudText(peakSegs, base, maxLines = Int.MAX_VALUE, softWrap = true)
                             }
                         }
                         FrameTimeGraph(frameTimes, targetMs, (if (fill) Modifier.fillMaxWidth() else Modifier.width(graphWidth)).height((34 * s).dp))
@@ -453,16 +516,16 @@ fun PerformanceHud(
                     row(entry)?.let { (label, color, segs) ->
                         // A wrapped row keeps its label on its first line.
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                segsText(listOf(Seg(label, color = color, bold = true)), base * 0.9f),
-                                style = hudStyle(base * 0.9f),
+                            HudText(
+                                listOf(Seg(label, color = color, bold = true)),
+                                base * 0.9f,
                                 maxLines = 1,
                                 softWrap = false,
                                 modifier = if (fill) Modifier.width(labelWidth).alignByBaseline() else Modifier.width(labelWidth),
                             )
-                            Text(
-                                segsText(segs, base),
-                                style = hudStyle(base),
+                            HudText(
+                                segs,
+                                base,
                                 maxLines = lines,
                                 softWrap = fill,
                                 modifier = if (fill) Modifier.weight(1f).alignByBaseline() else Modifier,
@@ -474,9 +537,11 @@ fun PerformanceHud(
             }
         }
         if (shaderWarning) {
-            Text(
-                segsText(listOf(Seg("\u26A0 ${stats.pipelineFailures} shaders failed", color = HudColors.bad, bold = true)), base * 0.9f),
-                style = hudStyle(base * 0.9f),
+            HudText(
+                listOf(Seg("\u26A0 ${stats.pipelineFailures} shaders failed", color = HudColors.bad, bold = true)),
+                base * 0.9f,
+                maxLines = Int.MAX_VALUE,
+                softWrap = true,
             )
         }
     }
