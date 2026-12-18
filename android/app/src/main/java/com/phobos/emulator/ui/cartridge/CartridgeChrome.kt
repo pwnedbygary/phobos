@@ -55,6 +55,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.compositeOver
@@ -825,6 +826,64 @@ fun CartridgeSystemPlate(
                 )
             }
         }
+    }
+}
+
+/**
+ * The suspended-game banner title when 3D is wanted and a game is loaded behind the Library; null otherwise.
+ * A formatted [loadedTitle] wins over the raw [runningRomName] when present.
+ */
+internal fun suspendedBannerTitle(runningRomName: String?, loadedTitle: String?, wants3d: Boolean): String? =
+    if (!wants3d || runningRomName.isNullOrBlank()) null
+    else loadedTitle?.takeIf { it.isNotBlank() } ?: runningRomName
+
+/** A subtle, non-focusable notice that 3D is paused because a game is suspended, with a touch-only Close game chip. */
+@Composable
+fun SuspendedGameBanner(
+    title: String,
+    onCloseGame: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val theme = LocalPhobosTheme.current
+    val pill = RoundedCornerShape(percent = 50)
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(pill)
+            .background(scheme.onBackground.copy(alpha = 0.08f))
+            .border(1.dp, scheme.onBackground.copy(alpha = 0.12f), pill)
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            Modifier
+                .size(6.dp)
+                .clip(CircleShape)
+                .background(if (theme.retrowave) scheme.primary else scheme.primary.copy(alpha = 0.85f)),
+        )
+        Spacer(Modifier.width(8.dp))
+        Text(
+            "3D paused while $title is suspended",
+            style = MaterialTheme.typography.labelMedium,
+            color = scheme.onBackground.copy(alpha = 0.78f),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false),
+        )
+        Spacer(Modifier.width(10.dp))
+        Text(
+            "Close game",
+            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+            color = scheme.primary,
+            maxLines = 1,
+            modifier = Modifier
+                .clip(pill)
+                .then(if (theme.retrowave) Modifier.neonGlow(scheme.primary, pill, intensity = 0.4f) else Modifier)
+                .focusProperties { canFocus = false }
+                .clickable(onClick = onCloseGame)
+                .padding(horizontal = 8.dp, vertical = 4.dp),
+        )
     }
 }
 

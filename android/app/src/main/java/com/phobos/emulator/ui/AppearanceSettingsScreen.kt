@@ -16,13 +16,10 @@ import androidx.compose.ui.unit.dp
 import com.phobos.emulator.data.CatalogBackdrop
 import com.phobos.emulator.data.CrtBackdropScene
 import com.phobos.emulator.data.EmulatorSettings
-import com.phobos.emulator.data.GameMediaDisplay
-import com.phobos.emulator.data.GameTitleDisplay
 import com.phobos.emulator.data.GlassBackdropScene
 import com.phobos.emulator.data.GlassEffects
 import com.phobos.emulator.data.MangaBackdropScene
 import com.phobos.emulator.data.PixelBackdropScene
-import com.phobos.emulator.data.PlatformIconPack
 import com.phobos.emulator.data.RetrowaveBackdropScene
 import com.phobos.emulator.data.RpgBackdropScene
 import com.phobos.emulator.data.ScreensaverDelay
@@ -62,36 +59,6 @@ fun AppearanceSettingsScreen(viewModel: MainViewModel, onBack: () -> Unit) {
                         onSelect = { viewModel.setUiEffects(it) },
                     )
                     BackdropDropdown(settings, viewModel)
-                    SettingsSwitchItem(
-                        title = "3D Console Dioramas",
-                        description = "Show interactive 3D consoles on the Home screen. Off shows 2D platform icons instead.",
-                        checked = settings.consoleDioramas,
-                        onCheckedChange = { viewModel.setConsoleDioramas(it) },
-                    )
-                    SettingsDropdownItem(
-                        title = "Platform icons",
-                        description = settings.platformIconPack.description,
-                        current = settings.platformIconPack,
-                        options = PlatformIconPack.entries,
-                        label = { it.label },
-                        onSelect = { viewModel.setPlatformIconPack(it) },
-                    )
-                    SettingsDropdownItem(
-                        title = "Game display",
-                        description = settings.gameMediaDisplay.description,
-                        current = settings.gameMediaDisplay,
-                        options = GameMediaDisplay.entries,
-                        label = { it.label },
-                        onSelect = { viewModel.setGameMediaDisplay(it) },
-                    )
-                    SettingsDropdownItem(
-                        title = "Game titles",
-                        description = settings.gameTitleDisplay.description,
-                        current = settings.gameTitleDisplay,
-                        options = GameTitleDisplay.entries,
-                        label = { it.label },
-                        onSelect = { viewModel.setGameTitleDisplay(it) },
-                    )
                     SettingsSwitchItem(
                         title = "Intro",
                         description = "Mars and its moon as Phobos opens. Any button or a tap skips it.",

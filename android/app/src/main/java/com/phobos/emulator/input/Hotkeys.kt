@@ -89,6 +89,10 @@ val DEFAULT_HOTKEYS: Map<String, List<List<Int>>> = KeyEvent.KEYCODE_BACK.let { 
     )
 }
 
+/** The first non-empty combo bound to bringing a suspended game back from behind the Library, if any. */
+fun libraryResumeCombo(hotkeys: Map<String, List<List<Int>>>): List<Int>? =
+    hotkeys[HotkeyAction.LIBRARY]?.firstOrNull { it.isNotEmpty() }
+
 /** Every bound combo, with its action: each action's bindings in slot order, the empty slots left out. */
 private fun Map<String, List<List<Int>>>.bound(): List<Pair<String, List<Int>>> =
     flatMap { (action, bindings) -> bindings.filter { it.isNotEmpty() }.map { action to it } }

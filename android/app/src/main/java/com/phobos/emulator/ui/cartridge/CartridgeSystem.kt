@@ -75,7 +75,9 @@ import com.phobos.emulator.data.GameKey
 import com.phobos.emulator.data.GameMediaDisplay
 import com.phobos.emulator.data.GameRecord
 import com.phobos.emulator.data.GameTitleDisplay
+import com.phobos.emulator.input.libraryResumeCombo
 import com.phobos.emulator.ui.DiscChoiceDialog
+import com.phobos.emulator.ui.comboLabel
 import com.phobos.emulator.ui.DialogSystemBars
 import com.phobos.emulator.ui.GameMenu
 import com.phobos.emulator.ui.GameMenuItem
@@ -124,7 +126,10 @@ fun CartridgeSystemScreen(
     val systemName = remember(encodedSystemName) { Uri.decode(encodedSystemName) }
     val context = LocalContext.current
     val settings by viewModel.settings.collectAsState()
-    val gameLoaded by viewModel.gameLoaded.collectAsState()
+    val engineAllowed by viewModel.engineAllowed.collectAsState()
+    val running by viewModel.runningGame.collectAsState()
+    val loadedTitle by viewModel.loadedTitle.collectAsState()
+    val activeControls by viewModel.activeControls.collectAsState()
     val roms by viewModel.roms.collectAsState()
     val records by viewModel.gameRecords.collectAsState()
     val boxes by viewModel.artBoxes.collectAsState()
@@ -136,7 +141,11 @@ fun CartridgeSystemScreen(
     val mediaDisplay = settings.gameMediaDisplay
     val asBox = mediaDisplay == GameMediaDisplay.BOXES_3D
     val cartsEnabled = mediaDisplay != GameMediaDisplay.BOX_ART_2D
-    val canLive = cartsEnabled && !gameLoaded && (asBox || shape != null)
+    val canLive = cartsEnabled && engineAllowed && (asBox || shape != null)
+    val resumeKey = remember(activeControls) {
+        libraryResumeCombo(activeControls.hotkeys)?.let(::comboLabel) ?: "▶"
+    }
+    val suspendedTitle = suspendedBannerTitle(running?.romName, loadedTitle, cartsEnabled)
     val engine = remember(canLive) { if (canLive) CartsEngine.get(context) else null }
     val live = canLive && engine != null
     val thumbnailer = remember(engine) { engine?.let { CartThumbnailer(context, it) } }
@@ -446,15 +455,25 @@ fun CartridgeSystemScreen(
                     titleMode = settings.gameTitleDisplay,
                 )
             }
-            CartridgeHints(
+            if (suspendedTitle != null) {
+                SuspendedGameBanner(
+                    title = suspendedTitle,
+                    onCloseGame = viewModel::unloadSystem,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                )
+            }
+            CartridgeActionHints(
                 items = buildList {
-                    add("A" to "Play")
-                    add("B" to "Back")
-                    add("X" to "Favorite")
-                    add("Y" to "Options")
-                    add("L/R" to "View")
-                    if (live) add("R" to "Rotate · Zoom")
-                    add("Q" to "A–Z")
+                    if (running != null) {
+                        add(HintAction(resumeKey, "Resume") { viewModel.swapBackToGame() })
+                    }
+                    add(HintAction("A", "Play"))
+                    add(HintAction("B", "Back"))
+                    add(HintAction("X", "Favorite"))
+                    add(HintAction("Y", "Options"))
+                    add(HintAction("L/R", "View"))
+                    if (live) add(HintAction("R", "Rotate · Zoom"))
+                    add(HintAction("Q", "A–Z"))
                 },
             )
         }
