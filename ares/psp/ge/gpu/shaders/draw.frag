@@ -86,7 +86,9 @@ layout(push_constant) uniform Push {
 } push;
 
 layout(set = 0, binding = 0) uniform sampler2D texels;  //8888, red in the low byte (as the GE's decoded copies)
+#ifndef NO_READS
 layout(input_attachment_index = 0, set = 1, binding = 0) uniform subpassInput frameBuffer;  //(READS) the target's
+#endif
 layout(set = 1, binding = 1) uniform sampler2D palettes;  //(INDEXED) 512 entries a row, 8888
 
 layout(location = 0) noperspective in vec4 vertexColor;
@@ -345,7 +347,11 @@ void main() {
   //from tipping a whole number below itself)
   uvec4 color = uvec4(clamp(floor((FLAT != 0u ? vertexFlatColor : vertexColor) + 1.0 / 512.0), 0.0, 255.0));
   //(the frame buffer's pixel as memory keeps it, where it's read)
+#ifndef NO_READS
   uvec4 old = READS != 0u ? unpacked(packed(uvec4(subpassLoad(frameBuffer) * 255.0 + 0.5))) : uvec4(0u);
+#else
+  uvec4 old = uvec4(0u);
+#endif
   if(CLEAR != 0u) {
     uvec4 cleared = QUANTIZE != 4u || READS != 0u ? written(color, old) : color;
     outColor = vec4(cleared) / 255.0;
@@ -391,6 +397,7 @@ void main() {
     bool equal = (packed & push.colorMask) == (push.colorReference & push.colorMask);
     if(COLOR_TEST == 0u || (COLOR_TEST == 2u) != equal) discard;
   }
+#ifndef NO_READS
   if(READS != 0u) {  //(pixel.cpp's, from blending to the write)
     ivec3 result = ivec3(color.rgb);
     if(BLENDING < 8u) {
@@ -414,6 +421,7 @@ void main() {
     outFactor = vec4(0.0);
     return;
   }
+#endif
   //blending's factors that depend on the pixel alone (see SOURCE and DESTINATION)
   vec3 rgb = vec3(color.rgb) / 255.0, weight = vec3(1.0);
   float alpha = float(color.a) / 255.0;

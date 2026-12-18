@@ -32,6 +32,13 @@ compileAll() {
   { echo '#version 450'; echo '#define DEPTHS'; cat "$HERE/draw.frag"; } > "$work/depth.frag"
   { echo '#version 450'; echo '#define SINGLE'; echo '#define DEPTHS'; cat "$HERE/draw.frag"; } \
     > "$work/singleDepth.frag"
+  { echo '#version 450'; echo '#define NO_READS'; cat "$HERE/draw.frag"; } > "$work/drawNoReads.frag"
+  { echo '#version 450'; echo '#define SINGLE'; echo '#define NO_READS'; cat "$HERE/draw.frag"; } \
+    > "$work/singleNoReads.frag"
+  { echo '#version 450'; echo '#define DEPTHS'; echo '#define NO_READS'; cat "$HERE/draw.frag"; } \
+    > "$work/depthNoReads.frag"
+  { echo '#version 450'; echo '#define SINGLE'; echo '#define DEPTHS'; echo '#define NO_READS'; cat "$HERE/draw.frag"; } \
+    > "$work/singleDepthNoReads.frag"
   for stage in copy.vert copy.frag present.frag transform.vert move.frag; do
     { echo '#version 450'; cat "$HERE/$stage"; } > "$work/$stage"
   done
@@ -39,8 +46,9 @@ compileAll() {
   { echo '#version 450'; echo '#define EXPORT'; cat "$HERE/move.frag"; } > "$work/moveExport.frag"
   { echo '#version 450'; echo '#define ALPHA'; cat "$HERE/copy.frag"; } > "$work/copyAlpha.frag"
   { echo '#version 450'; echo '#define DEPTH'; cat "$HERE/move.frag"; } > "$work/moveDepth.frag"
-  for stage in draw.vert draw.frag single.frag depth.frag singleDepth.frag copy.vert copy.frag present.frag \
-               transform.vert move.frag copyExport.frag moveExport.frag copyAlpha.frag moveDepth.frag; do
+  for stage in draw.vert draw.frag single.frag depth.frag singleDepth.frag drawNoReads.frag singleNoReads.frag \
+               depthNoReads.frag singleDepthNoReads.frag copy.vert copy.frag present.frag transform.vert move.frag \
+               copyExport.frag moveExport.frag copyAlpha.frag moveDepth.frag; do
     glslangValidator -V --target-env vulkan1.0 -o "$work/$stage.spv" "$work/$stage" > "$work/log" 2>&1 ||
       { cat "$work/log"; exit 1; }
   done
@@ -69,6 +77,14 @@ header() {
   echo "static const u32 fragmentDepthSPIRV[] = {"; words "$work/depth.frag.spv"; echo "};"
   echo
   echo "static const u32 fragmentSingleDepthSPIRV[] = {"; words "$work/singleDepth.frag.spv"; echo "};"
+  echo
+  echo "static const u32 fragmentNoReadsSPIRV[] = {"; words "$work/drawNoReads.frag.spv"; echo "};"
+  echo
+  echo "static const u32 fragmentSingleNoReadsSPIRV[] = {"; words "$work/singleNoReads.frag.spv"; echo "};"
+  echo
+  echo "static const u32 fragmentDepthNoReadsSPIRV[] = {"; words "$work/depthNoReads.frag.spv"; echo "};"
+  echo
+  echo "static const u32 fragmentSingleDepthNoReadsSPIRV[] = {"; words "$work/singleDepthNoReads.frag.spv"; echo "};"
   echo
   echo "static const u32 copyVertexSPIRV[] = {"; words "$work/copy.vert.spv"; echo "};"
   echo

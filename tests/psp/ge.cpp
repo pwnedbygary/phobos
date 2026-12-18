@@ -4705,7 +4705,7 @@ static auto geVertexFloatsQuieted() -> void {
 //many as all the rest; a quarter of the values are infinities or not numbers as floats.) Asked for a PRIM that doesn't
 //skin (a third of the rounds), all of it but the bones, which stay the last skinning PRIM's, then all again.
 static auto sameTransform(const GE::Transform& a, const GE::Transform& b, bool bones = true) -> bool {
-  static_assert(sizeof(GE::Transform) == 1292);  //(a field added is compared here too)
+  static_assert(sizeof(GE::Transform) == 1296);  //(a field added is compared here too)
   auto bits = [](const auto& x, const auto& y) { return !std::memcmp(&x, &y, sizeof(x)); };
   for(u32 n = 0; n < 4; n++) {
     auto &p = a.lights[n], &q = b.lights[n];
@@ -4723,7 +4723,7 @@ static auto sameTransform(const GE::Transform& a, const GE::Transform& b, bool b
          bits(a.textureOffset, b.textureOffset) && bits(a.textureWidth, b.textureWidth) &&
          bits(a.textureHeight, b.textureHeight) && a.fog == b.fog && a.fogForced == b.fogForced &&
          bits(a.fogEnd, b.fogEnd) && bits(a.fogSlope, b.fogSlope) && bits(a.fogValue, b.fogValue) &&
-         a.lighting == b.lighting && a.separateSpecular == b.separateSpecular && a.normalReverse == b.normalReverse &&
+         a.directionalOnly == b.directionalOnly && a.lighting == b.lighting && a.separateSpecular == b.separateSpecular && a.normalReverse == b.normalReverse &&
          a.vertexColor == b.vertexColor && a.materialColor == b.materialColor &&
          a.materialEmissive == b.materialEmissive && a.materialAmbient == b.materialAmbient &&
          a.materialDiffuse == b.materialDiffuse && a.materialSpecular == b.materialSpecular &&

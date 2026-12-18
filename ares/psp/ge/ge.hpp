@@ -174,6 +174,7 @@ struct GE {
     u32 materialEmissive, materialAmbient, materialDiffuse, materialSpecular, ambientLight;
     float specularPower, viewDirection[3];
     s32 unlit[4];                //each channel's emissive plus the ambient light on the material's ambient
+    bool directionalOnly;        //every enabled light is directional: light() takes the faster path
     Light lights[4];
     u32 shadeU, shadeV;          //TEXTURE_SHADE_MAPPING: the lights environment mapping takes u and v from
   };

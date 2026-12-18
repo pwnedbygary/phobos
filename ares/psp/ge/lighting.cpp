@@ -46,7 +46,7 @@ static auto factor(u32 color, u32 n) -> s32 { return s32(color >> n * 8 & 0xff) 
 //darkening is PPSSPP's reading, carried over: not measured.)
 static auto share(float amount) -> s32 {
   float value = std::floor(256 * std::abs(amount));
-  if(std::isnan(value)) return 0;
+  if(!(value >= 0)) return 0;  //(not a number: 0; every other value is non-negative)
   s32 level = value < 255 ? s32(value) : 255;
   return amount < 0 ? -level : level;
 }
@@ -105,6 +105,7 @@ auto GE::lightingState(Transform& t) const -> void {
   float toViewer[3] = {t.view[2], t.view[5], t.view[8]};  //where the view's z points, in the world
   normalize3(toViewer);
   for(u32 n = 0; n < 3; n++) t.viewDirection[n] = toViewer[n];
+  t.directionalOnly = true;
   for(u32 index = 0; index < 4; index++) {
     auto& light = t.lights[index];
     u32 type = commands[LightType0 + index];
@@ -113,6 +114,7 @@ auto GE::lightingState(Transform& t) const -> void {
     light.spot = (type >> 8 & 3) == 2;
     light.specular = (type & 3) == 1;
     light.powered = (type & 3) == 2;
+    if(light.enabled && !light.directional) t.directionalOnly = false;
     for(u32 n = 0; n < 3; n++) {
       light.position[n] = float24(commands[Light0X + index * 3 + n]);
       light.direction[n] = float24(commands[Light0DirectionX + index * 3 + n]);
@@ -162,47 +164,79 @@ auto GE::light(Vertex& vertex, const float world[3], const float normal[3], cons
   auto add = [](s32* total, const s32* product, s32 share, s32 fade = 255) {
     for(u32 n = 0; n < 4; n++) total[n] += times(times(product[n] >> 10, share), fade);
   };
-  for(auto& light : t.lights) {
-    if(!light.enabled) continue;
-    //the light's colors times the material's (lightingState()), or times the vertex's where it stands for them
-    s32 made[3][4];
-    const s32* products[3];
-    const u32 colors[3] = {light.ambient, light.diffuse, light.shine};
-    for(u32 kind = 0; kind < 3; kind++) {
-      products[kind] = light.products[kind];
-      if(!(own >> kind & 1)) continue;
-      for(u32 n = 0; n < 4; n++) made[kind][n] = factor(colors[kind], n) * factor(vertex.color, n);
-      products[kind] = made[kind];
-    }
-    float toLight[3] = {light.position[0], light.position[1], light.position[2]};
-    float strength = 1;
-    if(!light.directional) {
-      for(u32 n = 0; n < 3; n++) toLight[n] -= world[n];
-      float distance = normalize3(toLight);
-      strength = 1 / (light.attenuation[0] + light.attenuation[1] * distance + light.attenuation[2] * distance * distance);
-      strength = strength > 0 ? std::min(strength, 1.0f) : 0.0f;  //(not a number: 0)
-    } else {
-      for(u32 n = 0; n < 3; n++) toLight[n] = light.toLight[n];  //(normalize3(toLight), worked out once)
-    }
-    if(light.spot) {
-      float along = dot3(light.direction, toLight);  //the cosine between the spot's direction and the light's
-      if(std::isnan(along)) along = std::signbit(along) ? 0.0f : 1.0f;
-      float spot = along >= light.cutoff ? lightPower(along, light.exponent) : 0.0f;
-      strength *= std::isnan(spot) ? 0.0f : spot;
-    }
-    s32 fade = share(strength);
-    add(sum, products[0], fade);
-    float facing = dot3(toLight, normal);
-    if(light.powered) facing = lightPower(facing, t.specularPower);
-    if(facing > 0) add(sum, products[1], share(facing), fade);
-    if(light.specular && facing >= 0) {
-      float halfway[3] = {light.halfway[0], light.halfway[1], light.halfway[2]};
-      if(!light.directional) {
-        for(u32 n = 0; n < 3; n++) halfway[n] = toLight[n] + t.viewDirection[n];
-        normalize3(halfway);
+  if(t.directionalOnly) {
+    //The common case: no enabled point or spot lights, so every light has fade share(1) = 255, toLight is its
+    //precomputed direction and halfway is precomputed. times(level, 255) is the identity on levels 0..255, and each
+    //share here is >= 0, so the fade times() drops out: the same numbers as the general path below.
+    for(auto& light : t.lights) {
+      if(!light.enabled) continue;
+      s32 made[3][4];
+      const s32* products[3];
+      const u32 colors[3] = {light.ambient, light.diffuse, light.shine};
+      for(u32 kind = 0; kind < 3; kind++) {
+        products[kind] = light.products[kind];
+        if(!(own >> kind & 1)) continue;
+        for(u32 n = 0; n < 4; n++) made[kind][n] = factor(colors[kind], n) * factor(vertex.color, n);
+        products[kind] = made[kind];
       }
-      float gleam = lightPower(dot3(halfway, normal), t.specularPower);
-      if(gleam > 0) add(shine, products[2], share(gleam), fade);
+      for(u32 n = 0; n < 4; n++) sum[n] += products[0][n] >> 10;
+      float facing = dot3(light.toLight, normal);
+      if(light.powered) facing = lightPower(facing, t.specularPower);
+      if(facing > 0) {
+        s32 lit = share(facing);
+        for(u32 n = 0; n < 4; n++) sum[n] += times(products[1][n] >> 10, lit);
+      }
+      if(light.specular && facing >= 0) {
+        float gleam = lightPower(dot3(light.halfway, normal), t.specularPower);
+        if(gleam > 0) {
+          s32 lit = share(gleam);
+          for(u32 n = 0; n < 4; n++) shine[n] += times(products[2][n] >> 10, lit);
+        }
+      }
+    }
+  } else {
+    for(auto& light : t.lights) {
+      if(!light.enabled) continue;
+      //the light's colors times the material's (lightingState()), or times the vertex's where it stands for them
+      s32 made[3][4];
+      const s32* products[3];
+      const u32 colors[3] = {light.ambient, light.diffuse, light.shine};
+      for(u32 kind = 0; kind < 3; kind++) {
+        products[kind] = light.products[kind];
+        if(!(own >> kind & 1)) continue;
+        for(u32 n = 0; n < 4; n++) made[kind][n] = factor(colors[kind], n) * factor(vertex.color, n);
+        products[kind] = made[kind];
+      }
+      float toLight[3] = {light.position[0], light.position[1], light.position[2]};
+      float strength = 1;
+      if(!light.directional) {
+        for(u32 n = 0; n < 3; n++) toLight[n] -= world[n];
+        float distance = normalize3(toLight);
+        strength = 1 / (light.attenuation[0] + light.attenuation[1] * distance + light.attenuation[2] * distance * distance);
+        strength = strength > 0 ? std::min(strength, 1.0f) : 0.0f;  //(not a number: 0)
+      } else {
+        for(u32 n = 0; n < 3; n++) toLight[n] = light.toLight[n];  //(normalize3(toLight), worked out once)
+      }
+      if(light.spot) {
+        float along = dot3(light.direction, toLight);  //the cosine between the spot's direction and the light's
+        if(std::isnan(along)) along = std::signbit(along) ? 0.0f : 1.0f;
+        float spot = along >= light.cutoff ? lightPower(along, light.exponent) : 0.0f;
+        strength *= std::isnan(spot) ? 0.0f : spot;
+      }
+      s32 fade = share(strength);
+      add(sum, products[0], fade);
+      float facing = dot3(toLight, normal);
+      if(light.powered) facing = lightPower(facing, t.specularPower);
+      if(facing > 0) add(sum, products[1], share(facing), fade);
+      if(light.specular && facing >= 0) {
+        float halfway[3] = {light.halfway[0], light.halfway[1], light.halfway[2]};
+        if(!light.directional) {
+          for(u32 n = 0; n < 3; n++) halfway[n] = toLight[n] + t.viewDirection[n];
+          normalize3(halfway);
+        }
+        float gleam = lightPower(dot3(halfway, normal), t.specularPower);
+        if(gleam > 0) add(shine, products[2], share(gleam), fade);
+      }
     }
   }
   if(t.separateSpecular) {

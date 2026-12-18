@@ -106,10 +106,12 @@ struct VulkanBackend : GPU::Backend {
     u32 width = 0, height = 0;  //the PSP's pixels it has room for
     u32 rows = 0;               //rows of them its pictures have (at a higher resolution, as many as reached: fit())
     Image color, depth;
-    VkFramebuffer framebuffer = VK_NULL_HANDLE;
+    VkFramebuffer framebuffer = VK_NULL_HANDLE;  //(the no-reads pass: everything but shader blending's draws)
+    VkFramebuffer readsFramebuffer = VK_NULL_HANDLE;  //(the reads pass, made when a pass first reads)
     VkDescriptorSet set = VK_NULL_HANDLE;  //(its colors sampled, to be presented: made when first presented)
     VkDescriptorSet frame = VK_NULL_HANDLE;  //its colors as draw.frag's input attachment (shader blending)
     bool fresh = true;  //its pictures not yet in their layouts (the next run puts them there)
+    bool undefined = false;  //(they were transitioned from UNDEFINED this run and nothing has written them)
     //(PHOBOS_GPU_STATS: whether its pixels were shown (Present or Shot on a window, or Readback for the host's
     //picture) or copied into a texture for draws to sample (Copy), for the shown-only and sampled areas)
     bool shown = false, copied = false;
@@ -127,6 +129,7 @@ struct VulkanBackend : GPU::Backend {
     Image color = {}, depth = {};
     VkFramebuffer framebuffer = VK_NULL_HANDLE;
     VkDescriptorSet set = VK_NULL_HANDLE, frame = VK_NULL_HANDLE;
+    VkFramebuffer readsFramebuffer = VK_NULL_HANDLE;
   };
   struct Texture {
     u32 width = 0, height = 0;
@@ -189,7 +192,9 @@ struct VulkanBackend : GPU::Backend {
   std::string deviceName;
   VkPhysicalDeviceProperties chosen{};  //(the device's: a kept pipeline cache's owner, pipelineData())
   VkFormat depthFormat = VK_FORMAT_UNDEFINED;
-  VkRenderPass renderPass = VK_NULL_HANDLE;
+  //(the render passes: [reads family][color loadOp DONT_CARE][depth loadOp DONT_CARE]; every pass keeps its pixels
+  //stored, and a pass without reads has no input attachment, no rasterization-order flag and no self-dependency)
+  VkRenderPass renderPasses[2][2][2] = {};
   bool fast = false;  //(Vulkan (fast): its depth is the rasterizer's, not draw.frag's: part 124)
   VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
   VkDescriptorSetLayout frameLayout = VK_NULL_HANDLE;  //(set 1 of draws: a target's Target::frame)
@@ -202,10 +207,27 @@ struct VulkanBackend : GPU::Backend {
   VkShaderModule vertexModule = VK_NULL_HANDLE, fragmentModule = VK_NULL_HANDLE;
   VkShaderModule fragmentDepthModule = VK_NULL_HANDLE;  //(draw.frag's DEPTHS build)
   VkShaderModule fragmentUndeclaredModule = VK_NULL_HANDLE;  //(and without its declaration: GPU::undeclared())
+  //(draw.frag's NO_READS builds: no input attachment declared, for the no-reads render pass family)
+  VkShaderModule fragmentNoReadsModule = VK_NULL_HANDLE, fragmentNoReadsDepthModule = VK_NULL_HANDLE;
+  VkShaderModule fragmentNoReadsUndeclaredModule = VK_NULL_HANDLE;
   VkShaderModule transformModule = VK_NULL_HANDLE;  //(fast mode's: transform.vert)
   VkPipelineCache pipelineCache = VK_NULL_HANDLE;
   VkCommandPool commandPool = VK_NULL_HANDLE;
-  std::unordered_map<GPU::Pipeline, VkPipeline, GPU::Pipeline::Hash> pipelineCache_;  //(VK_NULL_HANDLE: it failed)
+  //(a draw's pipeline is made against the render pass family its pass uses: the reads pass or the no-reads pass;
+  //a reads==1 draw always takes the reads pass)
+  struct PipelineKey {
+    GPU::Pipeline pipeline;
+    bool readsPass = false;
+    auto operator==(const PipelineKey& other) const -> bool {
+      return readsPass == other.readsPass && pipeline == other.pipeline;
+    }
+  };
+  struct PipelineKeyHash {
+    auto operator()(const PipelineKey& k) const -> size_t {
+      return GPU::Pipeline::Hash{}(k.pipeline) ^ (k.readsPass ? size_t(0x9e37'79b9'7f4a'7c15ull) : size_t(0));
+    }
+  };
+  std::unordered_map<PipelineKey, VkPipeline, PipelineKeyHash> pipelineCache_;  //(VK_NULL_HANDLE: it failed)
   std::unordered_map<GPU::Pipeline, u32, GPU::Pipeline::Hash> depthBuilds;  //(depthBuild()'s, as each was made)
   //(Pipelines made off the frame: a key met the first time is handed to a worker, and until it's made the PRIM is the
   //software renderer's that frame (drawable() false: the same path as a GPU that refuses a PRIM). A driver compiles a
@@ -216,11 +238,13 @@ struct VulkanBackend : GPU::Backend {
   std::mutex pipelineMutex_;  //(pipelineCache_, depthBuilds, the queue: any thread)
   std::mutex pipelineCreateMutex_;  //(the VkPipelineCache is used by one thread at a time)
   std::condition_variable pipelineReady_;
-  std::unordered_set<GPU::Pipeline, GPU::Pipeline::Hash> pipelineQueued_;  //(in hand: met, not yet in pipelineCache_)
-  std::vector<GPU::Pipeline> pipelineQueue_;
+  std::unordered_set<PipelineKey, PipelineKeyHash> pipelineQueued_;  //(in hand: met, not yet in pipelineCache_)
+  std::vector<PipelineKey> pipelineQueue_;
   std::thread pipelineThread_;
   bool pipelineQuit_ = false;
   u32 pipelineInFlight_ = 0;  //(the worker's: taken from the queue, not yet made)
+  PipelineKey pipelineWorkingKey_{};  //(the key the worker is making now)
+  bool pipelineWorking_ = false;
   std::condition_variable pipelineMade_;  //(the tests wait on it: nothing left in hand)
   bool pipelineHold_ = false;  //(a test's: the worker waits before making one, until released)
   std::condition_variable pipelineHeld_;
@@ -386,6 +410,11 @@ struct VulkanBackend : GPU::Backend {
       if(fragmentModule) vk.vkDestroyShaderModule(device, fragmentModule, nullptr);
       if(fragmentDepthModule) vk.vkDestroyShaderModule(device, fragmentDepthModule, nullptr);
       if(fragmentUndeclaredModule) vk.vkDestroyShaderModule(device, fragmentUndeclaredModule, nullptr);
+      if(fragmentNoReadsModule) vk.vkDestroyShaderModule(device, fragmentNoReadsModule, nullptr);
+      if(fragmentNoReadsDepthModule) vk.vkDestroyShaderModule(device, fragmentNoReadsDepthModule, nullptr);
+      if(fragmentNoReadsUndeclaredModule) {
+        vk.vkDestroyShaderModule(device, fragmentNoReadsUndeclaredModule, nullptr);
+      }
       if(sampler) vk.vkDestroySampler(device, sampler, nullptr);
       if(stencilSampler) vk.vkDestroySampler(device, stencilSampler, nullptr);
       if(descriptorPool) vk.vkDestroyDescriptorPool(device, descriptorPool, nullptr);
@@ -393,7 +422,11 @@ struct VulkanBackend : GPU::Backend {
       if(setLayout) vk.vkDestroyDescriptorSetLayout(device, setLayout, nullptr);
       if(frameLayout) vk.vkDestroyDescriptorSetLayout(device, frameLayout, nullptr);
       if(transformLayout) vk.vkDestroyDescriptorSetLayout(device, transformLayout, nullptr);
-      if(renderPass) vk.vkDestroyRenderPass(device, renderPass, nullptr);
+      for(auto& family : renderPasses) {
+        for(auto& color : family) for(auto& pass : color) {
+          if(pass) vk.vkDestroyRenderPass(device, pass, nullptr);
+        }
+      }
       vk.vkDestroyDevice(device, nullptr);
     } else if(device) {
       dropSurface(), releaseHeld();  //(the rest left as it is, but the window let go of where the runs have ended)
@@ -481,6 +514,7 @@ struct VulkanBackend : GPU::Backend {
     if(t.set) vk.vkFreeDescriptorSets(device, descriptorPool, 1, &t.set);
     if(t.frame) vk.vkFreeDescriptorSets(device, descriptorPool, 1, &t.frame);
     if(t.framebuffer) vk.vkDestroyFramebuffer(device, t.framebuffer, nullptr);
+    if(t.readsFramebuffer) vk.vkDestroyFramebuffer(device, t.readsFramebuffer, nullptr);
     destroy(t.color), destroy(t.depth);
   }
   auto destroy(Texture& t) -> void {
@@ -489,6 +523,7 @@ struct VulkanBackend : GPU::Backend {
   }
   auto destroy(Retired& r) -> void {
     if(r.framebuffer) vk.vkDestroyFramebuffer(device, r.framebuffer, nullptr);
+    if(r.readsFramebuffer) vk.vkDestroyFramebuffer(device, r.readsFramebuffer, nullptr);
     if(r.set) vk.vkFreeDescriptorSets(device, descriptorPool, 1, &r.set);
     if(r.frame) vk.vkFreeDescriptorSets(device, descriptorPool, 1, &r.frame);
     destroy(r.color), destroy(r.depth);
@@ -497,6 +532,53 @@ struct VulkanBackend : GPU::Backend {
     if(image.framebuffer) vk.vkDestroyFramebuffer(device, image.framebuffer, nullptr);
     if(image.view) vk.vkDestroyImageView(device, image.view, nullptr);
     if(image.rendered) vk.vkDestroySemaphore(device, image.rendered, nullptr);
+  }
+
+  //(the render pass for a pass: with or without shader blending's input attachment, and with each attachment's load
+  //op LOAD or DONT_CARE; store is STORE throughout. The families' subpasses differ (input attachment and dependency,
+  //rasterization order where the GPU has it), while within a family load ops don't affect compatibility.)
+  auto passFor(bool reads, bool colorDontCare, bool depthDontCare) -> VkRenderPass {
+    auto& renderPass = renderPasses[reads][colorDontCare][depthDontCare];
+    if(renderPass) return renderPass;
+    VkAttachmentDescription attachments[2] = {
+      {0, VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_1_BIT,
+       colorDontCare ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE,
+       VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE, ColorLayout, ColorLayout},
+      {0, depthFormat, VK_SAMPLE_COUNT_1_BIT,
+       depthDontCare ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE,
+       depthDontCare ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE,
+       DepthLayout, DepthLayout}};
+    VkAttachmentReference color{0, ColorLayout}, depth{1, DepthLayout};
+    VkSubpassDescription subpass{};
+    subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    subpass.colorAttachmentCount = 1, subpass.pColorAttachments = &color, subpass.pDepthStencilAttachment = &depth;
+    //(the colors its input attachment too, for shader blending, with the dependency on itself its barriers need)
+    if(reads) {
+      subpass.inputAttachmentCount = 1, subpass.pInputAttachments = &color;
+      if(readsInOrder) subpass.flags = VK_SUBPASS_DESCRIPTION_RASTERIZATION_ORDER_ATTACHMENT_COLOR_ACCESS_BIT_EXT;
+    }
+    VkSubpassDependency dependencies[2] = {
+      {VK_SUBPASS_EXTERNAL, 0, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
+       VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, 0},
+      {0, 0, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+       VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_INPUT_ATTACHMENT_READ_BIT, VK_DEPENDENCY_BY_REGION_BIT}};
+    auto passInfo = made<VkRenderPassCreateInfo>(VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO);
+    passInfo.attachmentCount = 2, passInfo.pAttachments = attachments;
+    passInfo.subpassCount = 1, passInfo.pSubpasses = &subpass;
+    passInfo.dependencyCount = reads ? 2 : 1, passInfo.pDependencies = dependencies;
+    if(vk.vkCreateRenderPass(device, &passInfo, nullptr, &renderPass) != VK_SUCCESS) renderPass = VK_NULL_HANDLE;
+    return renderPass;
+  }
+
+  auto makeTargetFramebuffer(Target& t, bool reads, u32 width, u32 height) -> bool {
+    auto renderPass = passFor(reads, false, false);
+    if(!renderPass) return false;
+    VkImageView views[2] = {t.color.view, t.depth.view};
+    auto info = made<VkFramebufferCreateInfo>(VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO);
+    info.renderPass = renderPass, info.attachmentCount = 2, info.pAttachments = views;
+    info.width = width, info.height = height, info.layers = 1;
+    return vk.vkCreateFramebuffer(device, &info, nullptr,
+                                  reads ? &t.readsFramebuffer : &t.framebuffer) == VK_SUCCESS;
   }
 
   //A target's pictures, rows of the PSP's tall (and its width), at the scale: the colors (sampled too, to be shown,
@@ -511,13 +593,7 @@ struct VulkanBackend : GPU::Backend {
                    VK_IMAGE_ASPECT_COLOR_BIT) &&
               make(t.depth, width, height, depthFormat, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | Transfers,
                    VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
-    if(ok) {
-      VkImageView views[2] = {t.color.view, t.depth.view};
-      auto info = made<VkFramebufferCreateInfo>(VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO);
-      info.renderPass = renderPass, info.attachmentCount = 2, info.pAttachments = views;
-      info.width = width, info.height = height, info.layers = 1;
-      ok = vk.vkCreateFramebuffer(device, &info, nullptr, &t.framebuffer) == VK_SUCCESS;
-    }
+    if(ok) ok = makeTargetFramebuffer(t, false, width, height);
     if(ok) {
       auto setInfo = made<VkDescriptorSetAllocateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO);
       setInfo.descriptorPool = descriptorPool, setInfo.descriptorSetCount = 1, setInfo.pSetLayouts = &frameLayout;
@@ -577,8 +653,9 @@ struct VulkanBackend : GPU::Backend {
     vk.vkCmdCopyImage(commands, t.depth.image, Source, grown.depth.image, Destination, 1, &depth);
     transition(commands, grown.color.image, VK_IMAGE_ASPECT_COLOR_BIT, Destination, ColorLayout);
     transition(commands, grown.depth.image, DepthStencil, Destination, DepthLayout);
-    retired.push_back({submitted + 1, t.color, t.depth, t.framebuffer, t.set, t.frame});
-    t.color = grown.color, t.depth = grown.depth, t.framebuffer = grown.framebuffer, t.rows = grown.rows;
+    retired.push_back({submitted + 1, t.color, t.depth, t.framebuffer, t.set, t.frame, t.readsFramebuffer});
+    t.color = grown.color, t.depth = grown.depth, t.framebuffer = grown.framebuffer;
+    t.readsFramebuffer = grown.readsFramebuffer, t.rows = grown.rows;
     t.set = VK_NULL_HANDLE, t.frame = grown.frame;
     return true;
   }
@@ -819,7 +896,7 @@ struct VulkanBackend : GPU::Backend {
   //not handed over a second time.)
   auto pipelineWorker() -> void {
     for(;;) {
-      GPU::Pipeline k;
+      PipelineKey k;
       {
         std::unique_lock lock{pipelineMutex_};
         pipelineReady_.wait(lock, [&] { return pipelineQuit_ || !pipelineQueue_.empty(); });
@@ -828,19 +905,30 @@ struct VulkanBackend : GPU::Backend {
         pipelineQueue_.pop_back();
         pipelineInFlight_++;
       }
+      bool canceled = false;
       if(!pipelineQuit_) {
         std::unique_lock hold{pipelineMutex_};
         pipelineHeld_.wait(hold, [&] { return pipelineQuit_ || !pipelineHold_; });
+        if(!pipelineQuit_) {
+          if(pipelineQueued_.find(k) == pipelineQueued_.end()) {
+            canceled = true;  //(a synchronous call took it out of hand and made it)
+          } else {
+            pipelineWorkingKey_ = k, pipelineWorking_ = true;
+          }
+        }
       }
-      if(pipelineQuit_) {  //(a pipeline made after the device is done with would only wait: the destructor's join ends it)
+      if(pipelineQuit_ || canceled) {
         std::lock_guard lock{pipelineMutex_};
+        if(pipelineWorking_ && pipelineWorkingKey_ == k) pipelineWorking_ = false;
         pipelineInFlight_--;
         pipelineMade_.notify_all();
-        return;
+        if(pipelineQuit_) return;
+        continue;
       }
       makePipeline(k);
       {
         std::lock_guard lock{pipelineMutex_};
+        pipelineWorking_ = false;
         pipelineInFlight_--;
         pipelineMade_.notify_all();
       }
@@ -850,28 +938,46 @@ struct VulkanBackend : GPU::Backend {
   //The pipeline for a key: made the first time it's met (on the worker, or as asked), and kept (VK_NULL_HANDLE where
   //the driver wouldn't). VK_NULL_HANDLE too while the worker has it in hand and hasn't made it yet: that PRIM is the
   //software renderer's this frame.
-  auto pipelineFor(const GPU::Pipeline& k) -> VkPipeline {
+  auto pipelineFor(const GPU::Pipeline& pipeline, bool readsPass, bool sync = false) -> VkPipeline {
+    PipelineKey k{pipeline, readsPass};
     {
-      std::lock_guard lock{pipelineMutex_};
+      std::unique_lock lock{pipelineMutex_};
       if(auto found = pipelineCache_.find(k); found != pipelineCache_.end()) return found->second;
       if(!synchronousPipelines_) {
-        if(k.transformed && !transformModule) return pipelineCache_[k] = VK_NULL_HANDLE;
-        if(pipelineQueued_.insert(k).second) {
-          pipelineQueue_.push_back(k);
-          if(!pipelineThread_.joinable()) pipelineThread_ = std::thread([this] { pipelineWorker(); });
-          pipelineReady_.notify_one();
+        if(pipeline.transformed && !transformModule) return pipelineCache_[k] = VK_NULL_HANDLE;
+        if(!sync) {
+          if(pipelineQueued_.insert(k).second) {
+            pipelineQueue_.push_back(k);
+            if(!pipelineThread_.joinable()) pipelineThread_ = std::thread([this] { pipelineWorker(); });
+            pipelineReady_.notify_one();
+          }
+          return VK_NULL_HANDLE;
         }
-        return VK_NULL_HANDLE;
+        //(sync: a draw that already passed drawable() must not be dropped in a mixed pass. If the worker is making
+        //this key now, wait for it; if it is only waiting in hand, take it out so the worker skips it, and make it
+        //here, so no key is made twice or raced with the worker)
+        if(pipelineWorking_ && pipelineWorkingKey_ == k) {
+          pipelineMade_.wait(lock, [&] {
+            return !pipelineWorking_ || !(pipelineWorkingKey_ == k) || pipelineQuit_;
+          });
+          if(auto found = pipelineCache_.find(k); found != pipelineCache_.end()) return found->second;
+          if(pipelineQuit_) return VK_NULL_HANDLE;
+        } else if(pipelineQueued_.find(k) != pipelineQueued_.end()) {
+          auto it = std::find(pipelineQueue_.begin(), pipelineQueue_.end(), k);
+          if(it != pipelineQueue_.end()) pipelineQueue_.erase(it);
+          pipelineQueued_.erase(k);
+        }
       }
     }
     return makePipeline(k);
   }
 
   //(the pipeline itself, with the driver's cache: one thread at a time)
-  auto makePipeline(const GPU::Pipeline& k) -> VkPipeline {
+  auto makePipeline(const PipelineKey& key) -> VkPipeline {
+    const GPU::Pipeline& k = key.pipeline;
     if(k.transformed && !transformModule) {
       std::lock_guard lock{pipelineMutex_};
-      return pipelineCache_[k] = VK_NULL_HANDLE;
+      return pipelineCache_[key] = VK_NULL_HANDLE;
     }
     //(the 21st, FASTFILTER: above 1x, the fast renderer samples a whole decoded texture with the GPU's own linear
     //filter, all of its draws alike so that a PRIM drawn among the GPU-transformed meshes and one drawn apart still
@@ -895,6 +1001,10 @@ struct VulkanBackend : GPU::Backend {
     //by more than 8 levels).)
     bool shaderDepths = depths && !fast;
     u32 above = declared && shaderDepths;
+    VkShaderModule fragment = key.readsPass
+      ? (!shaderDepths ? fragmentModule : declared ? fragmentDepthModule : fragmentUndeclaredModule)
+      : (!shaderDepths ? fragmentNoReadsModule
+                       : declared ? fragmentNoReadsDepthModule : fragmentNoReadsUndeclaredModule);
     VkSpecializationMapEntry aboveEntry{0, 0, 4};
     VkSpecializationInfo vertexSpecialization{1, &aboveEntry, sizeof(above), &above};
     //(fast mode's 3D: transform.vert, taking the GE's vertices)
@@ -902,8 +1012,7 @@ struct VulkanBackend : GPU::Backend {
       {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT,
        k.transformed ? transformModule : vertexModule, "main", &vertexSpecialization},
       {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT,
-       !shaderDepths ? fragmentModule : declared ? fragmentDepthModule : fragmentUndeclaredModule, "main",
-       &specialization}};
+       fragment, "main", &specialization}};
     using V = GPU::Vertex;
     using M = GPU::Model;
     VkVertexInputBindingDescription binding{0, k.transformed ? u32(sizeof(M)) : u32(sizeof(V)),
@@ -968,7 +1077,7 @@ struct VulkanBackend : GPU::Backend {
     blend.logicOpEnable = k.logicOp, blend.logicOp = VkLogicOp(k.logicOperation & 15);
     //(shader blending's draws read the pixels the ones before wrote, in order, where the GPU can be asked to: every
     //pipeline of the subpass asks, so that the writes of draws that don't read are in that order too)
-    if(orderedPass) {
+    if(key.readsPass && orderedPass) {
       blend.flags = VK_PIPELINE_COLOR_BLEND_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT;
     }
     blend.attachmentCount = 1, blend.pAttachments = &attachment;
@@ -982,7 +1091,7 @@ struct VulkanBackend : GPU::Backend {
     info.pVertexInputState = &input, info.pInputAssemblyState = &assembly, info.pViewportState = &viewport;
     info.pRasterizationState = &raster, info.pMultisampleState = &multisample, info.pDepthStencilState = &depth;
     info.pColorBlendState = &blend, info.pDynamicState = &dynamic;
-    info.layout = pipelineLayout, info.renderPass = renderPass;
+    info.layout = pipelineLayout, info.renderPass = passFor(key.readsPass, false, false);
     VkPipeline pipeline = VK_NULL_HANDLE;
     {
       std::lock_guard lock{pipelineCreateMutex_};
@@ -997,14 +1106,17 @@ struct VulkanBackend : GPU::Backend {
       slowOp("pipeline", (s64)(madeNanos / 1000));
     }
     std::lock_guard lock{pipelineMutex_};
-    pipelineCache_[k] = pipeline;
-    if(depths) depthBuilds[k] = (stages[1].module == fragmentDepthModule) | (above ? 2 : 0);
-    pipelineQueued_.erase(k);  //(out of hand now that it's the cache's)
+    pipelineCache_[key] = pipeline;
+    if(depths) {
+      depthBuilds[k] = (stages[1].module == fragmentDepthModule ||
+                        stages[1].module == fragmentNoReadsDepthModule) | (above ? 2 : 0);
+    }
+    pipelineQueued_.erase(key);  //(out of hand now that it's the cache's)
     return pipeline;
   }
 
   auto depthBuild(const GPU::Pipeline& k) -> u32 override {
-    if(!k.depths() || !pipelineFor(k)) return 0;
+    if(!k.depths() || !pipelineFor(k, k.reads != 0)) return 0;
     std::lock_guard lock{pipelineMutex_};
     auto found = depthBuilds.find(k);
     return found != depthBuilds.end() ? found->second : 0;
@@ -1073,7 +1185,7 @@ struct VulkanBackend : GPU::Backend {
     info.pVertexInputState = &input, info.pInputAssemblyState = &assembly, info.pViewportState = &viewport;
     info.pRasterizationState = &raster, info.pMultisampleState = &multisample, info.pDepthStencilState = &depth;
     info.pColorBlendState = &blend, info.pDynamicState = &dynamic;
-    info.layout = layout, info.renderPass = renderPass;
+    info.layout = layout, info.renderPass = passFor(false, false, false);
     VkPipeline pipeline = VK_NULL_HANDLE;
     if(vk.vkCreateGraphicsPipelines(device, pipelineCache, 1, &info, nullptr, &pipeline) != VK_SUCCESS) {
       return VK_NULL_HANDLE;
@@ -1244,7 +1356,7 @@ struct VulkanBackend : GPU::Backend {
     }
     VkRect2D area = scaled(t, c.x, c.y, c.width, c.height);
     if(!area.extent.width || !area.extent.height) return;
-    beginPass(commands, t, &area);  //(the rectangle alone loaded and stored: all it clears and draws)
+    beginPass(commands, t, false, false, false, &area);  //(the rectangle alone loaded and stored: all it clears and draws)
     VkViewport viewport{f32(c.x * scale), f32(c.y * scale), f32(c.width * scale), f32(c.height * scale), 0, 1};
     vk.vkCmdSetViewport(commands, 0, 1, &viewport);
     vk.vkCmdSetScissor(commands, 0, 1, &area);
@@ -1416,7 +1528,7 @@ struct VulkanBackend : GPU::Backend {
       if(!t.fresh) continue;
       transition(commands, t.color.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, ColorLayout);
       transition(commands, t.depth.image, DepthStencil, VK_IMAGE_LAYOUT_UNDEFINED, DepthLayout);
-      t.fresh = false;
+      t.fresh = false, t.undefined = true;
     }
     for(u32 id : uploading) {
       auto found = textureImages.find(id);
@@ -1463,6 +1575,7 @@ struct VulkanBackend : GPU::Backend {
     bool transformsBound = false;  //(set 2)
 
     Target* pass = nullptr;  //the target whose render pass is open
+    bool passReads = false;  //(whether the open pass is the reads family's)
     u32 lastState = ~0u;
     bool owed = false;  //(a barrier a draw left out had, for the next that reads)
     VkPipeline boundPipeline = VK_NULL_HANDLE;
@@ -1482,7 +1595,8 @@ struct VulkanBackend : GPU::Backend {
     bool presenting = false;
     slot.stamps = 0, slot.drawRecordOpen = ~0u, slot.drawOpen = ~0u;
     i32 lastKind = -1;
-    for(auto& c : r.commands) {
+    for(size_t ci = 0; ci < r.commands.size(); ci++) {
+      auto& c = r.commands[ci];
       if(drawTiming && slot.queries) {  //(one timestamp a draw, to the next stamp; no pool, no records)
         if(slot.drawRecordOpen != ~0u && slot.drawRecordOpen < drawRecords.size()) {
           auto& previous = drawRecords[slot.drawRecordOpen];
@@ -1587,11 +1701,79 @@ struct VulkanBackend : GPU::Backend {
           if(!fit(commands, t, s.scissor[1] + s.scissor[3])) return lost = true, false;
         }
         if(pass != &t) {
+          //(the pass's family: any draw in it that reads the frame buffer needs the reads pass; a pass without one
+          //has no input attachment, no rasterization order and no self-dependency. A target just transitioned from
+          //UNDEFINED with nothing written yet can discard both attachments; else a full-target ClearMode sprite
+          //first, whose actual two triangles cover the whole target, with all its channels written, can. Checking
+          //the vertices too matters: a game may leave a full scissor around a smaller clear sprite.)
+          bool fresh = t.undefined;
+          t.undefined = false;
+          bool reads = false;
+          for(size_t j = ci; j < r.commands.size(); j++) {
+            auto& q = r.commands[j];
+            if((q.kind != GPU::Command::Kind::Draw && q.kind != GPU::Command::Kind::Mesh) || q.target != c.target) {
+              break;
+            }
+            const auto& qs = r.states[q.state];
+            if(u32(qs.scissor[1] + qs.scissor[3]) > t.rows) break;
+            if(qs.pipeline.reads) reads = true;
+          }
+          const auto& ps = s.pipeline;
+          bool full = s.scissor[0] == 0 && s.scissor[1] == 0 &&
+                      s.scissor[2] >= s32(t.width) && s.scissor[3] >= s32(t.rows);
+          bool clearRect = false;
+          if(c.kind == GPU::Command::Kind::Draw && ps.clear && !ps.reads && full &&
+             ps.alphaTest == 8 && ps.colorTest == 4 && !ps.depthRange && c.count == 6 &&
+             size_t(c.first) + 6 <= r.vertices.size()) {
+            const GPU::Vertex* v = r.vertices.data() + c.first;
+            float minX = v[0].x, maxX = v[0].x, minY = v[0].y, maxY = v[0].y;
+            bool clipOk = true;
+            for(u32 n = 0; n < 6; n++) {
+              minX = std::min(minX, v[n].x), maxX = std::max(maxX, v[n].x);
+              minY = std::min(minY, v[n].y), maxY = std::max(maxY, v[n].y);
+              clipOk = clipOk && v[n].w > 0.0f &&
+                       (depthClamp || (v[n].z >= 0.0f && v[n].z <= 65535.0f));
+            }
+            auto corner = [&](const GPU::Vertex& p) -> int {
+              if(p.x == minX && p.y == minY) return 0;
+              if(p.x == maxX && p.y == minY) return 1;
+              if(p.x == minX && p.y == maxY) return 2;
+              if(p.x == maxX && p.y == maxY) return 3;
+              return -1;
+            };
+            int id[6];
+            bool corners = true;
+            for(u32 n = 0; n < 6; n++) corners = corners && (id[n] = corner(v[n])) >= 0;
+            if(corners && clipOk && minX <= 0 && minY <= 0 && maxX >= s32(t.width) && maxY >= s32(t.rows) &&
+               maxX > minX && maxY > minY) {
+              auto mask = [&](u32 at) {
+                int a = id[at], b = id[at + 1], c2 = id[at + 2];
+                if(a == b || b == c2 || a == c2) return 0u;
+                return (1u << a) | (1u << b) | (1u << c2);
+              };
+              u32 m0 = mask(0), m1 = mask(3);
+              clearRect = (m0 == 0x7 && m1 == 0xe) || (m0 == 0xe && m1 == 0x7) ||
+                          (m0 == 0xb && m1 == 0xd) || (m0 == 0xd && m1 == 0xb);
+            }
+          }
+          bool colorDontCare = fresh, depthDontCare = fresh;
+          if(clearRect) {
+            colorDontCare = colorDontCare || (ps.colorMask & 15) == 15;
+            depthDontCare = depthDontCare ||
+                            (ps.depthWrite && ps.depthCompare == 1 && ps.stencilTest && ps.stencilCompare == 1 &&
+                             s.stencilCompareMask == 0xff && s.stencilWriteMask == 0xff);
+          }
           endPass();
-          beginPass(commands, t);
+          if((colorDontCare || depthDontCare) && !pipelineFor(ps, reads, reads && !ps.reads)) {
+            colorDontCare = depthDontCare = false;
+          }
+          if(reads && !t.readsFramebuffer &&
+             !makeTargetFramebuffer(t, true, t.width * scale, t.rows * scale)) return lost = true, false;
+          beginPass(commands, t, reads, colorDontCare, depthDontCare);
           VkViewport viewport{0, 0, f32(t.width * scale), f32(t.height * scale), 0, 1};
           vk.vkCmdSetViewport(commands, 0, 1, &viewport);
-          pass = &t, lastState = ~0u, set.known = false;
+          pass = &t, passReads = reads, lastState = ~0u, set.known = false;
+          lastPipeline = VK_NULL_HANDLE, lastKey = {};
           //(the sets bound again from 0 up, as a copy's layout may have been bound, which leaves this layout's sets
           //undefined, and binding a lower set after a higher one through another layout would too: set 0 the blank
           //texture's until a draw's own, set 1 the target's colors for shader blending and the palettes, set 2 at
@@ -1602,7 +1784,10 @@ struct VulkanBackend : GPU::Backend {
           boundSet = sets[0], transformsBound = false;
         }
         if(c.state != lastState) {
-          if(!lastPipeline || !(s.pipeline == lastKey)) lastPipeline = pipelineFor(s.pipeline), lastKey = s.pipeline;
+          if(!lastPipeline || !(s.pipeline == lastKey)) {
+            lastPipeline = pipelineFor(s.pipeline, passReads, passReads && !s.pipeline.reads);
+            lastKey = s.pipeline;
+          }
           VkPipeline pipeline = lastPipeline;
           if(!pipeline) { owed |= c.barrier; continue; }
           if(pipeline != boundPipeline) {
@@ -1672,6 +1857,7 @@ struct VulkanBackend : GPU::Backend {
         continue;
       }
       endPass();
+      t.undefined = false;
       if(c.kind == GPU::Command::Kind::Shot) {  //(the slot's shot, kept once its run is done: shot())
         shoot(commands, slot, t, c);
         continue;
@@ -1941,9 +2127,11 @@ struct VulkanBackend : GPU::Backend {
 
   //A target's render pass begun, over the whole of its pictures, or a rectangle of them (each kept as it is around
   //it: its pictures are loaded and stored)
-  auto beginPass(VkCommandBuffer commands, Target& t, const VkRect2D* area = nullptr) -> void {
+  auto beginPass(VkCommandBuffer commands, Target& t, bool reads, bool colorDontCare = false,
+                 bool depthDontCare = false, const VkRect2D* area = nullptr) -> void {
+    auto renderPass = passFor(reads, colorDontCare, depthDontCare);
     auto info = made<VkRenderPassBeginInfo>(VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO);
-    info.renderPass = renderPass, info.framebuffer = t.framebuffer;
+    info.renderPass = renderPass, info.framebuffer = reads ? t.readsFramebuffer : t.framebuffer;
     info.renderArea = area ? *area : VkRect2D{{0, 0}, {t.width * scale, t.rows * scale}};
     vk.vkCmdBeginRenderPass(commands, &info, VK_SUBPASS_CONTENTS_INLINE);
     passes++, passSerial++;
@@ -1992,7 +2180,7 @@ struct VulkanBackend : GPU::Backend {
       vk.vkCmdCopyBufferToImage(commands, slot.staging.buffer, staged->image.image, Destination, 1, &copy);
       transition(commands, staged->image.image, VK_IMAGE_ASPECT_COLOR_BIT, Destination, Read);
     }
-    beginPass(commands, t);
+    beginPass(commands, t, false);
     VkViewport viewport{f32(c.x * scale), f32(c.y * scale), f32(c.width * scale), f32(c.height * scale), 0, 1};
     vk.vkCmdSetViewport(commands, 0, 1, &viewport);
     vk.vkCmdSetScissor(commands, 0, 1, &area);
@@ -2027,7 +2215,7 @@ struct VulkanBackend : GPU::Backend {
   auto alphaFromStencil(VkCommandBuffer commands, Target& t, const GPU::Command& c) -> void {
     VkRect2D area = scaled(t, c.x, c.y, c.width, c.height);
     if(c.format == 0 || !area.extent.width || !area.extent.height) return;
-    beginPass(commands, t, &area);
+    beginPass(commands, t, false, false, false, &area);
     VkViewport viewport{f32(area.offset.x), f32(area.offset.y), f32(area.extent.width), f32(area.extent.height), 0,
                         1};
     vk.vkCmdSetViewport(commands, 0, 1, &viewport);
@@ -2415,7 +2603,7 @@ struct VulkanBackend : GPU::Backend {
     slot.shooting = true, slot.shotWidth = c.width, slot.shotHeight = c.height, slot.shotFormat = c.format;
   }
 
-  auto drawable(const GPU::Pipeline& k) -> bool override { return !lost && pipelineFor(k); }
+  auto drawable(const GPU::Pipeline& k) -> bool override { return !lost && pipelineFor(k, k.reads != 0); }
   //A kept pipeline cache (pipelineData(), the next session's create()): the driver's data after a header of our own
   //saying whose it is (the device, the driver's version and cache UUID, a 64-bit build's or a 32-bit one's) and the
   //data's size and CRC-32, so that a file cut short, damaged or another driver's is left out before the driver sees
@@ -2485,8 +2673,8 @@ struct VulkanBackend : GPU::Backend {
     return true;
   }
 
-  //(fast: Vulkan (fast), which blends with the GPU's own units throughout: nothing asks for rasterization order;
-  //cached: the pipelines a session before made, as pipelineData() gave them)
+  //(fast: Vulkan (fast): the GPU's own blending and transform, with rasterization order asked for where the GPU has
+  //it (its 16-bit shader blending reads in order); cached: the pipelines a session before made, as pipelineData() gave them)
   auto create(PFN_vkGetInstanceProcAddr getInstanceProcAddr, std::string& error, bool fast,
               const std::vector<u8>& cached) -> bool {
     this->fast = fast;
@@ -2637,7 +2825,7 @@ struct VulkanBackend : GPU::Backend {
     }
     auto features2 = (PFN_vkGetPhysicalDeviceFeatures2)getInstanceProcAddr(instance, "vkGetPhysicalDeviceFeatures2");
     if(orderedName && features2 && application.apiVersion >= VK_API_VERSION_1_1 &&
-       chosen.apiVersion >= VK_API_VERSION_1_1 && !fast) {
+       chosen.apiVersion >= VK_API_VERSION_1_1) {
       auto query = made<VkPhysicalDeviceFeatures2>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2);
       query.pNext = &ordered;
       features2(physical, &query);
@@ -2692,31 +2880,15 @@ struct VulkanBackend : GPU::Backend {
     }
     vk.vkGetDeviceQueue(device, family, 0, &queue);
 
-    //One render pass for every target: what's there kept, what's drawn stored
-    VkAttachmentDescription attachments[2] = {
-      {0, VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_1_BIT, VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE,
-       VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE, ColorLayout, ColorLayout},
-      {0, depthFormat, VK_SAMPLE_COUNT_1_BIT, VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE,
-       VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE, DepthLayout, DepthLayout}};
-    //(the colors its input attachment too, for shader blending, with the dependency on itself its barriers need)
-    VkAttachmentReference color{0, ColorLayout}, depth{1, DepthLayout};
-    VkSubpassDescription subpass{};
-    subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
-    subpass.colorAttachmentCount = 1, subpass.pColorAttachments = &color, subpass.pDepthStencilAttachment = &depth;
-    subpass.inputAttachmentCount = 1, subpass.pInputAttachments = &color;
+    //(the render passes: the reads family with shader blending's input attachment (and rasterization order where the
+    //GPU has it), the no-reads family without; each with load ops LOAD or DONT_CARE (store is STORE throughout))
     orderedPass = readsInOrder;
-    if(orderedPass) subpass.flags = VK_SUBPASS_DESCRIPTION_RASTERIZATION_ORDER_ATTACHMENT_COLOR_ACCESS_BIT_EXT;
-    VkSubpassDependency dependencies[2] = {
-      {VK_SUBPASS_EXTERNAL, 0, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
-       VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, 0},
-      {0, 0, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-       VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_INPUT_ATTACHMENT_READ_BIT, VK_DEPENDENCY_BY_REGION_BIT}};
-    auto passInfo = made<VkRenderPassCreateInfo>(VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO);
-    passInfo.attachmentCount = 2, passInfo.pAttachments = attachments;
-    passInfo.subpassCount = 1, passInfo.pSubpasses = &subpass;
-    passInfo.dependencyCount = 2, passInfo.pDependencies = dependencies;
-    if(vk.vkCreateRenderPass(device, &passInfo, nullptr, &renderPass) != VK_SUCCESS) {
-      return error = "no render pass", false;
+    for(u32 reads = 0; reads < 2; reads++) {
+      for(u32 colorDontCare = 0; colorDontCare < 2; colorDontCare++) {
+        for(u32 depthDontCare = 0; depthDontCare < 2; depthDontCare++) {
+          if(!passFor(reads, colorDontCare, depthDontCare)) return error = "no render pass", false;
+        }
+      }
     }
 
     VkDescriptorSetLayoutBinding binding{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
@@ -2800,9 +2972,19 @@ struct VulkanBackend : GPU::Backend {
     Code fragmentDepthCode = dualSource
       ? Code{GPUShaders::fragmentDepthSPIRV, sizeof(GPUShaders::fragmentDepthSPIRV)}
       : Code{GPUShaders::fragmentSingleDepthSPIRV, sizeof(GPUShaders::fragmentSingleDepthSPIRV)};
+    Code fragmentNoReadsCode = dualSource
+      ? Code{GPUShaders::fragmentNoReadsSPIRV, sizeof(GPUShaders::fragmentNoReadsSPIRV)}
+      : Code{GPUShaders::fragmentSingleNoReadsSPIRV, sizeof(GPUShaders::fragmentSingleNoReadsSPIRV)};
+    Code fragmentNoReadsDepthCode = dualSource
+      ? Code{GPUShaders::fragmentDepthNoReadsSPIRV, sizeof(GPUShaders::fragmentDepthNoReadsSPIRV)}
+      : Code{GPUShaders::fragmentSingleDepthNoReadsSPIRV,
+             sizeof(GPUShaders::fragmentSingleDepthNoReadsSPIRV)};
     auto undeclared = GPU::undeclared(fragmentDepthCode.words, fragmentDepthCode.size);
     if(undeclared.empty()) return error = "the shaders weren't taken", false;
     Code fragmentUndeclaredCode{undeclared.data(), undeclared.size() * 4};
+    auto undeclaredNoReads = GPU::undeclared(fragmentNoReadsDepthCode.words, fragmentNoReadsDepthCode.size);
+    if(undeclaredNoReads.empty()) return error = "the shaders weren't taken", false;
+    Code fragmentNoReadsUndeclaredCode{undeclaredNoReads.data(), undeclaredNoReads.size() * 4};
     Code copyVertexCode{GPUShaders::copyVertexSPIRV, sizeof(GPUShaders::copyVertexSPIRV)};
     Code copyFragmentCode{GPUShaders::copyFragmentSPIRV, sizeof(GPUShaders::copyFragmentSPIRV)};
     Code copyAlphaCode{GPUShaders::copyAlphaSPIRV, sizeof(GPUShaders::copyAlphaSPIRV)};
@@ -2810,6 +2992,9 @@ struct VulkanBackend : GPU::Backend {
     for(auto [code, module] : {std::pair{vertexCode, &vertexModule}, std::pair{fragmentCode, &fragmentModule},
                                std::pair{fragmentDepthCode, &fragmentDepthModule},
                                std::pair{fragmentUndeclaredCode, &fragmentUndeclaredModule},
+                               std::pair{fragmentNoReadsCode, &fragmentNoReadsModule},
+                               std::pair{fragmentNoReadsDepthCode, &fragmentNoReadsDepthModule},
+                               std::pair{fragmentNoReadsUndeclaredCode, &fragmentNoReadsUndeclaredModule},
                                std::pair{copyVertexCode, &copyVertexModule},
                                std::pair{copyFragmentCode, &copyFragmentModule},
                                std::pair{copyAlphaCode, &copyAlphaModule},

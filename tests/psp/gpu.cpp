@@ -3187,18 +3187,39 @@ static auto depthEarly(GPU* gpu, bool past) -> void {
 }
 static auto gpuDepthEarly() -> void {
   namespace Shaders = ares::PlayStationPortable::GPUShaders;
-  struct Build { const char* name; const u32* words; u32 size; std::vector<u32> modes; };
+  struct Build { const char* name; const u32* words; u32 size; std::vector<u32> modes; bool reads; };
   Build builds[] = {
-    {"draw.frag", Shaders::fragmentSPIRV, sizeof(Shaders::fragmentSPIRV), {}},
-    {"SINGLE", Shaders::fragmentSingleSPIRV, sizeof(Shaders::fragmentSingleSPIRV), {}},
-    {"DEPTHS", Shaders::fragmentDepthSPIRV, sizeof(Shaders::fragmentDepthSPIRV), {12, 15}},
-    {"SINGLE DEPTHS", Shaders::fragmentSingleDepthSPIRV, sizeof(Shaders::fragmentSingleDepthSPIRV), {12, 15}},
+    {"draw.frag", Shaders::fragmentSPIRV, sizeof(Shaders::fragmentSPIRV), {}, true},
+    {"SINGLE", Shaders::fragmentSingleSPIRV, sizeof(Shaders::fragmentSingleSPIRV), {}, true},
+    {"DEPTHS", Shaders::fragmentDepthSPIRV, sizeof(Shaders::fragmentDepthSPIRV), {12, 15}, true},
+    {"SINGLE DEPTHS", Shaders::fragmentSingleDepthSPIRV, sizeof(Shaders::fragmentSingleDepthSPIRV), {12, 15},
+     true},
+    {"NO_READS", Shaders::fragmentNoReadsSPIRV, sizeof(Shaders::fragmentNoReadsSPIRV), {}, false},
+    {"SINGLE NO_READS", Shaders::fragmentSingleNoReadsSPIRV, sizeof(Shaders::fragmentSingleNoReadsSPIRV), {},
+     false},
+    {"DEPTHS NO_READS", Shaders::fragmentDepthNoReadsSPIRV, sizeof(Shaders::fragmentDepthNoReadsSPIRV),
+     {12, 15}, false},
+    {"SINGLE DEPTHS NO_READS", Shaders::fragmentSingleDepthNoReadsSPIRV,
+     sizeof(Shaders::fragmentSingleDepthNoReadsSPIRV), {12, 15}, false},
+  };
+  auto hasInputAttachment = [](const u32* words, u32 size) {
+    u32 count = size / 4;
+    for(u32 n = 5; n < count;) {
+      u32 length = words[n] >> 16, opcode = words[n] & 0xffff;
+      if(!length || n + length > count) return false;
+      if(opcode == 71 && length >= 3 && words[n + 2] == 43) return true;  //(OpDecorate, InputAttachmentIndex)
+      n += length;
+    }
+    return false;
   };
   for(auto& build : builds) {
     auto modes = depthModes(build.words, build.size);
     std::sort(modes.begin(), modes.end());
     if(modes != build.modes) std::printf("  %s: the depth's execution modes aren't as declared\n", build.name);
     CHECK(modes == build.modes, true);
+    bool indexed = hasInputAttachment(build.words, build.size);
+    if(indexed != build.reads) std::printf("  %s: its input attachment declaration isn't as built\n", build.name);
+    CHECK(indexed == build.reads, true);
     if(build.modes.empty()) continue;
     auto undeclared = GPU::undeclared(build.words, build.size);
     CHECK(depthModes(undeclared.data(), undeclared.size() * 4) == std::vector<u32>{12}, true);
@@ -6467,9 +6488,41 @@ static auto gpuBelowTextureTexels() -> void {
   hardware.ge.setRenderer(nullptr);
 }
 
+//A ClearMode sprite that covers only part of a frame buffer, with the scissor left over the whole of it: the pixels
+//outside the sprite keep what was drawn before (the pass must load its color and depth/stencil, not DONT_CARE). The
+//target is settled and drawn in again between the background and the clear so it isn't fresh, at 1x and 2x, in each
+//format: every byte the software renderer's.
+static auto gpuPartialClear() -> void {
+  auto gpu = renderer();
+  if(!gpu) return;
+  for(u32 scale : {1u, 2u}) {
+    if(!scaleTaken(gpu, scale)) continue;
+    gpu->resolution(scale);
+    for(u32 format : {3u, 0u, 1u, 2u}) {
+      System software, hardware;
+      hardware.ge.setRenderer(gpu);
+      for(System* s : {&software, &hardware}) {
+        auto& c = s->ge.commands;
+        prepare(*s, 0, format);
+        sprite(*s, {{{0, 0, 0, 0}, {0, 0, 64, 48}}, 0xff12'3456});  //(the whole target)
+        s->ge.settleAll();  //(a pass of its own, the target no longer fresh)
+        c[GE::ClearMode] = 1 | 7 << 8;  //(color, alpha, depth and stencil)
+        sprite(*s, {{{0, 0, 12, 9}, {0, 0, 44, 34}}, 0xffab'cdef});  //(partial, full scissor)
+        c[GE::ClearMode] = 0;
+      }
+      u32 bytes = apart(software, hardware);
+      if(bytes) std::printf("  %ux, format %u: %u bytes apart\n", scale, format, bytes);
+      CHECK(bytes, 0u);
+      hardware.ge.setRenderer(nullptr);
+    }
+  }
+  gpu->resolution(1);
+}
+
 auto gpuTests() -> Tests {
   return {
     {"gpu sprites against the software renderer", gpuSprites},
+    {"gpu a partial ClearMode sprite with a full scissor keeps the pixels around it", gpuPartialClear},
     {"gpu the stencil as each 16-bit format keeps it: 5650's tests against 0, clears and replaces", gpuStencilFormats},
     {"gpu render to texture against the software renderer", gpuRenderToTexture},
     {"gpu wrapped texture against the software renderer", gpuWrappedTexture},
