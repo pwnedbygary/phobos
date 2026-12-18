@@ -18,14 +18,15 @@ name: Android Build
 
 on:
   push:
-    branches: [ '*' ]
-    tags: [ '*' ]   # tag pushes also trigger so the release job can run
+    branches: [ master ]
+    tags: [ 'v*' ]   # tag pushes also trigger so the release job can run
   pull_request:
+    paths-ignore: [ '**.md', 'docs/**', 'desktop/**', 'tests/desktop/**', 'tools/psp-ge-profile/**', '.github/agents/**' ]
   workflow_dispatch:
 
 concurrency:
-  group: android-${{ github.head_ref || github.ref }}
-  cancel-in-progress: true
+  group: android-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 permissions:
   contents: read
@@ -123,6 +124,7 @@ jobs:
         with:
           name: phobos-apks
           path: android/dist/*
+          retention-days: 7
           if-no-files-found: error
 
   # The app's JVM unit tests, each flavor's (the debug variants, as run locally:
@@ -184,6 +186,7 @@ jobs:
           path: |
             android/app/build/test-results/
             android/app/build/reports/tests/
+          retention-days: 7
           if-no-files-found: warn
 
   # Publish a GitHub Release only for version tags (e.g. v1.0). Attaches the
