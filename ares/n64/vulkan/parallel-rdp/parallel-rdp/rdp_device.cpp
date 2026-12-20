@@ -1108,6 +1108,30 @@ void CommandProcessor::set_vi_register(VIRegister reg, uint32_t value)
 		dump_writer->set_vi_register(uint32_t(reg), value);
 }
 
+void CommandProcessor::copy_hidden_rdram_from(const void *data, size_t size)
+{
+	if (!data || !size || !hidden_rdram)
+		return;
+	const size_t copy_size = std::min(size, hidden_rdram->get_create_info().size);
+	if (!copy_size)
+		return;
+	auto *dst = static_cast<uint8_t *>(device.map_host_buffer(*hidden_rdram, MEMORY_ACCESS_WRITE_BIT));
+	if (!dst)
+		return;
+	memcpy(dst, data, copy_size);
+	device.unmap_host_buffer(*hidden_rdram, MEMORY_ACCESS_WRITE_BIT);
+}
+
+void CommandProcessor::sync_rdram_from_host()
+{
+	if (!rdram || is_host_coherent)
+		return;
+	// The new processor's device RDRAM starts zeroed. Make the entire existing
+	// host RDRAM visible to it before the next rendered frame, not just the
+	// pages the VI scanout or a later texture load happens to request.
+	renderer.resolve_coherency_external(0, unsigned(rdram_size));
+}
+
 void CommandProcessor::begin_vi_register_per_scanline(VideoInterface::PerScanlineRegisterFlags vi_flags)
 {
 	vi.begin_vi_register_per_scanline(vi_flags);

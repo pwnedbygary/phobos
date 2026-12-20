@@ -247,7 +247,17 @@ auto VI::refresh() -> void {
       // don't copy it into the Screen (a full frame under vulkan.mutex) and let
       // the Screen skip its per-pixel pass. Only the viewport size is needed.
       u32 width = 0, height = 0;
-      if(vulkan.scanoutSize(width, height)) screen->setViewport(0, 0, width, height);
+      if(vulkan.scanoutSize(width, height)) {
+        if(::ares::n64DebugLoggingEnabled()) {
+          static u32 loggedWidth = 0, loggedHeight = 0;
+          if(width != loggedWidth || height != loggedHeight) {
+            loggedWidth = width;
+            loggedHeight = height;
+            __android_log_print(ANDROID_LOG_INFO, "PhobosVI", "scanout size: %ux%u", width, height);
+          }
+        }
+        screen->setViewport(0, 0, width, height);
+      }
       screen->setPassthrough(true);
       {
         //endScanout() dereferences the implementation, which a concurrent reset may replace.

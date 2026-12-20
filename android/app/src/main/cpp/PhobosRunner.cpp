@@ -1376,8 +1376,8 @@ namespace ares {
     ::ares::Nintendo64::cpu.skipCaches = n64SkipCaches.load(std::memory_order_relaxed);
     ::ares::Nintendo64::rsp.taskMode = n64RspTaskMode.load(std::memory_order_relaxed);
     ::ares::Nintendo64::vulkan.asynchronousRdp = n64AsyncRdp.load(std::memory_order_relaxed);
-    ::ares::Nintendo64::cpu.recompiler.enabled = n64Recompiler.load(std::memory_order_relaxed);
-    ::ares::Nintendo64::rsp.recompiler.enabled = n64Recompiler.load(std::memory_order_relaxed);
+    // The CPU/RSP recompiler is reset/reload-only: toggling the interpreter/JIT
+    // state in a running game can leave the game frozen or corrupt its JIT state.
     ::ares::Nintendo64::vulkan.disableVideoInterfaceProcessing = n64DisableVIProcessing.load(std::memory_order_relaxed);
     ::ares::Nintendo64::vulkan.weaveDeinterlacing = n64WeaveDeinterlacing.load(std::memory_order_relaxed);
 
@@ -1396,6 +1396,17 @@ namespace ares {
     if (appliedInternal != requestedInternal) n64UpscaleFactor.store((s32)appliedInternal, std::memory_order_relaxed);
     const u32 outputUpscale = ::ares::Nintendo64::vulkan.outputUpscale.load(std::memory_order_relaxed);
     if(::ares::Nintendo64::vi.screen) ::ares::Nintendo64::vi.applyOutputUpscale(outputUpscale, appliedSupersample);
+    LOGI("N64 live settings applied: internal=%ux output=%ux supersample=%d disableVI=%d weave=%d viOverclock=%d%% countPerOp=%d cpuOverclock=%d fasterSync=%d skipCaches=%d rspTaskMode=%d asyncRdp=%d",
+         (unsigned)appliedInternal, (unsigned)outputUpscale, (int)appliedSupersample,
+         (int)n64DisableVIProcessing.load(std::memory_order_relaxed),
+         (int)n64WeaveDeinterlacing.load(std::memory_order_relaxed),
+         (int)n64ViOverclock.load(std::memory_order_relaxed),
+         (int)n64CountPerOp.load(std::memory_order_relaxed),
+         (int)n64CpuOverclock.load(std::memory_order_relaxed),
+         (int)n64FasterSync.load(std::memory_order_relaxed),
+         (int)n64SkipCaches.load(std::memory_order_relaxed),
+         (int)n64RspTaskMode.load(std::memory_order_relaxed),
+         (int)n64AsyncRdp.load(std::memory_order_relaxed));
 
     // Player 1 pak hot-swap (Rumble Pak / Controller Pak / None).
     if (root && root->name() == "Nintendo 64" && cachedPlayer1) {
@@ -1562,6 +1573,14 @@ namespace ares {
             }
             applyPendingVideoSettings();
             if (isN64Session()) applyPendingN64Settings();
+            #if defined(CORE_N64)
+            if (isN64Session()) {
+              const bool recompiler = n64Recompiler.load(std::memory_order_relaxed);
+              ::ares::Nintendo64::cpu.recompiler.enabled = recompiler;
+              ::ares::Nintendo64::rsp.recompiler.enabled = recompiler;
+              LOGI("N64 recompiler on reset: %s", recompiler ? "JIT" : "interpreter");
+            }
+            #endif
             if (localRoot->name() == "PlayStation Portable") applyPendingPspGraphicsSettings();
             // power(true) = soft reset. Node::System::power() defaults to
             // reset=false, which would take the N64 cold-boot path and
@@ -4514,8 +4533,9 @@ else if (port->type() == "Keyboard") {
   }
   auto setN64Recompiler(bool enabled) -> void {
     n64Recompiler = enabled;
-    n64SettingsDirty = true;
-    LOGI("N64 recompiler set to %s (applies immediately)", enabled ? "enabled" : "disabled");
+    // Reset/reload-only: changing the JIT/interpreter mode under a running game
+    // can freeze it or leave stale JIT state. Applied in resetSystem/load paths.
+    LOGI("N64 recompiler set to %s (applies after Reset System or reloading the game)", enabled ? "enabled" : "disabled");
   }
   auto setSkipBootRom(bool enabled) -> void { skipBootRom = enabled; LOGI("Skip Boot ROM set to %s (applies on next load)", enabled ? "enabled" : "disabled"); }
   // VI/deinterlace/supersample settings are read by scanoutAsync each frame; the setters

@@ -1148,7 +1148,7 @@ auto Shell::menuItems() -> std::vector<MenuItem> {
       settings.setNumber("n64.upscale", upscale);
       ares::setN64Upscale(upscale);
     }});
-    items.push_back({"N64 recompiler: " + onOff(settings.flag("n64.recompiler", true)), [this](int) {
+    items.push_back({"N64 recompiler (reset/reload to apply): " + onOff(settings.flag("n64.recompiler", true)), [this](int) {
       bool on = !settings.flag("n64.recompiler", true);
       settings.setFlag("n64.recompiler", on);
       ares::setN64Recompiler(on);

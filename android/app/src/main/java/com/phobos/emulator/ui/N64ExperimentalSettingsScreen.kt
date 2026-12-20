@@ -33,7 +33,7 @@ fun N64ExperimentalSettingsScreen(viewModel: MainViewModel, onBack: () -> Unit) 
                     ListItem(
                         colors = transparentListItemColors(),
                         headlineContent = { Text("N64 Resolution / Upscaling") },
-                        supportingContent = { Text("Parallel-RDP internal rendering resolution. Applies immediately.") },
+                        supportingContent = { Text("Parallel-RDP internal rendering resolution. Applies immediately. 4x is much heavier and can drop FPS/audio on slower devices.") },
                         trailingContent = {
                             Box {
                                 TextButton(onClick = { upscaleExpanded = true }) { Text(currentUpscaleText) }
@@ -53,13 +53,13 @@ fun N64ExperimentalSettingsScreen(viewModel: MainViewModel, onBack: () -> Unit) 
                     )
                     SettingsSwitchItem(
                         title = "Supersample Scanout",
-                        description = "Downscale output from internal upscale for native-res display. Changes deinterlacing pipeline. Applies immediately.",
+                        description = "Downscale output from internal upscale for native 1x display. Internal render cost remains; changes deinterlacing pipeline. Applies immediately.",
                         checked = settings.n64SupersampleScanout,
                         onCheckedChange = { viewModel.setN64SupersampleScanout(it) }
                     )
                     SettingsSwitchItem(
                         title = "Weave Deinterlacing",
-                        description = "Blend previous frame instead of upscale deinterlacing. Requires Supersample Scanout OFF. Applies immediately.",
+                        description = "Blend previous frame instead of upscale deinterlacing for interlaced modes. Requires Supersample Scanout OFF; no effect on progressive modes. Applies immediately.",
                         checked = settings.n64WeaveDeinterlacing,
                         onCheckedChange = { viewModel.setN64WeaveDeinterlacing(it) }
                     )

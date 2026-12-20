@@ -432,7 +432,7 @@ private fun StateSlotPreviewRow(preview: StateSlotPreview?) {
 private fun N64Section(viewModel: MainViewModel, settings: EmulatorSettings, onOpenExperimental: () -> Unit) {
     MenuSection("N64 Settings") {
         SettingsSwitchItem("Expansion Pak", "Increase RDRAM to 8MB. Takes effect the next time the game is loaded.", settings.n64ExpansionPak) { viewModel.setN64ExpansionPak(it) }
-        SettingsSwitchItem("CPU Recompiler", "Use JIT recompiler. Applies immediately.", settings.n64Recompiler) { viewModel.setN64Recompiler(it) }
+        SettingsSwitchItem("CPU Recompiler", "Use the JIT recompiler instead of the slow interpreter. Takes effect after Reset System or reloading the game.", settings.n64Recompiler) { viewModel.setN64Recompiler(it) }
         SettingsDropdownItem(
             title = "Controller Pak",
             description = "Peripheral for Player 1 (hot-swappable). Applies immediately.",
@@ -884,12 +884,12 @@ fun ColumnScope.N64ExperimentalSection(viewModel: MainViewModel, settings: Emula
         item {
             MenuSection("Rendering") {
                 SettingsDropdownItem(
-                    title = "Internal Upscale", description = "Parallel-RDP internal rendering resolution. Applies immediately.", current = settings.n64Upscale,
+                    title = "Internal Upscale", description = "Parallel-RDP internal rendering resolution. Applies immediately. 4x is much heavier and can drop FPS/audio.", current = settings.n64Upscale,
                     options = listOf(1, 2, 4), label = { "${it}x" }, onSelect = { viewModel.setN64Upscale(it) },
                 )
                 SettingsSwitchItem("Disable VI Process", "Bypass VI post-processing. May fix GPU shader errors. Applies immediately.", settings.n64DisableVIProcessing) { viewModel.setN64DisableVIProcessing(it) }
-                SettingsSwitchItem("Supersample Scanout", "Downscale internal upscale for native output. Applies immediately.", settings.n64SupersampleScanout) { viewModel.setN64SupersampleScanout(it) }
-                SettingsSwitchItem("Weave Deinterlace", "Blend deinterlace (needs Supersample OFF). Applies immediately.", settings.n64WeaveDeinterlacing) { viewModel.setN64WeaveDeinterlacing(it) }
+                SettingsSwitchItem("Supersample Scanout", "Downscale internal upscale for native 1x output (internal render cost remains). Applies immediately.", settings.n64SupersampleScanout) { viewModel.setN64SupersampleScanout(it) }
+                SettingsSwitchItem("Weave Deinterlace", "Weave deinterlace for interlaced modes (needs Supersample OFF; no effect on progressive modes). Applies immediately.", settings.n64WeaveDeinterlacing) { viewModel.setN64WeaveDeinterlacing(it) }
                 SettingsSwitchItem("Asynchronous RDP", "Skip the GPU wait at each full sync. Faster; frame read-back effects may glitch. Applies immediately.", settings.n64AsyncRdp) { viewModel.setN64AsyncRdp(it) }
             }
         }

@@ -38,7 +38,7 @@ object PhobosCore {
     external fun setN64DebugLogging(enabled: Boolean)
     /** Internal parallel-RDP resolution: 1x, 2x or 4x. Applies immediately. */
     external fun setN64Upscale(factor: Int)
-    /** CPU/RSP JIT recompiler. Applies immediately. */
+    /** CPU/RSP JIT recompiler. Takes effect after Reset System or reloading the game. */
     external fun setN64Recompiler(enabled: Boolean)
     external fun setCustomDriverPath(path: String)
     external fun setPs1AnalogMode(enabled: Boolean)

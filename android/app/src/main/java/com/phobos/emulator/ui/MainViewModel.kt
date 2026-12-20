@@ -2168,6 +2168,7 @@ class MainViewModel(
     fun setN64Recompiler(enabled: Boolean) = viewModelScope.launch(Dispatchers.IO) {
         settingsStore.setN64Recompiler(enabled)
         PhobosCore.setN64Recompiler(enabled)
+        noticeN64SettingDeferred(APPLIES_ON_RESET)
     }
 
     fun setSkipBootRom(enabled: Boolean) = viewModelScope.launch {

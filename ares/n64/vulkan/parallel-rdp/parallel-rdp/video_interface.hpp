@@ -107,6 +107,7 @@ public:
 	void set_device(Vulkan::Device *device);
 	void set_renderer(Renderer *renderer);
 	void set_vi_register(VIRegister reg, uint32_t value);
+	uint32_t get_vi_register(VIRegister reg) const { return vi_registers[unsigned(reg)]; }
 
 	// [Phobos] Most recent completed framebuffers (see RenderedFramebuffer), set
 	// by the command processor right before each scanout.

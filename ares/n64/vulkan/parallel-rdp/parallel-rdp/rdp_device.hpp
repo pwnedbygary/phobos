@@ -155,6 +155,12 @@ public:
 
 	// Sets VI register
 	void set_vi_register(VIRegister reg, uint32_t value);
+	uint32_t get_vi_register(VIRegister reg) const { return vi.get_vi_register(reg); }
+	// [Phobos] Copy the saved host hidden-RDRAM contents into a newly created
+	// processor, and upload the full host RDRAM mirror when the device cannot
+	// share host memory directly (VK_EXT_external_memory_host absent).
+	void copy_hidden_rdram_from(const void *data, size_t size);
+	void sync_rdram_from_host();
 
 	Vulkan::ImageHandle scanout(const ScanoutOptions &opts = {});
 	void scanout_sync(std::vector<RGBA> &colors, unsigned &width, unsigned &height, const ScanoutOptions &opts = {});

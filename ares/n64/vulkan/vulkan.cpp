@@ -484,6 +484,27 @@ auto Vulkan::applyUpscaleSettings(u32 requestedInternal, bool requestedSupersamp
   const bool recreate = requestedInternal != previousInternal;
   if(recreate) {
     ::RDP::CommandProcessor* oldProcessor = implementation->processor;
+    // Snapshot the VI register state and hidden RDRAM so a fresh CommandProcessor
+    // does not come up with zeroed VI registers (which makes scanout return no
+    // image until the game happens to rewrite them) or lose existing hidden bits.
+    u32 savedVi[unsigned(::RDP::VIRegister::Count)] = {};
+    for(u32 i = 0; i < unsigned(::RDP::VIRegister::Count); i++) {
+      savedVi[i] = oldProcessor->get_vi_register((::RDP::VIRegister)i);
+    }
+    std::vector<u8> savedHidden;
+    if(auto hidden = (const u8*)oldProcessor->begin_read_hidden_rdram()) {
+      const size_t hiddenSize = oldProcessor->get_hidden_rdram_size();
+      savedHidden.assign(hidden, hidden + hiddenSize);
+    }
+    auto restoreProcessorState = [&](::RDP::CommandProcessor* processor) {
+      for(u32 i = 0; i < unsigned(::RDP::VIRegister::Count); i++) {
+        processor->set_vi_register((::RDP::VIRegister)i, savedVi[i]);
+      }
+      if(!savedHidden.empty()) {
+        processor->copy_hidden_rdram_from(savedHidden.data(), savedHidden.size());
+      }
+      processor->sync_rdram_from_host();
+    };
     if(!gpuHealthy) oldProcessor->set_skip_idle_on_destroy(true);
     // rdram.hidden.data points into oldProcessor's hidden RDRAM (owned by the
     // processor); clear it before deleting the owner so it can never dangle.
@@ -502,6 +523,7 @@ auto Vulkan::applyUpscaleSettings(u32 requestedInternal, bool requestedSupersamp
           (unsigned)requestedInternal);
       created = implementation->createProcessor(previousInternal);
       if(created) {
+        restoreProcessorState(implementation->processor);
         rdram.hidden.data = (u8*)implementation->processor->begin_read_hidden_rdram();
         internalUpscale.store(previousInternal, std::memory_order_relaxed);
         supersampleScanout.store(previousSupersample, std::memory_order_relaxed);
@@ -514,6 +536,7 @@ auto Vulkan::applyUpscaleSettings(u32 requestedInternal, bool requestedSupersamp
           "Vulkan::applyUpscaleSettings: restoring previous scale failed; falling back to 1x CPU scanout");
       created = implementation->createProcessor(1);
       if(created) {
+        restoreProcessorState(implementation->processor);
         rdram.hidden.data = (u8*)implementation->processor->begin_read_hidden_rdram();
         internalUpscale.store(1, std::memory_order_relaxed);
         supersampleScanout.store(previousSupersample, std::memory_order_relaxed);
@@ -527,6 +550,7 @@ auto Vulkan::applyUpscaleSettings(u32 requestedInternal, bool requestedSupersamp
       rdram.hidden.data = (u8*)calloc(1, 4_MiB);
       return false;
     }
+    restoreProcessorState(implementation->processor);
     rdram.hidden.data = (u8*)implementation->processor->begin_read_hidden_rdram();
   }
 
