@@ -1385,14 +1385,16 @@ namespace ares {
     const bool requestedSupersample = n64SupersampleScanout.load(std::memory_order_relaxed);
     ::ares::Nintendo64::vulkan.applyUpscaleSettings(requestedInternal, requestedSupersample);
     // Use the values the Vulkan layer actually settled on (it may have restored the old scale or
-    // fallen back to 1x CPU scanout if allocation failed).
+    // fallen back to 1x CPU scanout if allocation failed). outputUpscale is always supersample ? 1 :
+    // internal when Vulkan is active, and 1 for the CPU fallback, so the Screen geometry follows the
+    // real scanout size.
     const u32 appliedInternal = ::ares::Nintendo64::vulkan.internalUpscale.load(std::memory_order_relaxed);
     const bool appliedSupersample = ::ares::Nintendo64::vulkan.supersampleScanout.load(std::memory_order_relaxed);
     // If allocation failed and the Vulkan layer kept/fell back to another factor, mirror the actual
     // factor so unrelated setting changes don't keep retrying the failed allocation (a fresh game
     // load or picking the factor again will retry it).
     if (appliedInternal != requestedInternal) n64UpscaleFactor.store((s32)appliedInternal, std::memory_order_relaxed);
-    const u32 outputUpscale = appliedSupersample ? 1 : appliedInternal;
+    const u32 outputUpscale = ::ares::Nintendo64::vulkan.outputUpscale.load(std::memory_order_relaxed);
     if(::ares::Nintendo64::vi.screen) ::ares::Nintendo64::vi.applyOutputUpscale(outputUpscale, appliedSupersample);
 
     // Player 1 pak hot-swap (Rumble Pak / Controller Pak / None).

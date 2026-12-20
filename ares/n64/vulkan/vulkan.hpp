@@ -29,8 +29,11 @@ struct Vulkan {
   // [Phobos] Apply a live internal upscale / supersample change at a frame
   // boundary: drains the RDP and waits for the scanout fence, then recreates
   // the RDP::CommandProcessor on the existing VkDevice when the internal
-  // upscale factor changes, reattaches rdram.hidden.data and clears the stale
-  // scanout fence/buffer. Returns true when applied (including a 1x fallback
+  // upscale factor changes, clears rdram.hidden.data before deleting its old
+  // owner and reattaches it to the new processor (or to a fallback buffer),
+  // and clears the stale scanout fence/buffer. outputUpscale is updated to the
+  // actual scanout scale (supersample ? 1 : internal when Vulkan is active, 1
+  // for the CPU fallback). Returns true when applied (including a 1x fallback
   // on allocation failure); the caller reconfigures VI's Screen from the
   // resulting internalUpscale/supersampleScanout/outputUpscale values.
   auto applyUpscaleSettings(u32 internalUpscale, bool supersampleScanout) -> bool;

@@ -125,9 +125,27 @@ struct Vulkan::Implementation {
   u32 endCount = 0;
 };
 
+// rdram.hidden.data either points into the current CommandProcessor's hidden
+// RDRAM buffer (owned by the processor) or into a standalone fallback buffer
+// (malloc/calloc) used when Vulkan is disabled or a processor could not be
+// created. Detach it before deleting/replacing the implementation: clear the
+// pointer without freeing when the processor owns it, otherwise free the
+// fallback exactly once.
+static auto releaseHiddenRdram(Vulkan::Implementation* implementation) -> void {
+  if(!rdram.hidden.data) return;
+  if(implementation && implementation->processor &&
+     rdram.hidden.data == (u8*)implementation->processor->begin_read_hidden_rdram()) {
+    rdram.hidden.data = nullptr;
+    return;
+  }
+  free(rdram.hidden.data);
+  rdram.hidden.data = nullptr;
+}
+
 auto Vulkan::load(Node::Object object) -> bool {
   std::lock_guard<std::recursive_mutex> lock(mutex);
   __android_log_print(ANDROID_LOG_INFO, "PhobosVulkan", "Vulkan::load called, enable = %d", vulkan.enable);
+  releaseHiddenRdram(implementation);
   if (vulkan.enable) {
     Util::set_thread_logging_interface(&loggingInterface);
 
@@ -230,11 +248,7 @@ auto Vulkan::unload() -> void {
   } else {
     pipelineCacheData.clear();
   }
-  if (rdram.hidden.data && (!implementation || !implementation->processor ||
-      rdram.hidden.data != (u8*)implementation->processor->begin_read_hidden_rdram())) {
-    free(rdram.hidden.data);
-  }
-  rdram.hidden.data = nullptr;
+  releaseHiddenRdram(implementation);
   if (implementation) {
     delete implementation;
     implementation = nullptr;
@@ -434,12 +448,18 @@ auto Vulkan::applyUpscaleSettings(u32 requestedInternal, bool requestedSupersamp
   if(!enable || !implementation || !implementation->processor) {
     internalUpscale.store(requestedInternal, std::memory_order_relaxed);
     supersampleScanout.store(requestedSupersample, std::memory_order_relaxed);
+    // With Vulkan disabled/falling back, the CPU scanout is always 1x; before
+    // the first Vulkan load, the requested scale is what scanout will use.
+    outputUpscale.store(enable ? (requestedSupersample ? 1u : requestedInternal) : 1u, std::memory_order_relaxed);
     return true;
   }
 
   const u32 previousInternal = n64NormalizeUpscale(internalUpscale.load(std::memory_order_relaxed));
   const bool previousSupersample = supersampleScanout.load(std::memory_order_relaxed);
-  if(previousInternal == requestedInternal && previousSupersample == requestedSupersample) return true;
+  if(previousInternal == requestedInternal && previousSupersample == requestedSupersample) {
+    outputUpscale.store(requestedSupersample ? 1u : requestedInternal, std::memory_order_relaxed);
+    return true;
+  }
 
   // The host calls this between frames (runMutex held). Drain all RDP work and
   // wait for the last scanout copy before touching the processor or its scanout
@@ -464,11 +484,12 @@ auto Vulkan::applyUpscaleSettings(u32 requestedInternal, bool requestedSupersamp
   const bool recreate = requestedInternal != previousInternal;
   if(recreate) {
     ::RDP::CommandProcessor* oldProcessor = implementation->processor;
-    implementation->processor = nullptr;
     if(!gpuHealthy) oldProcessor->set_skip_idle_on_destroy(true);
-    delete oldProcessor;
-    // The old hidden RDRAM mapping is gone with its buffer; reattach below.
+    // rdram.hidden.data points into oldProcessor's hidden RDRAM (owned by the
+    // processor); clear it before deleting the owner so it can never dangle.
     rdram.hidden.data = nullptr;
+    implementation->processor = nullptr;
+    delete oldProcessor;
     if(gpuHealthy) {
       // Free the old processor's deferred buffers before allocating the new
       // upscaling targets, keeping peak memory bounded.
@@ -484,6 +505,7 @@ auto Vulkan::applyUpscaleSettings(u32 requestedInternal, bool requestedSupersamp
         rdram.hidden.data = (u8*)implementation->processor->begin_read_hidden_rdram();
         internalUpscale.store(previousInternal, std::memory_order_relaxed);
         supersampleScanout.store(previousSupersample, std::memory_order_relaxed);
+        outputUpscale.store(previousSupersample ? 1u : previousInternal, std::memory_order_relaxed);
         return false;
       }
       // Last resort: keep the game running through the CPU scanout fallback
@@ -495,11 +517,13 @@ auto Vulkan::applyUpscaleSettings(u32 requestedInternal, bool requestedSupersamp
         rdram.hidden.data = (u8*)implementation->processor->begin_read_hidden_rdram();
         internalUpscale.store(1, std::memory_order_relaxed);
         supersampleScanout.store(previousSupersample, std::memory_order_relaxed);
+        outputUpscale.store(1, std::memory_order_relaxed);
         return true;
       }
       enable = false;
       internalUpscale.store(1, std::memory_order_relaxed);
       supersampleScanout.store(false, std::memory_order_relaxed);
+      outputUpscale.store(1, std::memory_order_relaxed);
       rdram.hidden.data = (u8*)calloc(1, 4_MiB);
       return false;
     }
@@ -508,6 +532,7 @@ auto Vulkan::applyUpscaleSettings(u32 requestedInternal, bool requestedSupersamp
 
   internalUpscale.store(requestedInternal, std::memory_order_relaxed);
   supersampleScanout.store(requestedSupersample, std::memory_order_relaxed);
+  outputUpscale.store(requestedSupersample ? 1u : requestedInternal, std::memory_order_relaxed);
   return true;
 }
 

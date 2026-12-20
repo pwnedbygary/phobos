@@ -459,15 +459,16 @@ auto VI::refresh() -> void {
 auto VI::applyOutputUpscale(u32 outputUpscale, bool supersample) -> void {
   #if defined(VULKAN)
   if(!vulkan.enable) {
-    vulkan.outputUpscale = 1;
+    vulkan.outputUpscale.store(1, std::memory_order_relaxed);
     if(screen) {
       const u32 videoHeight = Region::PAL() ? 576 : 480;
       screen->setCanvasGeometry(640, 576, 640, videoHeight, 1.0, 1.0);
     }
     return;
   }
-  if(!screen) return;
   outputUpscale = max(1u, outputUpscale);
+  vulkan.outputUpscale.store(outputUpscale, std::memory_order_relaxed);
+  if(!screen) return;
   const u32 videoHeight = Region::PAL() ? 576 : 480;
   const u32 canvasWidth = 640 * outputUpscale;
   const u32 canvasHeight = 576 * outputUpscale;
@@ -475,7 +476,6 @@ auto VI::applyOutputUpscale(u32 outputUpscale, bool supersample) -> void {
   const u32 logicalHeight = videoHeight * outputUpscale;
   const f64 scale = supersample ? 1.0 : 1.0 / (f64)outputUpscale;
   screen->setCanvasGeometry(canvasWidth, canvasHeight, logicalWidth, logicalHeight, scale, scale);
-  vulkan.outputUpscale = outputUpscale;
   #endif
 }
 
