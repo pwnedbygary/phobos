@@ -27,7 +27,8 @@ auto load(Node::System& node, string name) -> bool {
 //developer property's, and "Vulkan (fast)" is the same fast mode under its old name), taken at the next power
 //on. "Resolution", the
 //Vulkan renderer's internal resolution: 1 (the default), the PSP's own, the exact native mode, to 10 times it each
-//way, taken at the next load. "Renderer Check", "Fail" to have the Vulkan renderer's start-up check fail as if the
+//way; applied live to a running game by applyResolution(), kept for the next Vulkan load in Software mode.
+//"Renderer Check", "Fail" to have the Vulkan renderer's start-up check fail as if the
 //GPU drew wrong (a front end's debug switch, to see the software renderer take over and the owner told). "Late
 //Frames", "true" for a host that reads the GPU's frames back to show them but can take them a frame or two late:
 //nothing is waited for each frame, as when the GPU presents on Android's window (the runner, to time it so).
@@ -41,7 +42,7 @@ auto load(Node::System& node, string name) -> bool {
 //the GE's pipeline and the emulation thread its times (part 111, Kernel::GeRun). "File I/O", "Fast" (the experimental
 //choice; the default, "PSP") for file requests to take no device time at all, instead of the disc's 1,375,000 bytes a
 //second and the memory stick's 4,000,000: loads, saves and installs run at the host's speed, not a PSP's
-//(Kernel::fastFileIo, async.cpp and io.cpp); taken at the next power on.
+//(Kernel::fastFileIo, async.cpp and io.cpp); applied live by applyFastFileIo() (and taken at power on).
 auto option(string name, string value) -> bool {
   if(name == "Memory Stick") system.memoryStick = value;
   if(name == "Fonts") system.fonts = value;
@@ -157,6 +158,16 @@ auto applyGraphicsOverlap(bool on) -> void {
   if(system.gpu && system.gpu->ready()) system.gpu->finish(active);
   system.threadGE(on);
   system.report(false, on ? "the PSP's GE thread turned on live" : "the PSP's GE thread turned off live");
+}
+
+//Live "File I/O" choice: fileWait() and asyncDuration() read Kernel::fastFileIo on the emulation thread; updating
+//both copies at a frame boundary changes future requests without disturbing already-pending ones. A state saved
+//under one choice still checks/loads under either (serialization.cpp bounds waits with asyncDurationPsp()).
+auto applyFastFileIo(bool fast) -> void {
+  system.fastFileIo = fast;
+  system.kernel.fastFileIo = fast;
+  system.report(false, fast ? "PSP file I/O switched to Fast (host speed) live"
+                            : "PSP file I/O switched to PSP device timing live");
 }
 
 //A reference to the host's window taken (held) or let go of (Android's ANativeWindow; elsewhere there's none).

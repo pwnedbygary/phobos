@@ -89,7 +89,7 @@ fun ShaderSettingsScreen(viewModel: MainViewModel, onBack: () -> Unit) {
 
             item {
                 BackdropText(
-                    "Note: Librashader supports standard RetroArch Slang presets. Ensure all referenced .slang and texture files are in the same relative directories as the .slangp file.",
+                    "Note: Librashader supports standard RetroArch Slang presets. Ensure all referenced .slang and texture files are in the same relative directories as the .slangp file. Shader presets are not applied to emulation yet in this build.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

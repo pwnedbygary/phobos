@@ -59,14 +59,41 @@ struct LoggingInterface : Util::LoggingInterface {
   std::atomic<s64> lastFlushErrorMs{-5000};
 } loggingInterface;
 
+static auto n64NormalizeUpscale(u32 factor) -> u32 {
+  if(factor >= 8) return 8;
+  if(factor >= 4) return 4;
+  if(factor >= 2) return 2;
+  return 1;
+}
+
+static auto n64CommandProcessorFlags(u32 internalUpscale) -> ::RDP::CommandProcessorFlags {
+  ::RDP::CommandProcessorFlags flags = ::RDP::COMMAND_PROCESSOR_FLAG_HOST_VISIBLE_HIDDEN_RDRAM_BIT;
+  switch(n64NormalizeUpscale(internalUpscale)) {
+  case 2: flags |= ::RDP::COMMAND_PROCESSOR_FLAG_UPSCALING_2X_BIT; break;
+  case 4: flags |= ::RDP::COMMAND_PROCESSOR_FLAG_UPSCALING_4X_BIT; break;
+  case 8: flags |= ::RDP::COMMAND_PROCESSOR_FLAG_UPSCALING_8X_BIT; break;
+  }
+  if(n64NormalizeUpscale(internalUpscale) > 1) {
+    flags |= ::RDP::COMMAND_PROCESSOR_FLAG_SUPER_SAMPLED_DITHER_BIT;
+    //rasky: this is explicitly disabled because we want to make sure we don't
+    // read back the super sampled version, as it can cause artifacts. We want
+    // parallelRDP to also produce a 1x render to use for readbacks.
+    //flags |= ::RDP::COMMAND_PROCESSOR_FLAG_SUPER_SAMPLED_READ_BACK_BIT;
+  }
+  return flags;
+}
+
 struct Vulkan::Implementation {
   Implementation(u8* data, u32 size, const uint8_t* cacheData = nullptr, u32 cacheSize = 0);
   ~Implementation();
+  auto createProcessor(u32 internalUpscale) -> bool;
 
   ::Vulkan::Context context;
   ::Vulkan::Device device;
   ::RDP::CommandProcessor* processor = nullptr;
   atomic<const char*> crash_error = nullptr;
+  u8* rdramData = nullptr;
+  u32 rdramSize = 0;
 
   struct Validation : public ::RDP::ValidationInterface {
     Implementation& self;
@@ -203,7 +230,8 @@ auto Vulkan::unload() -> void {
   } else {
     pipelineCacheData.clear();
   }
-  if (rdram.hidden.data && (!implementation || rdram.hidden.data != (u8*)implementation->processor->begin_read_hidden_rdram())) {
+  if (rdram.hidden.data && (!implementation || !implementation->processor ||
+      rdram.hidden.data != (u8*)implementation->processor->begin_read_hidden_rdram())) {
     free(rdram.hidden.data);
   }
   rdram.hidden.data = nullptr;
@@ -215,7 +243,7 @@ auto Vulkan::unload() -> void {
 
 auto Vulkan::render() -> bool {
   std::lock_guard<std::recursive_mutex> lock(mutex);
-  if(!implementation) return false;
+  if(!implementation || !implementation->processor) return false;
 
   static constexpr u32 commandLength[64] = {
     1, 1, 1, 1, 1, 1, 1, 1, 4, 6,12,14,12,14,20,22,
@@ -299,19 +327,19 @@ auto Vulkan::render() -> bool {
 
 auto Vulkan::frame() -> void {
   std::lock_guard<std::recursive_mutex> lock(mutex);
-  if(!implementation) return;
+  if(!implementation || !implementation->processor) return;
   implementation->processor->begin_frame_context();
 }
 
 auto Vulkan::writeWord(u32 address, u32 data) -> void {
   std::lock_guard<std::recursive_mutex> lock(mutex);
-  if(!implementation) return;
+  if(!implementation || !implementation->processor) return;
   implementation->processor->set_vi_register(::RDP::VIRegister(address), data);
 }
 
 auto Vulkan::scanoutAsync(bool field) -> bool {
   std::lock_guard<std::recursive_mutex> lock(mutex);
-  if(!implementation) return false;
+  if(!implementation || !implementation->processor) return false;
 
   implementation->processor->set_vi_register(::RDP::VIRegister::VCurrentLine, field);
 
@@ -400,6 +428,89 @@ auto Vulkan::drainRdp() -> void {
   rdpWorkPending.store(false, std::memory_order_relaxed);
 }
 
+auto Vulkan::applyUpscaleSettings(u32 requestedInternal, bool requestedSupersample) -> bool {
+  requestedInternal = n64NormalizeUpscale(requestedInternal);
+  std::lock_guard<std::recursive_mutex> lock(mutex);
+  if(!enable || !implementation || !implementation->processor) {
+    internalUpscale.store(requestedInternal, std::memory_order_relaxed);
+    supersampleScanout.store(requestedSupersample, std::memory_order_relaxed);
+    return true;
+  }
+
+  const u32 previousInternal = n64NormalizeUpscale(internalUpscale.load(std::memory_order_relaxed));
+  const bool previousSupersample = supersampleScanout.load(std::memory_order_relaxed);
+  if(previousInternal == requestedInternal && previousSupersample == requestedSupersample) return true;
+
+  // The host calls this between frames (runMutex held). Drain all RDP work and
+  // wait for the last scanout copy before touching the processor or its scanout
+  // resources. Bounded waits keep a wedged Turnip fence from wedging the thread.
+  implementation->processor->wait_for_timeline(implementation->processor->signal_timeline());
+  rdpWorkPending.store(false, std::memory_order_relaxed);
+  bool gpuHealthy = true;
+  if(implementation->scanout.fence) {
+    if(!implementation->scanout.fence->wait_timeout(2'000'000'000ull)) {
+      gpuHealthy = false;
+      __android_log_print(ANDROID_LOG_WARN, "PhobosVulkan",
+          "Vulkan::applyUpscaleSettings: scanout fence timed out; dropping stale scanout");
+    }
+  }
+  // Drop the old scanout buffer/fence: the next frame builds a fresh scanout
+  // sized for the new output scale on the same device.
+  implementation->scanout.fence.reset();
+  implementation->scanout.buffer.reset();
+  implementation->scanout.width = 0;
+  implementation->scanout.height = 0;
+
+  const bool recreate = requestedInternal != previousInternal;
+  if(recreate) {
+    ::RDP::CommandProcessor* oldProcessor = implementation->processor;
+    implementation->processor = nullptr;
+    if(!gpuHealthy) oldProcessor->set_skip_idle_on_destroy(true);
+    delete oldProcessor;
+    // The old hidden RDRAM mapping is gone with its buffer; reattach below.
+    rdram.hidden.data = nullptr;
+    if(gpuHealthy) {
+      // Free the old processor's deferred buffers before allocating the new
+      // upscaling targets, keeping peak memory bounded.
+      implementation->device.wait_idle();
+    }
+    bool created = implementation->createProcessor(requestedInternal);
+    if(!created) {
+      __android_log_print(ANDROID_LOG_ERROR, "PhobosVulkan",
+          "Vulkan::applyUpscaleSettings: failed to create %ux RDP; restoring previous scale",
+          (unsigned)requestedInternal);
+      created = implementation->createProcessor(previousInternal);
+      if(created) {
+        rdram.hidden.data = (u8*)implementation->processor->begin_read_hidden_rdram();
+        internalUpscale.store(previousInternal, std::memory_order_relaxed);
+        supersampleScanout.store(previousSupersample, std::memory_order_relaxed);
+        return false;
+      }
+      // Last resort: keep the game running through the CPU scanout fallback
+      // at 1x instead of leaving a null processor behind.
+      __android_log_print(ANDROID_LOG_ERROR, "PhobosVulkan",
+          "Vulkan::applyUpscaleSettings: restoring previous scale failed; falling back to 1x CPU scanout");
+      created = implementation->createProcessor(1);
+      if(created) {
+        rdram.hidden.data = (u8*)implementation->processor->begin_read_hidden_rdram();
+        internalUpscale.store(1, std::memory_order_relaxed);
+        supersampleScanout.store(previousSupersample, std::memory_order_relaxed);
+        return true;
+      }
+      enable = false;
+      internalUpscale.store(1, std::memory_order_relaxed);
+      supersampleScanout.store(false, std::memory_order_relaxed);
+      rdram.hidden.data = (u8*)calloc(1, 4_MiB);
+      return false;
+    }
+    rdram.hidden.data = (u8*)implementation->processor->begin_read_hidden_rdram();
+  }
+
+  internalUpscale.store(requestedInternal, std::memory_order_relaxed);
+  supersampleScanout.store(requestedSupersample, std::memory_order_relaxed);
+  return true;
+}
+
 auto Vulkan::scanoutSize(u32& width, u32& height) -> bool {
   std::lock_guard<std::recursive_mutex> lock(mutex);
   if(!implementation || !implementation->scanout.width || !implementation->scanout.height) return false;
@@ -448,7 +559,22 @@ auto Vulkan::resetScanoutFence() -> void {
   }
 }
 
-Vulkan::Implementation::Implementation(u8* data, u32 size, const uint8_t* cacheData, u32 cacheSize) {
+auto Vulkan::Implementation::createProcessor(u32 internalUpscale) -> bool {
+  if(!processor) {
+    processor = new ::RDP::CommandProcessor(device, rdramData, 0, rdramSize, rdramSize / 2,
+                                            n64CommandProcessorFlags(internalUpscale));
+    if(!processor->device_is_supported()) {
+      delete processor;
+      processor = nullptr;
+      return false;
+    }
+    processor->set_validation_interface(&validator);
+  }
+  return true;
+}
+
+Vulkan::Implementation::Implementation(u8* data, u32 size, const uint8_t* cacheData, u32 cacheSize)
+  : rdramData(data), rdramSize(size) {
   __android_log_print(ANDROID_LOG_INFO, "PhobosVulkan", "Vulkan::Implementation constructor");
   if(!::Vulkan::Context::init_loader(nullptr, false)) {
     __android_log_print(ANDROID_LOG_ERROR, "PhobosVulkan", "Vulkan loader init failed");
@@ -502,29 +628,7 @@ Vulkan::Implementation::Implementation(u8* data, u32 size, const uint8_t* cacheD
   // due to driver-internal async compute scheduling.
   device.init_frame_contexts(4);
 
-  ::RDP::CommandProcessorFlags flags = ::RDP::COMMAND_PROCESSOR_FLAG_HOST_VISIBLE_HIDDEN_RDRAM_BIT;
-  switch(vulkan.internalUpscale) {
-  case 2: flags |= ::RDP::COMMAND_PROCESSOR_FLAG_UPSCALING_2X_BIT; break;
-  case 4: flags |= ::RDP::COMMAND_PROCESSOR_FLAG_UPSCALING_4X_BIT; break;
-  case 8: flags |= ::RDP::COMMAND_PROCESSOR_FLAG_UPSCALING_8X_BIT; break;
-  }
-
-  if(vulkan.internalUpscale > 1) {
-    flags |= ::RDP::COMMAND_PROCESSOR_FLAG_SUPER_SAMPLED_DITHER_BIT;
-    //rasky: this is explicitly disabled because we want to make sure we don't
-    // read back the super sampled version, as it can cause artifacts. We want
-    // parallelRDP to also produce a 1x render to use for readbacks.
-    //flags |= ::RDP::COMMAND_PROCESSOR_FLAG_SUPER_SAMPLED_READ_BACK_BIT;
-  }
-
-  processor = new ::RDP::CommandProcessor(device, data, 0, size, size / 2, flags);
-  if(!processor->device_is_supported()) {
-    delete processor;
-    processor = nullptr;
-    return;
-  }
-
-  processor->set_validation_interface(&validator);
+  createProcessor(vulkan.internalUpscale.load());
 }
 
 Vulkan::Implementation::~Implementation() {

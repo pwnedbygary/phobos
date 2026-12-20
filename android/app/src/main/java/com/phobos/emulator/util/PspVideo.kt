@@ -130,8 +130,8 @@ object PspGraphicsOverlap {
 }
 
 /**
- * The PSP's settings, as the core is told them. [renderer], [geTiming] and [fastFileIo] are taken as a game starts
- * (changing them needs a restart); [resolution], [drawingThreads] and [graphicsOverlap] apply immediately to a
+ * The PSP's settings, as the core is told them. [renderer] and [geTiming] are taken as a game starts (changing them
+ * needs a restart); [resolution], [drawingThreads], [graphicsOverlap] and [fastFileIo] apply immediately to a
  * running game. [geTiming]: the GE timed as a real PSP's (the core's "GE Timing"), which paces the game as a PSP
  * does, not by Sony's peak rates. [fastFileIo]: file requests at the host's speed rather than a PSP's devices' (the
  * core's "File I/O" "Fast", experimental), which shortens loads, saves and installs.
@@ -145,10 +145,10 @@ data class PspStartSettings(
     val fastFileIo: Boolean = false,
 ) {
     /** Whether a game started with these runs as one started with [other] would. Only the settings taken as a game
-     * starts count (renderer, GE timing and file I/O): resolution, drawing threads and graphics overlap apply
+     * starts count (renderer and GE timing): resolution, drawing threads, graphics overlap and fast file I/O apply
      * immediately while it runs, so changing them never needs a restart. */
     fun runsAs(other: PspStartSettings): Boolean =
-        renderer == other.renderer && geTiming == other.geTiming && fastFileIo == other.fastFileIo
+        renderer == other.renderer && geTiming == other.geTiming
 
     companion object {
         fun of(

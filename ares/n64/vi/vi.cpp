@@ -282,15 +282,18 @@ auto VI::refresh() -> void {
           "pixbox: w=%u h=%u box=[%u..%u]x[%u..%u] cnt=%u",
           width, height, minX, maxX, minY, maxY, cnt);
       }
+      const u32 canvasWidth = screen->canvasWidth();
       for(u32 y : range(height)) {
         auto source = rgba + width * y * sizeof(u32);
-        auto target = screen->pixels(1).data() + y * vulkan.outputUpscale * 640;
-        // The ares Screen node is fixed at 640 wide. parallel-RDP scanout can
-        // produce WIDER frames (e.g. Rogue Squadron's menu uses a 1024-wide VI
-        // mode — width=1024). The old code copied `width` pixels into the
+        auto target = screen->pixels(1).data() + y * canvasWidth;
+        // The output canvas is 640 * outputUpscale wide (live-resized). The
+        // scanout copy stores 640 logical pixels per row; parallel-RDP scanout
+        // can produce WIDER frames (e.g. Rogue Squadron's menu uses a 1024-wide
+        // VI mode — width=1024). The old code copied `width` pixels into the
         // 640-wide target with a 640 stride → out-of-bounds writes past each
         // row + garbage/black output. Fix: horizontal downscale (box filter)
-        // from `width` → 640 so every source pixel lands correctly.
+        // from `width` → 640 so every source pixel lands correctly. The target
+        // row stride is the (possibly resized) canvas width.
         if(width <= 640) {
           for(u32 x : range(width)) {
             target[x] = source[x * 4 + 0] << 16 | source[x * 4 + 1] << 8 | source[x * 4 + 2] << 0;
@@ -451,6 +454,29 @@ auto VI::refresh() -> void {
       y0 += vi.io.yscale;
     }
   }
+}
+
+auto VI::applyOutputUpscale(u32 outputUpscale, bool supersample) -> void {
+  #if defined(VULKAN)
+  if(!vulkan.enable) {
+    vulkan.outputUpscale = 1;
+    if(screen) {
+      const u32 videoHeight = Region::PAL() ? 576 : 480;
+      screen->setCanvasGeometry(640, 576, 640, videoHeight, 1.0, 1.0);
+    }
+    return;
+  }
+  if(!screen) return;
+  outputUpscale = max(1u, outputUpscale);
+  const u32 videoHeight = Region::PAL() ? 576 : 480;
+  const u32 canvasWidth = 640 * outputUpscale;
+  const u32 canvasHeight = 576 * outputUpscale;
+  const u32 logicalWidth = 640 * outputUpscale;
+  const u32 logicalHeight = videoHeight * outputUpscale;
+  const f64 scale = supersample ? 1.0 : 1.0 / (f64)outputUpscale;
+  screen->setCanvasGeometry(canvasWidth, canvasHeight, logicalWidth, logicalHeight, scale, scale);
+  vulkan.outputUpscale = outputUpscale;
+  #endif
 }
 
 auto VI::power(bool reset) -> void {

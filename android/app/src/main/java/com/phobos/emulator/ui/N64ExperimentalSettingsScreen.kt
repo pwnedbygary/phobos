@@ -33,7 +33,7 @@ fun N64ExperimentalSettingsScreen(viewModel: MainViewModel, onBack: () -> Unit) 
                     ListItem(
                         colors = transparentListItemColors(),
                         headlineContent = { Text("N64 Resolution / Upscaling") },
-                        supportingContent = { Text("Parallel-RDP internal rendering resolution") },
+                        supportingContent = { Text("Parallel-RDP internal rendering resolution. Applies immediately.") },
                         trailingContent = {
                             Box {
                                 TextButton(onClick = { upscaleExpanded = true }) { Text(currentUpscaleText) }
@@ -47,19 +47,19 @@ fun N64ExperimentalSettingsScreen(viewModel: MainViewModel, onBack: () -> Unit) 
                     )
                     SettingsSwitchItem(
                         title = "Disable VI Processing",
-                        description = "Bypass VI post-processing. May fix shader compile errors on some GPUs.",
+                        description = "Bypass VI post-processing. May fix shader compile errors on some GPUs. Applies immediately.",
                         checked = settings.n64DisableVIProcessing,
                         onCheckedChange = { viewModel.setN64DisableVIProcessing(it) }
                     )
                     SettingsSwitchItem(
                         title = "Supersample Scanout",
-                        description = "Downscale output from internal upscale for native-res display. Changes deinterlacing pipeline.",
+                        description = "Downscale output from internal upscale for native-res display. Changes deinterlacing pipeline. Applies immediately.",
                         checked = settings.n64SupersampleScanout,
                         onCheckedChange = { viewModel.setN64SupersampleScanout(it) }
                     )
                     SettingsSwitchItem(
                         title = "Weave Deinterlacing",
-                        description = "Blend previous frame instead of upscale deinterlacing. Requires Supersample Scanout OFF.",
+                        description = "Blend previous frame instead of upscale deinterlacing. Requires Supersample Scanout OFF. Applies immediately.",
                         checked = settings.n64WeaveDeinterlacing,
                         onCheckedChange = { viewModel.setN64WeaveDeinterlacing(it) }
                     )
@@ -97,7 +97,7 @@ fun N64ExperimentalSettingsScreen(viewModel: MainViewModel, onBack: () -> Unit) 
                 SettingsCategory("Frame pacing") {
                     SettingsSwitchItem(
                         title = "Keep the fast core busy",
-                        description = "Waits between frames on the fastest core instead of sleeping, so Android keeps emulation there at full clock, as in fast-forward. Fewer slowdowns, but more battery drain and heat.",
+                        description = "Waits between frames on the fastest core instead of sleeping, so Android keeps emulation there at full clock, as in fast-forward. Fewer slowdowns, but more battery drain and heat. Applies immediately.",
                         checked = settings.busyWaitPacing,
                         onCheckedChange = { viewModel.setBusyWaitPacing(it) }
                     )
@@ -109,7 +109,7 @@ fun N64ExperimentalSettingsScreen(viewModel: MainViewModel, onBack: () -> Unit) 
                     ListItem(
                         colors = transparentListItemColors(),
                         headlineContent = { Text("VI Overclock") },
-                        supportingContent = { Text("Run the N64's video interface faster so games render above 50/60Hz (game logic speeds up too, like Mupen64Plus FZ). Applies on next reset.") },
+                        supportingContent = { Text("Run the N64's video interface faster so games render above 50/60Hz (game logic speeds up too, like Mupen64Plus FZ). Applies immediately.") },
                         trailingContent = {
                             Box {
                                 TextButton(onClick = { overclockExpanded = true }) { Text("${settings.n64ViOverclock / 100.0f}x") }
@@ -126,7 +126,7 @@ fun N64ExperimentalSettingsScreen(viewModel: MainViewModel, onBack: () -> Unit) 
                     )
                     SettingsSwitchItem(
                         title = "Use default count per operation",
-                        description = "Modifying this can change game timing. Lower values can overclock the game but cause instability.",
+                        description = "Modifying this can change game timing. Lower values can overclock the game but cause instability. Applies immediately.",
                         checked = settings.n64UseDefaultCountPerOp,
                         onCheckedChange = { viewModel.setN64UseDefaultCountPerOp(it) }
                     )
@@ -136,7 +136,7 @@ fun N64ExperimentalSettingsScreen(viewModel: MainViewModel, onBack: () -> Unit) 
                         colors = transparentListItemColors(),
                         modifier = Modifier.alpha(if (countPerOpEnabled) 1f else 0.4f),
                         headlineContent = { Text("Count Per Operation") },
-                        supportingContent = { Text("Count register advance per op. Default 2. 1 = overclock (may be unstable), 3 = underclock.") },
+                        supportingContent = { Text("Count register advance per op. Default 2. 1 = overclock (may be unstable), 3 = underclock. Applies immediately.") },
                         trailingContent = {
                             Box {
                                 TextButton(
@@ -156,7 +156,7 @@ fun N64ExperimentalSettingsScreen(viewModel: MainViewModel, onBack: () -> Unit) 
                     )
                     SettingsSwitchItem(
                         title = "Use default overclocking factor",
-                        description = "Modifying this overclocks the R4300 processor by a factor of 2 each time the value is incremented. 0 is no overclock.",
+                        description = "Modifying this overclocks the R4300 processor by a factor of 2 each time the value is incremented. 0 is no overclock. Applies immediately.",
                         checked = settings.n64UseDefaultCpuOverclock,
                         onCheckedChange = { viewModel.setN64UseDefaultCpuOverclock(it) }
                     )
@@ -166,7 +166,7 @@ fun N64ExperimentalSettingsScreen(viewModel: MainViewModel, onBack: () -> Unit) 
                         colors = transparentListItemColors(),
                         modifier = Modifier.alpha(if (cpuOverclockEnabled) 1f else 0.4f),
                         headlineContent = { Text("Overclocking Factor") },
-                        supportingContent = { Text("Overclocks the R4300 by 2^factor (0 = none). Game logic runs faster at the same frame rate.") },
+                        supportingContent = { Text("Overclocks the R4300 by 2^factor (0 = none). Game logic runs faster at the same frame rate. Applies immediately.") },
                         trailingContent = {
                             Box {
                                 TextButton(
@@ -190,7 +190,7 @@ fun N64ExperimentalSettingsScreen(viewModel: MainViewModel, onBack: () -> Unit) 
                 SettingsCategory("Diagnostics") {
                     SettingsSwitchItem(
                         title = "N64 Debug Logging",
-                        description = "Per-second N64 PC + stall/hang dumps to logcat. Only for debugging freezes.",
+                        description = "Per-second N64 PC + stall/hang dumps to logcat. Only for debugging freezes. Applies immediately.",
                         checked = settings.n64DebugLogging,
                         onCheckedChange = { viewModel.setN64DebugLogging(it) }
                     )

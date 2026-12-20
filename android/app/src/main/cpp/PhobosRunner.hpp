@@ -128,21 +128,22 @@ namespace ares {
   auto setPspMemoryStickPath(const char* path) -> void;
   // The PSP's system fonts: the folder holding the user's copies of their PSP's flash0 fonts, or empty for none.
   auto setPspFontsPath(const char* path) -> void;
-  // How many threads draw the PSP's pictures (its core's "GE Threads", as a game starts): 0 for all cores but one.
+  // How many threads draw the PSP's pictures (its core's "GE Threads"): 0 for all cores but one. Applies immediately.
   auto setPspDrawingThreads(s32 threads) -> void;
   // Who draws the PSP's pictures (its core's "Renderer", as a game starts): 0 the software renderer, 1 Vulkan's
   // (accurate), 2 Vulkan's fast mode.
   auto setPspRenderer(s32 renderer) -> void;
-  // The Vulkan renderer's internal resolution (its core's "Resolution", as a game starts): 1, the PSP's, to 10 times.
+  // The Vulkan renderer's internal resolution (its core's "Resolution"): 1, the PSP's, to 10 times. Applies immediately.
   auto setPspResolution(s32 scale) -> void;
-  // Whether the PSP's pictures are drawn on a thread of their own, alongside the game's work (its core's "GE Thread",
-  // as a game starts): 0 Off, 1 On.
+  // Whether the PSP's pictures are drawn on a thread of their own, alongside the game's work (its core's "GE Thread"):
+  // 0 Off, 1 On. Applies immediately.
   auto setPspGraphicsOverlap(s32 mode) -> void;
   // With it On, on a phone whose cores aren't alike: its thread on the fastest core and the emulation thread on the
   // next (GeThreadPlacement.hpp), each frame; off by default.
   auto setPspThreadPlacement(bool enabled) -> void;
   // The GE timed as a real PSP's (its core's "GE Timing" "PSP", as a game starts), or by Sony's peak rates ("Fast").
   auto setPspGeTiming(bool psp) -> void;
+  // File requests at host speed (its core's "File I/O" "Fast", experimental); applies immediately.
   auto setPspFastFileIo(bool fast) -> void;
   // What the PSP's core has to tell the user, once (its Vulkan renderer couldn't start, or stopped): taken, and put
   // in the log; empty if nothing.

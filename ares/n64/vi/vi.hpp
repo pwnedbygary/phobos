@@ -22,6 +22,10 @@ struct VI : Thread, Memory::RCP<VI> {
   auto main() -> void;
   auto refresh() -> void;
   auto power(bool reset) -> void;
+  // [Phobos] Apply a live upscale/supersample change to the Screen's allocated canvas,
+  // logical size and scale. The frontend-presents path only needs the scanout viewport,
+  // but the CPU fallback and Screen invariants stay correct at every output scale.
+  auto applyOutputUpscale(u32 outputUpscale, bool supersample) -> void;
   auto active() -> bool { return io.colorDepth != 0; }
   auto fieldRate() const -> f64;
 

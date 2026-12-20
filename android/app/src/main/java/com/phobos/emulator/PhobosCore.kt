@@ -36,12 +36,16 @@ object PhobosCore {
     external fun setMsxLoadSpeed(speed: Int)
     external fun setZxTapeAuto(enabled: Boolean)
     external fun setN64DebugLogging(enabled: Boolean)
+    /** Internal parallel-RDP resolution: 1x, 2x or 4x. Applies immediately. */
     external fun setN64Upscale(factor: Int)
+    /** CPU/RSP JIT recompiler. Applies immediately. */
     external fun setN64Recompiler(enabled: Boolean)
     external fun setCustomDriverPath(path: String)
     external fun setPs1AnalogMode(enabled: Boolean)
     external fun togglePs1AnalogMode(): Boolean
+    /** RDRAM size is fixed at game load; takes effect on the next game load. */
     external fun setN64ExpansionPak(enabled: Boolean)
+    /** The N64 Experimental live controls: applied at the next frame boundary. */
     external fun setN64DisableVIProcessing(enabled: Boolean)
     external fun setN64WeaveDeinterlacing(enabled: Boolean)
     external fun setN64SupersampleScanout(enabled: Boolean)
@@ -109,20 +113,20 @@ object PhobosCore {
     external fun setPspMemoryStickPath(path: String)
     /** The PSP's system fonts: the folder of the user's own copies (util/PspFonts.kt), or "" for none. */
     external fun setPspFontsPath(path: String)
-    /** How many threads draw the PSP's pictures (the core's "GE Threads", as a game starts): 0 for Auto. */
+    /** How many threads draw the PSP's pictures (the core's "GE Threads"): 0 for Auto. Applies immediately. */
     external fun setPspDrawingThreads(threads: Int)
     /** Who draws the PSP's pictures (the core's "Renderer", as a game starts): util/PspVideo.kt's [PspRenderer]. */
     external fun setPspRenderer(renderer: Int)
-    /** The Vulkan renderer's internal resolution (the core's "Resolution", as a game starts): [PspResolution]. */
+    /** The Vulkan renderer's internal resolution (the core's "Resolution"): [PspResolution]. Applies immediately. */
     external fun setPspResolution(scale: Int)
-    /** Whether the PSP's pictures are drawn alongside its own work (the core's "GE Thread", as a game starts): [PspGraphicsOverlap]. */
+    /** Whether the PSP's pictures are drawn alongside its own work (the core's "GE Thread"): [PspGraphicsOverlap]. Applies immediately. */
     external fun setPspGraphicsOverlap(mode: Int)
     /** With it on, on a phone whose cores aren't alike: its drawing thread on the fastest core, the game's on the next. */
     external fun setPspThreadPlacement(enabled: Boolean)
     /** The GE timed as a real PSP's (the core's "GE Timing" "PSP", as a game starts), or by Sony's peak rates. */
     external fun setPspGeTiming(psp: Boolean)
-    /** File requests at the host's speed rather than a PSP's devices' (the core's "File I/O" "Fast", experimental,
-     *  as a game starts). */
+    /** File requests at the host's speed rather than a PSP's devices' (the core's "File I/O" "Fast", experimental):
+     *  applies immediately to future requests. */
     external fun setPspFastFileIo(fast: Boolean)
     /** What the PSP's core has to tell the user, once (its Vulkan renderer didn't start, or stopped); "" if none. */
     external fun takePspNotice(): String

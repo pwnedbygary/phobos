@@ -1138,12 +1138,17 @@ auto Shell::menuItems() -> std::vector<MenuItem> {
                      [this](int d) { changeDisc(d < 0 ? -1 : 1); }});
   }
   if (game->system == "Nintendo 64") {
-    items.push_back({"N64 upscale: " + std::to_string(settings.number("n64.upscale", 1)) + "x", [this](int d) {
-      int upscale = (settings.number("n64.upscale", 1) - 1 + (d < 0 ? 3 : 1)) % 4 + 1;
+    int currentUpscale = settings.number("n64.upscale", 1);
+    if (currentUpscale < 1 || currentUpscale > 4) currentUpscale = 1;
+    if (currentUpscale == 3) currentUpscale = 2;  // old/unused 3x maps to 2x
+    items.push_back({"N64 upscale: " + std::to_string(currentUpscale) + "x", [this, currentUpscale](int d) {
+      int upscale = currentUpscale == 1 ? (d < 0 ? 4 : 2)
+                  : currentUpscale == 2 ? (d < 0 ? 1 : 4)
+                  : (d < 0 ? 2 : 1);
       settings.setNumber("n64.upscale", upscale);
       ares::setN64Upscale(upscale);
     }});
-    items.push_back({"N64 recompiler: " + onOff(settings.flag("n64.recompiler", true)) + " (after reset)", [this](int) {
+    items.push_back({"N64 recompiler: " + onOff(settings.flag("n64.recompiler", true)), [this](int) {
       bool on = !settings.flag("n64.recompiler", true);
       settings.setFlag("n64.recompiler", on);
       ares::setN64Recompiler(on);
@@ -1197,7 +1202,7 @@ auto Shell::pspMenuItems(std::vector<MenuItem>& items) -> void {
     ares::setPspMemoryStickPath("");
   }});
   int threads = settings.number("psp.drawingThreads", 0);
-  items.push_back({"PSP drawing threads: " + (threads ? std::to_string(threads) : std::string("Auto")) + " (next start)",
+  items.push_back({"PSP drawing threads: " + (threads ? std::to_string(threads) : std::string("Auto")) + " (applies immediately)",
                    [this, threads](int d) {
     constexpr int count = (int)std::size(pspDrawingThreads);
     auto at = std::find(std::begin(pspDrawingThreads), std::end(pspDrawingThreads), threads);
@@ -1216,7 +1221,7 @@ auto Shell::pspMenuItems(std::vector<MenuItem>& items) -> void {
   //(the window shows the GPU's picture read back at up to 4 times the PSP's size: the core's MostShown)
   int resolution = std::clamp(settings.number("psp.resolution", 1), 1, 10);
   items.push_back({"PSP resolution (Vulkan): " + (resolution == 1 ? std::string("Native") :
-                   std::to_string(resolution) + "x") + " (next start)", [this, resolution](int d) {
+                   std::to_string(resolution) + "x") + " (live in Vulkan)", [this, resolution](int d) {
     int next = (resolution - 1 + (d < 0 ? 9 : 1)) % 10 + 1;
     settings.setNumber("psp.resolution", next);
     ares::setPspResolution(next);

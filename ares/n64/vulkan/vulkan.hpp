@@ -26,6 +26,14 @@ struct Vulkan {
   // scanoutAsync/mapScanoutRead after reset does not wait forever on a
   // fence Turnip may never signal.
   auto resetScanoutFence() -> void;
+  // [Phobos] Apply a live internal upscale / supersample change at a frame
+  // boundary: drains the RDP and waits for the scanout fence, then recreates
+  // the RDP::CommandProcessor on the existing VkDevice when the internal
+  // upscale factor changes, reattaches rdram.hidden.data and clears the stale
+  // scanout fence/buffer. Returns true when applied (including a 1x fallback
+  // on allocation failure); the caller reconfigures VI's Screen from the
+  // resulting internalUpscale/supersampleScanout/outputUpscale values.
+  auto applyUpscaleSettings(u32 internalUpscale, bool supersampleScanout) -> bool;
 
   struct Implementation;
   Implementation* implementation = nullptr;

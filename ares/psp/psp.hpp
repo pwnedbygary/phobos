@@ -29,9 +29,12 @@ namespace ares::PlayStationPortable {
   //within it, so a live change never overruns its pixels. applyDrawingThreads(): stores the count (at most
   //System::MostGeThreads) and reconfigures the active GE's drawing threads. applyGraphicsOverlap(): stores the
   //option "GE Thread" and starts or stops the GE thread, settling the active GE and finishing the GPU first.
+  //applyFastFileIo(): stores the option "File I/O" in the system and kernel; the emulation thread reads
+  //Kernel::fastFileIo for each file request, so it takes effect immediately for future requests.
   auto applyResolution(u32 scale) -> void;
   auto applyDrawingThreads(u32 threads) -> void;
   auto applyGraphicsOverlap(bool on) -> void;
+  auto applyFastFileIo(bool fast) -> void;
   //The host's vkGetInstanceProcAddr, for the Vulkan renderer: the loader or the driver the host has loaded (a custom
   //one included), none for the system's own. Set before loading.
   auto vulkanLoader(void* getInstanceProcAddr) -> void;
