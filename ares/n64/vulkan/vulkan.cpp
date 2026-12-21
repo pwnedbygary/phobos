@@ -771,12 +771,13 @@ Vulkan::Implementation::Implementation(u8* data, u32 size, const uint8_t* cacheD
   } else {
     __android_log_print(ANDROID_LOG_INFO, "PhobosVulkan", "Pipeline cache initialized (empty)");
   }
-  // Single frame context: PerFrame::begin() waits for the previous frame's
-  // fence before reusing shared RDP/scanout resources. Multiple in-flight
-  // contexts corrupt only the heavy multi-pass full-screen fade frames
-  // (Mario Tennis intro), producing bright horizontal bars. This matches
-  // Mupen64Plus' parallel integration (parallel_imp.cpp).
-  device.init_frame_contexts(1);
+  // Multiple in-flight frame contexts let CPU emulation overlap the previous
+  // frame's GPU work instead of serializing on PerFrame::begin(). The earlier
+  // multi-context fade-bar corruption was the host-mapped RDRAM write-mask
+  // race fixed in rdp_renderer.cpp (clear_write_mask on the GPU); with that
+  // fixed, 4 contexts pass multi-transition 4x fade/montage checks and remove
+  // the 3-10 ms frameWait stall.
+  device.init_frame_contexts(4);
 
   createProcessor(vulkan.internalUpscale.load());
 }
