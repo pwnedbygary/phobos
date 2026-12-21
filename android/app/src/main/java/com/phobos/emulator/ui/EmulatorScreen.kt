@@ -88,6 +88,7 @@ import com.phobos.emulator.launch.LaunchSystems
 import com.phobos.emulator.ui.hud.PerformanceHudOverlay
 import com.phobos.emulator.ui.hud.hudConfig
 import com.phobos.emulator.ui.hud.hudPlacement
+import com.phobos.emulator.ui.hud.hudRenderResolution
 import com.phobos.emulator.ui.touch.ButtonCluster
 import com.phobos.emulator.ui.touch.TouchAction
 import com.phobos.emulator.ui.touch.TouchControlsOverlay
@@ -560,7 +561,7 @@ fun EmulatorScreen(viewModel: MainViewModel, systemName: String, romName: String
                 config = settings.hudConfig(),
                 placement = settings.hudPlacement(),
                 systemName = viewModel.loadedSystemName,
-                resolution = videoGeometry?.let { "${it.width.roundToInt()}\u00D7${it.height.roundToInt()}" },
+                resolution = hudRenderResolution(perfStats.renderWidth, perfStats.renderHeight),
                 editing = editingHud,
                 onEditRequest = {
                     if (!isPaused) {

@@ -302,6 +302,11 @@ namespace ares {
   // written by the video thread and read by the UI for aspect-correct sizing.
   static std::atomic<f32> videoDisplayWidth{0.0f};
   static std::atomic<f32> videoDisplayHeight{0.0f};
+  // Actual pixel resolution of the running renderer/output (HUD SYS row): the N64 Vulkan scanout size,
+  // the PSP renderer's internal resolution, or every other core's screen viewport (frame buffer) size.
+  // Written by the video thread on every frame and read by the UI poller; 0x0 before the first frame.
+  static std::atomic<u32> renderWidthAtomic{0};
+  static std::atomic<u32> renderHeightAtomic{0};
 
   // Display size as ares desktop computes it: the core's scale and pixel aspect
   // describe the unrotated image, so undo ares' own 90/270 rotation first; the
@@ -2292,6 +2297,21 @@ namespace ares {
           || isAleck64Session());
       recordVideoGeometry(screen, width, height, rotate, tvPicture);
 
+      // Actual renderer/output resolution: N64 Vulkan's viewport is its scanout size (so Internal Upscale and
+      // Supersample are reflected live), every other core's viewport is its rendered frame size (following mode
+      // switches). The PSP screen is capped at 4x for readback, so ask the core for the actual Vulkan scale.
+      bool psp = root && root->name() == "PlayStation Portable";
+      u32 renderW = width, renderH = height;
+      if (psp) {
+          u32 pspW = 0, pspH = 0;
+          if (::ares::PlayStationPortable::renderResolution(pspW, pspH)) {
+              renderW = pspW;
+              renderH = pspH;
+          }
+      }
+      renderWidthAtomic.store(renderW, std::memory_order_relaxed);
+      renderHeightAtomic.store(renderH, std::memory_order_relaxed);
+
       bool isN64Vulkan = false;
       #if defined(CORE_N64)
       isN64Vulkan = isN64VulkanSession();
@@ -2313,7 +2333,6 @@ namespace ares {
       // fainter than others (Peace Walker's title, a picture of such lines, looked striped).
       // (A picture larger than the PSP's, read back from a GPU drawing at a higher resolution, is that many times
       // the PSP's already: the multiple is shared out between the two.)
-      bool psp = root && root->name() == "PlayStation Portable";
       u32 multiple = psp && !rotate && !scale2x ? pictureMultiple.load() : 1;
       if (psp && width > 480) multiple = std::max<u32>(1, (multiple * 480 + width / 2) / width);
       u32 targetW = rotate ? height : (scale2x ? width * 2 : width * multiple);
@@ -3047,6 +3066,8 @@ namespace ares {
     // The next game reports its own geometry with its first frame.
     videoDisplayWidth.store(0.0f);
     videoDisplayHeight.store(0.0f);
+    renderWidthAtomic.store(0, std::memory_order_relaxed);
+    renderHeightAtomic.store(0, std::memory_order_relaxed);
     // Don't leave the previous core's rate on the next load (PAL → NTSC, etc.).
     refreshRateAtomic.store(60.0);
     // A reset requested during a hung session must NOT carry into the next
@@ -5486,6 +5507,8 @@ else if (port->type() == "Keyboard") {
     stats.emuTid = emuThreadTid.load(std::memory_order_relaxed);
     stats.targetFps = refreshRateAtomic.load();
     stats.playTimeMs = (s64)(playedMicros.load(std::memory_order_relaxed) / 1000);
+    stats.renderWidth = renderWidthAtomic.load(std::memory_order_relaxed);
+    stats.renderHeight = renderHeightAtomic.load(std::memory_order_relaxed);
     #if defined(CORE_N64)
     stats.pipelineFailures = ::ares::Nintendo64::Vulkan::pipelineFailureCount.load(std::memory_order_relaxed);
     stats.isAdrenoDriver = (bool)::ares::Nintendo64::Vulkan::gpuDeviceName.find("Adreno");

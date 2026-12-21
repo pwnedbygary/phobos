@@ -32,6 +32,10 @@ namespace ares::PlayStationPortable {
   //applyFastFileIo(): stores the option "File I/O" in the system and kernel; the emulation thread reads
   //Kernel::fastFileIo for each file request, so it takes effect immediately for future requests.
   auto applyResolution(u32 scale) -> void;
+  //Actual pixel resolution the running renderer draws the game's frames at: 480x272 times the Vulkan renderer's
+  //internal resolution (held to what the GPU takes), or 480x272 for the software renderer. False before the first
+  //frame (and after an unload/power). Any thread.
+  auto renderResolution(u32& width, u32& height) -> bool;
   auto applyDrawingThreads(u32 threads) -> void;
   auto applyGraphicsOverlap(bool on) -> void;
   auto applyFastFileIo(bool fast) -> void;

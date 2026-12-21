@@ -3484,6 +3484,7 @@ class MainViewModel(
                             clock = playClock(),
                         )
                         loadedRom = rom
+                        _perfStats.value = _perfStats.value.copy(renderWidth = 0, renderHeight = 0)
                         _isLoaded.value = true
                         currentSystemName = effectiveSystem
                         currentRomName = rom.name

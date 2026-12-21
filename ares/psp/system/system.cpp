@@ -5,6 +5,25 @@
 
 namespace ares::PlayStationPortable {
 
+namespace {
+  //The actual pixel resolution the renderer is producing frames at (0x0 before the first frame).
+  std::atomic<u32> pspRenderWidth{0};
+  std::atomic<u32> pspRenderHeight{0};
+  auto setRenderResolution(u32 width, u32 height) -> void {
+    pspRenderWidth.store(width, std::memory_order_relaxed);
+    pspRenderHeight.store(height, std::memory_order_relaxed);
+  }
+  auto clearRenderResolution() -> void {
+    setRenderResolution(0, 0);
+  }
+}
+
+auto renderResolution(u32& width, u32& height) -> bool {
+  width = pspRenderWidth.load(std::memory_order_relaxed);
+  height = pspRenderHeight.load(std::memory_order_relaxed);
+  return width && height;
+}
+
 auto enumerate() -> std::vector<string> {
   return {"[Sony] PlayStation Portable"};
 }
@@ -123,6 +142,8 @@ auto applyResolution(u32 scale) -> void {
   active.settleAll();
   system.gpu->finish(active);
   system.gpu->resolution(scale);
+  u32 actualScale = system.gpu->resolution();
+  setRenderResolution(480 * actualScale, 272 * actualScale);
   //The screenshot kept for shot() was in the old resolution's target: let it go so a paused shot can't return it.
   {
     std::lock_guard lock{system.shotMutex};
@@ -302,6 +323,8 @@ auto System::endFrame(const Kernel::Shown& showing, FramePicture& picture, GE& d
 //size), in the screen's 480x272 times shown, each of its pixels repeated where it's smaller; written whole every
 //frame, as the screen clears what it hands back.
 auto System::show(const FramePicture& picture) -> void {
+  u32 scale = gpu && gpu->ready() ? gpu->resolution() : 1;
+  setRenderResolution(480 * scale, 272 * scale);
   screen->setPassthrough(picture.presented);
   if(!picture.presented) {
     u64 width = u64(picture.width) * picture.at, height = u64(picture.height) * picture.at;
@@ -531,6 +554,7 @@ auto System::drainWithin() -> bool {
 //The machine goes, until the next game: the files the program left open (on the memory stick, still open on the
 //host), its threads, its 64 MiB of memory and the compiled code. power() makes them all again.
 auto System::unloadMachine() -> void {
+  clearRenderResolution();
   save();
   disconnect();
   kernel.power();
@@ -665,6 +689,7 @@ auto System::save() -> void {
 }
 
 auto System::power(bool reset) -> void {
+  clearRenderResolution();
   for(auto& setting : node->find<Node::Setting::Setting>()) setting->setLatch();
 
   //(what the hardware renderer drew is the old memory's: let go)

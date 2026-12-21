@@ -250,6 +250,10 @@ private fun thermalSegs(host: HostSample): List<Seg>? {
     return segs
 }
 
+/** Actual renderer/output resolution for the HUD's SYS row (e.g. "2560×960"); null before the first frame. */
+fun hudRenderResolution(width: Int, height: Int): String? =
+    if (width > 0 && height > 0) "${width}\u00D7${height}" else null
+
 private fun systemSegs(systemLabel: String?, resolution: String?): List<Seg>? {
     val segs = mutableListOf<Seg>()
     systemLabel?.takeIf { it.isNotEmpty() }?.let { segs += value(it) }

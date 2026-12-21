@@ -36,6 +36,8 @@ namespace ares {
     s32 emuTid;      // emulation thread id (for per-thread CPU sampling)
     f64 targetFps;   // core's native refresh rate
     s64 playTimeMs;  // unpaused run time since the game's emulation thread started
+    u32 renderWidth;  // actual pixel resolution of the running renderer/frame output (0 before first frame)
+    u32 renderHeight;
   };
 
   // Logical size of the last presented frame after the core's pixel-aspect

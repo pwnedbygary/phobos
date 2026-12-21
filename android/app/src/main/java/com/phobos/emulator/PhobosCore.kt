@@ -263,6 +263,9 @@ data class PerformanceStats(
     val targetFps: Double = 60.0,
     /** Unpaused time played since the game was loaded, in ms. */
     val playTimeMs: Long = 0,
+    /** Actual pixel resolution the core's renderer is producing frames at (0 before the first frame). */
+    val renderWidth: Int = 0,
+    val renderHeight: Int = 0,
 )
 
 data class PhobosSetting(

@@ -43,6 +43,7 @@ import com.phobos.emulator.ui.hud.HudPreset
 import com.phobos.emulator.ui.hud.PerformanceHud
 import com.phobos.emulator.ui.hud.hudConfig
 import com.phobos.emulator.ui.hud.hudPlacement
+import com.phobos.emulator.ui.hud.hudRenderResolution
 import com.phobos.emulator.ui.hud.moved
 import java.util.Locale
 import kotlin.math.sin
@@ -170,7 +171,7 @@ fun PerfHudMetricItems(viewModel: MainViewModel, settings: EmulatorSettings) {
     SettingsSwitchItem("Memory", "Emulator memory and total system RAM in use", settings.perfShowRam) { viewModel.setPerfShowRam(it) }
     SettingsSwitchItem("Battery", "Charge, power draw and battery temperature", settings.perfShowBattery) { viewModel.setPerfShowBattery(it) }
     SettingsSwitchItem("Thermal status", "Android's thermal throttling state", settings.perfShowThermal) { viewModel.setPerfShowThermal(it) }
-    SettingsSwitchItem("System & resolution", "Running system and output resolution", settings.perfShowSystem) { viewModel.setPerfShowSystem(it) }
+    SettingsSwitchItem("System & resolution", "Running system and its live renderer resolution", settings.perfShowSystem) { viewModel.setPerfShowSystem(it) }
     SettingsSwitchItem("Clock & session", "Time of day and time played", settings.perfShowClock) { viewModel.setPerfShowClock(it) }
     SettingsSwitchItem("Shader failures (N64)", "Warn when the GPU driver fails to compile shaders", settings.perfShowShaderFails) { viewModel.setPerfShowShaderFails(it) }
 }
@@ -217,7 +218,10 @@ fun HudPreview(config: HudConfig, onBackdrop: Boolean = true) {
             }
         }
     }
-    val stats = PerformanceStats(fps = 59.9, frameTime = 9.4, activeCore = 7, targetFps = 60.0)
+    val stats = PerformanceStats(
+        fps = 59.9, frameTime = 9.4, activeCore = 7, targetFps = 60.0,
+        renderWidth = 2560, renderHeight = 960,
+    )
     val host = HostSample(
         emuThreadCpuPercent = 86f, emuCoreFreqMhz = 3187, cpuTempC = 47f,
         gpuBusyPercent = 62, gpuFreqMhz = 680, gpuTempC = 44f,
@@ -244,7 +248,7 @@ fun HudPreview(config: HudConfig, onBackdrop: Boolean = true) {
                 frameTimes = frameTimes,
                 config = config,
                 systemLabel = "N64",
-                resolution = "640\u00D7480",
+                resolution = hudRenderResolution(stats.renderWidth, stats.renderHeight),
                 sessionSeconds = 754,
                 modifier = Modifier.padding(10.dp),
             )

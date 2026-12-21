@@ -844,11 +844,12 @@ Java_com_phobos_emulator_PhobosCore_getPerformanceStats(JNIEnv* env, jobject) {
     ares::PerformanceStats stats = ares::getPerformanceStats();
 
     jclass cls = env->FindClass("com/phobos/emulator/PerformanceStats");
-    jmethodID constructor = env->GetMethodID(cls, "<init>", "(DDIIZIDJ)V");
+    jmethodID constructor = env->GetMethodID(cls, "<init>", "(DDIIZIDJII)V");
 
     return env->NewObject(cls, constructor, (f64)stats.fps, (f64)stats.frameTime, (s32)stats.activeCore,
                           (s32)stats.pipelineFailures, (jboolean)stats.isAdrenoDriver,
-                          (s32)stats.emuTid, (f64)stats.targetFps, (jlong)stats.playTimeMs);
+                          (s32)stats.emuTid, (f64)stats.targetFps, (jlong)stats.playTimeMs,
+                          (jint)stats.renderWidth, (jint)stats.renderHeight);
 }
 
 extern "C" JNIEXPORT jfloatArray JNICALL
