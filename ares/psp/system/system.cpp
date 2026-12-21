@@ -6,12 +6,11 @@
 namespace ares::PlayStationPortable {
 
 namespace {
-  //The actual pixel resolution the renderer is producing frames at (0x0 before the first frame).
-  std::atomic<u32> pspRenderWidth{0};
-  std::atomic<u32> pspRenderHeight{0};
+  //The actual pixel resolution the renderer is producing frames at (0x0 before the first frame), packed
+  //width/height into one atomic so a live resolution change is always read as a coherent pair.
+  std::atomic<u64> pspRenderResolution{0};
   auto setRenderResolution(u32 width, u32 height) -> void {
-    pspRenderWidth.store(width, std::memory_order_relaxed);
-    pspRenderHeight.store(height, std::memory_order_relaxed);
+    pspRenderResolution.store((u64)width << 32 | height, std::memory_order_relaxed);
   }
   auto clearRenderResolution() -> void {
     setRenderResolution(0, 0);
@@ -19,8 +18,9 @@ namespace {
 }
 
 auto renderResolution(u32& width, u32& height) -> bool {
-  width = pspRenderWidth.load(std::memory_order_relaxed);
-  height = pspRenderHeight.load(std::memory_order_relaxed);
+  const u64 resolution = pspRenderResolution.load(std::memory_order_relaxed);
+  width = (u32)(resolution >> 32);
+  height = (u32)resolution;
   return width && height;
 }
 

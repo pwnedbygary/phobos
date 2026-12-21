@@ -303,10 +303,13 @@ namespace ares {
   static std::atomic<f32> videoDisplayWidth{0.0f};
   static std::atomic<f32> videoDisplayHeight{0.0f};
   // Actual pixel resolution of the running renderer/output (HUD SYS row): the N64 Vulkan scanout size,
-  // the PSP renderer's internal resolution, or every other core's screen viewport (frame buffer) size.
-  // Written by the video thread on every frame and read by the UI poller; 0x0 before the first frame.
-  static std::atomic<u32> renderWidthAtomic{0};
-  static std::atomic<u32> renderHeightAtomic{0};
+  // the PSP renderer's internal resolution, or every other core's screen viewport (frame buffer) size,
+  // oriented as presented. Packed into one atomic so the pair is always coherent when live resolution
+  // changes (a 64-bit relaxed load/store, lock-free on arm64). 0x0 before the first frame.
+  static std::atomic<u64> renderResolutionAtomic{0};
+  static auto packRenderResolution(u32 width, u32 height) -> u64 {
+    return (u64)width << 32 | height;
+  }
 
   // Display size as ares desktop computes it: the core's scale and pixel aspect
   // describe the unrotated image, so undo ares' own 90/270 rotation first; the
@@ -2300,8 +2303,11 @@ namespace ares {
       // Actual renderer/output resolution: N64 Vulkan's viewport is its scanout size (so Internal Upscale and
       // Supersample are reflected live), every other core's viewport is its rendered frame size (following mode
       // switches). The PSP screen is capped at 4x for readback, so ask the core for the actual Vulkan scale.
+      // Match the frame's presented orientation: ares rotates GBA/System E/WonderSwan screens itself (swapping
+      // width/height before video()); the frontend's WonderSwan rotation swaps the axes once more below.
       bool psp = root && root->name() == "PlayStation Portable";
-      u32 renderW = width, renderH = height;
+      u32 renderW = rotate ? height : width;
+      u32 renderH = rotate ? width : height;
       if (psp) {
           u32 pspW = 0, pspH = 0;
           if (::ares::PlayStationPortable::renderResolution(pspW, pspH)) {
@@ -2309,8 +2315,7 @@ namespace ares {
               renderH = pspH;
           }
       }
-      renderWidthAtomic.store(renderW, std::memory_order_relaxed);
-      renderHeightAtomic.store(renderH, std::memory_order_relaxed);
+      renderResolutionAtomic.store(packRenderResolution(renderW, renderH), std::memory_order_relaxed);
 
       bool isN64Vulkan = false;
       #if defined(CORE_N64)
@@ -3066,8 +3071,7 @@ namespace ares {
     // The next game reports its own geometry with its first frame.
     videoDisplayWidth.store(0.0f);
     videoDisplayHeight.store(0.0f);
-    renderWidthAtomic.store(0, std::memory_order_relaxed);
-    renderHeightAtomic.store(0, std::memory_order_relaxed);
+    renderResolutionAtomic.store(0, std::memory_order_relaxed);
     // Don't leave the previous core's rate on the next load (PAL → NTSC, etc.).
     refreshRateAtomic.store(60.0);
     // A reset requested during a hung session must NOT carry into the next
@@ -5507,8 +5511,9 @@ else if (port->type() == "Keyboard") {
     stats.emuTid = emuThreadTid.load(std::memory_order_relaxed);
     stats.targetFps = refreshRateAtomic.load();
     stats.playTimeMs = (s64)(playedMicros.load(std::memory_order_relaxed) / 1000);
-    stats.renderWidth = renderWidthAtomic.load(std::memory_order_relaxed);
-    stats.renderHeight = renderHeightAtomic.load(std::memory_order_relaxed);
+    const u64 renderResolution = renderResolutionAtomic.load(std::memory_order_relaxed);
+    stats.renderWidth = (u32)(renderResolution >> 32);
+    stats.renderHeight = (u32)renderResolution;
     #if defined(CORE_N64)
     stats.pipelineFailures = ::ares::Nintendo64::Vulkan::pipelineFailureCount.load(std::memory_order_relaxed);
     stats.isAdrenoDriver = (bool)::ares::Nintendo64::Vulkan::gpuDeviceName.find("Adreno");
