@@ -1265,11 +1265,11 @@ Vulkan::ImageHandle CommandProcessor::scanout(const ScanoutOptions &opts, VkImag
 	// Block idle callbacks triggering while we're doing this.
 	renderer.lock_command_processing();
 	{
-		renderer.flush_and_signal();
+		unsigned offset = 0, length = 0;
+		vi.scanout_memory_range(offset, length);
+		renderer.flush_for_scanout(offset, length);
 		if (!is_host_coherent)
 		{
-			unsigned offset, length;
-			vi.scanout_memory_range(offset, length);
 			renderer.resolve_coherency_external(offset, length);
 			// [Phobos diag] After the coherency sync, probe the RDP framebuffer
 			// (0x790000) to see if the rendered pixels made it into RDRAM.

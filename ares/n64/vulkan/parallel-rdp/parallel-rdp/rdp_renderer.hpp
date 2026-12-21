@@ -154,6 +154,7 @@ public:
 	// This is useful so we don't needlessly queue up work when we might as well kick it to the GPU.
 	void notify_idle_command_thread();
 	void flush_and_signal();
+	void flush_for_scanout(uint32_t offset, uint32_t length);
 
 	int resolve_shader_define(const char *name, const char *define) const;
 
@@ -335,7 +336,7 @@ private:
 	unsigned pending_primitives = 0;
 	unsigned pending_primitives_upscaled = 0;
 
-	bool tmem_upload_needs_flush(uint32_t addr) const;
+	bool tmem_upload_needs_flush(uint32_t addr, uint32_t size) const;
 
 	bool render_pass_is_upscaled() const;
 	bool should_render_upscaled() const;

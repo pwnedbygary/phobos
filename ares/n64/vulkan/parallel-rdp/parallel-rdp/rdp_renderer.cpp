@@ -679,6 +679,60 @@ void Renderer::flush_and_signal()
 	assert(!stream.cmd);
 }
 
+static bool phobosRangesOverlap(uint32_t a_start, uint32_t a_size,
+                                uint32_t b_start, uint32_t b_size,
+                                uint32_t mask);
+
+// Flush pending work for scanout only when it can affect the VI scanout range.
+// Off-screen passes (depth clears at 0x400, alternate framebuffers) stay queued
+// for later batching when the pending framebuffers are disjoint from scanout.
+void Renderer::flush_for_scanout(uint32_t offset, uint32_t length)
+{
+	bool need_flush = true;
+	if (!stream.tmem_upload_infos.empty() || !stream.span_info_jobs.empty())
+	{
+		need_flush = false;
+		uint32_t mask = rdram_size - 1u;
+		if (fb.color_write_pending)
+		{
+			uint32_t bytes_per_pixel;
+			switch (fb.fmt)
+			{
+			case FBFormat::RGBA8888:
+				bytes_per_pixel = 4;
+				break;
+			case FBFormat::RGBA5551:
+			case FBFormat::IA88:
+				bytes_per_pixel = 2;
+				break;
+			default:
+				bytes_per_pixel = 1;
+				break;
+			}
+			if (phobosRangesOverlap(fb.addr, fb.width * fb.deduced_height * bytes_per_pixel, offset, length, mask))
+				need_flush = true;
+		}
+		if (fb.depth_write_pending)
+		{
+			if (phobosRangesOverlap(fb.depth_addr, fb.width * fb.deduced_height * 2u, offset, length, mask))
+				need_flush = true;
+		}
+	}
+
+	if (need_flush)
+	{
+		flush_queues();
+		submit_to_queue();
+	}
+	else
+	{
+		uint32_t pending = uint32_t(stream.triangle_setup.size());
+		submit_to_queue();
+		pending_primitives = pending;
+	}
+	assert(!stream.cmd);
+}
+
 void Renderer::set_color_framebuffer(uint32_t addr, uint32_t width, FBFormat fmt)
 {
 	if (fb.addr != addr || fb.width != width || fb.fmt != fmt)
@@ -2180,7 +2234,7 @@ void Renderer::submit_depth_blend(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &tm
 
 	push.depth_addr_index = fb.depth_addr >> 1;
 	unsigned num_primitives_32 = (stream.triangle_setup.size() + 31) / 32;
-	push.group_mask = (1u << num_primitives_32) - 1;
+	push.group_mask = num_primitives_32 >= 32 ? ~0u : ((1u << num_primitives_32) - 1u);
 	cmd.push_constants(&push, 0, sizeof(push));
 
 	if (caps.ubershader)
@@ -2943,6 +2997,82 @@ void Renderer::flush_queues()
 		return;
 	}
 
+	uint32_t orig_fb_addr = fb.addr;
+	uint32_t orig_depth_addr = fb.depth_addr;
+	uint32_t y_shift_lines = 0;
+
+	// [Phobos] Trim empty top lines from upscaled render passes. Round to 4-line
+	// boundaries to preserve dither/interlace phase; disable when noise is used.
+	if (fb.width != 0 && fb.deduced_height != 0 && !stream.span_info_jobs.empty() &&
+	    fb.fmt != FBFormat::I4 && fb.fmt != FBFormat::I8)
+	{
+		uint32_t bytes_per_pixel = fb.fmt == FBFormat::RGBA8888 ? 4u : 2u;
+		bool alias_conflict = fb.addr == fb.depth_addr && bytes_per_pixel != 2u;
+		if (!alias_conflict)
+		{
+			int min_line = 0x7fffffff;
+			bool uses_noise = false;
+			size_t count = stream.triangle_setup.size();
+			auto *tris = stream.triangle_setup.data();
+			auto *scissors = stream.scissor_setup.data();
+			auto *indices = stream.state_indices.data();
+			auto *states = stream.static_raster_state_cache.data();
+			for (size_t i = 0; i < count; i++)
+			{
+				const auto &setup = tris[i];
+				const auto &scissor = scissors[i];
+				int min_sub = std::max<int>(setup.yh, int(scissor.ylo));
+				int max_sub = std::min<int>(int(setup.yl) - 1, int(scissor.yhi) - 1);
+				if (max_sub < min_sub)
+					continue;
+				int line = std::max(min_sub >> 2, 0);
+				min_line = std::min(min_line, line);
+				if ((states[indices[i].static_index].flags &
+				     (RASTERIZATION_NEED_NOISE_BIT | RASTERIZATION_NEED_NOISE_DUAL_BIT)) != 0)
+					uses_noise = true;
+			}
+			if (!uses_noise && min_line != 0x7fffffff && min_line > 0)
+			{
+				y_shift_lines = uint32_t(min_line) & ~3u;
+				if (y_shift_lines >= fb.deduced_height)
+					y_shift_lines = 0;
+			}
+		}
+	}
+
+	if (y_shift_lines != 0)
+	{
+		uint32_t bytes_per_pixel = fb.fmt == FBFormat::RGBA8888 ? 4u : 2u;
+		int32_t shift_sub = int32_t(y_shift_lines) << 2;
+		size_t count = stream.triangle_setup.size();
+		auto *tris = stream.triangle_setup.data();
+		auto *scissors = stream.scissor_setup.data();
+		auto *span_offsets = stream.span_info_offsets.data();
+		for (size_t i = 0; i < count; i++)
+		{
+			tris[i].yl = int16_t(tris[i].yl - shift_sub);
+			tris[i].ym = int16_t(tris[i].ym - shift_sub);
+			tris[i].yh = int16_t(tris[i].yh - shift_sub);
+			scissors[i].ylo -= uint32_t(shift_sub);
+			scissors[i].yhi -= uint32_t(shift_sub);
+			if (span_offsets[i].yhi >= 0)
+			{
+				span_offsets[i].ylo -= int32_t(y_shift_lines);
+				span_offsets[i].yhi -= int32_t(y_shift_lines);
+			}
+		}
+		auto *jobs = stream.span_info_jobs.data();
+		size_t job_count = stream.span_info_jobs.size();
+		for (size_t i = 0; i < job_count; i++)
+		{
+			jobs[i].base_y = uint16_t(jobs[i].base_y - y_shift_lines);
+			jobs[i].max_y = uint16_t(jobs[i].max_y - y_shift_lines);
+		}
+		fb.addr += y_shift_lines * fb.width * bytes_per_pixel;
+		fb.depth_addr += y_shift_lines * fb.width * 2u;
+		fb.deduced_height -= y_shift_lines;
+	}
+
 	if (!is_host_coherent)
 	{
 		mark_pages_for_gpu_read(fb.addr, get_byte_size_for_bound_color_framebuffer());
@@ -3009,6 +3139,10 @@ void Renderer::flush_queues()
 
 	submit_render_pass_end(*stream.cmd);
 
+	fb.addr = orig_fb_addr;
+	fb.depth_addr = orig_depth_addr;
+	if (y_shift_lines != 0)
+		fb.deduced_height += y_shift_lines;
 	begin_new_context();
 	maintain_queues();
 }
@@ -3076,32 +3210,62 @@ void Renderer::notify_idle_command_thread()
 	maintain_queues_idle();
 }
 
-bool Renderer::tmem_upload_needs_flush(uint32_t addr) const
+static bool phobosRangesOverlap(uint32_t a_start, uint32_t a_size,
+                                uint32_t b_start, uint32_t b_size,
+                                uint32_t mask)
 {
-	// Not perfect, since TMEM upload could slice into framebuffer,
-	// but I doubt this will be an issue (famous last words ...)
+	if (a_size == 0 || b_size == 0)
+		return false;
+
+	uint32_t mod = mask + 1u;
+	if (a_size >= mod || b_size >= mod)
+		return true;
+
+	a_start &= mask;
+	b_start &= mask;
+	uint32_t a_end = a_start + a_size;
+	uint32_t b_end = b_start + b_size;
+
+	auto overlap = [](uint32_t as, uint32_t ae, uint32_t bs, uint32_t be) {
+		return as < be && bs < ae;
+	};
+
+	if (a_end <= mod && b_end <= mod)
+		return overlap(a_start, a_end, b_start, b_end);
+	if (a_end > mod && b_end <= mod)
+		return overlap(a_start, mod, b_start, b_end) || overlap(0, a_end - mod, b_start, b_end);
+	if (a_end <= mod && b_end > mod)
+		return overlap(a_start, a_end, b_start, mod) || overlap(a_start, a_end, 0, b_end - mod);
+	return overlap(a_start, mod, b_start, mod) || overlap(a_start, mod, 0, b_end - mod) ||
+	       overlap(0, a_end - mod, b_start, mod) || overlap(0, a_end - mod, 0, b_end - mod);
+}
+
+bool Renderer::tmem_upload_needs_flush(uint32_t addr, uint32_t size) const
+{
+	uint32_t mask = rdram_size - 1u;
 
 	if (fb.color_write_pending)
 	{
-		uint32_t offset = (addr - fb.addr) & (rdram_size - 1);
 		uint32_t pending_pixels = fb.deduced_height * fb.width;
-
+		uint32_t bytes_per_pixel;
 		switch (fb.fmt)
 		{
-		case FBFormat::RGBA5551:
-		case FBFormat::I8:
-			offset >>= 1;
+		case FBFormat::RGBA8888:
+			bytes_per_pixel = 4;
 			break;
 
-		case FBFormat::RGBA8888:
-			offset >>= 2;
+		case FBFormat::RGBA5551:
+		case FBFormat::IA88:
+			bytes_per_pixel = 2;
 			break;
 
 		default:
+			// Matches get_byte_size_for_bound_color_framebuffer().
+			bytes_per_pixel = 1;
 			break;
 		}
 
-		if (offset < pending_pixels)
+		if (phobosRangesOverlap(addr, size, fb.addr, pending_pixels * bytes_per_pixel, mask))
 		{
 			//LOGI("Flushing render pass due to coherent TMEM fetch from color buffer.\n");
 			return true;
@@ -3110,11 +3274,8 @@ bool Renderer::tmem_upload_needs_flush(uint32_t addr) const
 
 	if (fb.depth_write_pending)
 	{
-		uint32_t offset = (addr - fb.depth_addr) & (rdram_size - 1);
 		uint32_t pending_pixels = fb.deduced_height * fb.width;
-		offset >>= 1;
-
-		if (offset < pending_pixels)
+		if (phobosRangesOverlap(addr, size, fb.depth_addr, pending_pixels * 2, mask))
 		{
 			//LOGI("Flushing render pass due to coherent TMEM fetch from depth buffer.\n");
 			return true;
@@ -3135,45 +3296,48 @@ void Renderer::load_tile(uint32_t tile, const LoadTileInfo &info)
 		}
 	}
 
-	if (tmem_upload_needs_flush(info.tex_addr))
-		flush_queues();
-
 	// Detect noop cases.
+	unsigned pixel_count;
+	unsigned offset_pixels;
 	if (info.mode != UploadMode::Block)
 	{
 		if ((info.thi >> 2) < (info.tlo >> 2))
 			return;
 
-		unsigned pixel_count = (((info.shi >> 2) - (info.slo >> 2)) + 1) & 0xfff;
-		if (!pixel_count)
+		unsigned width_pixels = (((info.shi >> 2) - (info.slo >> 2)) + 1) & 0xfff;
+		if (!width_pixels)
 			return;
+
+		unsigned max_y = (info.thi >> 2) - (info.tlo >> 2);
+		pixel_count = max_y * info.tex_width + width_pixels;
+		offset_pixels = (info.slo >> 2) + info.tex_width * (info.tlo >> 2);
 	}
 	else
 	{
-		unsigned pixel_count = ((info.shi - info.slo) + 1) & 0xfff;
+		pixel_count = ((info.shi - info.slo) + 1) & 0xfff;
 		if (!pixel_count || pixel_count > 2048)
 			return;
+
+		offset_pixels = info.slo + info.tex_width * info.tlo;
+	}
+
+	{
+		uint32_t read_base = info.tex_addr;
+		uint32_t read_size = 1;
+		if (info.size != TextureSize::Bpp4 && !(info.mode == UploadMode::Block && info.thi != 0))
+		{
+			unsigned shift = unsigned(info.size) - 1;
+			read_size = (pixel_count << shift);
+			read_size = (read_size + 7) & ~7u;
+			read_base += offset_pixels << shift;
+		}
+		if (tmem_upload_needs_flush(read_base, read_size))
+			flush_queues();
 	}
 
 	if (!is_host_coherent)
 	{
-		unsigned pixel_count;
-		unsigned offset_pixels;
 		unsigned base_addr = info.tex_addr;
-
-		if (info.mode == UploadMode::Block)
-		{
-			pixel_count = (info.shi - info.slo + 1) & 0xfff;
-			offset_pixels = info.slo + info.tex_width * info.tlo;
-		}
-		else
-		{
-			unsigned max_x = ((info.shi >> 2) - (info.slo >> 2)) & 0xfff;
-			unsigned max_y = (info.thi >> 2) - (info.tlo >> 2);
-			pixel_count = max_y * info.tex_width + max_x + 1;
-			offset_pixels = (info.slo >> 2) + info.tex_width * (info.tlo >> 2);
-		}
-
 		unsigned byte_size = pixel_count << (unsigned(info.size) - 1);
 		byte_size = (byte_size + 7) & ~7;
 		base_addr += offset_pixels << (unsigned(info.size) - 1);

@@ -299,6 +299,11 @@ public:
 		return elements;
 	}
 
+	T *data()
+	{
+		return elements;
+	}
+
 	void reset()
 	{
 		count = 0;
@@ -346,6 +351,11 @@ public:
 		return elements;
 	}
 
+	T *data()
+	{
+		return elements;
+	}
+
 	void reset()
 	{
 		count = 0;
@@ -363,7 +373,7 @@ private:
 
 namespace Limits
 {
-constexpr unsigned MaxPrimitives = 256;
+constexpr unsigned MaxPrimitives = 512;
 constexpr unsigned MaxStaticRasterizationStates = 64;
 constexpr unsigned MaxDepthBlendStates = 64;
 constexpr unsigned MaxTileInfoStates = 256;
@@ -371,7 +381,7 @@ constexpr unsigned NumSyncStates = 256;
 constexpr unsigned MaxReadbacksInFlight = 32;
 constexpr unsigned MaxNumTiles = 8;
 constexpr unsigned MaxTMEMInstances = 256;
-constexpr unsigned MaxSpanSetups = 32 * 1024;
+constexpr unsigned MaxSpanSetups = 128 * 1024;
 constexpr unsigned MaxWidth = 1024;
 constexpr unsigned MaxHeight = 1024;
 constexpr unsigned MaxTileInstances = 0x8000;
