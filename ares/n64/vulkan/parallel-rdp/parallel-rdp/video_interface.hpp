@@ -113,6 +113,7 @@ public:
 	// by the command processor right before each scanout.
 	static constexpr unsigned RENDERED_FRAMEBUFFER_HISTORY = 8;
 	void set_rendered_framebuffers(const RenderedFramebuffer *framebuffers, unsigned count);
+	void reset_state();
 
 	void set_rdram(const Vulkan::Buffer *rdram, size_t offset, size_t size);
 	void set_hidden_rdram(const Vulkan::Buffer *hidden_rdram);
@@ -121,6 +122,7 @@ public:
 
 	Vulkan::ImageHandle scanout(VkImageLayout target_layout, const ScanoutOptions &options = {}, unsigned scale_factor = 1);
 	void scanout_memory_range(unsigned &offset, unsigned &length) const;
+	void scanout_visible_memory_range(unsigned &offset, unsigned &length) const;
 	void set_shader_bank(const ShaderBank *bank);
 
 	enum PerScanlineRegisterBits

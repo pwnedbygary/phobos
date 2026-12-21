@@ -705,7 +705,4 @@ auto RDP::setMaskImage() -> void {
 
 //0x3f
 auto RDP::setColorImage() -> void {
-  // [Phobos] Diagnostics only (see rdp.hpp).
-  rdpFramebufferWidth  = set.color.width;
-  rdpFramebufferAddress = set.color.dramAddress;
 }

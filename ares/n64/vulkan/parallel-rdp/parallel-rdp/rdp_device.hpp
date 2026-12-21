@@ -130,8 +130,17 @@ public:
 
 	// Synchronization.
 	void flush();
+	void invalidate_rdram();
+	void reset_rdp_state();
+	uint64_t flush_commands_and_signal();
+	// Process all queued RDP commands into the renderer without forcing a render
+	// pass flush/signal, so multiple display lists can merge into one pass.
+	void process_pending_commands();
 	uint64_t signal_timeline();
+	uint64_t signal_timeline_submitted();
+	bool has_pending_work() const;
 	void wait_for_timeline(uint64_t index);
+	bool is_timeline_complete(uint64_t index);
 	void idle();
 	void begin_frame_context();
 

@@ -411,7 +411,39 @@ void VideoInterface::scanout_memory_range(unsigned &offset, unsigned &length) co
 	fbAddr += (x_off + y_off * fbWidth) * pixel_size;
 
 	offset = fbAddr;
-	length = (aa_height * fbWidth + aa_width) * pixel_size;
+	// extract_vram reads rows y_offset .. y_offset + aa_height - 1 with
+	// aa_width pixels per row; the last row starts (aa_height - 1) * fbWidth
+	// past the first. Do not add one extra stride row: that over-marked the
+	// memory after a framebuffer (e.g. Rogue Squadron's display list at
+	// 0x700000) as scanout-busy and caused false GPU drains.
+	length = ((aa_height - 1) * fbWidth + aa_width) * pixel_size;
+}
+
+void VideoInterface::scanout_visible_memory_range(unsigned &offset, unsigned &length) const
+{
+	auto reg = decode_vi_registers(nullptr);
+
+	if (reg.vi_offset == 0 || reg.h_res <= 0 || reg.h_start >= VI_SCANOUT_WIDTH)
+	{
+		offset = 0;
+		length = 0;
+		return;
+	}
+
+	int pixel_size = ((reg.status & VI_CONTROL_TYPE_MASK) | VI_CONTROL_TYPE_RGBA5551_BIT) == VI_CONTROL_TYPE_RGBA8888_BIT ? 4 : 2;
+	unsigned fbWidth = (unsigned)reg.vi_width;
+	unsigned fbAddr = (unsigned)reg.vi_offset & ~(pixel_size - 1);
+	int vis_width = reg.max_x + 1;
+	int vis_height = reg.max_y + 1;
+	if (vis_width <= 0 || vis_height <= 0)
+	{
+		offset = 0;
+		length = 0;
+		return;
+	}
+
+	offset = fbAddr;
+	length = ((unsigned)(vis_height - 1) * fbWidth + (unsigned)vis_width) * (unsigned)pixel_size;
 }
 
 bool VideoInterface::need_fetch_bug_emulation(const Registers &regs, unsigned scaling_factor)
@@ -1245,6 +1277,17 @@ void VideoInterface::set_rendered_framebuffers(const RenderedFramebuffer *frameb
 	rendered_framebuffer_count = std::min(count, RENDERED_FRAMEBUFFER_HISTORY);
 	for (unsigned i = 0; i < rendered_framebuffer_count; i++)
 		rendered_framebuffers[i] = framebuffers[i];
+}
+
+void VideoInterface::reset_state()
+{
+	prev_scanout_image.reset();
+	last_vi_width = 0;
+	scanouts_in_mode = 0;
+	mode_change_hold = 0;
+	mode_change_sequence = 0;
+	rendered_framebuffer_count = 0;
+	clear_per_scanline_state();
 }
 
 uint32_t VideoInterface::newest_rendered_sequence() const

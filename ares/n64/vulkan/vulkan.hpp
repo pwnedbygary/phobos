@@ -9,6 +9,7 @@ struct Vulkan {
 
   auto render() -> bool;
   auto frame() -> void;
+  auto hostRdramAccessBarrier(u32 address, u32 size, bool write) -> void;
   auto writeWord(u32 address, u32 data) -> void;
   auto scanoutAsync(bool field) -> bool;
   auto mapScanoutRead(const u8*& rgba, u32& width, u32& height) -> void;
@@ -104,6 +105,11 @@ struct Vulkan {
   // may have just been switched off).
   std::atomic<bool> asynchronousRdp = false;
   std::atomic<bool> rdpWorkPending = false;
+  std::atomic<u64> rdpPendingTimeline{0};
+  std::atomic<u64> rdpPendingEpoch{0};
+  std::atomic<u64> statBarrierRdHits{0};
+  std::atomic<u64> statBarrierWrHits{0};
+  std::atomic<u64> statBarrierDrainNs{0};
   auto drainRdp() -> void;
   // Written by the JNI thread (PhobosRunner::resetSystem) and read by the
   // emulation thread (scanoutAsync) every frame, so these must be atomic.

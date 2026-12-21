@@ -23,9 +23,19 @@ auto RDRAM::unload() -> void {
   node.reset();
 }
 
+auto RDRAM::refreshHidden() -> void {
+  if(!hidden.data) return;
+  memory::fill(hidden.data, 4_MiB, 0);
+  for(u32 address = 0; address < ram.size; address += 4) {
+    u32 value = (u32)ram.rawRead<Word>(address);
+    hidden.update<Word>(address, value);
+  }
+}
+
 auto RDRAM::power(bool reset) -> void {
   if(!reset) {
     ram.fill();
+    refreshHidden();
     u32 count = system.expansionPak ? 4 : 2;
     for(u32 n : range(4)) {
       auto& chip = chips[n];

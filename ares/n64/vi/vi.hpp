@@ -28,6 +28,9 @@ struct VI : Thread, Memory::RCP<VI> {
   auto applyOutputUpscale(u32 outputUpscale, bool supersample) -> void;
   auto active() -> bool { return io.colorDepth != 0; }
   auto fieldRate() const -> f64;
+  // Push restored VI registers into the Vulkan VideoInterface after a
+  // save-state load (serialize restores io.* directly without writeWord).
+  auto syncVulkanRegisters() -> void;
 
   //io.cpp
   auto readWord(u32 address, Thread& thread) -> u32;

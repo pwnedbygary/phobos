@@ -1233,9 +1233,13 @@ class MainViewModel(
             }
         }
 
-    fun loadState(systemName: String, romName: String, slot: Int = 0) {
+    fun loadState(systemName: String, romName: String, slot: Int = 0, onFinished: (() -> Unit)? = null) {
         viewModelScope.launch(Dispatchers.IO) {
-            performLoadState(systemName, romName, slot, announceFailure = true)
+            try {
+                performLoadState(systemName, romName, slot, announceFailure = true)
+            } finally {
+                if (onFinished != null) withContext(Dispatchers.Main) { onFinished() }
+            }
         }
     }
 

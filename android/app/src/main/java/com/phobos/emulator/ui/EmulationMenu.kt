@@ -215,7 +215,7 @@ fun EmulationMenu(
                                 touchControlsShown = settings.showTouchControls,
                                 discLabel = discLabel,
                                 onSave = { viewModel.saveState(systemName, romName, currentSlot); onResume() },
-                                onLoad = { viewModel.loadState(systemName, romName, currentSlot); onResume() },
+                                onLoad = { viewModel.loadState(systemName, romName, currentSlot, onFinished = { onResume() }) },
                                 onScreenshot = { viewModel.takeScreenshot(systemName, romName) },
                                 onToggleTouchControls = { viewModel.setShowTouchControls(!settings.showTouchControls) },
                                 onDisc = {

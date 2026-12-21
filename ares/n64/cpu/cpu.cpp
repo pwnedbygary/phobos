@@ -347,6 +347,7 @@ auto CPU::raiseCoprocessor1Exception() -> void {
 auto CPU::power(bool reset) -> void {
   Thread::reset();
   countWriteSkip = 0;
+  jitClockTarget = 0;
 
   context.endian = Context::Endian::Big;
   context.mode = Context::Mode::Kernel;

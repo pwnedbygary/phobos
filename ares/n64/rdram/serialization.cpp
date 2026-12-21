@@ -24,4 +24,5 @@ auto RDRAM::serialize(serializer& s) -> void {
     s(chip.currentControl);
     s(chip.row);
   }
+  if(s.reading()) refreshHidden();
 }

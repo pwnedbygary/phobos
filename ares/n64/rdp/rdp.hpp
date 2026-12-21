@@ -355,13 +355,6 @@ struct RDP : Thread, Memory::RCP<RDP> {
   } io{*this};
 
   n1 mapIdentityWarned;
-
-  // [Phobos] The RDP's latest SET_COLOR_IMAGE, for N64 Debug Logging probes
-  // only. Never scan out from it: under double buffering it is the back buffer,
-  // and Rogue Squadron's VI WIDTH=1024 over a 512-wide buffer is intentional
-  // (interlaced presentation), so the VI registers are authoritative.
-  u32 rdpFramebufferWidth  = 0;
-  u32 rdpFramebufferAddress = 0;
 };
 
 extern RDP rdp;

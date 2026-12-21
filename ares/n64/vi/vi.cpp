@@ -9,20 +9,6 @@ auto n64DebugLoggingEnabled() -> bool;
 
 namespace ares::Nintendo64 {
 
-// Called from parallel-RDP's op_set_color_image to publish the RDP's latest
-// color image (see rdp.hpp). Only the N64 Debug Logging coherency probe in
-// CommandProcessor::scanout reads it now: the latest color image is usually
-// the back buffer, so scanout geometry comes from the VI registers.
-auto setRdpFramebuffer(unsigned width, unsigned address) -> void {
-  rdp.rdpFramebufferWidth  = width;
-  rdp.rdpFramebufferAddress = address;
-}
-
-// Written on the RDP command thread and read on the screen thread; 32-bit
-// aligned writes are atomic on ARM64, so a torn read is impossible.
-auto rdpFramebufferWidth() -> unsigned { return rdp.rdpFramebufferWidth; }
-auto rdpFramebufferAddress() -> unsigned { return rdp.rdpFramebufferAddress; }
-
 VI vi;
 #include "io.cpp"
 #include "debugger.cpp"
@@ -225,6 +211,45 @@ auto VI::main() -> void {
 // Average field rate of the current timing registers, counted as main() steps them: a field is
 // (halfLinesPerField + 1) / 2 lines (263 progressive, 262.5 on average interlaced), each
 // quarterLineDuration + 1 VI clocks except line 1, which takes the leap pattern's value.
+auto VI::syncVulkanRegisters() -> void {
+  #if defined(VULKAN)
+  if(!vulkan.enable) return;
+  auto write = [&](u32 address, u32 data) { vulkan.writeWord(address, data); };
+  {
+    n32 data;
+    data.bit( 0, 1) = io.colorDepth;
+    data.bit( 2)    = io.gammaDither;
+    data.bit( 3)    = io.gamma;
+    data.bit( 4)    = io.divot;
+    data.bit( 5)    = io.reserved.bit(5);
+    data.bit( 6)    = io.serrate;
+    data.bit( 7)    = io.reserved.bit(7);
+    data.bit( 8, 9) = io.antialias;
+    data.bit(10,15) = io.reserved.bit(10,15);
+    write(0, data);
+  }
+  write(1, u32(io.dramAddress));
+  write(2, u32(io.width));
+  write(3, u32(io.coincidence));
+  {
+    n32 data;
+    data.bit( 0, 7) = io.hsyncWidth;
+    data.bit( 8,15) = io.colorBurstWidth;
+    data.bit(16,19) = io.vsyncWidth;
+    data.bit(20,29) = io.colorBurstHsync;
+    write(5, data);
+  }
+  write(6, u32(io.halfLinesPerField));
+  write(7, u32(io.quarterLineDuration) | (u32(io.leapPattern) << 16));
+  write(8, u32(io.hsyncLeap[0]) | (u32(io.hsyncLeap[1]) << 16));
+  write(9, u32(io.hend) | (u32(io.hstart) << 16));
+  write(10, u32(io.vend) | (u32(io.vstart) << 16));
+  write(11, u32(io.colorBurstEnd) | (u32(io.colorBurstStart) << 16));
+  write(12, u32(io.xscale) | (u32(io.xsubpixel) << 16));
+  write(13, u32(io.yscale) | (u32(io.ysubpixel) << 16));
+  #endif
+}
+
 auto VI::fieldRate() const -> f64 {
   s32 oc = overclockPercent.load();
   if(oc <= 0) oc = 100;

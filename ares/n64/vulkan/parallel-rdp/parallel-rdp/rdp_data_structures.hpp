@@ -373,7 +373,7 @@ private:
 
 namespace Limits
 {
-constexpr unsigned MaxPrimitives = 512;
+constexpr unsigned MaxPrimitives = 1024;
 constexpr unsigned MaxStaticRasterizationStates = 64;
 constexpr unsigned MaxDepthBlendStates = 64;
 constexpr unsigned MaxTileInfoStates = 256;

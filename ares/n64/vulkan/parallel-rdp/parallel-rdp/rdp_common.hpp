@@ -42,6 +42,9 @@ enum class Op
 	MetaFlush = 2,
 	MetaIdle = 3,
 	MetaSetQuirks = 4,
+	// Signal the timeline for already-submitted GPU work without flushing the
+	// renderer's open draw stream.
+	MetaSignalTimelineNoFlush = 5,
 
 	FillTriangle = 0x08,
 	FillZBufferTriangle = 0x09,

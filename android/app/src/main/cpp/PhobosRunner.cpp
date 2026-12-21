@@ -134,8 +134,8 @@ namespace ares {
   // clean and no per-second core-state reads cost CPU. Toggle ON from Settings
   // (N64 Experimental) or the pause menu when debugging freezes.
   std::atomic<bool> n64DebugLoggingAtomic{false};
-  // Accessor for the ares core files (vi.cpp, rdp_device.cpp) so the
-  // PhobosVI/PhobosRDP diagnostics are gated behind the same toggle.
+  // Accessor for the ares core files (vi.cpp) so the PhobosVI diagnostics
+  // are gated behind the same toggle.
   auto n64DebugLoggingEnabled() -> bool { return n64DebugLoggingAtomic.load(); }
   pthread_t emuThread = 0;
   std::atomic<bool> emuThreadRunning{false};
@@ -1041,8 +1041,10 @@ namespace ares {
   static auto drainN64RdpIfAsync() -> void {
     #if defined(CORE_N64)
     auto& vulkan = ::ares::Nintendo64::vulkan;
-    if (isN64VulkanSession() &&
-        (vulkan.asynchronousRdp.load() || vulkan.rdpWorkPending.load())) {
+    // Always drain N64 Vulkan work for save/load/reset: with deferred SyncFull
+    // and multiple frame contexts, rdpWorkPending can be cleared by an earlier
+    // hazard drain while later GPU work is still in flight.
+    if (isN64VulkanSession()) {
       vulkan.drainRdp();
     }
     #endif
@@ -1560,6 +1562,9 @@ namespace ares {
     u64 statPrevReadTotalNs = ::ares::Nintendo64::vulkan.statReadTotalNs.load(std::memory_order_relaxed);
     u64 statPrevLockWaitNs = ::ares::Nintendo64::vulkan.statLockWaitNs.load(std::memory_order_relaxed);
     u64 statPrevFrameWaitNs = ::ares::Nintendo64::vulkan.statFrameWaitNs.load(std::memory_order_relaxed);
+    u64 statPrevBarrierRdHits = ::ares::Nintendo64::vulkan.statBarrierRdHits.load(std::memory_order_relaxed);
+    u64 statPrevBarrierWrHits = ::ares::Nintendo64::vulkan.statBarrierWrHits.load(std::memory_order_relaxed);
+    u64 statPrevBarrierDrainNs = ::ares::Nintendo64::vulkan.statBarrierDrainNs.load(std::memory_order_relaxed);
     u64 statPrevPresentNs = n64PresentTotalNs.load(std::memory_order_relaxed);
     u64 statPrevCopyNs = n64PresentCopyNs.load(std::memory_order_relaxed);
     u64 statPrevRdpPasses1x = ::RDP::phobosRendererPerf.passes1x.load(std::memory_order_relaxed);
@@ -1801,6 +1806,9 @@ namespace ares {
               const u64 readTotalNow = vk.statReadTotalNs.load(std::memory_order_relaxed);
               const u64 lockWaitNow = vk.statLockWaitNs.load(std::memory_order_relaxed);
               const u64 frameWaitNow = vk.statFrameWaitNs.load(std::memory_order_relaxed);
+              const u64 barrierRdNow = vk.statBarrierRdHits.load(std::memory_order_relaxed);
+              const u64 barrierWrNow = vk.statBarrierWrHits.load(std::memory_order_relaxed);
+              const u64 barrierDrainNow = vk.statBarrierDrainNs.load(std::memory_order_relaxed);
               const u64 presentNow = n64PresentTotalNs.load(std::memory_order_relaxed);
               const u64 copyNow = n64PresentCopyNs.load(std::memory_order_relaxed);
               const u64 rdpPasses1xNow = ::RDP::phobosRendererPerf.passes1x.load(std::memory_order_relaxed);
@@ -1816,6 +1824,9 @@ namespace ares {
               const double readTotalMs = (readTotalNow - statPrevReadTotalNs) / nf / 1e6;
               const double lockWaitMs = (lockWaitNow - statPrevLockWaitNs) / nf / 1e6;
               const double frameWaitMs = (frameWaitNow - statPrevFrameWaitNs) / nf / 1e6;
+              const double barrierRd = (barrierRdNow - statPrevBarrierRdHits) / nf;
+              const double barrierWr = (barrierWrNow - statPrevBarrierWrHits) / nf;
+              const double barrierDrainMs = (barrierDrainNow - statPrevBarrierDrainNs) / nf / 1e6;
               const double presentMs = (presentNow - statPrevPresentNs) / nf / 1e6;
               const double copyMs = (copyNow - statPrevCopyNs) / nf / 1e6;
               const double runMs = statRunNs / nf / 1e6;
@@ -1828,7 +1839,7 @@ namespace ares {
               const double rdpPixelsUpscaled = (rdpPixelsUpscaledNow - statPrevRdpPixelsUpscaled) / nf;
               u32 scanW = 0, scanH = 0;
               vk.scanoutSize(scanW, scanH);
-              LOGI("Emulation Stats: FPS=%.1f, AvgFrameTime=%.2fms LongestFrame=%.1fms Over20ms=%u Target=%.3f linkTaken=%llu cand=%llu miss=%llu budget=%llu irq=%llu dirty=%llu p50=%.1fms p95=%.1fms p99=%.1fms scan=%ux%u run=%.2fms cpu=%.2fms syncWait=%.2fms scanWait=%.2fms scanTotal=%.2fms lockWait=%.2fms frameWait=%.2fms readWait=%.2fms readTotal=%.2fms present=%.2fms copy=%.2fms rdp1x=%.1fp/%.0ft/%.0fpx rdp4x=%.1fp/%.0ft/%.0fpx",
+              LOGI("Emulation Stats: FPS=%.1f, AvgFrameTime=%.2fms LongestFrame=%.1fms Over20ms=%u Target=%.3f linkTaken=%llu cand=%llu miss=%llu budget=%llu irq=%llu dirty=%llu p50=%.1fms p95=%.1fms p99=%.1fms scan=%ux%u run=%.2fms cpu=%.2fms syncWait=%.2fms scanWait=%.2fms scanTotal=%.2fms lockWait=%.2fms frameWait=%.2fms readWait=%.2fms readTotal=%.2fms present=%.2fms copy=%.2fms rdp1x=%.1fp/%.0ft/%.0fpx rdp4x=%.1fp/%.0ft/%.0fpx barrier=%.2f/%.2f/%.2fms",
                 (f64)currentFps, (f64)avgFrameTime / 1000.0,
                 (f64)longestFrameIntervalUs / 1000.0, slowFrames, refreshRate,
                 (unsigned long long)rc.linkTaken, (unsigned long long)rc.linkCandidates,
@@ -1838,7 +1849,8 @@ namespace ares {
                 (unsigned)scanW, (unsigned)scanH, runMs, cpuActiveMs,
                 syncMs, scanWaitMs, scanTotalMs, lockWaitMs, frameWaitMs,
                 readWaitMs, readTotalMs, presentMs, copyMs,
-                rdpPasses1x, rdpPrims1x, rdpPixels1x, rdpPassesUpscaled, rdpPrimsUpscaled, rdpPixelsUpscaled);
+                rdpPasses1x, rdpPrims1x, rdpPixels1x, rdpPassesUpscaled, rdpPrimsUpscaled, rdpPixelsUpscaled,
+                barrierRd, barrierWr, barrierDrainMs);
               statPrevSyncNs = syncNow;
               statPrevScanWaitNs = scanWaitNow;
               statPrevScanTotalNs = scanTotalNow;
@@ -1846,6 +1858,9 @@ namespace ares {
               statPrevReadTotalNs = readTotalNow;
               statPrevLockWaitNs = lockWaitNow;
               statPrevFrameWaitNs = frameWaitNow;
+              statPrevBarrierRdHits = barrierRdNow;
+              statPrevBarrierWrHits = barrierWrNow;
+              statPrevBarrierDrainNs = barrierDrainNow;
               statPrevPresentNs = presentNow;
               statPrevCopyNs = copyNow;
               statPrevRdpPasses1x = rdpPasses1xNow;
@@ -4635,6 +4650,14 @@ else if (port->type() == "Keyboard") {
     drainN64RdpIfAsync(); // in-flight GPU writes must not land in the restored RDRAM
     nall::serializer s(data.data(), data.size());
     bool result = root->unserialize(s);
+    #if defined(CORE_N64)
+    if (result && isN64VulkanSession()) {
+      // VI::serialize restores io.* directly; push the restored register
+      // state into parallel-RDP so the first scanout after load uses the
+      // restored VI origin/width/mode instead of the pre-load frame state.
+      ::ares::Nintendo64::vi.syncVulkanRegisters();
+    }
+    #endif
     auto unserializeEnd = std::chrono::steady_clock::now();
 
     auto totalEnd = std::chrono::steady_clock::now();

@@ -24,10 +24,6 @@
 #include "rdp_common.hpp"
 #include <chrono>
 
-#if defined(__ANDROID__)
-#include <android/log.h>
-#endif
-
 #ifdef __SSE2__
 #include <emmintrin.h>
 #endif
@@ -37,17 +33,6 @@
 #include "shaders/rasterizer_patched.hpp"
 #endif
 
-// Gated by the Phobos "N64 Debug Logging" toggle (defined in PhobosRunner.cpp).
-namespace ares {
-auto n64DebugLoggingEnabled() -> bool;
-// The RDP's latest color image, published for the N64 Debug Logging probes.
-// Defined in the ares N64 core (vi.cpp).
-namespace Nintendo64 {
-auto setRdpFramebuffer(unsigned width, unsigned address) -> void;
-auto rdpFramebufferWidth() -> unsigned;
-auto rdpFramebufferAddress() -> unsigned;
-}
-}
 
 using namespace Vulkan;
 
@@ -185,8 +170,15 @@ CommandProcessor::~CommandProcessor()
 
 void CommandProcessor::begin_frame_context()
 {
-	flush();
+	// Do not unconditionally flush the renderer stream here: N64 games can
+	// submit draws for the next back-buffer across the VI vstart boundary, and
+	// scanoutAsync() flushes only pending work that overlaps the scanout range.
+	// Submit any already-closed passes so scanout can consume them, while keeping
+	// the open draw stream batched for a single render pass.
+	if (!single_threaded_processing)
+		ring.kick();
 	drain_command_ring();
+	renderer.submit_closed_passes();
 	device.next_frame_context();
 }
 
@@ -289,7 +281,13 @@ void CommandProcessor::clear_buffer(Vulkan::Buffer &buffer, uint32_t value)
 
 void CommandProcessor::op_sync_full(const uint32_t *)
 {
-	renderer.flush_and_signal();
+	// [Phobos] Safe deferred SyncFull: do not flush/submit a render pass here.
+	// Games such as Factor 5 titles issue many SyncFulls inside one display
+	// list; flushing on each split a single frame into multiple 1x/4x render
+	// passes (doubling GPU work in Rogue Squadron's logo sequence). The
+	// display list's end-of-batch MetaFlush/MetaSignalTimeline flushes all
+	// accumulated draws into one render pass, while CPU/RSP RDRAM hazards are
+	// drained synchronously through the 64-byte busy maps in Vulkan.
 	commit_rendered_framebuffers();
 }
 
@@ -526,19 +524,6 @@ void CommandProcessor::op_set_color_image(const uint32_t *words)
 	// I4 color images (size 0) are never scanned out; 32-bit is 4 bytes per pixel.
 	current_color_image = { addr, width, size == 3 ? 4u : size };
 	note_frame_color_image(current_color_image);
-	// Published for the N64 Debug Logging probes only (see ares rdp.hpp).
-	::ares::Nintendo64::setRdpFramebuffer(width, addr);
-	// Diagnostic: log RDP framebuffer changes (Rogue Squadron menu investigation),
-	// gated by the Phobos N64 Debug Logging toggle. During the WIDE menu
-	// (width > 640 or addr near the VI origin) log EVERY call — the game may
-	// fire many SET_COLOR_IMAGEs per frame and the rate limit hid the real
-	// menu render target. Rate-limit normal modes to avoid log spam.
-	static uint64_t fbLogCount = 0;
-	bool wideMode = (width > 640) || (addr >= 0x700000);
-	if (::ares::n64DebugLoggingEnabled() && (wideMode || fbLogCount++ % 120 == 0 || fbLogCount < 10)) {
-		__android_log_print(ANDROID_LOG_INFO, "PhobosRDP",
-			"color_image: addr=0x%06x width=%u fmt=%u size=%u", addr, width, fmt, size);
-	}
 }
 
 void CommandProcessor::op_set_mask_image(const uint32_t *words)
@@ -999,39 +984,6 @@ void CommandProcessor::enqueue_command(unsigned num_words, const uint32_t *words
 
 void CommandProcessor::enqueue_command_direct(unsigned, const uint32_t *words)
 {
-	// [Phobos diag] Count RDP draw commands (menu render investigation): is the
-	// menu issuing triangles/rectangles that execute but output black, or are
-	// the commands not arriving at all? Gated behind the N64 Debug Logging
-	// toggle — the counter was unconditional and spammed logcat every ~3000
-	// commands even with the toggle OFF.
-	if (::ares::n64DebugLoggingEnabled())
-	{
-	static uint32_t cmdCount = 0, triCount = 0, rectCount = 0, fillCount = 0;
-	static uint32_t loadTileCount = 0, loadBlockCount = 0, texRectCount = 0;
-	static uint32_t scissorField0 = 0, scissorField1 = 0;
-	static uint32_t rectMinY = 0xffffffff, rectMaxY = 0;
-	unsigned diagOp = (words[0] >> 24) & 63;
-	if (diagOp >= 0x08 && diagOp <= 0x0f) triCount++;
-	else if (diagOp == 0x24 || diagOp == 0x25) {
-		rectCount++; texRectCount++;
-		uint32_t yl = (words[0] >> 0) & 0xfff;
-		uint32_t yh = (words[1] >> 0) & 0xfff;
-		rectMinY = std::min(rectMinY, std::min(yl, yh));
-		rectMaxY = std::max(rectMaxY, std::max(yl, yh));
-	}
-	else if (diagOp == 0x36) fillCount++;
-	else if (diagOp == 0x33) loadTileCount++;
-	else if (diagOp == 0x34) loadBlockCount++;
-	else if (diagOp == 0x29) {
-		if (words[1] & (1 << 25)) scissorField1++; else scissorField0++;
-	}
-	if (++cmdCount % 3000 == 0) {
-		__android_log_print(ANDROID_LOG_INFO, "PhobosRDP",
-			"cmds: total=%u tri=%u texrect=%u fill=%u loadTile=%u loadBlock=%u scissorF0=%u scissorF1=%u rectY=[%u..%u]",
-			cmdCount, triCount, texRectCount, fillCount, loadTileCount, loadBlockCount,
-			scissorField0, scissorField1, rectMinY == 0xffffffff ? 0 : rectMinY, rectMaxY);
-	}
-	}
 #define OP(x) &CommandProcessor::op_##x
 	using CommandFunc = void (CommandProcessor::*)(const uint32_t *words);
 	static const CommandFunc funcs[64] = {
@@ -1061,6 +1013,7 @@ void CommandProcessor::enqueue_command_direct(unsigned, const uint32_t *words)
 	{
 		renderer.flush_and_signal();
 		uint64_t val = words[1] | (uint64_t(words[2]) << 32);
+		phobosSealGpuBusyGeneration(val, true);
 		CoherencyOperation signal_op;
 		signal_op.timeline_value = val;
 		timeline_worker.push(std::move(signal_op));
@@ -1070,6 +1023,19 @@ void CommandProcessor::enqueue_command_direct(unsigned, const uint32_t *words)
 	case Op::MetaFlush:
 	{
 		renderer.flush_and_signal();
+		break;
+	}
+
+	case Op::MetaSignalTimelineNoFlush:
+	{
+		renderer.submit_closed_passes();
+		uint64_t val = words[1] | (uint64_t(words[2]) << 32);
+		// Closed passes were rotated to Closed banks by flush_queues(); also
+		// seal the writer generation only if no open draws remain.
+		phobosSealGpuBusyGeneration(val, !renderer.has_pending_work());
+		CoherencyOperation signal_op;
+		signal_op.timeline_value = val;
+		timeline_worker.push(std::move(signal_op));
 		break;
 	}
 
@@ -1208,6 +1174,68 @@ void CommandProcessor::flush()
 	enqueue_command_inner(1, words);
 }
 
+void CommandProcessor::invalidate_rdram()
+{
+	renderer.invalidate_rdram();
+}
+
+void CommandProcessor::reset_rdp_state()
+{
+	renderer.reset_rdp_state();
+	vi.reset_state();
+	scissor_state = {};
+	static_state = {};
+	depth_blend = {};
+	texture_image = {};
+	current_color_image = {};
+	frame_color_image_count = 0;
+	std::lock_guard<std::mutex> holder{rendered_framebuffer_lock};
+	rendered_framebuffer_count = 0;
+	rendered_sequence = 0;
+}
+
+uint64_t CommandProcessor::flush_commands_and_signal()
+{
+	// MetaSignalTimeline flushes/submits the renderer before signaling the
+	// timeline, so no separate MetaFlush is needed here.
+	uint64_t value = signal_timeline();
+	ring.kick();
+	drain_command_ring();
+	return value;
+}
+
+void CommandProcessor::process_pending_commands()
+{
+	if (!single_threaded_processing)
+		ring.kick();
+	drain_command_ring();
+}
+
+uint64_t CommandProcessor::signal_timeline_submitted()
+{
+	timeline_value++;
+	const uint32_t words[3] = {
+		uint32_t(Op::MetaSignalTimelineNoFlush) << 24,
+		uint32_t(timeline_value),
+		uint32_t(timeline_value >> 32),
+	};
+	enqueue_command_inner(3, words);
+	if (!single_threaded_processing)
+		ring.kick();
+	drain_command_ring();
+	return timeline_value;
+}
+
+bool CommandProcessor::has_pending_work() const
+{
+	return renderer.has_pending_work();
+}
+
+bool CommandProcessor::is_timeline_complete(uint64_t index)
+{
+	return timeline_worker.poll([&]() { return thread_timeline_value >= index; });
+}
+
 uint64_t CommandProcessor::signal_timeline()
 {
 	timeline_value++;
@@ -1267,24 +1295,12 @@ Vulkan::ImageHandle CommandProcessor::scanout(const ScanoutOptions &opts, VkImag
 	{
 		unsigned offset = 0, length = 0;
 		vi.scanout_memory_range(offset, length);
-		renderer.note_scanout_range(offset, length);
-		renderer.flush_for_scanout(offset, length);
+		unsigned visible_offset = 0, visible_length = 0;
+		vi.scanout_visible_memory_range(visible_offset, visible_length);
+		renderer.note_scanout_range(visible_offset, visible_length);
+		renderer.flush_for_scanout(visible_offset, visible_length);
 		if (!is_host_coherent)
-		{
 			renderer.resolve_coherency_external(offset, length);
-			// [Phobos diag] After the coherency sync, probe the RDP framebuffer
-			// (0x790000) to see if the rendered pixels made it into RDRAM.
-			if (::ares::n64DebugLoggingEnabled()) {
-				unsigned fbw = ::ares::Nintendo64::rdpFramebufferWidth();
-				unsigned fba = ::ares::Nintendo64::rdpFramebufferAddress();
-				if (fbw && host_rdram) {
-					const uint16_t* rp = (const uint16_t*)((const uint8_t*)host_rdram + (fba >> 1));
-					__android_log_print(ANDROID_LOG_INFO, "PhobosRDP",
-						"coherency: off=0x%x len=0x%x fb=0x%06x w=%u r0=%04x r60=%04x r120=%04x",
-						offset, length, fba, fbw, rp[0], rp[fbw * 60], rp[fbw * 120]);
-				}
-			}
-		}
 	}
 	renderer.unlock_command_processing();
 

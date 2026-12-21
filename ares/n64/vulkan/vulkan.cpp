@@ -14,6 +14,11 @@ static inline auto n64NowNs() -> u64 {
 }
 
 Vulkan vulkan;
+
+auto n64MarkGpuWorkPending() -> void {
+  vulkan.rdpWorkPending.store(true, std::memory_order_release);
+}
+
 std::vector<uint8_t> Vulkan::pipelineCacheData;
 string Vulkan::pipelineCachePath;
 std::atomic<int> Vulkan::pipelineFailureCount{0};
@@ -168,6 +173,10 @@ static auto releaseHiddenRdram(Vulkan::Implementation* implementation) -> void {
 auto Vulkan::load(Node::Object object) -> bool {
   std::lock_guard<std::recursive_mutex> presentLock(scanoutPresentMutex);
   std::lock_guard<std::recursive_mutex> lock(mutex);
+  rdpWorkPending.store(false, std::memory_order_relaxed);
+  rdpPendingTimeline.store(0, std::memory_order_relaxed);
+  rdpPendingEpoch.store(0, std::memory_order_relaxed);
+  ::RDP::phobosClearGpuBusy();
   __android_log_print(ANDROID_LOG_INFO, "PhobosVulkan", "Vulkan::load called, enable = %d", vulkan.enable);
   releaseHiddenRdram(implementation);
   if (vulkan.enable) {
@@ -224,6 +233,10 @@ auto Vulkan::load(Node::Object object) -> bool {
 auto Vulkan::unload() -> void {
   std::lock_guard<std::recursive_mutex> presentLock(scanoutPresentMutex);
   std::lock_guard<std::recursive_mutex> lock(mutex);
+  rdpWorkPending.store(false, std::memory_order_relaxed);
+  rdpPendingTimeline.store(0, std::memory_order_relaxed);
+  rdpPendingEpoch.store(0, std::memory_order_relaxed);
+  ::RDP::phobosClearGpuBusy();
 
   // Before tearing down the VkDevice, try to drain any in-flight GPU work
   // with a BOUNDED wait. Destroying a device that still has pending
@@ -282,6 +295,27 @@ auto Vulkan::render() -> bool {
   std::unique_lock<std::recursive_mutex> lock(mutex);
   statLockWaitNs.fetch_add(n64NowNs() - lockStart, std::memory_order_relaxed);
   if(!implementation || !implementation->processor) return false;
+  // Retire busy-mark generations whose GPU timeline has completed. Each
+  // generation is sealed when its work is submitted, so completed frames stop
+  // triggering drains while newer open/submitted work keeps its own marks.
+  {
+    const u32 banks = ::RDP::phobosGpuBusyBankCount();
+    for(u32 bank = 0; bank < banks; bank++) {
+      const u64 timeline = ::RDP::phobosGpuBusyBankTimeline(bank);
+      if(timeline && implementation->processor->is_timeline_complete(timeline))
+        ::RDP::phobosGpuBusyRetireBank(bank);
+    }
+    if(!::RDP::phobosGpuBusyAny()) {
+      rdpPendingTimeline.store(0, std::memory_order_relaxed);
+      rdpPendingEpoch.store(0, std::memory_order_relaxed);
+      rdpWorkPending.store(false, std::memory_order_release);
+      // A concurrent command-ring mark may have published a new generation
+      // between the emptiness check and the flag clear; re-check so its
+      // pending flag is never lost.
+      if(::RDP::phobosGpuBusyAny())
+        rdpWorkPending.store(true, std::memory_order_release);
+    }
+  }
 
   static constexpr u32 commandLength[64] = {
     1, 1, 1, 1, 1, 1, 1, 1, 4, 6,12,14,12,14,20,22,
@@ -325,15 +359,18 @@ auto Vulkan::render() -> bool {
     ~CommandBatch() { processor.end_command_batch(); }
   } batch{*implementation->processor};
 
+  bool syncFullSeen = false;
+  bool partialCommand = false;
   while(queueOffset < queueSize) {
     u32 op = buffer[queueOffset * 2];
     u32 code = op >> 24 & 63;
     u32 length = commandLength[code];
 
     if(queueOffset + length > queueSize) {
-      //partial command, keep data around for next processing call
+      // Partial command: keep its words buffered for the next processing call.
       command.start = command.current = command.end;
-      return true;
+      partialCommand = true;
+      break;
     }
 
     if(code >= 8) {
@@ -341,23 +378,31 @@ auto Vulkan::render() -> bool {
     }
 
     if(::RDP::Op(code) == ::RDP::Op::SyncFull) {
-      // Synchronous (default): the DP interrupt is raised only after the GPU has
-      // finished all prior work, so the CPU never reads RDRAM the GPU is still
-      // writing. Asynchronous RDP (opt-in) skips the wait, as Mupen64Plus does
-      // with SynchronousRDP=False.
-      if(!asynchronousRdp.load(std::memory_order_relaxed)) {
-        const u64 waitStart = n64NowNs();
-        implementation->processor->wait_for_timeline(implementation->processor->signal_timeline());
-        statSyncWaitNs.fetch_add(n64NowNs() - waitStart, std::memory_order_relaxed);
-        rdpWorkPending.store(false, std::memory_order_relaxed);
-      } else {
-        rdpWorkPending.store(true, std::memory_order_relaxed);
-      }
+      // Safe deferred SyncFull: raise the DP interrupt and record that GPU work
+      // is pending. Rogue issues hundreds of small DPC_END chunks per frame
+      // without SyncFull; flushing each chunk would split its draws into
+      // hundreds of tiny render passes. Flush once at the end of a batch that
+      // actually contains SyncFull (the display list's completion), and leave
+      // SyncFull-less chunks to accumulate in parallel-RDP's renderer until
+      // then or until the frame boundary. CPU/RSP RDRAM accesses to marked
+      // busy ranges drain pending GPU work synchronously in the barrier.
+      syncFullSeen = true;
+      rdpWorkPending.store(true, std::memory_order_release);
       rdp.syncFull();
     }
 
     queueOffset += length;
   }
+
+  if(syncFullSeen && implementation && implementation->processor) {
+    // Process commands into the renderer so eager hazard ranges are recorded,
+    // but keep the render pass open until the frame boundary/scanout (or a
+    // hazard-triggered drainRdp). Rogue issues two SyncFull display lists per
+    // frame targeting the same framebuffer; flushing at each SyncFull splits
+    // them into two full-size upscaled passes.
+    implementation->processor->process_pending_commands();
+  }
+  if(partialCommand) return true;
 
   queueOffset = 0;
   queueSize = 0;
@@ -441,6 +486,21 @@ auto Vulkan::scanoutAsync(bool field) -> bool {
   if (::ares::n64DebugLoggingEnabled() && ++scanoutCountLog % 300 == 0)
     __android_log_print(ANDROID_LOG_DEBUG, "PhobosVulkan", "Vulkan::scanoutAsync triggered");
   implementation->processor->scanout_async_buffer(slot.frame, options);
+  // Scanout may flush pending renderer draws (MetaFlush/frame-boundary flush or
+  // scanout-range flush), which records new busy ranges and submits GPU work
+  // with a fence op on the timeline worker. Refresh the pending timeline so
+  // those marks can be retired once that work completes instead of staying
+  // stale because their epoch superseded the render-time snapshot.
+  if(::RDP::phobosGpuBusyEpoch.load(std::memory_order_acquire) !=
+     rdpPendingEpoch.load(std::memory_order_acquire)) {
+    // Signal timeline for already-submitted closed passes/readbacks without
+    // flushing the open renderer stream (which may hold next-frame draws).
+    const u64 value = implementation->processor->signal_timeline_submitted();
+    const u64 epoch = ::RDP::phobosGpuBusyEpoch.load(std::memory_order_acquire);
+    rdpPendingTimeline.store(value, std::memory_order_release);
+    rdpPendingEpoch.store(epoch, std::memory_order_release);
+    rdpWorkPending.store(true, std::memory_order_release);
+  }
   implementation->scanoutLatest = slotIndex;
   statScanoutTotalNs.fetch_add(n64NowNs() - scanoutStart, std::memory_order_relaxed);
   implementation->scanoutCount++;
@@ -533,9 +593,50 @@ auto Vulkan::endScanout() -> void {
 
 auto Vulkan::drainRdp() -> void {
   std::lock_guard<std::recursive_mutex> lock(mutex);
-  if(!implementation || !implementation->processor) return;
-  implementation->processor->wait_for_timeline(implementation->processor->signal_timeline());
-  rdpWorkPending.store(false, std::memory_order_relaxed);
+  if(!implementation || !implementation->processor) {
+    ::RDP::phobosClearGpuBusy();
+    rdpWorkPending.store(false, std::memory_order_relaxed);
+    rdpPendingTimeline.store(0, std::memory_order_relaxed);
+    rdpPendingEpoch.store(0, std::memory_order_relaxed);
+    return;
+  }
+  auto* processor = implementation->processor;
+  // Always flush/signal a fresh timeline and wait for it: an older stored
+  // timeline may already be complete while newer unflushed renderer work or
+  // coherency readbacks (submitted without a signal) are still outstanding.
+  // The signal op is queued after all earlier fence/copy ops on timeline_worker,
+  // so waiting this value also waits every earlier GPU readback into host RDRAM.
+  const u64 value = processor->flush_commands_and_signal();
+  if(!processor->is_timeline_complete(value))
+    processor->wait_for_timeline(value);
+  ::RDP::phobosClearGpuBusy();
+  rdpPendingTimeline.store(0, std::memory_order_relaxed);
+  rdpPendingEpoch.store(0, std::memory_order_relaxed);
+  rdpWorkPending.store(false, std::memory_order_release);
+}
+
+auto Vulkan::hostRdramAccessBarrier(u32 address, u32 size, bool write) -> void {
+  if(!rdpWorkPending.load(std::memory_order_acquire)) return;
+  u32 total = (u32)rdram.ram.size;
+  if(!total) return;
+  int map = 0;
+  if(::RDP::phobosGpuBusyRangeHit(::RDP::PhobosBusyMap::WriteRdram, address, size, total)) map = 1;
+  else if(write && ::RDP::phobosGpuBusyRangeHit(::RDP::PhobosBusyMap::ReadRdram, address, size, total)) map = 2;
+  else if(total >= 2048u) {
+    u32 hstart = address >> 1;
+    u32 hend = (address + size - 1u) >> 1;
+    u32 hsize = hend - hstart + 1u;
+    if(::RDP::phobosGpuBusyRangeHit(::RDP::PhobosBusyMap::WriteHidden, hstart, hsize, total >> 1)) map = 3;
+    else if(write && ::RDP::phobosGpuBusyRangeHit(::RDP::PhobosBusyMap::ReadHidden, hstart, hsize, total >> 1)) map = 4;
+  }
+  const bool hit = map != 0;
+  if(hit) {
+    if(write) statBarrierWrHits.fetch_add(1, std::memory_order_relaxed);
+    else statBarrierRdHits.fetch_add(1, std::memory_order_relaxed);
+    const u64 waitStart = n64NowNs();
+    drainRdp();
+    statBarrierDrainNs.fetch_add(n64NowNs() - waitStart, std::memory_order_relaxed);
+  }
 }
 
 auto Vulkan::applyUpscaleSettings(u32 requestedInternal, bool requestedSupersample) -> bool {
@@ -562,7 +663,12 @@ auto Vulkan::applyUpscaleSettings(u32 requestedInternal, bool requestedSupersamp
   // wait for the last scanout copy before touching the processor or its scanout
   // resources. Bounded waits keep a wedged Turnip fence from wedging the thread.
   implementation->processor->wait_for_timeline(implementation->processor->signal_timeline());
+  ::RDP::phobosClearGpuBusy();
   rdpWorkPending.store(false, std::memory_order_relaxed);
+  rdpPendingTimeline.store(0, std::memory_order_relaxed);
+  rdpPendingEpoch.store(0, std::memory_order_relaxed);
+  implementation->queueSize = 0;
+  implementation->queueOffset = 0;
   bool gpuHealthy = waitScanoutSlots(implementation, 2'000'000'000ull);
   if(!gpuHealthy) {
     __android_log_print(ANDROID_LOG_WARN, "PhobosVulkan",
@@ -698,13 +804,38 @@ auto Vulkan::setSkipIdleOnDestroy(bool skip) -> void {
 }
 
 auto Vulkan::resetScanoutFence() -> void {
+  std::lock_guard<std::recursive_mutex> presentLock(scanoutPresentMutex);
   std::lock_guard<std::recursive_mutex> lock(mutex);
-  if (implementation) {
-    // Reset the intrusive fence pointers WITHOUT waiting. The old fences
-    // (from the pre-reset in-flight frames) may never signal on Turnip;
-    // scanout_async_buffer will replace them with fresh submissions next frame.
-    for(auto& slot : implementation->scanout) slot.frame.fence.reset();
+  if(!implementation) return;
+  // Reset/state-load path: make sure no pending RDP/readback/scanout work or
+  // stale scanout slots survive into the restored state. Bounded waits keep a
+  // wedged Turnip fence from hanging the transition.
+  if(implementation->processor) {
+    implementation->processor->wait_for_timeline(implementation->processor->signal_timeline());
+    implementation->processor->reset_rdp_state();
+    implementation->processor->invalidate_rdram();
   }
+  implementation->queueSize = 0;
+  implementation->queueOffset = 0;
+  if(!waitScanoutSlots(implementation, 100'000'000ull)) {
+    __android_log_print(ANDROID_LOG_WARN, "PhobosVulkan",
+        "Vulkan::resetScanoutFence: scanout fence timed out; dropping stale scanout");
+  }
+  rdpWorkPending.store(false, std::memory_order_relaxed);
+  rdpPendingTimeline.store(0, std::memory_order_relaxed);
+  rdpPendingEpoch.store(0, std::memory_order_relaxed);
+  ::RDP::phobosClearGpuBusy();
+  for(auto& slot : implementation->scanout) {
+    slot.frame.fence.reset();
+    slot.frame.buffer.reset();
+    slot.frame.width = 0;
+    slot.frame.height = 0;
+    slot.inUse = false;
+  }
+  implementation->scanoutLatest = 0;
+  scanoutReadBuffer.reset();
+  scanoutReadMapped = false;
+  scanoutReadSlot = -1;
 }
 
 auto Vulkan::Implementation::createProcessor(u32 internalUpscale) -> bool {

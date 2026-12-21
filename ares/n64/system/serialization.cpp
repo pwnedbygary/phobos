@@ -33,6 +33,11 @@ auto System::unserialize(serializer& s) -> bool {
 
   if(synchronize) power(/* reset = */ false);
   serialize(s, synchronize);
+  // power(false) resets the MI to default line levels; serialize() restores the
+  // saved line/mask registers and CPU pending bits independently, so rebuild the
+  // CPU's combined interrupt pending line from the restored hardware state.
+  mi.poll();
+  cpu.forceSynchronize();
   return true;
 }
 
