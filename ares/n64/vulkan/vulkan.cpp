@@ -771,10 +771,12 @@ Vulkan::Implementation::Implementation(u8* data, u32 size, const uint8_t* cacheD
   } else {
     __android_log_print(ANDROID_LOG_INFO, "PhobosVulkan", "Pipeline cache initialized (empty)");
   }
-  // 4 frame contexts: 3 in-flight + 1 spare. Reduces GPU pipeline stalls
-  // on slower hardware (e.g. stock Adreno) when frames complete out-of-order
-  // due to driver-internal async compute scheduling.
-  device.init_frame_contexts(4);
+  // Single frame context: PerFrame::begin() waits for the previous frame's
+  // fence before reusing shared RDP/scanout resources. Multiple in-flight
+  // contexts corrupt only the heavy multi-pass full-screen fade frames
+  // (Mario Tennis intro), producing bright horizontal bars. This matches
+  // Mupen64Plus' parallel integration (parallel_imp.cpp).
+  device.init_frame_contexts(1);
 
   createProcessor(vulkan.internalUpscale.load());
 }
