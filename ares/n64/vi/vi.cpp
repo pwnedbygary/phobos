@@ -169,8 +169,13 @@ auto VI::main() -> void {
       if(io.vcounter == io.vstart >> 1) {
         #if defined(VULKAN)
         if (vulkan.enable) {
-          gpuOutputValid = vulkan.scanoutAsync(io.field);
+          // Begin the new frame context before submitting this frame's scanout.
+          // With a single frame context, the next frame boundary waits for
+          // the prior context's submissions; keeping scanout in the new
+          // context lets it run alongside CPU emulation instead of blocking
+          // the next frame on the scanout copy (previously frameWait ~10ms).
           vulkan.frame();
+          gpuOutputValid = vulkan.scanoutAsync(io.field);
           // Bounded diagnostic: log VI state + scanout validity ~2x/sec so we
           // can see whether Rogue Squadron's framebuffer is reachable. Remove
           // once the black-screen investigation is done.
