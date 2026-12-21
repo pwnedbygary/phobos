@@ -344,6 +344,13 @@ namespace ares {
   static std::atomic<u64> lastFrameTime{0};
   static std::atomic<f64> currentFps{0.0};
   static std::atomic<f64> avgFrameTime{0.0};
+  // N64 frontend presentation timing (screen thread, ns).
+  static std::atomic<u64> n64PresentTotalNs{0};
+  static std::atomic<u64> n64PresentCopyNs{0};
+  static inline auto n64MonoNs() -> u64 {
+    return (u64)std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+  }
   static auto lastStatsUpdateTime = std::chrono::steady_clock::now();
   // Frame-to-frame intervals (ms) for the performance HUD's frame-time graph. Written by
   // the emulation thread; getFrameTimes() tolerates reading an element mid-update.
@@ -1533,6 +1540,27 @@ namespace ares {
     #endif
     u32 slowFrames = 0;
     s64 longestFrameIntervalUs = 0;
+    std::array<f32, 512> statFrameTimes{};
+    u32 statFrameTimeCount = 0;
+    u64 statRunNs = 0;
+    u32 statWindowFrames = 0;
+    #if defined(CORE_N64)
+    u64 statPrevSyncNs = ::ares::Nintendo64::vulkan.statSyncWaitNs.load(std::memory_order_relaxed);
+    u64 statPrevScanWaitNs = ::ares::Nintendo64::vulkan.statScanoutWaitNs.load(std::memory_order_relaxed);
+    u64 statPrevScanTotalNs = ::ares::Nintendo64::vulkan.statScanoutTotalNs.load(std::memory_order_relaxed);
+    u64 statPrevReadWaitNs = ::ares::Nintendo64::vulkan.statReadWaitNs.load(std::memory_order_relaxed);
+    u64 statPrevReadTotalNs = ::ares::Nintendo64::vulkan.statReadTotalNs.load(std::memory_order_relaxed);
+    u64 statPrevLockWaitNs = ::ares::Nintendo64::vulkan.statLockWaitNs.load(std::memory_order_relaxed);
+    u64 statPrevFrameWaitNs = ::ares::Nintendo64::vulkan.statFrameWaitNs.load(std::memory_order_relaxed);
+    u64 statPrevPresentNs = n64PresentTotalNs.load(std::memory_order_relaxed);
+    u64 statPrevCopyNs = n64PresentCopyNs.load(std::memory_order_relaxed);
+    u64 statPrevRdpPasses1x = ::RDP::phobosRendererPerf.passes1x.load(std::memory_order_relaxed);
+    u64 statPrevRdpPassesUpscaled = ::RDP::phobosRendererPerf.passesUpscaled.load(std::memory_order_relaxed);
+    u64 statPrevRdpPrims1x = ::RDP::phobosRendererPerf.prims1x.load(std::memory_order_relaxed);
+    u64 statPrevRdpPrimsUpscaled = ::RDP::phobosRendererPerf.primsUpscaled.load(std::memory_order_relaxed);
+    u64 statPrevRdpPixels1x = ::RDP::phobosRendererPerf.pixels1x.load(std::memory_order_relaxed);
+    u64 statPrevRdpPixelsUpscaled = ::RDP::phobosRendererPerf.pixelsUpscaled.load(std::memory_order_relaxed);
+    #endif
 
     // Absolute frame deadline for pacing (see below). Persists across the
     // loop so sleep overshoot never compounds frame-to-frame.
@@ -1601,6 +1629,8 @@ namespace ares {
           if (intervalUs > 0) playedMicros.fetch_add((u64)intervalUs, std::memory_order_relaxed);
           if (intervalUs > 20000) slowFrames++;
           longestFrameIntervalUs = std::max(longestFrameIntervalUs, intervalUs);
+          if (intervalUs > 0 && statFrameTimeCount < statFrameTimes.size())
+            statFrameTimes[statFrameTimeCount++] = (f32)intervalUs / 1000.0f;
         }
         lastFrameStart = start;
         haveLastFrameStart = true;
@@ -1643,7 +1673,11 @@ namespace ares {
                 applyPendingVideoSettings();
                 if (isN64Session()) applyPendingN64Settings();
                 if (localRoot->name() == "PlayStation Portable") applyPendingPspGraphicsSettings();
+                const auto runStart = std::chrono::steady_clock::now();
                 localRoot->run();
+                statRunNs += (u64)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - runStart).count();
+                statWindowFrames++;
                 if (localRoot->name() == "PlayStation") checkPs1MemoryCards();
                 if (ngcdLoadSpeed.load(std::memory_order_relaxed) > 1 && localRoot->name() == "Neo Geo CD") {
                     auto& cdd = ::ares::NeoGeo::cdd;
@@ -1743,12 +1777,78 @@ namespace ares {
             #if defined(CORE_N64)
             if (root && root->name() == "Nintendo 64") {
               auto& rc = ::ares::Nintendo64::cpu.recompiler;
-              LOGI("Emulation Stats: FPS=%.1f, AvgFrameTime=%.2fms LongestFrame=%.1fms Over20ms=%u Target=%.3f linkTaken=%llu cand=%llu miss=%llu budget=%llu irq=%llu dirty=%llu",
+              std::array<f32, 512> sorted = statFrameTimes;
+              std::sort(sorted.begin(), sorted.begin() + statFrameTimeCount);
+              auto pct = [&](f32 p) -> f32 {
+                if (!statFrameTimeCount) return 0.0f;
+                u32 i = std::min(statFrameTimeCount - 1, (u32)(p * (f32)statFrameTimeCount));
+                return sorted[i];
+              };
+              const f64 nf = (f64)std::max<u32>(1, statWindowFrames);
+              auto& vk = ::ares::Nintendo64::vulkan;
+              const u64 syncNow = vk.statSyncWaitNs.load(std::memory_order_relaxed);
+              const u64 scanWaitNow = vk.statScanoutWaitNs.load(std::memory_order_relaxed);
+              const u64 scanTotalNow = vk.statScanoutTotalNs.load(std::memory_order_relaxed);
+              const u64 readWaitNow = vk.statReadWaitNs.load(std::memory_order_relaxed);
+              const u64 readTotalNow = vk.statReadTotalNs.load(std::memory_order_relaxed);
+              const u64 lockWaitNow = vk.statLockWaitNs.load(std::memory_order_relaxed);
+              const u64 frameWaitNow = vk.statFrameWaitNs.load(std::memory_order_relaxed);
+              const u64 presentNow = n64PresentTotalNs.load(std::memory_order_relaxed);
+              const u64 copyNow = n64PresentCopyNs.load(std::memory_order_relaxed);
+              const u64 rdpPasses1xNow = ::RDP::phobosRendererPerf.passes1x.load(std::memory_order_relaxed);
+              const u64 rdpPassesUpscaledNow = ::RDP::phobosRendererPerf.passesUpscaled.load(std::memory_order_relaxed);
+              const u64 rdpPrims1xNow = ::RDP::phobosRendererPerf.prims1x.load(std::memory_order_relaxed);
+              const u64 rdpPrimsUpscaledNow = ::RDP::phobosRendererPerf.primsUpscaled.load(std::memory_order_relaxed);
+              const u64 rdpPixels1xNow = ::RDP::phobosRendererPerf.pixels1x.load(std::memory_order_relaxed);
+              const u64 rdpPixelsUpscaledNow = ::RDP::phobosRendererPerf.pixelsUpscaled.load(std::memory_order_relaxed);
+              const double syncMs = (syncNow - statPrevSyncNs) / nf / 1e6;
+              const double scanWaitMs = (scanWaitNow - statPrevScanWaitNs) / nf / 1e6;
+              const double scanTotalMs = (scanTotalNow - statPrevScanTotalNs) / nf / 1e6;
+              const double readWaitMs = (readWaitNow - statPrevReadWaitNs) / nf / 1e6;
+              const double readTotalMs = (readTotalNow - statPrevReadTotalNs) / nf / 1e6;
+              const double lockWaitMs = (lockWaitNow - statPrevLockWaitNs) / nf / 1e6;
+              const double frameWaitMs = (frameWaitNow - statPrevFrameWaitNs) / nf / 1e6;
+              const double presentMs = (presentNow - statPrevPresentNs) / nf / 1e6;
+              const double copyMs = (copyNow - statPrevCopyNs) / nf / 1e6;
+              const double runMs = statRunNs / nf / 1e6;
+              const double cpuActiveMs = std::max(0.0, runMs - syncMs - scanWaitMs);
+              const double rdpPasses1x = (rdpPasses1xNow - statPrevRdpPasses1x) / nf;
+              const double rdpPassesUpscaled = (rdpPassesUpscaledNow - statPrevRdpPassesUpscaled) / nf;
+              const double rdpPrims1x = (rdpPrims1xNow - statPrevRdpPrims1x) / nf;
+              const double rdpPrimsUpscaled = (rdpPrimsUpscaledNow - statPrevRdpPrimsUpscaled) / nf;
+              const double rdpPixels1x = (rdpPixels1xNow - statPrevRdpPixels1x) / nf;
+              const double rdpPixelsUpscaled = (rdpPixelsUpscaledNow - statPrevRdpPixelsUpscaled) / nf;
+              u32 scanW = 0, scanH = 0;
+              vk.scanoutSize(scanW, scanH);
+              LOGI("Emulation Stats: FPS=%.1f, AvgFrameTime=%.2fms LongestFrame=%.1fms Over20ms=%u Target=%.3f linkTaken=%llu cand=%llu miss=%llu budget=%llu irq=%llu dirty=%llu p50=%.1fms p95=%.1fms p99=%.1fms scan=%ux%u run=%.2fms cpu=%.2fms syncWait=%.2fms scanWait=%.2fms scanTotal=%.2fms lockWait=%.2fms frameWait=%.2fms readWait=%.2fms readTotal=%.2fms present=%.2fms copy=%.2fms rdp1x=%.1fp/%.0ft/%.0fpx rdp4x=%.1fp/%.0ft/%.0fpx",
                 (f64)currentFps, (f64)avgFrameTime / 1000.0,
                 (f64)longestFrameIntervalUs / 1000.0, slowFrames, refreshRate,
                 (unsigned long long)rc.linkTaken, (unsigned long long)rc.linkCandidates,
                 (unsigned long long)rc.linkAbortNoTarget, (unsigned long long)rc.linkAbortBudget,
-                (unsigned long long)rc.linkAbortIrq, (unsigned long long)rc.linkAbortDirty);
+                (unsigned long long)rc.linkAbortIrq, (unsigned long long)rc.linkAbortDirty,
+                (f64)pct(0.50f), (f64)pct(0.95f), (f64)pct(0.99f),
+                (unsigned)scanW, (unsigned)scanH, runMs, cpuActiveMs,
+                syncMs, scanWaitMs, scanTotalMs, lockWaitMs, frameWaitMs,
+                readWaitMs, readTotalMs, presentMs, copyMs,
+                rdpPasses1x, rdpPrims1x, rdpPixels1x, rdpPassesUpscaled, rdpPrimsUpscaled, rdpPixelsUpscaled);
+              statPrevSyncNs = syncNow;
+              statPrevScanWaitNs = scanWaitNow;
+              statPrevScanTotalNs = scanTotalNow;
+              statPrevReadWaitNs = readWaitNow;
+              statPrevReadTotalNs = readTotalNow;
+              statPrevLockWaitNs = lockWaitNow;
+              statPrevFrameWaitNs = frameWaitNow;
+              statPrevPresentNs = presentNow;
+              statPrevCopyNs = copyNow;
+              statPrevRdpPasses1x = rdpPasses1xNow;
+              statPrevRdpPassesUpscaled = rdpPassesUpscaledNow;
+              statPrevRdpPrims1x = rdpPrims1xNow;
+              statPrevRdpPrimsUpscaled = rdpPrimsUpscaledNow;
+              statPrevRdpPixels1x = rdpPixels1xNow;
+              statPrevRdpPixelsUpscaled = rdpPixelsUpscaledNow;
+              statFrameTimeCount = 0;
+              statRunNs = 0;
+              statWindowFrames = 0;
             } else
             #endif
             {
@@ -2296,10 +2396,12 @@ namespace ares {
     // scanoutAsync (the old N64 reset hang).
     static auto presentN64Scanout(u32* dest, u32 destStride, u32 width, u32 height) -> void {
       #if defined(CORE_N64)
+      const u64 presentStart = n64MonoNs();
       const u8* vData = nullptr;
       u32 vW = 0, vH = 0;
       u32 copyW = 0, copyH = 0;
       ::ares::Nintendo64::vulkan.mapScanoutRead(vData, vW, vH);
+      const u64 copyStart = n64MonoNs();
       if (vData) {
           copyW = std::min(width, vW);
           copyH = std::min(height, vH);
@@ -2327,7 +2429,10 @@ namespace ares {
           u32* destLine = dest + y * destStride;
           for (u32 x = y < copyH ? copyW : 0; x < width; x++) destLine[x] = 0xFF000000;
       }
+      const u64 copyEnd = n64MonoNs();
+      n64PresentCopyNs.fetch_add(copyEnd - copyStart, std::memory_order_relaxed);
       ::ares::Nintendo64::vulkan.unmapScanoutRead();
+      n64PresentTotalNs.fetch_add(n64MonoNs() - presentStart, std::memory_order_relaxed);
       #endif
     }
 

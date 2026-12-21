@@ -28,9 +28,20 @@
 #include "worker_thread.hpp"
 #include <bitset>
 #include <unordered_set>
+#include <atomic>
 
 namespace RDP
 {
+struct PhobosRendererPerf {
+	std::atomic<unsigned long long> passes1x{0};
+	std::atomic<unsigned long long> passesUpscaled{0};
+	std::atomic<unsigned long long> prims1x{0};
+	std::atomic<unsigned long long> primsUpscaled{0};
+	std::atomic<unsigned long long> pixels1x{0};
+	std::atomic<unsigned long long> pixelsUpscaled{0};
+};
+extern PhobosRendererPerf phobosRendererPerf;
+
 struct CoherencyOperation;
 
 struct SyncObject

@@ -467,6 +467,7 @@ auto System::power(bool reset) -> void {
   if (vulkan.implementation && !Vulkan::discardPipelineCache.load()) {
     _vulkanNeedsLoad = false;
   } else {
+    std::lock_guard<std::recursive_mutex> presentLock(vulkan.scanoutPresentMutex);
     std::lock_guard<std::recursive_mutex> lock(vulkan.mutex);
     Vulkan::skipCachePersist = true;
     // Do NOT force discardPipelineCache here. Unconditionally discarding on

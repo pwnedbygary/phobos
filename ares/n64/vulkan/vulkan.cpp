@@ -8,6 +8,11 @@ auto n64DebugLoggingEnabled() -> bool;
 
 namespace ares::Nintendo64 {
 
+static inline auto n64NowNs() -> u64 {
+  return (u64)std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 Vulkan vulkan;
 std::vector<uint8_t> Vulkan::pipelineCacheData;
 string Vulkan::pipelineCachePath;
@@ -118,12 +123,30 @@ struct Vulkan::Implementation {
   u32 queueSize = 0;
   u32 queueOffset = 0;
 
-  ::RDP::VIScanoutBuffer scanout;
+  struct ScanoutSlot {
+    ::RDP::VIScanoutBuffer frame;
+    bool inUse = false;
+  };
+  static constexpr u32 ScanoutSlotCount = 3;
+  ScanoutSlot scanout[ScanoutSlotCount];
+  u32 scanoutLatest = 0;
   std::mutex lock;
   std::condition_variable condition;
   u32 scanoutCount = 0;
   u32 endCount = 0;
 };
+
+static auto waitScanoutSlots(Vulkan::Implementation* implementation, u64 timeoutNs) -> bool {
+  if(!implementation) return true;
+  const u64 deadline = n64NowNs() + timeoutNs;
+  for(auto& slot : implementation->scanout) {
+    if(!slot.frame.fence) continue;
+    const u64 now = n64NowNs();
+    if(now >= deadline) return false;
+    if(!slot.frame.fence->wait_timeout(deadline - now)) return false;
+  }
+  return true;
+}
 
 // rdram.hidden.data either points into the current CommandProcessor's hidden
 // RDRAM buffer (owned by the processor) or into a standalone fallback buffer
@@ -143,6 +166,7 @@ static auto releaseHiddenRdram(Vulkan::Implementation* implementation) -> void {
 }
 
 auto Vulkan::load(Node::Object object) -> bool {
+  std::lock_guard<std::recursive_mutex> presentLock(scanoutPresentMutex);
   std::lock_guard<std::recursive_mutex> lock(mutex);
   __android_log_print(ANDROID_LOG_INFO, "PhobosVulkan", "Vulkan::load called, enable = %d", vulkan.enable);
   releaseHiddenRdram(implementation);
@@ -198,6 +222,7 @@ auto Vulkan::load(Node::Object object) -> bool {
 }
 
 auto Vulkan::unload() -> void {
+  std::lock_guard<std::recursive_mutex> presentLock(scanoutPresentMutex);
   std::lock_guard<std::recursive_mutex> lock(mutex);
 
   // Before tearing down the VkDevice, try to drain any in-flight GPU work
@@ -213,13 +238,10 @@ auto Vulkan::unload() -> void {
   // skip_idle_on_destroy so teardown never blocks on a fence that will
   // not signal, and we skip the pipeline-cache readback (which would
   // implicitly wait for that same stuck work).
-  bool gpuHealthy = true;
-  if (implementation && implementation->processor && implementation->scanout.fence) {
-    if (!implementation->scanout.fence->wait_timeout(2'000'000'000ull)) {
-      gpuHealthy = false;
-      __android_log_print(ANDROID_LOG_WARN, "PhobosVulkan",
-          "Vulkan: scanout fence timed out during unload (GPU stall). Forcing skip-idle teardown.");
-    }
+  bool gpuHealthy = waitScanoutSlots(implementation, 2'000'000'000ull);
+  if (!gpuHealthy) {
+    __android_log_print(ANDROID_LOG_WARN, "PhobosVulkan",
+        "Vulkan: scanout fence timed out during unload (GPU stall). Forcing skip-idle teardown.");
   }
   if (!gpuHealthy && implementation && implementation->processor) {
     implementation->processor->set_skip_idle_on_destroy(true);
@@ -256,7 +278,9 @@ auto Vulkan::unload() -> void {
 }
 
 auto Vulkan::render() -> bool {
-  std::lock_guard<std::recursive_mutex> lock(mutex);
+  const u64 lockStart = n64NowNs();
+  std::unique_lock<std::recursive_mutex> lock(mutex);
+  statLockWaitNs.fetch_add(n64NowNs() - lockStart, std::memory_order_relaxed);
   if(!implementation || !implementation->processor) return false;
 
   static constexpr u32 commandLength[64] = {
@@ -322,7 +346,9 @@ auto Vulkan::render() -> bool {
       // writing. Asynchronous RDP (opt-in) skips the wait, as Mupen64Plus does
       // with SynchronousRDP=False.
       if(!asynchronousRdp.load(std::memory_order_relaxed)) {
+        const u64 waitStart = n64NowNs();
         implementation->processor->wait_for_timeline(implementation->processor->signal_timeline());
+        statSyncWaitNs.fetch_add(n64NowNs() - waitStart, std::memory_order_relaxed);
         rdpWorkPending.store(false, std::memory_order_relaxed);
       } else {
         rdpWorkPending.store(true, std::memory_order_relaxed);
@@ -340,20 +366,29 @@ auto Vulkan::render() -> bool {
 }
 
 auto Vulkan::frame() -> void {
-  std::lock_guard<std::recursive_mutex> lock(mutex);
+  const u64 lockStart = n64NowNs();
+  std::unique_lock<std::recursive_mutex> lock(mutex);
+  statLockWaitNs.fetch_add(n64NowNs() - lockStart, std::memory_order_relaxed);
   if(!implementation || !implementation->processor) return;
+  const u64 frameStart = n64NowNs();
   implementation->processor->begin_frame_context();
+  statFrameWaitNs.fetch_add(n64NowNs() - frameStart, std::memory_order_relaxed);
 }
 
 auto Vulkan::writeWord(u32 address, u32 data) -> void {
-  std::lock_guard<std::recursive_mutex> lock(mutex);
+  const u64 lockStart = n64NowNs();
+  std::unique_lock<std::recursive_mutex> lock(mutex);
+  statLockWaitNs.fetch_add(n64NowNs() - lockStart, std::memory_order_relaxed);
   if(!implementation || !implementation->processor) return;
   implementation->processor->set_vi_register(::RDP::VIRegister(address), data);
 }
 
 auto Vulkan::scanoutAsync(bool field) -> bool {
-  std::lock_guard<std::recursive_mutex> lock(mutex);
+  const u64 lockStart = n64NowNs();
+  std::unique_lock<std::recursive_mutex> lock(mutex);
+  statLockWaitNs.fetch_add(n64NowNs() - lockStart, std::memory_order_relaxed);
   if(!implementation || !implementation->processor) return false;
+  const u64 scanoutStart = n64NowNs();
 
   implementation->processor->set_vi_register(::RDP::VIRegister::VCurrentLine, field);
 
@@ -375,55 +410,116 @@ auto Vulkan::scanoutAsync(bool field) -> bool {
   }
 
 
-  if(implementation->scanout.fence) {
+  // Rotate through scanout host buffers so the screen thread can wait/copy one
+  // frame without blocking emulation or having the next frame overwrite it.
+  u32 slotIndex = (implementation->scanoutLatest + 1) % Implementation::ScanoutSlotCount;
+  for(u32 n = 0; n < Implementation::ScanoutSlotCount; n++) {
+    const u32 candidate = (slotIndex + n) % Implementation::ScanoutSlotCount;
+    if(!implementation->scanout[candidate].inUse) {
+      slotIndex = candidate;
+      break;
+    }
+  }
+  auto& slot = implementation->scanout[slotIndex];
+  if(slot.frame.fence) {
     // Bounded wait: after a reset, the fence may be from the frame that was
     // in flight when the reset fired, and Turnip can fail to signal it. A
     // hard wait() here would hang the emulation thread forever (black
     // screen, ~500ms fence timeout loop = ~2 fps). If it doesn't signal in
     // 100ms, drop the stale frame and let scanout_async_buffer submit a
     // fresh one on the current device.
-    if (!implementation->scanout.fence->wait_timeout(100'000'000ull)) {
+    const u64 waitStart = n64NowNs();
+    if (!slot.frame.fence->wait_timeout(100'000'000ull)) {
       __android_log_print(ANDROID_LOG_WARN, "PhobosVulkan",
           "Vulkan::scanoutAsync: previous scanout fence timed out; dropping stale frame");
     }
+    statScanoutWaitNs.fetch_add(n64NowNs() - waitStart, std::memory_order_relaxed);
   }
   // Gated behind the N64 Debug Logging toggle (consistent with all other
   // Phobos diag) — 1 log per 300 scanouts when enabled.
   static int scanoutCountLog = 0;
   if (::ares::n64DebugLoggingEnabled() && ++scanoutCountLog % 300 == 0)
     __android_log_print(ANDROID_LOG_DEBUG, "PhobosVulkan", "Vulkan::scanoutAsync triggered");
-  implementation->processor->scanout_async_buffer(implementation->scanout, options);
+  implementation->processor->scanout_async_buffer(slot.frame, options);
+  implementation->scanoutLatest = slotIndex;
+  statScanoutTotalNs.fetch_add(n64NowNs() - scanoutStart, std::memory_order_relaxed);
   implementation->scanoutCount++;
   return true;
 }
 
 auto Vulkan::mapScanoutRead(const u8*& rgba, u32& width, u32& height) -> void {
-  // Acquire and hold the lock until unmapScanoutRead() so the implementation
-  // (and its scanout buffer) cannot be destroyed while we are reading it.
-  if(!scanoutLock.owns_lock()) scanoutLock = std::unique_lock<std::recursive_mutex>(mutex);
-  if(!implementation || !implementation->scanout.fence || !implementation->scanout.width || !implementation->scanout.height) {
-    rgba = nullptr;
-    width = 0;
-    height = 0;
-  } else {
-    // Bounded wait for the same reason as scanoutAsync: after a reset the
-    // fence may never signal on Turnip. If it times out, present a blank
-    // frame instead of wedging the screen thread (which holds vulkan.mutex
-    // via scanoutLock and would block every subsequent Vulkan load).
-    if (implementation->scanout.fence->wait_timeout(100'000'000ull)) {
-      rgba = (const u8*)implementation->device.map_host_buffer(*implementation->scanout.buffer, ::Vulkan::MEMORY_ACCESS_READ_BIT);
-      width = implementation->scanout.width;
-      height = implementation->scanout.height;
+  const u64 readStart = n64NowNs();
+  rgba = nullptr;
+  width = 0;
+  height = 0;
+  // The presentation lock protects the implementation and the chosen scanout
+  // slot from teardown/reuse until unmapScanoutRead(). The regular `mutex` is
+  // only held while snapshotting and mapping, never across the GPU fence wait,
+  // so emulation/render submission can continue in parallel.
+  if(!scanoutLock.owns_lock())
+    scanoutLock = std::unique_lock<std::recursive_mutex>(scanoutPresentMutex);
+  scanoutReadSlot = -1;
+  scanoutReadMapped = false;
+  scanoutReadBuffer.reset();
+  ::Vulkan::Fence fence;
+  ::Vulkan::BufferHandle buffer;
+  u32 readWidth = 0, readHeight = 0;
+  {
+    std::lock_guard<std::recursive_mutex> lock(mutex);
+    if(implementation) {
+      const u32 index = implementation->scanoutLatest;
+      auto& slot = implementation->scanout[index];
+      if(slot.frame.fence && slot.frame.buffer && slot.frame.width && slot.frame.height) {
+        slot.inUse = true;
+        scanoutReadSlot = (s32)index;
+        scanoutReadBuffer = slot.frame.buffer;
+        buffer = slot.frame.buffer;
+        fence = slot.frame.fence;
+        readWidth = slot.frame.width;
+        readHeight = slot.frame.height;
+      }
     }
   }
+  if(fence) {
+    // Bounded wait: after a reset the fence may never signal on Turnip. If it
+    // times out, present a blank frame instead of wedging the screen thread.
+    const u64 waitStart = n64NowNs();
+    const bool signaled = fence->wait_timeout(100'000'000ull);
+    statReadWaitNs.fetch_add(n64NowNs() - waitStart, std::memory_order_relaxed);
+    if(signaled) {
+      std::lock_guard<std::recursive_mutex> lock(mutex);
+      if(implementation && buffer) {
+        rgba = (const u8*)implementation->device.map_host_buffer(*buffer, ::Vulkan::MEMORY_ACCESS_READ_BIT);
+        if(rgba) {
+          width = readWidth;
+          height = readHeight;
+          scanoutReadMapped = true;
+        }
+      }
+    }
+  }
+  statReadTotalNs.fetch_add(n64NowNs() - readStart, std::memory_order_relaxed);
 }
 
 auto Vulkan::unmapScanoutRead() -> void {
-  if(implementation && implementation->scanout.buffer) {
-    implementation->device.unmap_host_buffer(*implementation->scanout.buffer, ::Vulkan::MEMORY_ACCESS_READ_BIT);
+  if(scanoutLock.owns_lock()) {
+    if(scanoutReadMapped || scanoutReadSlot >= 0) {
+      std::lock_guard<std::recursive_mutex> lock(mutex);
+      if(implementation) {
+        if(scanoutReadMapped && scanoutReadBuffer) {
+          implementation->device.unmap_host_buffer(*scanoutReadBuffer, ::Vulkan::MEMORY_ACCESS_READ_BIT);
+        }
+        if(scanoutReadSlot >= 0 && scanoutReadSlot < (s32)Implementation::ScanoutSlotCount) {
+          implementation->scanout[scanoutReadSlot].inUse = false;
+        }
+      }
+    }
+    scanoutReadBuffer.reset();
+    scanoutReadMapped = false;
+    scanoutReadSlot = -1;
+    // Release the lock acquired by mapScanoutRead().
+    scanoutLock.unlock();
   }
-  // Release the lock acquired by mapScanoutRead().
-  if(scanoutLock.owns_lock()) scanoutLock.unlock();
 }
 
 auto Vulkan::endScanout() -> void {
@@ -444,6 +540,7 @@ auto Vulkan::drainRdp() -> void {
 
 auto Vulkan::applyUpscaleSettings(u32 requestedInternal, bool requestedSupersample) -> bool {
   requestedInternal = n64NormalizeUpscale(requestedInternal);
+  std::lock_guard<std::recursive_mutex> presentLock(scanoutPresentMutex);
   std::lock_guard<std::recursive_mutex> lock(mutex);
   if(!enable || !implementation || !implementation->processor) {
     internalUpscale.store(requestedInternal, std::memory_order_relaxed);
@@ -466,20 +563,21 @@ auto Vulkan::applyUpscaleSettings(u32 requestedInternal, bool requestedSupersamp
   // resources. Bounded waits keep a wedged Turnip fence from wedging the thread.
   implementation->processor->wait_for_timeline(implementation->processor->signal_timeline());
   rdpWorkPending.store(false, std::memory_order_relaxed);
-  bool gpuHealthy = true;
-  if(implementation->scanout.fence) {
-    if(!implementation->scanout.fence->wait_timeout(2'000'000'000ull)) {
-      gpuHealthy = false;
-      __android_log_print(ANDROID_LOG_WARN, "PhobosVulkan",
-          "Vulkan::applyUpscaleSettings: scanout fence timed out; dropping stale scanout");
-    }
+  bool gpuHealthy = waitScanoutSlots(implementation, 2'000'000'000ull);
+  if(!gpuHealthy) {
+    __android_log_print(ANDROID_LOG_WARN, "PhobosVulkan",
+        "Vulkan::applyUpscaleSettings: scanout fence timed out; dropping stale scanout");
   }
-  // Drop the old scanout buffer/fence: the next frame builds a fresh scanout
+  // Drop all old scanout buffers/fences: the next frame builds a fresh scanout
   // sized for the new output scale on the same device.
-  implementation->scanout.fence.reset();
-  implementation->scanout.buffer.reset();
-  implementation->scanout.width = 0;
-  implementation->scanout.height = 0;
+  for(auto& slot : implementation->scanout) {
+    slot.frame.fence.reset();
+    slot.frame.buffer.reset();
+    slot.frame.width = 0;
+    slot.frame.height = 0;
+    slot.inUse = false;
+  }
+  implementation->scanoutLatest = 0;
 
   const bool recreate = requestedInternal != previousInternal;
   if(recreate) {
@@ -562,25 +660,27 @@ auto Vulkan::applyUpscaleSettings(u32 requestedInternal, bool requestedSupersamp
 
 auto Vulkan::scanoutSize(u32& width, u32& height) -> bool {
   std::lock_guard<std::recursive_mutex> lock(mutex);
-  if(!implementation || !implementation->scanout.width || !implementation->scanout.height) return false;
-  width = implementation->scanout.width;
-  height = implementation->scanout.height;
+  if(!implementation) return false;
+  const auto& frame = implementation->scanout[implementation->scanoutLatest].frame;
+  if(!frame.width || !frame.height) return false;
+  width = frame.width;
+  height = frame.height;
   return true;
 }
 
 auto Vulkan::readScanout(std::vector<u32>& rgba, u32& width, u32& height) -> bool {
-  // Takes the mutex directly (not scanoutLock, which belongs to the screen
-  // thread's map/unmap pair), so it serializes with presentation and resets.
+  std::lock_guard<std::recursive_mutex> presentLock(scanoutPresentMutex);
   std::lock_guard<std::recursive_mutex> lock(mutex);
-  if(!implementation || !implementation->scanout.fence || !implementation->scanout.buffer) return false;
-  if(!implementation->scanout.width || !implementation->scanout.height) return false;
-  if(!implementation->scanout.fence->wait_timeout(100'000'000ull)) return false;
-  auto source = (const u32*)implementation->device.map_host_buffer(*implementation->scanout.buffer, ::Vulkan::MEMORY_ACCESS_READ_BIT);
+  if(!implementation) return false;
+  auto& frame = implementation->scanout[implementation->scanoutLatest].frame;
+  if(!frame.fence || !frame.buffer || !frame.width || !frame.height) return false;
+  if(!frame.fence->wait_timeout(100'000'000ull)) return false;
+  auto source = (const u32*)implementation->device.map_host_buffer(*frame.buffer, ::Vulkan::MEMORY_ACCESS_READ_BIT);
   if(!source) return false;
-  width = implementation->scanout.width;
-  height = implementation->scanout.height;
+  width = frame.width;
+  height = frame.height;
   rgba.assign(source, source + (size_t)width * height);
-  implementation->device.unmap_host_buffer(*implementation->scanout.buffer, ::Vulkan::MEMORY_ACCESS_READ_BIT);
+  implementation->device.unmap_host_buffer(*frame.buffer, ::Vulkan::MEMORY_ACCESS_READ_BIT);
   return true;
 }
 
@@ -600,11 +700,10 @@ auto Vulkan::setSkipIdleOnDestroy(bool skip) -> void {
 auto Vulkan::resetScanoutFence() -> void {
   std::lock_guard<std::recursive_mutex> lock(mutex);
   if (implementation) {
-    // Reset the intrusive fence pointer WITHOUT waiting. The old fence
-    // (from the pre-reset in-flight frame) may never signal on Turnip;
-    // scanout_async_buffer will replace it with a fresh submission next
-    // frame.
-    implementation->scanout.fence.reset();
+    // Reset the intrusive fence pointers WITHOUT waiting. The old fences
+    // (from the pre-reset in-flight frames) may never signal on Turnip;
+    // scanout_async_buffer will replace them with fresh submissions next frame.
+    for(auto& slot : implementation->scanout) slot.frame.fence.reset();
   }
 }
 

@@ -38,6 +38,8 @@
 
 namespace RDP
 {
+PhobosRendererPerf phobosRendererPerf;
+
 Renderer::Renderer(CommandProcessor &processor_)
 	: processor(processor_)
 {
@@ -2228,6 +2230,12 @@ void Renderer::submit_render_pass(Vulkan::CommandBuffer &cmd)
 	bool need_submit = need_render_pass || need_tmem_upload;
 	if (!need_submit)
 		return;
+	if (need_render_pass)
+	{
+		phobosRendererPerf.passes1x.fetch_add(1, std::memory_order_relaxed);
+		phobosRendererPerf.prims1x.fetch_add(stream.triangle_setup.size(), std::memory_order_relaxed);
+		phobosRendererPerf.pixels1x.fetch_add((unsigned long long)fb.width * fb.deduced_height, std::memory_order_relaxed);
+	}
 
 	Vulkan::QueryPoolHandle render_pass_start, render_pass_end;
 	if (caps.timestamp >= 1)
@@ -2287,6 +2295,9 @@ void Renderer::submit_render_pass(Vulkan::CommandBuffer &cmd)
 
 void Renderer::submit_render_pass_upscaled(Vulkan::CommandBuffer &cmd)
 {
+	phobosRendererPerf.passesUpscaled.fetch_add(1, std::memory_order_relaxed);
+	phobosRendererPerf.primsUpscaled.fetch_add(stream.triangle_setup.size(), std::memory_order_relaxed);
+	phobosRendererPerf.pixelsUpscaled.fetch_add((unsigned long long)fb.width * fb.deduced_height * caps.upscaling * caps.upscaling, std::memory_order_relaxed);
 	cmd.begin_region("render-pass-upscaled");
 	Vulkan::QueryPoolHandle start_ts, end_ts;
 	if (caps.timestamp >= 1)

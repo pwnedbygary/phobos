@@ -72,16 +72,20 @@ struct Vulkan {
   // fences that never signal, deadlocking the emulation thread.
   static std::atomic<bool> discardPipelineCache;
 
-  // Serializes access to `implementation` (and its scanout buffer) between the
-  // emulation thread (load/unload/render/scanoutAsync/...) and the video screen
-  // thread (VI::refresh, platform->video).
-  //
-  // mapScanoutRead() acquires this lock and holds it until unmapScanoutRead(),
-  // so the implementation (and its mapped scanout buffer) cannot be destroyed
-  // by a concurrent reset (System::power -> vulkan.unload/load) while the
-  // screen thread is copying pixels out of it.
+  // Serializes access to `implementation` (and its command/scanout state)
+  // between the emulation thread (load/unload/render/scanoutAsync/...) and the
+  // video screen thread (VI::refresh, platform->video).
   std::recursive_mutex mutex;
+  // Serializes scanout presentation against implementation teardown/recreation
+  // (load/unload/applyUpscaleSettings). The screen thread holds this across
+  // mapScanoutRead()/unmapScanoutRead(), but releases `mutex` while waiting on
+  // the GPU scanout fence so emulation can keep submitting RDP work. Lock
+  // order: scanoutPresentMutex before mutex.
+  std::recursive_mutex scanoutPresentMutex;
   std::unique_lock<std::recursive_mutex> scanoutLock;
+  ::Vulkan::BufferHandle scanoutReadBuffer;
+  bool scanoutReadMapped = false;
+  s32 scanoutReadSlot = -1;
 
   bool enable = true;
   // [Phobos] Set by the Android frontend, which presents the scanout buffer
@@ -108,6 +112,15 @@ struct Vulkan {
   std::atomic<u32>  internalUpscale = 1;  //1, 2, 4, 8
   std::atomic<bool> supersampleScanout = false;
   std::atomic<u32>  outputUpscale = 1;
+
+  // [Phobos] Lightweight timing counters for Emulation Stats (ns, monotonic).
+  std::atomic<u64> statSyncWaitNs{0};
+  std::atomic<u64> statScanoutWaitNs{0};
+  std::atomic<u64> statScanoutTotalNs{0};
+  std::atomic<u64> statReadWaitNs{0};
+  std::atomic<u64> statReadTotalNs{0};
+  std::atomic<u64> statLockWaitNs{0};
+  std::atomic<u64> statFrameWaitNs{0};
 };
 
 extern Vulkan vulkan;
