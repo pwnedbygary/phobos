@@ -2880,15 +2880,12 @@ void Renderer::resolve_coherency_host_to_gpu(Vulkan::CommandBuffer &cmd)
 				                          ImplementationConstants::IncoherentPageSize * index,
 				                          ImplementationConstants::IncoherentPageSize * count);
 
-				mapped_rdram = device->map_host_buffer(*rdram, Vulkan::MEMORY_ACCESS_WRITE_BIT,
-				                                       ImplementationConstants::IncoherentPageSize * index + rdram_size,
-				                                       ImplementationConstants::IncoherentPageSize * count);
-
-				memset(mapped_rdram, 0, ImplementationConstants::IncoherentPageSize * count);
-
-				device->unmap_host_buffer(*rdram, Vulkan::MEMORY_ACCESS_WRITE_BIT,
-				                          ImplementationConstants::IncoherentPageSize * index + rdram_size,
-				                          ImplementationConstants::IncoherentPageSize * count);
+				// Clear the write mask on the GPU in command-stream order instead of
+				// memsetting the mapped mask region from the CPU. CPU writes to the
+				// shared RDRAM allocation while GPU work is still in flight can race
+				// with in-flight submissions on Turnip's host-mapped cached path.
+				for (unsigned i = 0; i < count; i++)
+					to_clear_write_mask.push_back(index + i);
 			});
 			direct = 0;
 		}
