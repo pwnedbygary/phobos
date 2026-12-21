@@ -1267,6 +1267,7 @@ Vulkan::ImageHandle CommandProcessor::scanout(const ScanoutOptions &opts, VkImag
 	{
 		unsigned offset = 0, length = 0;
 		vi.scanout_memory_range(offset, length);
+		renderer.note_scanout_range(offset, length);
 		renderer.flush_for_scanout(offset, length);
 		if (!is_host_coherent)
 		{

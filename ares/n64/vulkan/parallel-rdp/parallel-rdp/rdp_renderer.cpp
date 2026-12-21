@@ -112,6 +112,7 @@ bool Renderer::init_renderer(const RendererOptions &options)
 		device->set_name(*span_setups, "span-setups");
 	}
 
+	upscale_fb_state.clear();
 	init_blender_lut();
 	init_buffers(options);
 	if (options.upscaling_factor > 1 && !init_internal_upscaling_factor(options))
@@ -731,6 +732,22 @@ void Renderer::flush_for_scanout(uint32_t offset, uint32_t length)
 		pending_primitives = pending;
 	}
 	assert(!stream.cmd);
+}
+
+void Renderer::note_scanout_range(uint32_t offset, uint32_t length)
+{
+	if (length == 0 || rdram_size == 0)
+		return;
+	uint32_t mask = uint32_t(rdram_size - 1u);
+	for (auto &entry : upscale_fb_state)
+	{
+		auto &state = entry.second;
+		if (state.width == 0 || state.height == 0 || state.bytes_per_pixel == 0)
+			continue;
+		uint32_t bytes = state.width * state.height * state.bytes_per_pixel;
+		if (phobosRangesOverlap(entry.first, bytes, offset, length, mask))
+			state.scanout_seen = true;
+	}
 }
 
 void Renderer::set_color_framebuffer(uint32_t addr, uint32_t width, FBFormat fmt)
@@ -2277,6 +2294,41 @@ void Renderer::submit_depth_blend(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &tm
 	cmd.end_region();
 }
 
+bool Renderer::can_skip_upscaled_native() const
+{
+	if (caps.super_sample_readback || fb.width == 0 || fb.deduced_height == 0 || stream.span_info_jobs.empty())
+		return false;
+	if (!should_render_upscaled())
+		return false;
+	if (fb.addr == fb.depth_addr)
+		return false;
+
+	size_t count = stream.triangle_setup.size();
+	auto *tris = stream.triangle_setup.data();
+	auto *indices = stream.state_indices.data();
+	auto *states = stream.static_raster_state_cache.data();
+	auto *blends = stream.depth_blend_state_cache.data();
+	for (size_t i = 0; i < count; i++)
+	{
+		const auto &setup = tris[i];
+		// Native-resolution primitives (texture/fill rectangles) evaluate
+		// shading once per N64 pixel and replicate to the 4x grid. The 1x
+		// pass already computes that result; leave the reference stale so the
+		// next upscaled pass or scanout Pre update materializes the changed
+		// words in the upscaled domain, instead of running a full 4x
+		// rasterize/depth-blend pass here.
+		if ((setup.flags & TRIANGLE_SETUP_DISABLE_UPSCALING_BIT) == 0)
+			return false;
+		const auto &st = states[indices[i].static_index];
+		if ((st.flags & RASTERIZATION_COPY_BIT) != 0)
+			return false;
+		const auto &db = blends[indices[i].depth_blend_index];
+		if ((db.flags & DEPTH_BLEND_DEPTH_UPDATE_BIT) != 0)
+			return false;
+	}
+	return true;
+}
+
 void Renderer::submit_render_pass(Vulkan::CommandBuffer &cmd)
 {
 	bool need_render_pass = fb.width != 0 && fb.deduced_height != 0 && !stream.span_info_jobs.empty();
@@ -2304,7 +2356,7 @@ void Renderer::submit_render_pass(Vulkan::CommandBuffer &cmd)
 	{
 		submit_span_setup_jobs(cmd, false);
 		submit_tile_binning_combined(cmd, false);
-		if (caps.upscaling > 1)
+		if (caps.upscaling > 1 && render_pass_is_upscaled())
 			submit_update_upscaled_domain(cmd, ResolveStage::Pre);
 	}
 
@@ -2564,6 +2616,7 @@ void Renderer::reset_context()
 	fb.deduced_height = 0;
 	fb.color_write_pending = false;
 	fb.depth_write_pending = false;
+	pass_skip_upscaled = false;
 
 	stream.tmem_upload_infos.clear();
 }
@@ -3001,6 +3054,22 @@ void Renderer::flush_queues()
 	uint32_t orig_depth_addr = fb.depth_addr;
 	uint32_t y_shift_lines = 0;
 
+	// Track render targets to identify off-screen/scratch framebuffers that
+	// are never scanned out. Their upscaled color/depth output is not read by
+	// anything (texture loads and CPU readback use the 1x RDRAM domain), so
+	// the 4x rasterization/clear passes are redundant GPU work.
+	if (fb.width != 0 && fb.deduced_height != 0 && !stream.span_info_jobs.empty() && rdram_size != 0)
+	{
+		uint32_t bpp = fb.fmt == FBFormat::RGBA8888 ? 4u : (fb.fmt == FBFormat::RGBA5551 || fb.fmt == FBFormat::IA88) ? 2u : 1u;
+		uint32_t key = fb.addr & uint32_t(rdram_size - 1u);
+		auto &state = upscale_fb_state[key];
+		state.width = fb.width;
+		if (fb.deduced_height > state.height)
+			state.height = fb.deduced_height;
+		state.bytes_per_pixel = bpp;
+		state.passes++;
+	}
+
 	// [Phobos] Trim empty top lines from upscaled render passes. Round to 4-line
 	// boundaries to preserve dither/interlace phase; disable when noise is used.
 	if (fb.width != 0 && fb.deduced_height != 0 && !stream.span_info_jobs.empty() &&
@@ -3072,6 +3141,10 @@ void Renderer::flush_queues()
 		fb.depth_addr += y_shift_lines * fb.width * 2u;
 		fb.deduced_height -= y_shift_lines;
 	}
+
+	pass_skip_upscaled = false;
+	if (caps.upscaling > 1)
+		pass_skip_upscaled = can_skip_upscaled_native();
 
 	if (!is_host_coherent)
 	{
@@ -3153,18 +3226,31 @@ bool Renderer::render_pass_is_upscaled() const
 		return true;
 
 	bool need_render_pass = fb.width != 0 && fb.deduced_height != 0 && !stream.span_info_jobs.empty();
-	return need_render_pass && should_render_upscaled();
+	return need_render_pass && !pass_skip_upscaled && should_render_upscaled();
 }
 
 bool Renderer::should_render_upscaled() const
 {
 	if (caps.upscaling > 1)
 	{
-		// A heuristic. There is no point to render upscaled for purely off-screen passes.
-		// We should ideally only upscale the final pass which hits screen.
-		// From a heuristic point-of-view we expect only 16-bit/32-bit frame buffers to be relevant,
-		// and only frame buffers with at least 256 pixels.
-		return (fb.fmt == FBFormat::RGBA5551 || fb.fmt == FBFormat::RGBA8888) && fb.width >= 256;
+		// Only 16-bit/32-bit frame buffers with at least 256 pixels are
+		// candidates for internal upscaling.
+		if (!((fb.fmt == FBFormat::RGBA5551 || fb.fmt == FBFormat::RGBA8888) && fb.width >= 256))
+			return false;
+
+		// After a few passes, skip upscaling for targets that have never been
+		// observed in a VI scanout range. These are off-screen/scratch buffers
+		// (e.g. Mario Tennis' 0x400 fade/scratch target); the 1x pass still
+		// updates host RDRAM for texture loads and CPU reads, so 4x output for
+		// this target is never consumed. Never skip super-sampled readback.
+		if (!caps.super_sample_readback && rdram_size != 0)
+		{
+			uint32_t key = fb.addr & uint32_t(rdram_size - 1u);
+			auto it = upscale_fb_state.find(key);
+			if (it != upscale_fb_state.end() && !it->second.scanout_seen && it->second.passes > 8)
+				return false;
+		}
+		return true;
 	}
 	else
 		return false;

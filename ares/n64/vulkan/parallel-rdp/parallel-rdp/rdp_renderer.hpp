@@ -28,6 +28,7 @@
 #include "worker_thread.hpp"
 #include <bitset>
 #include <unordered_set>
+#include <unordered_map>
 #include <atomic>
 
 namespace RDP
@@ -155,6 +156,7 @@ public:
 	void notify_idle_command_thread();
 	void flush_and_signal();
 	void flush_for_scanout(uint32_t offset, uint32_t length);
+	void note_scanout_range(uint32_t offset, uint32_t length);
 
 	int resolve_shader_define(const char *name, const char *define) const;
 
@@ -338,6 +340,17 @@ private:
 
 	bool tmem_upload_needs_flush(uint32_t addr, uint32_t size) const;
 
+	struct UpscaleFbState
+	{
+		unsigned passes = 0;
+		unsigned width = 0;
+		unsigned height = 0;
+		unsigned bytes_per_pixel = 0;
+		bool scanout_seen = false;
+	};
+	std::unordered_map<uint32_t, UpscaleFbState> upscale_fb_state;
+	bool pass_skip_upscaled = false;
+	bool can_skip_upscaled_native() const;
 	bool render_pass_is_upscaled() const;
 	bool should_render_upscaled() const;
 
