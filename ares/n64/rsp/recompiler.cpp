@@ -561,12 +561,20 @@ auto RSP::Recompiler::emit(u12 address, bool callInstructionPrologue) -> Block* 
 //multiply and multiply-accumulate instructions run as inline NEON on arm64 (vu-neon.hpp)
 #if defined(ARCHITECTURE_ARM64)
 #define callvuNeon(name) emitVuNeon(RspVuNeon::Op::name, E, Vdn, Vsn, Vtn)
+#define callvuSimple(name) emitVuNeonSimple(RspVuNeon::SimpleOp::name, E, 0, Vdn, Vsn, Vtn)
+#define callvuSimpleVMOV() emitVuNeonSimple(RspVuNeon::SimpleOp::VMOV, E, DE, Vdn, 0, Vtn)
+#define callvuSimpleVSAR() emitVuNeonSimple(RspVuNeon::SimpleOp::VSAR, E, 0, Vdn, 0, 0)
 #else
 #define callvuNeon(name) callvu(&RSP::name, mem(Vd), mem(Vs), mem(Vt))
+#define callvuSimple(name) callvu(&RSP::name, mem(Vd), mem(Vs), mem(Vt))
+#define callvuSimpleVMOV() callvu(&RSP::VMOV, mem(Vd), imm(DE), mem(Vt))
+#define callvuSimpleVSAR() callvu(&RSP::VSAR, mem(Vd), mem(Vs))
 #endif
 
 static const RspVuNeon::Layout vuNeonLayout{
-  offsetof(RSP::VU, r), offsetof(RSP::VU, acch), offsetof(RSP::VU, accm), offsetof(RSP::VU, accl)};
+  offsetof(RSP::VU, r), offsetof(RSP::VU, acch), offsetof(RSP::VU, accm), offsetof(RSP::VU, accl),
+  offsetof(RSP::VU, vcoh), offsetof(RSP::VU, vcol), offsetof(RSP::VU, vcch), offsetof(RSP::VU, vccl),
+  offsetof(RSP::VU, vce)};
 
 //Instructions whose code leaves an accumulator kept in NEON registers alone: the NEON
 //multiply-accumulate instructions, and scalar ALU instructions, which compile to register
@@ -587,7 +595,8 @@ static auto keepsAccCache(u32 instruction) -> bool {
   case 0x12:  //COP2 vector instructions emitted by callvuNeon
     if(!(instruction >> 25 & 1)) return false;
     switch(instruction & 0x3f) {
-    case 0x04: case 0x05: case 0x06: case 0x07: case 0x0c: case 0x0d: case 0x0e: case 0x0f:
+    case 0x00: case 0x01: case 0x04: case 0x05: case 0x06: case 0x07:
+    case 0x0c: case 0x0d: case 0x0e: case 0x0f:
       return true;
     }
     return false;
@@ -1381,6 +1390,12 @@ auto RSP::Recompiler::emitVU(u32 instruction) -> void {
     for(auto word : words) sljit_emit_op_custom(compiler, &word, sizeof(word));
     accCached = true;
   };
+  auto emitVuNeonSimple = [&](RspVuNeon::SimpleOp op, u32 e, u32 de, u32 vd, u32 vs, u32 vt) -> void {
+    std::vector<uint32_t> words;
+    RspVuNeon::emitSimple(words, op, e, de, vd, vs, vt,
+                          sljit_get_register_index(SLJIT_GP_REGISTER, sreg(2).fst), vuNeonLayout);
+    for(auto word : words) sljit_emit_op_custom(compiler, &word, sizeof(word));
+  };
   #endif
 
   #define E (instruction >> 7 & 15)
@@ -1388,7 +1403,21 @@ auto RSP::Recompiler::emitVU(u32 instruction) -> void {
 
   //MFC2 Rt,Vs(e)
   case 0x00: {
-    callvu(&RSP::MFC2, mem(Rt), mem(Vs));
+    if(!Rtn) return;
+    u32 vectorBase = offsetof(VU, r[0]) + Vsn * sizeof(r128);
+    u32 target = offsetof(IPU, r[0]) + Rtn * sizeof(r32);
+    if(E == 15) {
+      //byte(15) is u128[0], byte(0) wraps to u128[15]
+      mov32_u8(reg(0), mem(sreg(2), vectorBase + 15));
+      mov32_u8(reg(1), mem(sreg(2), vectorBase + 0));
+      shl32(reg(1), reg(1), imm(8));
+      or32(reg(0), reg(0), reg(1));
+      shl32(reg(0), reg(0), imm(16));
+      ashr32(reg(0), reg(0), imm(16));
+    } else {
+      mov32_s16(reg(0), mem(sreg(2), vectorBase + (14 - E)));
+    }
+    mov32(mem(sreg(1), target), reg(0));
     return;
   }
 
@@ -1410,7 +1439,15 @@ auto RSP::Recompiler::emitVU(u32 instruction) -> void {
 
   //MTC2 Rt,Vs(e)
   case 0x04: {
-    callvu(&RSP::MTC2, mem(Rt), mem(Vs));
+    u32 vectorBase = offsetof(VU, r[0]) + Vsn * sizeof(r128);
+    u32 source = offsetof(IPU, r[0]) + Rtn * sizeof(r32);
+    if(E == 15) {
+      mov32_u8(reg(0), mem(sreg(1), source + 1));
+      mov64_u8(mem(sreg(2), vectorBase), reg(0));
+    } else {
+      mov32_u16(reg(0), mem(sreg(1), source));
+      mov64_u16(mem(sreg(2), vectorBase + (14 - E)), reg(0));
+    }
     return;
   }
 
@@ -1439,13 +1476,13 @@ auto RSP::Recompiler::emitVU(u32 instruction) -> void {
 
   //VMULF Vd,Vs,Vt(e)
   case 0x00: {
-    callvu(&RSP::VMULF, mem(Vd), mem(Vs), mem(Vt));
+    callvuNeon(VMULF);
     return;
   }
 
   //VMULU Vd,Vs,Vt(e)
   case 0x01: {
-    callvu(&RSP::VMULU, mem(Vd), mem(Vs), mem(Vt));
+    callvuNeon(VMULU);
     return;
   }
 
@@ -1535,13 +1572,13 @@ auto RSP::Recompiler::emitVU(u32 instruction) -> void {
 
   //VADD Vd,Vs,Vt(e)
   case 0x10: {
-    callvu(&RSP::VADD, mem(Vd), mem(Vs), mem(Vt));
+    callvuSimple(VADD);
     return;
   }
 
   //VSUB Vd,Vs,Vt(e)
   case 0x11: {
-    callvu(&RSP::VSUB, mem(Vd), mem(Vs), mem(Vt));
+    callvuSimple(VSUB);
     return;
   }
 
@@ -1553,19 +1590,19 @@ auto RSP::Recompiler::emitVU(u32 instruction) -> void {
 
   //VABS Vd,Vs,Vt(e)
   case 0x13: {
-    callvu(&RSP::VABS, mem(Vd), mem(Vs), mem(Vt));
+    callvuSimple(VABS);
     return;
   }
 
   //VADDC Vd,Vs,Vt(e)
   case 0x14: {
-    callvu(&RSP::VADDC, mem(Vd), mem(Vs), mem(Vt));
+    callvuSimple(VADDC);
     return;
   }
 
   //VSUBC Vd,Vs,Vt(e)
   case 0x15: {
-    callvu(&RSP::VSUBC, mem(Vd), mem(Vs), mem(Vt));
+    callvuSimple(VSUBC);
     return;
   }
 
@@ -1577,7 +1614,7 @@ auto RSP::Recompiler::emitVU(u32 instruction) -> void {
 
   //VSAR Vd,Vs,E
   case 0x1d: {
-    callvu(&RSP::VSAR, mem(Vd), mem(Vs));
+    callvuSimpleVSAR();
     return;
   }
 
@@ -1589,25 +1626,25 @@ auto RSP::Recompiler::emitVU(u32 instruction) -> void {
 
   //VLT Vd,Vs,Vt(e)
   case 0x20: {
-    callvu(&RSP::VLT, mem(Vd), mem(Vs), mem(Vt));
+    callvuSimple(VLT);
     return;
   }
 
   //VEQ Vd,Vs,Vt(e)
   case 0x21: {
-    callvu(&RSP::VEQ, mem(Vd), mem(Vs), mem(Vt));
+    callvuSimple(VEQ);
     return;
   }
 
   //VNE Vd,Vs,Vt(e)
   case 0x22: {
-    callvu(&RSP::VNE, mem(Vd), mem(Vs), mem(Vt));
+    callvuSimple(VNE);
     return;
   }
 
   //VGE Vd,Vs,Vt(e)
   case 0x23: {
-    callvu(&RSP::VGE, mem(Vd), mem(Vs), mem(Vt));
+    callvuSimple(VGE);
     return;
   }
 
@@ -1631,43 +1668,43 @@ auto RSP::Recompiler::emitVU(u32 instruction) -> void {
 
   //VMRG Vd,Vs,Vt(e)
   case 0x27: {
-    callvu(&RSP::VMRG, mem(Vd), mem(Vs), mem(Vt));
+    callvuSimple(VMRG);
     return;
   }
 
   //VAND Vd,Vs,Vt(e)
   case 0x28: {
-    callvu(&RSP::VAND, mem(Vd), mem(Vs), mem(Vt));
+    callvuSimple(VAND);
     return;
   }
 
   //VNAND Vd,Vs,Vt(e)
   case 0x29: {
-    callvu(&RSP::VNAND, mem(Vd), mem(Vs), mem(Vt));
+    callvuSimple(VNAND);
     return;
   }
 
   //VOR Vd,Vs,Vt(e)
   case 0x2a: {
-    callvu(&RSP::VOR, mem(Vd), mem(Vs), mem(Vt));
+    callvuSimple(VOR);
     return;
   }
 
   //VNOR Vd,Vs,Vt(e)
   case 0x2b: {
-    callvu(&RSP::VNOR, mem(Vd), mem(Vs), mem(Vt));
+    callvuSimple(VNOR);
     return;
   }
 
   //VXOR Vd,Vs,Vt(e)
   case 0x2c: {
-    callvu(&RSP::VXOR, mem(Vd), mem(Vs), mem(Vt));
+    callvuSimple(VXOR);
     return;
   }
 
   //VNXOR Vd,Vs,Vt(e)
   case 0x2d: {
-    callvu(&RSP::VNXOR, mem(Vd), mem(Vs), mem(Vt));
+    callvuSimple(VNXOR);
     return;
   }
 
@@ -1697,7 +1734,7 @@ auto RSP::Recompiler::emitVU(u32 instruction) -> void {
 
   //VMOV Vd(de),Vt(e)
   case 0x33: {
-    callvu(&RSP::VMOV, mem(Vd), imm(DE), mem(Vt));
+    callvuSimpleVMOV();
     return;
   }
 
@@ -1986,8 +2023,20 @@ auto RSP::Recompiler::emitLWC2(u32 instruction, u32 pc, bool delaySlot, bool emi
       add64(reg(3), DmemReg, imm(address));
       add64(reg(0), sreg(2), imm(offsetof(VU, r[0]) + Vtn * sizeof(r128) + (15 - E)));
       if(E == 0) {
-        if((address & 15) == 0) callf(&RSP::fastLQV0Simd, mem(Vt), reg(3));
-        else                    callf(&RSP::fastLQVTable, imm(16 - (address & 15)), reg(0), reg(3));
+        if((address & 15) == 0) {
+          #if defined(ARCHITECTURE_ARM64)
+          add64(reg(0), sreg(2), imm(offsetof(VU, r[0]) + Vtn * sizeof(r128)));
+          std::vector<uint32_t> words;
+          RspVuNeon::emitReverseCopy(words,
+            sljit_get_register_index(SLJIT_GP_REGISTER, reg(3).fst),
+            sljit_get_register_index(SLJIT_GP_REGISTER, reg(0).fst));
+          for(auto word : words) sljit_emit_op_custom(compiler, &word, sizeof(word));
+          #else
+          callf(&RSP::fastLQV0Simd, mem(Vt), reg(3));
+          #endif
+        } else {
+          callf(&RSP::fastLQVTable, imm(16 - (address & 15)), reg(0), reg(3));
+        }
       } else {
         u32 size = 16 - (address & 15);
         if(size > 16 - E) size = 16 - E;
@@ -2009,7 +2058,18 @@ auto RSP::Recompiler::emitLWC2(u32 instruction, u32 pc, bool delaySlot, bool emi
       callf(&RSP::fastLQVTable, reg(2), reg(0), reg(3));
       auto doneFast = jump();
       setLabel(simd);
+      #if defined(ARCHITECTURE_ARM64)
+      add64(reg(0), sreg(2), imm(offsetof(VU, r[0]) + Vtn * sizeof(r128)));
+      {
+        std::vector<uint32_t> words;
+        RspVuNeon::emitReverseCopy(words,
+          sljit_get_register_index(SLJIT_GP_REGISTER, reg(3).fst),
+          sljit_get_register_index(SLJIT_GP_REGISTER, reg(0).fst));
+        for(auto word : words) sljit_emit_op_custom(compiler, &word, sizeof(word));
+      }
+      #else
       callf(&RSP::fastLQV0Simd, mem(Vt), reg(3));
+      #endif
       setLabel(doneFast);
     } else {
       and32(reg(2), reg(1), imm(0x0f));
@@ -2413,7 +2473,17 @@ auto RSP::Recompiler::emitSWC2(u32 instruction, u32 pc, bool delaySlot, bool emi
       if(size == 16) {
         add64(reg(3), DmemReg, imm(constantAddress));
         add64(reg(0), sreg(2), imm(vectorBase));
+        #if defined(ARCHITECTURE_ARM64)
+        {
+          std::vector<uint32_t> words;
+          RspVuNeon::emitReverseCopy(words,
+            sljit_get_register_index(SLJIT_GP_REGISTER, reg(0).fst),
+            sljit_get_register_index(SLJIT_GP_REGISTER, reg(3).fst));
+          for(auto word : words) sljit_emit_op_custom(compiler, &word, sizeof(word));
+        }
+        #else
         callf(&RSP::fastSQV0Simd, reg(0), reg(3));
+        #endif
       } else {
         callvu(&RSP::fastSQV, mem(Vt), imm(constantAddress));
       }
@@ -2437,7 +2507,17 @@ auto RSP::Recompiler::emitSWC2(u32 instruction, u32 pc, bool delaySlot, bool emi
     auto doneFast = jump();
     setLabel(simd);
     add64(reg(0), sreg(2), imm(vectorBase));
+    #if defined(ARCHITECTURE_ARM64)
+    {
+      std::vector<uint32_t> words;
+      RspVuNeon::emitReverseCopy(words,
+        sljit_get_register_index(SLJIT_GP_REGISTER, reg(0).fst),
+        sljit_get_register_index(SLJIT_GP_REGISTER, reg(3).fst));
+      for(auto word : words) sljit_emit_op_custom(compiler, &word, sizeof(word));
+    }
+    #else
     callf(&RSP::fastSQV0Simd, reg(0), reg(3));
+    #endif
     setLabel(doneFast);
     deferSlowPath(slow);
     return;

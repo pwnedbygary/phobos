@@ -302,7 +302,8 @@ auto Vulkan::render() -> bool {
     const u32 banks = ::RDP::phobosGpuBusyBankCount();
     for(u32 bank = 0; bank < banks; bank++) {
       const u64 timeline = ::RDP::phobosGpuBusyBankTimeline(bank);
-      if(timeline && implementation->processor->is_timeline_complete(timeline))
+      if(timeline && implementation->processor->is_timeline_complete(timeline) &&
+         ::RDP::phobosGpuBusyBankComplete(bank))
         ::RDP::phobosGpuBusyRetireBank(bank);
     }
     if(!::RDP::phobosGpuBusyAny()) {
@@ -620,23 +621,43 @@ auto Vulkan::hostRdramAccessBarrier(u32 address, u32 size, bool write) -> void {
   u32 total = (u32)rdram.ram.size;
   if(!total) return;
   int map = 0;
-  if(::RDP::phobosGpuBusyRangeHit(::RDP::PhobosBusyMap::WriteRdram, address, size, total)) map = 1;
-  else if(write && ::RDP::phobosGpuBusyRangeHit(::RDP::PhobosBusyMap::ReadRdram, address, size, total)) map = 2;
-  else if(total >= 2048u) {
-    u32 hstart = address >> 1;
-    u32 hend = (address + size - 1u) >> 1;
-    u32 hsize = hend - hstart + 1u;
-    if(::RDP::phobosGpuBusyRangeHit(::RDP::PhobosBusyMap::WriteHidden, hstart, hsize, total >> 1)) map = 3;
-    else if(write && ::RDP::phobosGpuBusyRangeHit(::RDP::PhobosBusyMap::ReadHidden, hstart, hsize, total >> 1)) map = 4;
+  if(::RDP::phobosGpuBusyRangeHit(::RDP::PhobosBusyMap::WriteRdram, address, size, total)) {
+    map = 1;
+  } else if(write && ::RDP::phobosGpuBusyRangeHit(::RDP::PhobosBusyMap::ReadRdram, address, size, total)) {
+    map = 2;
   }
-  const bool hit = map != 0;
-  if(hit) {
-    if(write) statBarrierWrHits.fetch_add(1, std::memory_order_relaxed);
-    else statBarrierRdHits.fetch_add(1, std::memory_order_relaxed);
-    const u64 waitStart = n64NowNs();
-    drainRdp();
-    statBarrierDrainNs.fetch_add(n64NowNs() - waitStart, std::memory_order_relaxed);
+  if(!map) return;
+  if(write) statBarrierWrHits.fetch_add(1, std::memory_order_relaxed);
+  else statBarrierRdHits.fetch_add(1, std::memory_order_relaxed);
+  const u64 waitStart = n64NowNs();
+  bool waited = false;
+  const auto mapKind = map == 1 ? ::RDP::PhobosBusyMap::WriteRdram : ::RDP::PhobosBusyMap::ReadRdram;
+  // Make sure every command already queued into the RDP worker has been parsed,
+  // so its busy ranges are visible before deciding which fences to wait on.
+  {
+    std::lock_guard<std::recursive_mutex> lock(mutex);
+    if(implementation && implementation->processor)
+      implementation->processor->process_pending_commands();
   }
+  bool handled = ::RDP::phobosTryWaitGpuBusyRange(mapKind, address, size, total, 2'000'000'000ull, waited);
+  if(!handled) {
+    // Pending commands can hold the hazard in the open generation. Flush them
+    // into submissions first so an upload read gets its own fence, then wait
+    // on that instead of draining the whole renderer.
+    bool flushed = false;
+    {
+      std::lock_guard<std::recursive_mutex> lock(mutex);
+      if(implementation && implementation->processor) {
+        implementation->processor->flush_commands_and_signal();
+        flushed = true;
+      }
+    }
+    if(flushed)
+      handled = ::RDP::phobosTryWaitGpuBusyRange(mapKind, address, size, total, 2'000'000'000ull, waited);
+    if(!handled) drainRdp();
+  }
+  const u64 waitNs = n64NowNs() - waitStart;
+  statBarrierDrainNs.fetch_add(waitNs, std::memory_order_relaxed);
 }
 
 auto Vulkan::applyUpscaleSettings(u32 requestedInternal, bool requestedSupersample) -> bool {

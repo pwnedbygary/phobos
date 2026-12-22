@@ -60,6 +60,11 @@ extern std::atomic<uint64_t> phobosGpuBusyEpoch;
 void phobosClearGpuBusy();
 void phobosMarkGpuBusyRange(PhobosBusyMap map, uint32_t addr, uint32_t bytes, uint32_t total_size);
 bool phobosGpuBusyRangeHit(PhobosBusyMap map, uint32_t addr, uint32_t bytes, uint32_t total_size);
+void phobosAttachGpuBusyReadFence(const Vulkan::Fence &fence);
+void phobosAttachGpuBusyWriteFence(const Vulkan::Fence &fence);
+bool phobosTryWaitGpuBusyRange(PhobosBusyMap map, uint32_t addr, uint32_t bytes, uint32_t total_size,
+                               uint64_t timeout_ns, bool &waited);
+bool phobosGpuBusyBankComplete(uint32_t bank);
 void phobosRotateGpuBusyGeneration();
 void phobosSealGpuBusyGeneration(uint64_t timeline_value, bool seal_writer);
 uint32_t phobosGpuBusyBankCount();

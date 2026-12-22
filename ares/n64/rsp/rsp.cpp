@@ -57,6 +57,18 @@ auto RSP::main() -> void {
     auto clock = Thread::clock;
 
     if(status.halted) {
+      if(!dma.busy.any()) {
+        // Halted with no DMA in flight: dmaStep() would do nothing for every
+        // 128-clock slice, so advance over all remaining slices in one step.
+        // Choose the same number of 128-clock steps the loop would take so
+        // the final clock and profile counters match bit for bit.
+        s64 remaining = -Thread::clock;
+        s64 added = (remaining + 127) & ~s64(127);
+        Thread::clock += added;
+        profile.cycles += added;
+        profile.haltedCycles += added;
+        break;
+      }
       step(128);
       profile.cycles += 128;
       profile.haltedCycles += 128;

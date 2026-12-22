@@ -26,6 +26,7 @@
 #include <mutex>
 #include <condition_variable>
 #include <vector>
+#include <atomic>
 
 #ifdef PARALLEL_RDP_SHADER_DIR
 #include "global_managers.hpp"
@@ -48,8 +49,11 @@ public:
 	void enqueue_command(unsigned num_words, const uint32_t *words);
 
 	// Only a sleeping worker is woken. Between begin_batch() and end_batch()
-	// that happens at most once per KICK_WORDS and at end_batch() (or kick()),
-	// instead of once per command.
+	// that happens at most once per KICK_WORDS instead of once per command.
+	// end_batch() intentionally does not wake the worker: callers that need
+	// the batch processed promptly call kick()/drain() (SyncFull, scanout,
+	// barriers, ring-full waits), and the worker's 500us poll bounds latency
+	// for anything else.
 	void begin_batch();
 	void end_batch();
 	// Wakes the worker if a batch has unannounced commands. Anything that
@@ -67,8 +71,8 @@ private:
 	uint64_t write_count = 0;
 	uint64_t read_count = 0;
 	uint64_t completed_count = 0;
-	// Guarded by lock.
-	bool batching = false;
+	// Producer-thread batching flag; read under lock in enqueue_command.
+	std::atomic<bool> batching{false};
 	bool notify_pending = false;
 	bool producer_waiting = false;
 	bool consumer_waiting = false;

@@ -123,21 +123,18 @@ void CommandRing::enqueue_command(unsigned num_words, const uint32_t *words)
 	// KICK_WORDS so it keeps working alongside the producer.
 	notify_pending = true;
 	pending_words += num_words + 1;
-	if (!batching || pending_words >= KICK_WORDS)
+	if (!batching.load(std::memory_order_relaxed) || pending_words >= KICK_WORDS)
 		kick_locked();
 }
 
 void CommandRing::begin_batch()
 {
-	std::lock_guard<std::mutex> holder{lock};
-	batching = true;
+	batching.store(true, std::memory_order_relaxed);
 }
 
 void CommandRing::end_batch()
 {
-	std::lock_guard<std::mutex> holder{lock};
-	batching = false;
-	kick_locked();
+	batching.store(false, std::memory_order_relaxed);
 }
 
 void CommandRing::kick()

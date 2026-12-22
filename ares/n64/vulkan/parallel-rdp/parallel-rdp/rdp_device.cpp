@@ -31,6 +31,8 @@
 #ifndef PARALLEL_RDP_SHADER_DIR
 #include "shaders/slangmosh.hpp"
 #include "shaders/rasterizer_patched.hpp"
+#include "shaders/rasterizer_native.hpp"
+#include "shaders/tmem_update_native.hpp"
 #endif
 
 
@@ -227,6 +229,12 @@ void CommandProcessor::init_renderer()
 			return renderer.resolve_shader_define(name, define);
 	};
 	shader_bank.reset(new ShaderBank(device, layout, resolver));
+	// TMEM instance capacity raised to 1000 (UploadInfo table in tmem_update.comp)
+	// so frames with many texture loads stay in one render pass instead of being
+	// split at the old 255-upload limit.
+	layout.unserialize(reflection_bank + tmem_update_native_layout_offset, tmem_update_native_layout_size);
+	shader_bank->tmem_update = device.request_program(tmem_update_native_spirv,
+	                                                  sizeof(tmem_update_native_spirv), &layout);
 	// Qualcomm's proprietary compiler rejects the bank's SMALL_TYPES=0 rasterizer. The same module with the values
 	// shade_pixel stores computed by ordinary instructions (rasterizer_patched.hpp, from tools/parallel-rdp) takes
 	// its place before the renderer gets the bank, so no pipeline is made from the original.
@@ -235,6 +243,12 @@ void CommandProcessor::init_renderer()
 		layout.unserialize(reflection_bank + rasterizer_patched_layout_offset, rasterizer_patched_layout_size);
 		shader_bank->rasterizer = device.request_program(rasterizer_patched_spirv,
 		                                                 sizeof(rasterizer_patched_spirv), &layout);
+	}
+	else
+	{
+		layout.unserialize(reflection_bank + rasterizer_native_layout_offset, rasterizer_native_layout_size);
+		shader_bank->rasterizer = device.request_program(rasterizer_native_spirv,
+		                                                 sizeof(rasterizer_native_spirv), &layout);
 	}
 	renderer.set_shader_bank(shader_bank.get());
 	vi.set_shader_bank(shader_bank.get());

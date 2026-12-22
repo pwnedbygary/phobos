@@ -55,47 +55,33 @@ bool shade_pixel(int x, int y, uint primitive_index, out ShadedData shaded)
 	if (span_setup.valid_line == U16_C(0))
 		return false;
 
-	uint setup_tile = uint(triangle_setup.elems[primitive_index].tile);
-	AttributeSetup attr = load_attribute_setup(primitive_index);
-
-	uvec4 states = uvec4(state_indices.elems[primitive_index].static_depth_tmem);
-	uint static_state_index = states.x;
-	uint tmem_instance_index = states.z;
-
-	StaticRasterizationState static_state = load_static_rasterization_state(static_state_index);
-	uint static_state_flags = static_state.flags;
-	int static_state_dither = static_state.dither;
-	u8x4 combiner_inputs_rgb0 = static_state.combiner_inputs_rgb0;
-	u8x4 combiner_inputs_alpha0 = static_state.combiner_inputs_alpha0;
-	u8x4 combiner_inputs_rgb1 = static_state.combiner_inputs_rgb1;
-	u8x4 combiner_inputs_alpha1 = static_state.combiner_inputs_alpha1;
-
+	uint static_state_flags;
+	int static_state_dither;
+	u8x4 combiner_inputs_rgb0;
+	u8x4 combiner_inputs_alpha0;
+	u8x4 combiner_inputs_rgb1;
+	u8x4 combiner_inputs_alpha1;
 #ifdef RASTERIZER_SPEC_CONSTANT
-	if ((STATIC_STATE_FLAGS & RASTERIZATION_USE_SPECIALIZATION_CONSTANT_BIT) != 0)
-	{
-		static_state_flags = STATIC_STATE_FLAGS;
-		static_state_dither = DITHER;
+	static_state_flags = uint(STATIC_STATE_FLAGS);
+	static_state_dither = DITHER;
 
-		combiner_inputs_rgb0.x = u8(COMBINER_INPUT_RGB0_MULADD);
-		combiner_inputs_rgb0.y = u8(COMBINER_INPUT_RGB0_MULSUB);
-		combiner_inputs_rgb0.z = u8(COMBINER_INPUT_RGB0_MUL);
-		combiner_inputs_rgb0.w = u8(COMBINER_INPUT_RGB0_ADD);
-
-		combiner_inputs_alpha0.x = u8(COMBINER_INPUT_ALPHA0_MULADD);
-		combiner_inputs_alpha0.y = u8(COMBINER_INPUT_ALPHA0_MULSUB);
-		combiner_inputs_alpha0.z = u8(COMBINER_INPUT_ALPHA0_MUL);
-		combiner_inputs_alpha0.w = u8(COMBINER_INPUT_ALPHA0_ADD);
-
-		combiner_inputs_rgb1.x = u8(COMBINER_INPUT_RGB1_MULADD);
-		combiner_inputs_rgb1.y = u8(COMBINER_INPUT_RGB1_MULSUB);
-		combiner_inputs_rgb1.z = u8(COMBINER_INPUT_RGB1_MUL);
-		combiner_inputs_rgb1.w = u8(COMBINER_INPUT_RGB1_ADD);
-
-		combiner_inputs_alpha1.x = u8(COMBINER_INPUT_ALPHA1_MULADD);
-		combiner_inputs_alpha1.y = u8(COMBINER_INPUT_ALPHA1_MULSUB);
-		combiner_inputs_alpha1.z = u8(COMBINER_INPUT_ALPHA1_MUL);
-		combiner_inputs_alpha1.w = u8(COMBINER_INPUT_ALPHA1_ADD);
-	}
+	combiner_inputs_rgb0 = u8x4(u8(COMBINER_INPUT_RGB0_MULADD), u8(COMBINER_INPUT_RGB0_MULSUB),
+	                            u8(COMBINER_INPUT_RGB0_MUL), u8(COMBINER_INPUT_RGB0_ADD));
+	combiner_inputs_alpha0 = u8x4(u8(COMBINER_INPUT_ALPHA0_MULADD), u8(COMBINER_INPUT_ALPHA0_MULSUB),
+	                              u8(COMBINER_INPUT_ALPHA0_MUL), u8(COMBINER_INPUT_ALPHA0_ADD));
+	combiner_inputs_rgb1 = u8x4(u8(COMBINER_INPUT_RGB1_MULADD), u8(COMBINER_INPUT_RGB1_MULSUB),
+	                            u8(COMBINER_INPUT_RGB1_MUL), u8(COMBINER_INPUT_RGB1_ADD));
+	combiner_inputs_alpha1 = u8x4(u8(COMBINER_INPUT_ALPHA1_MULADD), u8(COMBINER_INPUT_ALPHA1_MULSUB),
+	                              u8(COMBINER_INPUT_ALPHA1_MUL), u8(COMBINER_INPUT_ALPHA1_ADD));
+#else
+	uint static_state_index = uint(state_indices.elems[primitive_index].static_depth_tmem.x);
+	StaticRasterizationState static_state = load_static_rasterization_state(static_state_index);
+	static_state_flags = static_state.flags;
+	static_state_dither = static_state.dither;
+	combiner_inputs_rgb0 = static_state.combiner_inputs_rgb0;
+	combiner_inputs_alpha0 = static_state.combiner_inputs_alpha0;
+	combiner_inputs_rgb1 = static_state.combiner_inputs_rgb1;
+	combiner_inputs_alpha1 = static_state.combiner_inputs_alpha1;
 #endif
 
 	// This is a great case for specialization constants.
@@ -124,9 +110,6 @@ bool shade_pixel(int x, int y, uint primitive_index, out ShadedData shaded)
 	bool bilerp0 = (static_state_flags & RASTERIZATION_BILERP_0_BIT) != 0;
 	bool bilerp1 = (static_state_flags & RASTERIZATION_BILERP_1_BIT) != 0;
 
-	if ((static_state_flags & RASTERIZATION_NEED_NOISE_BIT) != 0)
-		reseed_noise(x, y, primitive_index + global_constants.fb_info.base_primitive_index);
-
 	bool flip = (setup_flags & TRIANGLE_SETUP_FLIP_BIT) != 0;
 
 	if (copy_en)
@@ -134,6 +117,11 @@ bool shade_pixel(int x, int y, uint primitive_index, out ShadedData shaded)
 		bool valid = x >= span_setup.start_x && x <= span_setup.end_x;
 		if (!valid)
 			return false;
+
+		AttributeSetup attr = load_attribute_setup(primitive_index);
+		uvec4 states = uvec4(state_indices.elems[primitive_index].static_depth_tmem);
+		uint tmem_instance_index = states.z | (states.w << 8);
+		uint setup_tile = uint(triangle_setup.elems[primitive_index].tile);
 
 		ivec2 st;
 		int s_offset;
@@ -177,14 +165,20 @@ bool shade_pixel(int x, int y, uint primitive_index, out ShadedData shaded)
 	if (!aa_enable && (coverage & 1) == 0)
 		return false;
 
+	if ((static_state_flags & RASTERIZATION_NEED_NOISE_BIT) != 0)
+		reseed_noise(x, y, primitive_index + global_constants.fb_info.base_primitive_index);
+
+	uint setup_tile = uint(triangle_setup.elems[primitive_index].tile);
+	AttributeSetup attr = load_attribute_setup(primitive_index);
+	uvec4 states = uvec4(state_indices.elems[primitive_index].static_depth_tmem);
+	uint tmem_instance_index = states.z | (states.w << 8);
 	DerivedSetup derived = load_derived_setup(primitive_index);
 
 	int dx = x - span_setup.interpolation_base_x;
 	int interpolation_direction = flip ? 1 : -1;
 
 	// Interpolate attributes.
-	u8x4 shade = interpolate_rgba(span_setup.rgba, attr.drgba_dx, attr.drgba_dy,
-	                              dx, coverage);
+	u8x4 shade = interpolate_rgba(span_setup.rgba, attr.drgba_dx, attr.drgba_dy, dx, coverage);
 
 	ivec2 st, st_dx, st_dy;
 	int z;
