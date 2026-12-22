@@ -28,9 +28,45 @@
 #include "worker_thread.hpp"
 #include <bitset>
 #include <unordered_set>
+#include <unordered_map>
+#include <atomic>
 
 namespace RDP
 {
+struct PhobosRendererPerf {
+	std::atomic<unsigned long long> passes1x{0};
+	std::atomic<unsigned long long> passesUpscaled{0};
+	std::atomic<unsigned long long> prims1x{0};
+	std::atomic<unsigned long long> primsUpscaled{0};
+	std::atomic<unsigned long long> pixels1x{0};
+	std::atomic<unsigned long long> pixelsUpscaled{0};
+};
+extern PhobosRendererPerf phobosRendererPerf;
+
+// Deferred-SyncFull hazard tracking: 16-byte line masks for the RDRAM and
+// hidden-RDRAM regions that pending GPU work may read or write. Busy marks are
+// grouped into generations sealed with the timeline signal that covers the
+// submitted work, so completed generations retire independently instead of
+// leaving stale marks armed until a full drain.
+enum class PhobosBusyMap : uint32_t
+{
+	WriteRdram = 0,
+	WriteHidden = 1,
+	ReadRdram = 2,
+	ReadHidden = 3,
+};
+// Incremented whenever a busy range is marked.
+extern std::atomic<uint64_t> phobosGpuBusyEpoch;
+void phobosClearGpuBusy();
+void phobosMarkGpuBusyRange(PhobosBusyMap map, uint32_t addr, uint32_t bytes, uint32_t total_size);
+bool phobosGpuBusyRangeHit(PhobosBusyMap map, uint32_t addr, uint32_t bytes, uint32_t total_size);
+void phobosRotateGpuBusyGeneration();
+void phobosSealGpuBusyGeneration(uint64_t timeline_value, bool seal_writer);
+uint32_t phobosGpuBusyBankCount();
+uint64_t phobosGpuBusyBankTimeline(uint32_t bank);
+void phobosGpuBusyRetireBank(uint32_t bank);
+bool phobosGpuBusyAny();
+
 struct CoherencyOperation;
 
 struct SyncObject
@@ -109,6 +145,14 @@ public:
 	void set_rdram(Vulkan::Buffer *buffer, uint8_t *host_rdram, size_t offset, size_t size, bool coherent);
 	void set_hidden_rdram(Vulkan::Buffer *buffer);
 	void set_tmem(Vulkan::Buffer *buffer);
+	// Save-state load/reset: host RDRAM was replaced or reset. Force a full
+	// host->GPU resync on the next submission and drop stale readback state so
+	// old write masks cannot copy pre-load GPU bytes back over the new state.
+	void invalidate_rdram();
+	// Save-state load/reset: parallel-RDP's register file is not part of ares'
+	// state format, so return framebuffer and rasterizer registers to their
+	// power-on defaults instead of retaining the previous scene's state.
+	void reset_rdp_state();
 	void set_shader_bank(const ShaderBank *bank);
 
 	bool init_renderer(const RendererOptions &options);
@@ -143,6 +187,12 @@ public:
 	// This is useful so we don't needlessly queue up work when we might as well kick it to the GPU.
 	void notify_idle_command_thread();
 	void flush_and_signal();
+	// Submit only already-closed render passes (stream.cmd) without flushing the
+	// open draw stream; keeps drawing batches open across scanout/frame boundaries.
+	void submit_closed_passes();
+	bool has_pending_work() const;
+	void flush_for_scanout(uint32_t offset, uint32_t length);
+	void note_scanout_range(uint32_t offset, uint32_t length);
 
 	int resolve_shader_define(const char *name, const char *define) const;
 
@@ -207,6 +257,13 @@ private:
 		bool depth_write_pending = false;
 		bool color_write_pending = false;
 	} fb;
+	// Eager GPU busy marks for queued framebuffer writes. Recorded while RDP
+	// commands are processed (before the render pass is flushed), so a CPU/RSP
+	// access following a deferred SyncFull can drain the pending pass.
+	uint32_t busy_mark_color_addr = ~0u;
+	uint32_t busy_mark_depth_addr = ~0u;
+	uint32_t busy_mark_color_bytes = 0;
+	uint32_t busy_mark_depth_bytes = 0;
 
 	struct StreamCaches
 	{
@@ -324,12 +381,25 @@ private:
 	unsigned pending_primitives = 0;
 	unsigned pending_primitives_upscaled = 0;
 
-	bool tmem_upload_needs_flush(uint32_t addr) const;
+	bool tmem_upload_needs_flush(uint32_t addr, uint32_t size) const;
 
+	struct UpscaleFbState
+	{
+		unsigned passes = 0;
+		unsigned width = 0;
+		unsigned height = 0;
+		unsigned bytes_per_pixel = 0;
+		bool scanout_seen = false;
+	};
+	std::unordered_map<uint32_t, UpscaleFbState> upscale_fb_state;
+	bool pass_skip_upscaled = false;
+	bool pass_skip_offscreen = false;
+	bool can_skip_upscaled_native() const;
 	bool render_pass_is_upscaled() const;
 	bool should_render_upscaled() const;
 
 	void flush_queues();
+	void mark_pending_framebuffer_writes();
 	void submit_render_pass(Vulkan::CommandBuffer &cmd);
 	void submit_render_pass_upscaled(Vulkan::CommandBuffer &cmd);
 	void submit_render_pass_end(Vulkan::CommandBuffer &cmd);

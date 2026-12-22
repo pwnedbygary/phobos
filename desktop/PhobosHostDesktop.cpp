@@ -99,6 +99,9 @@ auto pauseAudio(bool paused) -> void {
     SDL_PauseAudioStreamDevice(audioStream);
     SDL_ClearAudioStream(audioStream);
   } else {
+    // Prime silence again before resuming so the device does not underrun on an empty queue.
+    std::vector<float> silence(1024 * 2, 0.0f);
+    SDL_PutAudioStreamData(audioStream, silence.data(), (int)(silence.size() * sizeof(float)));
     SDL_ResumeAudioStreamDevice(audioStream);
   }
 }

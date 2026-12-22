@@ -9,10 +9,10 @@ Screen::Screen(string name, u32 width, u32 height) : Video(name) {
   _prevDirtyHeight = height;
 
   if(width && height) {
-    _inputA = std::make_unique<u32[]>(width * height);
-    _inputB = std::make_unique<u32[]>(width * height);
-    _output = std::make_unique<u32[]>(width * height);
-    _rotate = std::make_unique<u32[]>(width * height);
+    _inputA = std::shared_ptr<u32[]>(new u32[width * height]());
+    _inputB = std::shared_ptr<u32[]>(new u32[width * height]());
+    _output = std::shared_ptr<u32[]>(new u32[width * height]());
+    _rotate = std::shared_ptr<u32[]>(new u32[width * height]());
     _lineOverrideActive.resize(width * height, false);
     _lineOverride.resize(width * height, nullptr);
 
@@ -127,8 +127,51 @@ auto Screen::setSize(u32 width, u32 height) -> void {
 
 auto Screen::setScale(f64 scaleX, f64 scaleY) -> void {
   lock_guard<recursive_mutex> lock(_mutex);
-  _scaleX = scaleX;
-  _scaleY = scaleY;
+  _scaleX.store(scaleX, std::memory_order_relaxed);
+  _scaleY.store(scaleY, std::memory_order_relaxed);
+}
+
+auto Screen::setCanvasGeometry(u32 canvasWidth, u32 canvasHeight, u32 width, u32 height, f64 scaleX, f64 scaleY) -> void {
+  lock_guard<recursive_mutex> lock(_mutex);
+  if(_canvasWidth == canvasWidth && _canvasHeight == canvasHeight && _width == width && _height == height &&
+     _scaleX.load(std::memory_order_relaxed) == scaleX && _scaleY.load(std::memory_order_relaxed) == scaleY)
+    return;
+  if(_canvasWidth != canvasWidth || _canvasHeight != canvasHeight) {
+    std::shared_ptr<u32[]> inputA, inputB, output, rotate;
+    if(canvasWidth && canvasHeight) {
+      const u64 pixels = (u64)canvasWidth * canvasHeight;
+      inputA = std::shared_ptr<u32[]>(new u32[pixels]());
+      inputB = std::shared_ptr<u32[]>(new u32[pixels]());
+      output = std::shared_ptr<u32[]>(new u32[pixels]());
+      rotate = std::shared_ptr<u32[]>(new u32[pixels]());
+      memory::fill<u32>(inputA.get(), (u32)pixels, _fillColor);
+      memory::fill<u32>(inputB.get(), (u32)pixels, _fillColor);
+      memory::fill<u32>(output.get(), (u32)pixels, _fillColor);
+      memory::fill<u32>(rotate.get(), (u32)pixels, _fillColor);
+    }
+    _canvasWidth  = canvasWidth;
+    _canvasHeight = canvasHeight;
+    _inputA = std::move(inputA);
+    _inputB = std::move(inputB);
+    _output = std::move(output);
+    _rotate = std::move(rotate);
+    _lineOverrideActive.assign((size_t)canvasWidth * canvasHeight, false);
+    _lineOverride.assign((size_t)canvasWidth * canvasHeight, nullptr);
+    _dirtyWidth = _prevDirtyWidth = canvasWidth;
+    _dirtyHeight = _prevDirtyHeight = canvasHeight;
+    _deinterlaceHistory.reset();
+    _deinterlaceHistoryValid = false;
+    _phosphorHistoryValid = false;
+  }
+  if(_width != width || _height != height) _deinterlaceHistoryValid = false;
+  _width  = width;
+  _height = height;
+  _scaleX.store(scaleX, std::memory_order_relaxed);
+  _scaleY.store(scaleY, std::memory_order_relaxed);
+  _viewportX = 0;
+  _viewportY = 0;
+  _viewportWidth = width;
+  _viewportHeight = height;
 }
 
 auto Screen::setAspect(f64 aspectX, f64 aspectY) -> void {
@@ -292,8 +335,13 @@ auto Screen::refresh() -> void {
   auto pitch  = _canvasWidth;
   auto width  = _canvasWidth;
   auto height = _canvasHeight;
-  auto input  = _inputB.get();
-  auto output = _output.get();
+  // Keep the backing buffers alive until platform->video() is done presenting them,
+  // even if another thread resizes the canvas after the lock is dropped.
+  auto inputBuffer = _inputB;
+  auto outputBuffer = _output;
+  auto rotateBuffer = _rotate;
+  auto input  = inputBuffer.get();
+  auto output = outputBuffer.get();
 
   if(_passthrough) {
     // The frontend presents this frame itself; hand over the viewport only.
@@ -450,11 +498,11 @@ auto Screen::refresh() -> void {
     for(u32 y : range(height)) {
       auto source = output + y * width;
       for(u32 x : range(width)) {
-        auto target = _rotate.get() + (width - 1 - x) * height + y;
+        auto target = rotateBuffer.get() + (width - 1 - x) * height + y;
         *target = *source++;
       }
     }
-    output = _rotate.get();
+    output = rotateBuffer.get();
     auto x = viewX;
     viewX = viewY;
     viewY = width - x - viewWidth;
@@ -467,11 +515,11 @@ auto Screen::refresh() -> void {
     for(u32 y : range(height)) {
       auto source = output + y * width;
       for(u32 x : range(width)) {
-        auto target = _rotate.get() + (height - 1 - y) * width + (width - 1 - x);
+        auto target = rotateBuffer.get() + (height - 1 - y) * width + (width - 1 - x);
         *target = *source++;
       }
     }
-    output = _rotate.get();
+    output = rotateBuffer.get();
     viewX = width - viewX - viewWidth;
     viewY = height - viewY - viewHeight;
   }
@@ -481,11 +529,11 @@ auto Screen::refresh() -> void {
     for(u32 y : range(height)) {
       auto source = output + y * width;
       for(u32 x : range(width)) {
-        auto target = _rotate.get() + x * height + (height - 1 - y);
+        auto target = rotateBuffer.get() + x * height + (height - 1 - y);
         *target = *source++;
       }
     }
-    output = _rotate.get();
+    output = rotateBuffer.get();
     auto y = viewY;
     viewY = viewX;
     viewX = height - y - viewHeight;
@@ -571,8 +619,8 @@ auto Screen::serialize(string& output, string depth) -> void {
   Video::serialize(output, depth);
   output.append(depth, "  width: ", _width, "\n");
   output.append(depth, "  height: ", _height, "\n");
-  output.append(depth, "  scaleX: ", _scaleX, "\n");
-  output.append(depth, "  scaleY: ", _scaleY, "\n");
+  output.append(depth, "  scaleX: ", _scaleX.load(std::memory_order_relaxed), "\n");
+  output.append(depth, "  scaleY: ", _scaleY.load(std::memory_order_relaxed), "\n");
   output.append(depth, "  aspectX: ", _aspectX, "\n");
   output.append(depth, "  aspectY: ", _aspectY, "\n");
   output.append(depth, "  colors: ", _colors, "\n");
@@ -592,8 +640,8 @@ auto Screen::unserialize(Markup::Node node) -> void {
   Video::unserialize(node);
   _width = node["width"].natural();
   _height = node["height"].natural();
-  _scaleX = node["scaleX"].real();
-  _scaleY = node["scaleY"].real();
+  _scaleX.store(node["scaleX"].real(), std::memory_order_relaxed);
+  _scaleY.store(node["scaleY"].real(), std::memory_order_relaxed);
   _aspectX = node["aspectX"].real();
   _aspectY = node["aspectY"].real();
   _colors = node["colors"].natural();

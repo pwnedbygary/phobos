@@ -215,7 +215,7 @@ fun EmulationMenu(
                                 touchControlsShown = settings.showTouchControls,
                                 discLabel = discLabel,
                                 onSave = { viewModel.saveState(systemName, romName, currentSlot); onResume() },
-                                onLoad = { viewModel.loadState(systemName, romName, currentSlot); onResume() },
+                                onLoad = { viewModel.loadState(systemName, romName, currentSlot, onFinished = { onResume() }) },
                                 onScreenshot = { viewModel.takeScreenshot(systemName, romName) },
                                 onToggleTouchControls = { viewModel.setShowTouchControls(!settings.showTouchControls) },
                                 onDisc = {
@@ -232,7 +232,7 @@ fun EmulationMenu(
                         if (supportsFastBoot(systemName)) {
                             item {
                                 MenuSection("Boot Options") {
-                                    SettingsSwitchItem("Fast Boot", "Skip BIOS and intro animations", settings.fastBoot) { viewModel.setFastBoot(it) }
+                                    SettingsSwitchItem("Fast Boot", "Skip BIOS and intro animations. Takes effect after Reset System or reloading the game.", settings.fastBoot) { viewModel.setFastBoot(it) }
                                 }
                             }
                         }
@@ -431,11 +431,11 @@ private fun StateSlotPreviewRow(preview: StateSlotPreview?) {
 @Composable
 private fun N64Section(viewModel: MainViewModel, settings: EmulatorSettings, onOpenExperimental: () -> Unit) {
     MenuSection("N64 Settings") {
-        SettingsSwitchItem("Expansion Pak", "Increase RDRAM to 8MB.", settings.n64ExpansionPak) { viewModel.setN64ExpansionPak(it) }
-        SettingsSwitchItem("CPU Recompiler", "Use JIT recompiler.", settings.n64Recompiler) { viewModel.setN64Recompiler(it) }
+        SettingsSwitchItem("Expansion Pak", "Increase RDRAM to 8MB. Takes effect the next time the game is loaded.", settings.n64ExpansionPak) { viewModel.setN64ExpansionPak(it) }
+        SettingsSwitchItem("CPU Recompiler", "Use the JIT recompiler instead of the slow interpreter. Takes effect after Reset System or reloading the game.", settings.n64Recompiler) { viewModel.setN64Recompiler(it) }
         SettingsDropdownItem(
             title = "Controller Pak",
-            description = "Peripheral for Player 1 (hot-swappable).",
+            description = "Peripheral for Player 1 (hot-swappable). Applies immediately.",
             current = settings.n64Pak,
             options = listOf("None", "Rumble Pak", "Controller Pak"),
             label = { it },
@@ -452,9 +452,9 @@ private fun N64Section(viewModel: MainViewModel, settings: EmulatorSettings, onO
 }
 
 /**
- * Settings → Emulation's PSP settings. Resolution, drawing threads and graphics overlap apply immediately to a
- * running game; the core takes the renderer, GE timing and file I/O as the game starts, so once they differ from
- * those the running game started with, a row offers to restart it with them ([onRestart]).
+ * Settings → Emulation's PSP settings. Resolution, drawing threads, graphics overlap and fast file I/O apply
+ * immediately to a running game; the core takes the renderer and GE timing as the game starts, so once they differ
+ * from those the running game started with, a row offers to restart it with them ([onRestart]).
  */
 @Composable
 private fun PspSection(viewModel: MainViewModel, settings: EmulatorSettings, onRestart: () -> Unit) {
@@ -488,7 +488,7 @@ private fun PspRestartDialog(fullScreen: Boolean, onDismiss: () -> Unit, onResta
     PhobosAlertDialog(
         onDismissRequest = onDismiss,
         title = { DialogSystemBars(fullScreen, inGame = true); Text("Restart the game?") },
-        text = { Text("It starts over with the new renderer, GE timing and file I/O settings. Progress since your last save is lost.") },
+        text = { Text("It starts over with the new renderer or GE timing setting. Progress since your last save is lost.") },
         confirmButton = {
             TextButton(
                 onClick = onRestart,
@@ -810,7 +810,7 @@ private fun TouchControlsSection(viewModel: MainViewModel, settings: EmulatorSet
 @Composable
 private fun DisplaySection(viewModel: MainViewModel, settings: EmulatorSettings, onOpenPerfHud: () -> Unit) {
     MenuSection("Display") {
-        SettingsSwitchItem("Full Screen", "", settings.fullScreenMode) { viewModel.setFullScreenMode(it) }
+        SettingsSwitchItem("Full Screen", "Applies immediately.", settings.fullScreenMode) { viewModel.setFullScreenMode(it) }
         SettingsSwitchItem("Performance Monitor", "", settings.showPerformanceMonitor) { viewModel.setShowPerformanceMonitor(it) }
         ListItem(
             headlineContent = { Text("Performance Monitor Contents") },
@@ -821,7 +821,7 @@ private fun DisplaySection(viewModel: MainViewModel, settings: EmulatorSettings,
         )
         SettingsDropdownItem(
             title = "Aspect Ratio",
-            description = null,
+            description = "Applies immediately.",
             current = settings.aspectRatioMode,
             options = AspectRatioMode.entries,
             label = { it.label },
@@ -884,12 +884,12 @@ fun ColumnScope.N64ExperimentalSection(viewModel: MainViewModel, settings: Emula
         item {
             MenuSection("Rendering") {
                 SettingsDropdownItem(
-                    title = "Internal Upscale", description = null, current = settings.n64Upscale,
+                    title = "Internal Upscale", description = "Parallel-RDP internal rendering resolution. Applies immediately. 4x is much heavier and can drop FPS/audio.", current = settings.n64Upscale,
                     options = listOf(1, 2, 4), label = { "${it}x" }, onSelect = { viewModel.setN64Upscale(it) },
                 )
-                SettingsSwitchItem("Disable VI Process", "Bypass VI post-processing. May fix GPU shader errors.", settings.n64DisableVIProcessing) { viewModel.setN64DisableVIProcessing(it) }
-                SettingsSwitchItem("Supersample Scanout", "Downscale internal upscale for native output.", settings.n64SupersampleScanout) { viewModel.setN64SupersampleScanout(it) }
-                SettingsSwitchItem("Weave Deinterlace", "Blend deinterlace (needs Supersample OFF).", settings.n64WeaveDeinterlacing) { viewModel.setN64WeaveDeinterlacing(it) }
+                SettingsSwitchItem("Disable VI Process", "Bypass VI post-processing. May fix GPU shader errors. Applies immediately.", settings.n64DisableVIProcessing) { viewModel.setN64DisableVIProcessing(it) }
+                SettingsSwitchItem("Supersample Scanout", "Downscale internal upscale for native 1x output (internal render cost remains). Applies immediately.", settings.n64SupersampleScanout) { viewModel.setN64SupersampleScanout(it) }
+                SettingsSwitchItem("Weave Deinterlace", "Weave deinterlace for interlaced modes (needs Supersample OFF; no effect on progressive modes). Applies immediately.", settings.n64WeaveDeinterlacing) { viewModel.setN64WeaveDeinterlacing(it) }
                 SettingsSwitchItem("Asynchronous RDP", "Skip the GPU wait at each full sync. Faster; frame read-back effects may glitch. Applies immediately.", settings.n64AsyncRdp) { viewModel.setN64AsyncRdp(it) }
             }
         }
@@ -909,26 +909,26 @@ fun ColumnScope.N64ExperimentalSection(viewModel: MainViewModel, settings: Emula
             MenuSection("Overclocking") {
                 SettingsDropdownItem(
                     title = "VI Overclock",
-                    description = "Run VI faster so games render above 50/60Hz (game logic speeds up too).",
+                    description = "Run VI faster so games render above 50/60Hz (game logic speeds up too). Applies immediately.",
                     current = settings.n64ViOverclock,
                     options = listOf(100, 125, 150, 175, 200),
                     label = { "${it / 100.0f}x" },
                     onSelect = { viewModel.setN64ViOverclock(it) },
                 )
-                SettingsSwitchItem("Use default count per op", "Modifying this can change game timing. Lower values can overclock the game but cause instability.", settings.n64UseDefaultCountPerOp) { viewModel.setN64UseDefaultCountPerOp(it) }
+                SettingsSwitchItem("Use default count per op", "Modifying this can change game timing. Lower values can overclock the game but cause instability. Applies immediately.", settings.n64UseDefaultCountPerOp) { viewModel.setN64UseDefaultCountPerOp(it) }
                 SettingsDropdownItem(
                     title = "Count Per Operation",
-                    description = "Default 2. 1 = overclock (may be unstable), 3 = underclock.",
+                    description = "Default 2. 1 = overclock (may be unstable), 3 = underclock. Applies immediately.",
                     current = settings.n64CountPerOp,
                     options = listOf(1, 2, 3),
                     label = { "$it" },
                     onSelect = { viewModel.setN64CountPerOp(it) },
                     enabled = !settings.n64UseDefaultCountPerOp,
                 )
-                SettingsSwitchItem("Use default overclocking factor", "Modifying this overclocks the R4300 by a factor of 2 each increment. 0 is no overclock.", settings.n64UseDefaultCpuOverclock) { viewModel.setN64UseDefaultCpuOverclock(it) }
+                SettingsSwitchItem("Use default overclocking factor", "Modifying this overclocks the R4300 by a factor of 2 each increment. 0 is no overclock. Applies immediately.", settings.n64UseDefaultCpuOverclock) { viewModel.setN64UseDefaultCpuOverclock(it) }
                 SettingsDropdownItem(
                     title = "Overclocking Factor",
-                    description = "Overclocks the R4300 by 2^factor (0 = none). Game logic faster at same frame rate.",
+                    description = "Overclocks the R4300 by 2^factor (0 = none). Game logic faster at same frame rate. Applies immediately.",
                     current = settings.n64CpuOverclock,
                     options = listOf(0, 1, 2, 3, 4, 5),
                     label = { "$it" },
@@ -939,7 +939,7 @@ fun ColumnScope.N64ExperimentalSection(viewModel: MainViewModel, settings: Emula
         }
         item {
             MenuSection("Diagnostics") {
-                SettingsSwitchItem("N64 Debug Logging", "Per-second N64 PC + stall dumps to logcat.", settings.n64DebugLogging) { viewModel.setN64DebugLogging(it) }
+                SettingsSwitchItem("N64 Debug Logging", "Per-second N64 PC + stall dumps to logcat. Applies immediately.", settings.n64DebugLogging) { viewModel.setN64DebugLogging(it) }
             }
         }
     }

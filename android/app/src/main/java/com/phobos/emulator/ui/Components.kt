@@ -264,13 +264,13 @@ fun ValuePill(text: String, modifier: Modifier = Modifier, trailingIcon: ImageVe
 
 /**
  * The PSP's GE timing: the GE takes as long as a real PSP's measured over its work (the default), or Sony's peak rates
- * ("Fast"), faster than a PSP's.
+ * ("Fast"), faster than a PSP's. Taken as a game starts.
  */
 @Composable
 fun PspGeTimingItem(checked: Boolean, onCheckedChange: (Boolean) -> Unit) = SettingsSwitchItem(
     "PSP GE Timing",
     "Draw at the speed measured on a real PSP, so games pace close to a PSP's. " +
-        "Off (Fast): draw faster than a PSP, more frames drawn",
+        "Off (Fast): draw faster than a PSP, more frames drawn. Takes effect when a game starts.",
     checked,
     onCheckedChange,
 )
@@ -283,7 +283,7 @@ fun PspGeTimingItem(checked: Boolean, onCheckedChange: (Boolean) -> Unit) = Sett
 fun PspFastFileIoItem(checked: Boolean, onCheckedChange: (Boolean) -> Unit) = SettingsSwitchItem(
     "PSP Fast File I/O",
     "Experimental: loads, saves and installs skip the PSP's disc and memory stick timing and run at this " +
-        "device's speed. Off: as a real PSP's devices take",
+        "device's speed. Off: as a real PSP's devices take. Applies immediately.",
     checked,
     onCheckedChange,
 )
@@ -660,7 +660,7 @@ fun loadSpeedLabel(speed: Int): String = if (speed == 1) "Accurate (1x)" else "$
 fun RegionSelectorItem(currentPref: RegionPreference, onPrefSelected: (RegionPreference) -> Unit) {
     SettingsDropdownItem(
         title = "Region Preference",
-        description = "Preferred system region priority",
+        description = "Preferred system region priority. Takes effect the next time the game is loaded.",
         current = currentPref,
         options = RegionPreference.entries,
         label = { it.label },

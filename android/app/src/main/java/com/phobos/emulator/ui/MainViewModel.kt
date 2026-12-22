@@ -306,7 +306,7 @@ class MainViewModel(
         // "Once a day" with some slack, so a check around the same time each day isn't skipped.
         private const val APP_UPDATE_INTERVAL_MS = 20 * 3_600_000L
 
-        private const val N64_APPLIES_ON_RESET = "Takes effect after Reset System or reloading the game"
+        private const val APPLIES_ON_RESET = "Takes effect after Reset System or reloading the game"
         private const val N64_APPLIES_ON_RELOAD = "Takes effect the next time the game is loaded"
         private const val PREVIEW_MAX_WIDTH = 320
         // mia_temp's folder for the track files of the .cue sheets in play.
@@ -432,8 +432,16 @@ class MainViewModel(
         _screensaverRequests.tryEmit(Unit)
     }
 
-    fun setRegionPreference(pref: RegionPreference) = viewModelScope.launch { settingsStore.setRegionPreference(pref) }
-    fun setFastBoot(enabled: Boolean) = viewModelScope.launch { settingsStore.setFastBoot(enabled) }
+    fun setRegionPreference(pref: RegionPreference) = viewModelScope.launch {
+        settingsStore.setRegionPreference(pref)
+        PhobosCore.setRegion(pref.ordinal)
+        noticeSettingDeferred(N64_APPLIES_ON_RELOAD)
+    }
+    fun setFastBoot(enabled: Boolean) = viewModelScope.launch {
+        settingsStore.setFastBoot(enabled)
+        PhobosCore.setFastBoot(enabled)
+        noticeSettingDeferred(APPLIES_ON_RESET)
+    }
     fun setMuteAudio(enabled: Boolean) = viewModelScope.launch {
         settingsStore.setMuteAudio(enabled)
         PhobosCore.setMuteAudio(enabled)
@@ -446,22 +454,20 @@ class MainViewModel(
     fun setN64Upscale(factor: Int) = viewModelScope.launch(Dispatchers.IO) {
         settingsStore.setN64Upscale(factor)
         PhobosCore.setN64Upscale(factor)
-        noticeN64SettingDeferred(N64_APPLIES_ON_RESET)
     }
 
-    // Most N64 Experimental options are only read by the core at load or reset
-    // (PhobosRunner.cpp setN64*: changing the RDP scanout pipeline mid-frame can
-    // deadlock the GPU fence). Say so while a game runs instead of appearing to
-    // do nothing. Debounced so adjusting several options shows one toast.
-    private var n64NoticeJob: kotlinx.coroutines.Job? = null
-    private fun noticeN64SettingDeferred(message: String) {
-        if (!_isLoaded.value || !currentSystemName.contains("Nintendo 64")) return
-        n64NoticeJob?.cancel()
-        n64NoticeJob = viewModelScope.launch(Dispatchers.Main) {
+    // Deferred settings (Expansion Pak, boot-time options) say so while a game runs instead of appearing to do
+    // nothing. Debounced so adjusting several options shows one toast.
+    private var deferredNoticeJob: kotlinx.coroutines.Job? = null
+    private fun noticeSettingDeferred(message: String, onlyN64: Boolean = false) {
+        if (!_isLoaded.value || (onlyN64 && !currentSystemName.contains("Nintendo 64"))) return
+        deferredNoticeJob?.cancel()
+        deferredNoticeJob = viewModelScope.launch(Dispatchers.Main) {
             delay(300)
             Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
         }
     }
+    private fun noticeN64SettingDeferred(message: String) = noticeSettingDeferred(message, onlyN64 = true)
 
     /** Asynchronous RDP applies immediately (it only changes whether SyncFull waits for the GPU). */
     fun setN64AsyncRdp(enabled: Boolean) = viewModelScope.launch(Dispatchers.IO) {
@@ -491,6 +497,7 @@ class MainViewModel(
     fun setCustomDriverPath(path: String) = viewModelScope.launch {
         settingsStore.setCustomDriverPath(path)
         PhobosCore.setCustomDriverPath(path)
+        noticeSettingDeferred(N64_APPLIES_ON_RELOAD)
     }
     fun setPs1AnalogMode(enabled: Boolean) = viewModelScope.launch(Dispatchers.IO) {
         settingsStore.setPs1AnalogMode(enabled)
@@ -550,46 +557,38 @@ class MainViewModel(
     fun setN64DisableVIProcessing(enabled: Boolean) = viewModelScope.launch(Dispatchers.IO) {
         settingsStore.setN64DisableVIProcessing(enabled)
         PhobosCore.setN64DisableVIProcessing(enabled)
-        noticeN64SettingDeferred(N64_APPLIES_ON_RESET)
     }
     fun setN64WeaveDeinterlacing(enabled: Boolean) = viewModelScope.launch(Dispatchers.IO) {
         settingsStore.setN64WeaveDeinterlacing(enabled)
         PhobosCore.setN64WeaveDeinterlacing(enabled)
-        noticeN64SettingDeferred(N64_APPLIES_ON_RESET)
     }
     fun setN64SupersampleScanout(enabled: Boolean) = viewModelScope.launch(Dispatchers.IO) {
         settingsStore.setN64SupersampleScanout(enabled)
         PhobosCore.setN64SupersampleScanout(enabled)
-        noticeN64SettingDeferred(N64_APPLIES_ON_RESET)
     }
     fun setN64ViOverclock(percent: Int) = viewModelScope.launch(Dispatchers.IO) {
         settingsStore.setN64ViOverclock(percent)
         PhobosCore.setN64ViOverclock(percent)
-        noticeN64SettingDeferred(N64_APPLIES_ON_RESET)
     }
     fun setN64UseDefaultCountPerOp(enabled: Boolean) = viewModelScope.launch(Dispatchers.IO) {
         settingsStore.setN64UseDefaultCountPerOp(enabled)
         // When "use default" is on, force the stock value (2) to native.
         PhobosCore.setN64CountPerOp(if (enabled) 2 else settings.value.n64CountPerOp)
-        noticeN64SettingDeferred(N64_APPLIES_ON_RESET)
     }
     fun setN64CountPerOp(value: Int) = viewModelScope.launch(Dispatchers.IO) {
         settingsStore.setN64CountPerOp(value)
         settingsStore.setN64UseDefaultCountPerOp(false)
         PhobosCore.setN64CountPerOp(value)
-        noticeN64SettingDeferred(N64_APPLIES_ON_RESET)
     }
     fun setN64UseDefaultCpuOverclock(enabled: Boolean) = viewModelScope.launch(Dispatchers.IO) {
         settingsStore.setN64UseDefaultCpuOverclock(enabled)
         // When "use default" is on, force the stock value (0) to native.
         PhobosCore.setN64CpuOverclock(if (enabled) 0 else settings.value.n64CpuOverclock)
-        noticeN64SettingDeferred(N64_APPLIES_ON_RESET)
     }
     fun setN64CpuOverclock(factor: Int) = viewModelScope.launch(Dispatchers.IO) {
         settingsStore.setN64CpuOverclock(factor)
         settingsStore.setN64UseDefaultCpuOverclock(false)
         PhobosCore.setN64CpuOverclock(factor)
-        noticeN64SettingDeferred(N64_APPLIES_ON_RESET)
     }
     fun setN64Pak(pak: String) = viewModelScope.launch(Dispatchers.IO) {
         settingsStore.setN64Pak(pak)
@@ -642,7 +641,7 @@ class MainViewModel(
         settingsStore.setPspGeTiming(psp)
         PhobosCore.setPspGeTiming(psp)
     }
-    /** File requests at the host's speed rather than the PSP's devices' (experimental): taken as a game starts. */
+    /** File requests at the host's speed rather than the PSP's devices' (experimental): applied immediately. */
     fun setPspFastFileIo(fast: Boolean) = viewModelScope.launch {
         settingsStore.setPspFastFileIo(fast)
         PhobosCore.setPspFastFileIo(fast)
@@ -1234,9 +1233,13 @@ class MainViewModel(
             }
         }
 
-    fun loadState(systemName: String, romName: String, slot: Int = 0) {
+    fun loadState(systemName: String, romName: String, slot: Int = 0, onFinished: (() -> Unit)? = null) {
         viewModelScope.launch(Dispatchers.IO) {
-            performLoadState(systemName, romName, slot, announceFailure = true)
+            try {
+                performLoadState(systemName, romName, slot, announceFailure = true)
+            } finally {
+                if (onFinished != null) withContext(Dispatchers.Main) { onFinished() }
+            }
         }
     }
 
@@ -2169,7 +2172,7 @@ class MainViewModel(
     fun setN64Recompiler(enabled: Boolean) = viewModelScope.launch(Dispatchers.IO) {
         settingsStore.setN64Recompiler(enabled)
         PhobosCore.setN64Recompiler(enabled)
-        noticeN64SettingDeferred(N64_APPLIES_ON_RESET)
+        noticeN64SettingDeferred(APPLIES_ON_RESET)
     }
 
     fun setSkipBootRom(enabled: Boolean) = viewModelScope.launch {
@@ -2243,8 +2246,8 @@ class MainViewModel(
             PhobosCore.setN64CpuOverclock(if (settings.value.n64UseDefaultCpuOverclock) 0 else settings.value.n64CpuOverclock)
             PhobosCore.setNativeLibraryDir(context.applicationInfo.nativeLibraryDir)
 
-            // Settings > Video also applies to a running game. Off the main thread: the native
-            // setter waits for a game load to finish.
+            // Settings > Video also applies to a running game: the native setter flags
+            // the change for the emulation thread's next frame boundary.
             launch(Dispatchers.IO) {
                 settingsStore.settings
                     .map { Triple(it.overscan, it.colorEmulation, it.interframeBlending) }
@@ -3485,6 +3488,7 @@ class MainViewModel(
                             clock = playClock(),
                         )
                         loadedRom = rom
+                        _perfStats.value = _perfStats.value.copy(renderWidth = 0, renderHeight = 0)
                         _isLoaded.value = true
                         currentSystemName = effectiveSystem
                         currentRomName = rom.name

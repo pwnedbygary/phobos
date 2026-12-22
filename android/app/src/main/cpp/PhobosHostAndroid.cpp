@@ -122,6 +122,27 @@ auto hintFrameRate(double rate) -> void {
   __android_log_print(ANDROID_LOG_INFO, LOG_TAG, "Window frame rate %.3f Hz requested as %.3f (%d)", rate, request, result);
 }
 
+// Prime the stopped/just-opened AAudio stream with silence before starting it.
+// Without this, resuming from pause restarts an empty stream and AAudio
+// underruns until the emulation thread catches up, which is audible as a pop.
+static auto primeAndStartAudio() -> void {
+  if (!audioStream) return;
+  // 32 bursts (~6144 frames at 48k = ~128ms): holds several frames
+  // of output and rides out short stalls without underrunning.
+  int32_t burst = AAudioStream_getFramesPerBurst(audioStream);
+  int32_t bufferFrames = burst > 0 ? burst * 32 : 6144;
+  AAudioStream_setBufferSizeInFrames(audioStream, bufferFrames);
+  std::vector<float> silence((size_t)bufferFrames * 2, 0.0f);
+  int64_t written = 0;
+  while (written < bufferFrames) {
+    int32_t n = AAudioStream_write(audioStream, silence.data() + written * 2,
+        (int32_t)(bufferFrames - written), 0);
+    if (n <= 0) break;
+    written += n;
+  }
+  AAudioStream_requestStart(audioStream);
+}
+
 auto openAudio() -> bool {
   if (audioStream) return true;
   AAudioStreamBuilder* builder;
@@ -133,21 +154,7 @@ auto openAudio() -> bool {
   AAudioStreamBuilder_openStream(builder, &audioStream);
   AAudioStreamBuilder_delete(builder);
   if (!audioStream) return false;
-  // 32 bursts (~6144 frames at 48k = ~128ms): holds several frames
-  // of output and rides out short stalls without underrunning.
-  int32_t burst = AAudioStream_getFramesPerBurst(audioStream);
-  int32_t bufferFrames = burst * 32;
-  AAudioStream_setBufferSizeInFrames(audioStream, bufferFrames);
-  // Prime with silence so the first emulated frames have headroom.
-  std::vector<float> silence((size_t)bufferFrames * 2, 0.0f);
-  int64_t written = 0;
-  while (written < bufferFrames) {
-    int32_t n = AAudioStream_write(audioStream, silence.data() + written * 2,
-        (int32_t)(bufferFrames - written), 0);
-    if (n <= 0) break;
-    written += n;
-  }
-  AAudioStream_requestStart(audioStream);
+  primeAndStartAudio();
   return true;
 }
 
@@ -167,7 +174,7 @@ auto pauseAudio(bool paused) -> void {
   } else {
     aaudio_stream_state_t state = AAudioStream_getState(audioStream);
     if (state != AAUDIO_STREAM_STATE_STARTING && state != AAUDIO_STREAM_STATE_STARTED) {
-      AAudioStream_requestStart(audioStream);
+      primeAndStartAudio();
     }
   }
 }

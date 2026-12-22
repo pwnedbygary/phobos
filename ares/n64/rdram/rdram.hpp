@@ -38,6 +38,11 @@ struct RDRAM : Memory::RCP<RDRAM> {
     auto degrade(u32 address, u64 value, u32 chipIndex) -> u64;
 
     template<u32 Size>
+    auto rawRead(u32 address) -> u64 {
+      return Memory::Writable::read<Size>(address);
+    }
+
+    template<u32 Size>
     auto read(u32 address, RBusDevice device) -> u64 {
       if(unlikely(!self.mapIdentity)) {
         auto mapped = translate(address);
@@ -50,6 +55,10 @@ struct RDRAM : Memory::RCP<RDRAM> {
         return degrade(mapped(), value, chipIndex);
       }
       if(address >= size) return 0;
+#if defined(VULKAN)
+      if(vulkan.rdpWorkPending.load(std::memory_order_relaxed))
+        vulkan.hostRdramAccessBarrier(address, Size, false);
+#endif
       if(unlikely(system.homebrewMode)) {
         self.debugger.readWord(address, Size, device);
         self.profile.metrics[(u32)device].reads += Size;
@@ -71,6 +80,10 @@ struct RDRAM : Memory::RCP<RDRAM> {
         if(address >= size) return 0;
       }
 
+#if defined(VULKAN)
+      if(vulkan.rdpWorkPending.load(std::memory_order_relaxed))
+        vulkan.hostRdramAccessBarrier(mapped, Size, false);
+#endif
       u32 word = self.hidden.nibble(mapped & ~3);
       if constexpr(Size == Byte) return word >> (24 - 8 * (mapped & 3)) & 0xff;
       if constexpr(Size == Half) return word >> (16 - 8 * (mapped & 2)) & 0xffff;
@@ -92,6 +105,10 @@ struct RDRAM : Memory::RCP<RDRAM> {
       } else {
         if(address >= size) return;
       }
+#if defined(VULKAN)
+      if(vulkan.rdpWorkPending.load(std::memory_order_relaxed))
+        vulkan.hostRdramAccessBarrier(address, Size, true);
+#endif
       if(unlikely(system.homebrewMode)) {
         self.debugger.writeWord(address, Size, value, device);
         self.profile.metrics[(u32)device].writes += Size;
@@ -112,6 +129,10 @@ struct RDRAM : Memory::RCP<RDRAM> {
       } else {
         if(address >= size) return;
       }
+#if defined(VULKAN)
+      if(vulkan.rdpWorkPending.load(std::memory_order_relaxed))
+        vulkan.hostRdramAccessBarrier(address, Size, true);
+#endif
       if(unlikely(system.homebrewMode)) {
         self.debugger.writeWord(address, Size, value, RBusDevice::VR4300_UNCACHED);
         self.profile.metrics[(u32)RBusDevice::VR4300_UNCACHED].writes += Size;
@@ -132,6 +153,10 @@ struct RDRAM : Memory::RCP<RDRAM> {
       } else {
         if(address >= size) return;
       }
+#if defined(VULKAN)
+      if(vulkan.rdpWorkPending.load(std::memory_order_relaxed))
+        vulkan.hostRdramAccessBarrier(address, Size, true);
+#endif
       if(unlikely(system.homebrewMode)) {
         self.profile.metrics[(u32)device].writes += Size;
       }
@@ -177,6 +202,10 @@ struct RDRAM : Memory::RCP<RDRAM> {
         if(Size == ICache) value[4] = value[5] = value[6] = value[7] = 0;
         return;
       }
+#if defined(VULKAN)
+      if(vulkan.rdpWorkPending.load(std::memory_order_relaxed))
+        vulkan.hostRdramAccessBarrier(address, Size, false);
+#endif
       if(unlikely(system.homebrewMode)) {
         self.profile.metrics[(u32)device].reads += Size;
       }
@@ -268,6 +297,8 @@ struct RDRAM : Memory::RCP<RDRAM> {
   //io.cpp
   auto readWord(u32 address, Thread& thread) -> u32;
   auto writeWord(u32 address, u32 data, Thread& thread, u8 repeatLength = 0) -> void;
+
+  auto refreshHidden() -> void;
 
   //serialization.cpp
   auto serialize(serializer&) -> void;

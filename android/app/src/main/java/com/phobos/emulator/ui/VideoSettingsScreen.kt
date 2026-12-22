@@ -29,19 +29,19 @@ fun VideoSettingsScreen(
                 SettingsCategory("Video") {
                     SettingsSwitchItem(
                         title = "Color Emulation",
-                        description = "Matches colors to how they look on real hardware",
+                        description = "Matches colors to how they look on real hardware. Applies immediately.",
                         checked = settings.colorEmulation,
                         onCheckedChange = { viewModel.setColorEmulation(it) }
                     )
                     SettingsSwitchItem(
                         title = "Interframe Blending",
-                        description = "Emulates LCD translucency effects",
+                        description = "Emulates LCD translucency effects. Applies immediately.",
                         checked = settings.interframeBlending,
                         onCheckedChange = { viewModel.setInterframeBlending(it) }
                     )
                     SettingsSwitchItem(
                         title = "Overscan",
-                        description = "Shows the border around the picture, which TVs hid",
+                        description = "Shows the border around the picture, which TVs hid. Applies immediately.",
                         checked = settings.overscan,
                         onCheckedChange = { viewModel.setOverscan(it) }
                     )

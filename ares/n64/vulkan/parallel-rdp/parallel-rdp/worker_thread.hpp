@@ -85,6 +85,13 @@ public:
 		return to_main_cond.wait_for(holder, std::chrono::milliseconds(timeout_ms), std::forward<Cond>(cond));
 	}
 
+	template <typename Cond>
+	bool poll(Cond &&cond)
+	{
+		std::lock_guard<std::mutex> holder{to_main_mutex};
+		return cond();
+	}
+
 	void push(T &&t)
 	{
 		std::lock_guard<std::mutex> holder{to_thread_mutex};

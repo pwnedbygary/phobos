@@ -107,11 +107,13 @@ public:
 	void set_device(Vulkan::Device *device);
 	void set_renderer(Renderer *renderer);
 	void set_vi_register(VIRegister reg, uint32_t value);
+	uint32_t get_vi_register(VIRegister reg) const { return vi_registers[unsigned(reg)]; }
 
 	// [Phobos] Most recent completed framebuffers (see RenderedFramebuffer), set
 	// by the command processor right before each scanout.
 	static constexpr unsigned RENDERED_FRAMEBUFFER_HISTORY = 8;
 	void set_rendered_framebuffers(const RenderedFramebuffer *framebuffers, unsigned count);
+	void reset_state();
 
 	void set_rdram(const Vulkan::Buffer *rdram, size_t offset, size_t size);
 	void set_hidden_rdram(const Vulkan::Buffer *hidden_rdram);
@@ -120,6 +122,7 @@ public:
 
 	Vulkan::ImageHandle scanout(VkImageLayout target_layout, const ScanoutOptions &options = {}, unsigned scale_factor = 1);
 	void scanout_memory_range(unsigned &offset, unsigned &length) const;
+	void scanout_visible_memory_range(unsigned &offset, unsigned &length) const;
 	void set_shader_bank(const ShaderBank *bank);
 
 	enum PerScanlineRegisterBits

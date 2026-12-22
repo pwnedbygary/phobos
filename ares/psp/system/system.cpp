@@ -5,6 +5,25 @@
 
 namespace ares::PlayStationPortable {
 
+namespace {
+  //The actual pixel resolution the renderer is producing frames at (0x0 before the first frame), packed
+  //width/height into one atomic so a live resolution change is always read as a coherent pair.
+  std::atomic<u64> pspRenderResolution{0};
+  auto setRenderResolution(u32 width, u32 height) -> void {
+    pspRenderResolution.store((u64)width << 32 | height, std::memory_order_relaxed);
+  }
+  auto clearRenderResolution() -> void {
+    setRenderResolution(0, 0);
+  }
+}
+
+auto renderResolution(u32& width, u32& height) -> bool {
+  const u64 resolution = pspRenderResolution.load(std::memory_order_relaxed);
+  width = (u32)(resolution >> 32);
+  height = (u32)resolution;
+  return width && height;
+}
+
 auto enumerate() -> std::vector<string> {
   return {"[Sony] PlayStation Portable"};
 }
@@ -27,7 +46,8 @@ auto load(Node::System& node, string name) -> bool {
 //developer property's, and "Vulkan (fast)" is the same fast mode under its old name), taken at the next power
 //on. "Resolution", the
 //Vulkan renderer's internal resolution: 1 (the default), the PSP's own, the exact native mode, to 10 times it each
-//way, taken at the next load. "Renderer Check", "Fail" to have the Vulkan renderer's start-up check fail as if the
+//way; applied live to a running game by applyResolution(), kept for the next Vulkan load in Software mode.
+//"Renderer Check", "Fail" to have the Vulkan renderer's start-up check fail as if the
 //GPU drew wrong (a front end's debug switch, to see the software renderer take over and the owner told). "Late
 //Frames", "true" for a host that reads the GPU's frames back to show them but can take them a frame or two late:
 //nothing is waited for each frame, as when the GPU presents on Android's window (the runner, to time it so).
@@ -41,7 +61,7 @@ auto load(Node::System& node, string name) -> bool {
 //the GE's pipeline and the emulation thread its times (part 111, Kernel::GeRun). "File I/O", "Fast" (the experimental
 //choice; the default, "PSP") for file requests to take no device time at all, instead of the disc's 1,375,000 bytes a
 //second and the memory stick's 4,000,000: loads, saves and installs run at the host's speed, not a PSP's
-//(Kernel::fastFileIo, async.cpp and io.cpp); taken at the next power on.
+//(Kernel::fastFileIo, async.cpp and io.cpp); applied live by applyFastFileIo() (and taken at power on).
 auto option(string name, string value) -> bool {
   if(name == "Memory Stick") system.memoryStick = value;
   if(name == "Fonts") system.fonts = value;
@@ -122,6 +142,8 @@ auto applyResolution(u32 scale) -> void {
   active.settleAll();
   system.gpu->finish(active);
   system.gpu->resolution(scale);
+  u32 actualScale = system.gpu->resolution();
+  setRenderResolution(480 * actualScale, 272 * actualScale);
   //The screenshot kept for shot() was in the old resolution's target: let it go so a paused shot can't return it.
   {
     std::lock_guard lock{system.shotMutex};
@@ -157,6 +179,16 @@ auto applyGraphicsOverlap(bool on) -> void {
   if(system.gpu && system.gpu->ready()) system.gpu->finish(active);
   system.threadGE(on);
   system.report(false, on ? "the PSP's GE thread turned on live" : "the PSP's GE thread turned off live");
+}
+
+//Live "File I/O" choice: fileWait() and asyncDuration() read Kernel::fastFileIo on the emulation thread; updating
+//both copies at a frame boundary changes future requests without disturbing already-pending ones. A state saved
+//under one choice still checks/loads under either (serialization.cpp bounds waits with asyncDurationPsp()).
+auto applyFastFileIo(bool fast) -> void {
+  system.fastFileIo = fast;
+  system.kernel.fastFileIo = fast;
+  system.report(false, fast ? "PSP file I/O switched to Fast (host speed) live"
+                            : "PSP file I/O switched to PSP device timing live");
 }
 
 //A reference to the host's window taken (held) or let go of (Android's ANativeWindow; elsewhere there's none).
@@ -291,6 +323,8 @@ auto System::endFrame(const Kernel::Shown& showing, FramePicture& picture, GE& d
 //size), in the screen's 480x272 times shown, each of its pixels repeated where it's smaller; written whole every
 //frame, as the screen clears what it hands back.
 auto System::show(const FramePicture& picture) -> void {
+  u32 scale = gpu && gpu->ready() ? gpu->resolution() : 1;
+  setRenderResolution(480 * scale, 272 * scale);
   screen->setPassthrough(picture.presented);
   if(!picture.presented) {
     u64 width = u64(picture.width) * picture.at, height = u64(picture.height) * picture.at;
@@ -520,6 +554,7 @@ auto System::drainWithin() -> bool {
 //The machine goes, until the next game: the files the program left open (on the memory stick, still open on the
 //host), its threads, its 64 MiB of memory and the compiled code. power() makes them all again.
 auto System::unloadMachine() -> void {
+  clearRenderResolution();
   save();
   disconnect();
   kernel.power();
@@ -654,6 +689,7 @@ auto System::save() -> void {
 }
 
 auto System::power(bool reset) -> void {
+  clearRenderResolution();
   for(auto& setting : node->find<Node::Setting::Setting>()) setting->setLatch();
 
   //(what the hardware renderer drew is the old memory's: let go)

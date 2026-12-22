@@ -21,15 +21,25 @@
 #include "../../ares/n64/rsp/vu-neon.hpp"
 
 using RspVuNeon::Op;
+using RspVuNeon::SimpleOp;
 
 struct alignas(16) VU {
   uint16_t r[32][8];
   uint16_t acch[8], accm[8], accl[8];
+  uint16_t vcoh[8], vcol[8], vcch[8], vccl[8], vce[8];
 };
-static const RspVuNeon::Layout layout{offsetof(VU, r), offsetof(VU, acch), offsetof(VU, accm), offsetof(VU, accl)};
+static const RspVuNeon::Layout layout{offsetof(VU, r), offsetof(VU, acch), offsetof(VU, accm), offsetof(VU, accl),
+                                      offsetof(VU, vcoh), offsetof(VU, vcol), offsetof(VU, vcch), offsetof(VU, vccl),
+                                      offsetof(VU, vce)};
 
 static const char* opName(Op op) {
-  static const char* names[] = {"VMUDL", "VMUDM", "VMUDN", "VMUDH", "VMADL", "VMADM", "VMADN", "VMADH"};
+  static const char* names[] = {"VMUDL", "VMUDM", "VMUDN", "VMUDH", "VMADL", "VMADM", "VMADN", "VMADH", "VMULF", "VMULU"};
+  return names[(uint32_t)op];
+}
+
+static const char* simpleOpName(SimpleOp op) {
+  static const char* names[] = {"VADD", "VSUB", "VABS", "VADDC", "VSUBC", "VAND", "VOR", "VXOR", "VNAND", "VNOR",
+                                "VNXOR", "VEQ", "VNE", "VLT", "VGE", "VMRG", "VSAR", "VMOV"};
   return names[(uint32_t)op];
 }
 
@@ -122,6 +132,154 @@ namespace sisd {
         set(s.accm, n, (uint32_t)result);
         set(vd, n, accSaturate(s, n, 1, 0x8000, 0x7fff));
       }
+      break;
+    case Op::VMULF:
+    case Op::VMULU:
+      for(int n = 0; n < 8; n++) {
+        accSet(s, n, (uint64_t)((int64_t)s16(vs, n) * (int64_t)s16(vte, n) * 2 + 0x8000));
+        if(op == Op::VMULF) set(vd, n, accSaturate(s, n, 1, 0x8000, 0x7fff));
+        else set(vd, n, s16(s.acch, n) < 0 ? 0x0000 : (s16(s.acch, n) ^ s16(s.accm, n)) < 0 ? 0xffff : u16(s.accm, n));
+      }
+      break;
+    }
+  }
+
+  static auto clamp16(int x) -> uint16_t {
+    if(x < -32768) x = -32768;
+    if(x > 32767) x = 32767;
+    return (uint16_t)(int16_t)x;
+  }
+
+  static auto flag(const uint16_t* f, int n) -> bool { return u16(f, n) != 0; }
+  static auto setFlag(uint16_t* f, int n, bool v) -> bool { set(f, n, v ? 0xffff : 0); return v; }
+  static auto zeroFlags(uint16_t* f) -> void { memset(f, 0, 16); }
+
+  static auto runSimple(VU& s, SimpleOp op, int e, int de, int d, int vsi, int vti) -> void {
+    uint16_t vte[8];
+    broadcast(s.r[vti], e, vte);
+    uint16_t* vd = s.r[d];
+    const uint16_t* vs = s.r[vsi];
+    auto u = [&](const uint16_t* v, int n) { return u16(v, n); };
+    auto si = [&](const uint16_t* v, int n) { return s16(v, n); };
+    switch(op) {
+    case SimpleOp::VADD:
+      for(int n = 0; n < 8; n++) {
+        int result = si(vs, n) + si(vte, n) + (flag(s.vcol, n) ? 1 : 0);
+        set(s.accl, n, (uint16_t)result);
+        set(vd, n, clamp16(result));
+      }
+      zeroFlags(s.vcol); zeroFlags(s.vcoh);
+      break;
+    case SimpleOp::VSUB:
+      for(int n = 0; n < 8; n++) {
+        int result = si(vs, n) - si(vte, n) - (flag(s.vcol, n) ? 1 : 0);
+        set(s.accl, n, (uint16_t)result);
+        set(vd, n, clamp16(result));
+      }
+      zeroFlags(s.vcol); zeroFlags(s.vcoh);
+      break;
+    case SimpleOp::VABS:
+      for(int n = 0; n < 8; n++) {
+        if(si(vs, n) < 0) {
+          if(si(vte, n) == -32768) {
+            set(s.accl, n, (uint16_t)-32768);
+            set(vd, n, 32767);
+          } else {
+            set(s.accl, n, (uint16_t)-si(vte, n));
+            set(vd, n, (uint16_t)-si(vte, n));
+          }
+        } else if(si(vs, n) > 0) {
+          set(s.accl, n, (uint16_t)si(vte, n));
+          set(vd, n, (uint16_t)si(vte, n));
+        } else {
+          set(s.accl, n, 0);
+          set(vd, n, 0);
+        }
+      }
+      break;
+    case SimpleOp::VADDC:
+      for(int n = 0; n < 8; n++) {
+        unsigned result = (unsigned)u(vs, n) + (unsigned)u(vte, n);
+        set(s.accl, n, (uint16_t)result);
+        setFlag(s.vcol, n, (result >> 16) != 0);
+      }
+      zeroFlags(s.vcoh);
+      memcpy(vd, s.accl, 16);
+      break;
+    case SimpleOp::VSUBC:
+      for(int n = 0; n < 8; n++) {
+        uint32_t result = (uint32_t)u(vs, n) - (uint32_t)u(vte, n);
+        set(s.accl, n, (uint16_t)result);
+        setFlag(s.vcol, n, (result >> 16) != 0);
+        setFlag(s.vcoh, n, result != 0);
+      }
+      memcpy(vd, s.accl, 16);
+      break;
+    case SimpleOp::VAND:
+    case SimpleOp::VOR:
+    case SimpleOp::VXOR:
+    case SimpleOp::VNAND:
+    case SimpleOp::VNOR:
+    case SimpleOp::VNXOR:
+      for(int n = 0; n < 8; n++) {
+        uint16_t r;
+        if(op == SimpleOp::VAND) r = u(vs, n) & u(vte, n);
+        else if(op == SimpleOp::VOR) r = u(vs, n) | u(vte, n);
+        else if(op == SimpleOp::VXOR) r = u(vs, n) ^ u(vte, n);
+        else if(op == SimpleOp::VNAND) r = (uint16_t)~(u(vs, n) & u(vte, n));
+        else if(op == SimpleOp::VNOR) r = (uint16_t)~(u(vs, n) | u(vte, n));
+        else r = (uint16_t)~(u(vs, n) ^ u(vte, n));
+        set(s.accl, n, r);
+      }
+      memcpy(vd, s.accl, 16);
+      break;
+    case SimpleOp::VEQ:
+      for(int n = 0; n < 8; n++) {
+        bool cc = setFlag(s.vccl, n, !flag(s.vcoh, n) && u(vs, n) == u(vte, n));
+        set(s.accl, n, cc ? u(vs, n) : u(vte, n));
+      }
+      zeroFlags(s.vcch); zeroFlags(s.vcol); zeroFlags(s.vcoh);
+      memcpy(vd, s.accl, 16);
+      break;
+    case SimpleOp::VNE:
+      for(int n = 0; n < 8; n++) {
+        bool cc = setFlag(s.vccl, n, u(vs, n) != u(vte, n) || flag(s.vcoh, n));
+        set(s.accl, n, cc ? u(vs, n) : u(vte, n));
+      }
+      zeroFlags(s.vcch); zeroFlags(s.vcol); zeroFlags(s.vcoh);
+      memcpy(vd, s.accl, 16);
+      break;
+    case SimpleOp::VLT:
+      for(int n = 0; n < 8; n++) {
+        bool cc = setFlag(s.vccl, n, si(vs, n) < si(vte, n) || (si(vs, n) == si(vte, n) && flag(s.vcol, n) && flag(s.vcoh, n)));
+        set(s.accl, n, cc ? u(vs, n) : u(vte, n));
+      }
+      zeroFlags(s.vcch); zeroFlags(s.vcol); zeroFlags(s.vcoh);
+      memcpy(vd, s.accl, 16);
+      break;
+    case SimpleOp::VGE:
+      for(int n = 0; n < 8; n++) {
+        bool cc = setFlag(s.vccl, n, si(vs, n) > si(vte, n) || (si(vs, n) == si(vte, n) && (!flag(s.vcol, n) || !flag(s.vcoh, n))));
+        set(s.accl, n, cc ? u(vs, n) : u(vte, n));
+      }
+      zeroFlags(s.vcch); zeroFlags(s.vcol); zeroFlags(s.vcoh);
+      memcpy(vd, s.accl, 16);
+      break;
+    case SimpleOp::VMRG:
+      for(int n = 0; n < 8; n++)
+        set(s.accl, n, flag(s.vccl, n) ? u(vs, n) : u(vte, n));
+      zeroFlags(s.vcoh); zeroFlags(s.vcol);
+      memcpy(vd, s.accl, 16);
+      break;
+    case SimpleOp::VSAR:
+      if(e == 8) memcpy(vd, s.acch, 16);
+      else if(e == 9) memcpy(vd, s.accm, 16);
+      else if(e == 10) memcpy(vd, s.accl, 16);
+      else memset(vd, 0, 16);
+      break;
+    case SimpleOp::VMOV:
+      set(vd, de, u(vte, de));
+      memcpy(s.accl, vte, 16);
       break;
     }
   }
@@ -270,6 +428,33 @@ namespace simd {
       hi    = _mm_unpackhi_epi16(ACCM, ACCH);
       vd    = _mm_packs_epi32(lo, hi);
       break;
+    case Op::VMULF:
+    case Op::VMULU: {
+      __m128i round, sign1, sign2, neq, eq, neg;
+      lo    = _mm_mullo_epi16(vs, vte);
+      round = _mm_cmpeq_epi16(zero, zero);
+      sign1 = _mm_srli_epi16(lo, 15);
+      lo    = _mm_add_epi16(lo, lo);
+      round = _mm_slli_epi16(round, 15);
+      hi    = _mm_mulhi_epi16(vs, vte);
+      sign2 = _mm_srli_epi16(lo, 15);
+      ACCL  = _mm_add_epi16(round, lo);
+      sign1 = _mm_add_epi16(sign1, sign2);
+      hi    = _mm_slli_epi16(hi, 1);
+      neq   = _mm_cmpeq_epi16(vs, vte);
+      ACCM  = _mm_add_epi16(hi, sign1);
+      neg   = _mm_srai_epi16(ACCM, 15);
+      if(op == Op::VMULF) {
+        eq   = _mm_and_si128(neq, neg);
+        ACCH = _mm_andnot_si128(neq, neg);
+        vd   = _mm_add_epi16(ACCM, eq);
+      } else {
+        ACCH = _mm_andnot_si128(neq, neg);
+        hi   = _mm_or_si128(ACCM, neg);
+        vd   = _mm_andnot_si128(ACCH, hi);
+      }
+      break;
+    }
     }
     store(st.acch, ACCH); store(st.accm, ACCM); store(st.accl, ACCL);
     store(st.r[d], vd);
@@ -324,6 +509,9 @@ static auto randomState(std::mt19937_64& rng, VU& s) -> void {
   for(auto& reg : s.r) for(auto& lane : reg) lane = randomLane(rng);
   for(int n = 0; n < 8; n++) {
     s.acch[n] = randomLane(rng); s.accm[n] = randomLane(rng); s.accl[n] = randomLane(rng);
+    s.vcoh[n] = (rng() & 1) ? 0xffff : 0; s.vcol[n] = (rng() & 1) ? 0xffff : 0;
+    s.vcch[n] = (rng() & 1) ? 0xffff : 0; s.vccl[n] = (rng() & 1) ? 0xffff : 0;
+    s.vce[n] = (rng() & 1) ? 0xffff : 0;
   }
 }
 
@@ -344,7 +532,7 @@ int main(int argc, char** argv) {
 
   //register choices: distinct, each aliasing case, and the ends of the register file
   const int regs[][3] = {{1, 2, 3}, {4, 4, 5}, {6, 7, 6}, {8, 9, 9}, {10, 10, 10}, {0, 31, 17}, {31, 0, 31}, {30, 29, 0}};
-  const Op ops[] = {Op::VMUDL, Op::VMUDM, Op::VMUDN, Op::VMUDH, Op::VMADL, Op::VMADM, Op::VMADN, Op::VMADH};
+  const Op ops[] = {Op::VMUDL, Op::VMUDM, Op::VMUDN, Op::VMUDH, Op::VMADL, Op::VMADM, Op::VMADN, Op::VMADH, Op::VMULF, Op::VMULU};
 
   CodeBuffer code(64 << 20);
   uint64_t checks = 0, failures = 0, referenceMismatches = 0;
@@ -400,7 +588,7 @@ int main(int argc, char** argv) {
   //the last instruction storing it or with a flush
   for(int chain = 0; chain < 4000; chain++) {
     std::vector<Step> steps(2 + rng() % 4);
-    for(auto& s : steps) s = {ops[rng() % 8], (int)(rng() % 16), (int)(rng() % 32), (int)(rng() % 32), (int)(rng() % 32)};
+    for(auto& s : steps) s = {ops[rng() % (sizeof(ops) / sizeof(ops[0]))], (int)(rng() % 16), (int)(rng() % 32), (int)(rng() % 32), (int)(rng() % 32)};
     bool endFlush = rng() & 1;
     std::vector<uint32_t> words;
     for(size_t i = 0; i < steps.size(); i++) {
@@ -411,11 +599,41 @@ int main(int argc, char** argv) {
     check(code.add(words), steps, states / 10 + 1, endFlush ? "chain, flushed" : "chain");
   }
 
-  printf("%llu checks, seed 0x%llx: %llu single-instruction (8 instructions x 16 elements x %zu register choices x "
-         "3 accumulator modes x %d states) and %llu for 4000 chains of 2-5 instructions: "
+  uint64_t accChecks = checks;
+  const SimpleOp simpleOps[] = {SimpleOp::VADD, SimpleOp::VSUB, SimpleOp::VABS, SimpleOp::VADDC, SimpleOp::VSUBC,
+                                SimpleOp::VAND, SimpleOp::VOR, SimpleOp::VXOR, SimpleOp::VNAND, SimpleOp::VNOR,
+                                SimpleOp::VNXOR, SimpleOp::VEQ, SimpleOp::VNE, SimpleOp::VLT, SimpleOp::VGE,
+                                SimpleOp::VMRG, SimpleOp::VSAR, SimpleOp::VMOV};
+  for(SimpleOp op : simpleOps) {
+    for(int e = 0; e < 16; e++) {
+      for(auto& r : regs) {
+        int deCount = op == SimpleOp::VMOV ? 8 : 1;
+        for(int de = 0; de < deCount; de++) {
+          std::vector<uint32_t> words;
+          RspVuNeon::emitSimple(words, op, e, de, r[0], r[1], r[2], 0, layout);
+          auto f = code.add(words);
+          for(int i = 0; i < states; i++) {
+            VU initial;
+            randomState(rng, initial);
+            VU a = initial, c = initial;
+            sisd::runSimple(a, op, e, de, r[0], r[1], r[2]);
+            f(&c);
+            checks++;
+            if(memcmp(&a, &c, sizeof(VU)) != 0 && failures++ < 10) {
+              fprintf(stderr, "NEON simple differs from scalar (%s e=%d de=%d vd=%d vs=%d vt=%d)\n",
+                      simpleOpName(op), e, de, r[0], r[1], r[2]);
+              dump("scalar", a, r[0]); dump("neon", c, r[0]);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  printf("%llu checks, seed 0x%llx: %llu acc checks, %llu simple-op checks: "
          "%llu NEON mismatches, %llu scalar/SSE reference mismatches\n",
-         (unsigned long long)checks, (unsigned long long)seed, (unsigned long long)singleChecks,
-         sizeof(regs) / sizeof(regs[0]), states, (unsigned long long)(checks - singleChecks),
-         (unsigned long long)failures, (unsigned long long)referenceMismatches);
+         (unsigned long long)checks, (unsigned long long)seed, (unsigned long long)accChecks,
+         (unsigned long long)(checks - accChecks), (unsigned long long)failures,
+         (unsigned long long)referenceMismatches);
   return failures || referenceMismatches ? 1 : 0;
 }

@@ -36,8 +36,394 @@
 #include "shaders/slangmosh.hpp"
 #endif
 
+namespace ares::Nintendo64 {
+auto n64MarkGpuWorkPending() -> void;
+}
+
 namespace RDP
 {
+PhobosRendererPerf phobosRendererPerf;
+
+// 16-byte RDRAM cache-line hazard tracking. RDRAM is 8 MiB (524288 lines,
+// 8192 u64 words); hidden RDRAM is 4 MiB (4096 words). Marks are grouped into
+// generations that are sealed with a GPU timeline signal and retired once that
+// timeline completes, so stale marks do not force drains after GPU completion.
+static constexpr uint32_t kPhobosBusyLineBytes = 16u;
+static constexpr uint32_t kPhobosBusyWords = 8192u;
+static constexpr uint32_t kPhobosBusyBanks = 8u;
+static constexpr uint32_t kPhobosBusyStateFree = 0u;
+static constexpr uint32_t kPhobosBusyStateWriter = 1u;
+static constexpr uint32_t kPhobosBusyStateClosed = 2u;
+static constexpr uint32_t kPhobosBusyStateSealed = 3u;
+static constexpr uint32_t kPhobosBusyStateRetiring = 4u;
+
+struct PhobosBusyBank
+{
+	std::atomic<uint64_t> write_rdram[kPhobosBusyWords];
+	std::atomic<uint64_t> write_hidden[kPhobosBusyWords];
+	std::atomic<uint64_t> read_rdram[kPhobosBusyWords];
+	std::atomic<uint64_t> read_hidden[kPhobosBusyWords];
+	std::atomic<uint64_t> timeline{0};
+	std::atomic<uint32_t> state{0};
+	std::atomic<uint32_t> used{0};
+};
+
+static PhobosBusyBank phobosBusyBanks[kPhobosBusyBanks];
+static std::atomic<uint32_t> phobosBusyWriter{0};
+static std::mutex phobosBusyLock;
+// Aggregate OR of all active generations for fast lock-free barrier queries.
+static std::atomic<uint64_t> phobosAggWriteRdram[kPhobosBusyWords];
+static std::atomic<uint64_t> phobosAggWriteHidden[kPhobosBusyWords];
+static std::atomic<uint64_t> phobosAggReadRdram[kPhobosBusyWords];
+static std::atomic<uint64_t> phobosAggReadHidden[kPhobosBusyWords];
+static std::atomic<uint32_t> phobosAggDirty{0};
+std::atomic<uint64_t> phobosGpuBusyEpoch{0};
+
+static inline std::atomic<uint64_t> *phobosBusyMapBits(PhobosBusyBank &bank, PhobosBusyMap map)
+{
+	switch (map)
+	{
+	case PhobosBusyMap::WriteRdram: return bank.write_rdram;
+	case PhobosBusyMap::WriteHidden: return bank.write_hidden;
+	case PhobosBusyMap::ReadRdram: return bank.read_rdram;
+	case PhobosBusyMap::ReadHidden: return bank.read_hidden;
+	}
+	return bank.write_rdram;
+}
+
+static inline std::atomic<uint64_t> *phobosBusyAggBits(PhobosBusyMap map)
+{
+	switch (map)
+	{
+	case PhobosBusyMap::WriteRdram: return phobosAggWriteRdram;
+	case PhobosBusyMap::WriteHidden: return phobosAggWriteHidden;
+	case PhobosBusyMap::ReadRdram: return phobosAggReadRdram;
+	case PhobosBusyMap::ReadHidden: return phobosAggReadHidden;
+	}
+	return phobosAggWriteRdram;
+}
+
+static void phobosClearBusyBankBits(PhobosBusyBank &bank)
+{
+	for (uint32_t w = 0; w < kPhobosBusyWords; w++)
+	{
+		bank.write_rdram[w].store(0, std::memory_order_relaxed);
+		bank.write_hidden[w].store(0, std::memory_order_relaxed);
+		bank.read_rdram[w].store(0, std::memory_order_relaxed);
+		bank.read_hidden[w].store(0, std::memory_order_relaxed);
+	}
+	bank.timeline.store(0, std::memory_order_relaxed);
+	bank.used.store(0, std::memory_order_relaxed);
+}
+
+static void phobosRebuildBusyAggregatesLocked()
+{
+	PhobosBusyBank *active[kPhobosBusyBanks];
+	uint32_t active_count = 0;
+	for (uint32_t i = 0; i < kPhobosBusyBanks; i++)
+	{
+		PhobosBusyBank &b = phobosBusyBanks[i];
+		uint32_t state = b.state.load(std::memory_order_acquire);
+		if (state == kPhobosBusyStateWriter || state == kPhobosBusyStateClosed ||
+		    state == kPhobosBusyStateSealed)
+			active[active_count++] = &b;
+	}
+	for (uint32_t w = 0; w < kPhobosBusyWords; w++)
+	{
+		uint64_t awr = 0, awh = 0, arr = 0, arh = 0;
+		for (uint32_t k = 0; k < active_count; k++)
+		{
+			PhobosBusyBank &b = *active[k];
+			awr |= b.write_rdram[w].load(std::memory_order_relaxed);
+			arr |= b.read_rdram[w].load(std::memory_order_relaxed);
+			if (w < 4096u)
+			{
+				awh |= b.write_hidden[w].load(std::memory_order_relaxed);
+				arh |= b.read_hidden[w].load(std::memory_order_relaxed);
+			}
+		}
+		phobosAggWriteRdram[w].store(awr, std::memory_order_relaxed);
+		phobosAggReadRdram[w].store(arr, std::memory_order_relaxed);
+		if (w < 4096u)
+		{
+			phobosAggWriteHidden[w].store(awh, std::memory_order_relaxed);
+			phobosAggReadHidden[w].store(arh, std::memory_order_relaxed);
+		}
+	}
+}
+
+void phobosClearGpuBusy()
+{
+	std::lock_guard<std::mutex> holder{phobosBusyLock};
+	for (uint32_t i = 0; i < kPhobosBusyBanks; i++)
+	{
+		phobosBusyBanks[i].state.store(kPhobosBusyStateFree, std::memory_order_release);
+		phobosClearBusyBankBits(phobosBusyBanks[i]);
+	}
+	for (uint32_t w = 0; w < kPhobosBusyWords; w++)
+	{
+		phobosAggWriteRdram[w].store(0, std::memory_order_relaxed);
+		phobosAggReadRdram[w].store(0, std::memory_order_relaxed);
+	}
+	for (uint32_t w = 0; w < 4096u; w++)
+	{
+		phobosAggWriteHidden[w].store(0, std::memory_order_relaxed);
+		phobosAggReadHidden[w].store(0, std::memory_order_relaxed);
+	}
+	phobosBusyWriter.store(0, std::memory_order_release);
+	phobosBusyBanks[0].state.store(kPhobosBusyStateWriter, std::memory_order_release);
+	phobosAggDirty.store(0, std::memory_order_release);
+}
+
+void phobosRotateGpuBusyGeneration()
+{
+	std::lock_guard<std::mutex> holder{phobosBusyLock};
+	uint32_t current = phobosBusyWriter.load(std::memory_order_acquire);
+	if (current >= kPhobosBusyBanks)
+		return;
+	PhobosBusyBank &cur = phobosBusyBanks[current];
+	if (cur.state.load(std::memory_order_acquire) != kPhobosBusyStateWriter)
+		return;
+	if (!cur.used.load(std::memory_order_acquire))
+		return;
+	uint32_t next = kPhobosBusyBanks;
+	for (uint32_t i = 0; i < kPhobosBusyBanks; i++)
+	{
+		if (i == current)
+			continue;
+		if (phobosBusyBanks[i].state.load(std::memory_order_acquire) == kPhobosBusyStateFree)
+		{
+			next = i;
+			break;
+		}
+	}
+	// If every bank is still in flight, keep accumulating in the writer bank.
+	// A later seal will cover everything once a bank frees up; marks are never
+	// dropped early.
+	if (next == kPhobosBusyBanks)
+		return;
+	PhobosBusyBank &nb = phobosBusyBanks[next];
+	nb.state.store(kPhobosBusyStateWriter, std::memory_order_release);
+	phobosBusyWriter.store(next, std::memory_order_release);
+	cur.state.store(kPhobosBusyStateClosed, std::memory_order_release);
+}
+
+void phobosSealGpuBusyGeneration(uint64_t timeline_value, bool seal_writer)
+{
+	if (!timeline_value)
+		return;
+	std::lock_guard<std::mutex> holder{phobosBusyLock};
+	for (uint32_t i = 0; i < kPhobosBusyBanks; i++)
+	{
+		PhobosBusyBank &bank = phobosBusyBanks[i];
+		uint32_t expected = kPhobosBusyStateClosed;
+		if (bank.state.compare_exchange_strong(expected, kPhobosBusyStateSealed,
+		                                       std::memory_order_acq_rel, std::memory_order_acquire))
+			bank.timeline.store(timeline_value, std::memory_order_release);
+	}
+	if (seal_writer)
+	{
+		uint32_t current = phobosBusyWriter.load(std::memory_order_acquire);
+		if (current < kPhobosBusyBanks)
+		{
+			PhobosBusyBank &cur = phobosBusyBanks[current];
+			if (cur.state.load(std::memory_order_acquire) == kPhobosBusyStateWriter &&
+			    cur.used.load(std::memory_order_acquire))
+			{
+				uint32_t next = kPhobosBusyBanks;
+				for (uint32_t i = 0; i < kPhobosBusyBanks; i++)
+				{
+					if (i == current)
+						continue;
+					if (phobosBusyBanks[i].state.load(std::memory_order_acquire) == kPhobosBusyStateFree)
+					{
+						next = i;
+						break;
+					}
+				}
+				if (next < kPhobosBusyBanks)
+				{
+					PhobosBusyBank &nb = phobosBusyBanks[next];
+					nb.state.store(kPhobosBusyStateWriter, std::memory_order_release);
+					phobosBusyWriter.store(next, std::memory_order_release);
+					cur.timeline.store(timeline_value, std::memory_order_release);
+					cur.state.store(kPhobosBusyStateSealed, std::memory_order_release);
+				}
+			}
+		}
+	}
+}
+
+uint32_t phobosGpuBusyBankCount()
+{
+	return kPhobosBusyBanks;
+}
+
+uint64_t phobosGpuBusyBankTimeline(uint32_t bank)
+{
+	if (bank >= kPhobosBusyBanks)
+		return 0;
+	if (phobosBusyBanks[bank].state.load(std::memory_order_acquire) != kPhobosBusyStateSealed)
+		return 0;
+	return phobosBusyBanks[bank].timeline.load(std::memory_order_acquire);
+}
+
+void phobosGpuBusyRetireBank(uint32_t bank)
+{
+	if (bank >= kPhobosBusyBanks)
+		return;
+	std::lock_guard<std::mutex> holder{phobosBusyLock};
+	PhobosBusyBank &b = phobosBusyBanks[bank];
+	uint32_t expected = kPhobosBusyStateSealed;
+	if (!b.state.compare_exchange_strong(expected, kPhobosBusyStateRetiring,
+	                                     std::memory_order_acq_rel, std::memory_order_acquire))
+		return;
+	phobosClearBusyBankBits(b);
+	b.state.store(kPhobosBusyStateFree, std::memory_order_release);
+	phobosAggDirty.store(1, std::memory_order_release);
+}
+
+bool phobosGpuBusyAny()
+{
+	for (uint32_t i = 0; i < kPhobosBusyBanks; i++)
+	{
+		uint32_t state = phobosBusyBanks[i].state.load(std::memory_order_acquire);
+		if (state == kPhobosBusyStateClosed || state == kPhobosBusyStateSealed)
+			return true;
+		if (state == kPhobosBusyStateWriter &&
+		    phobosBusyBanks[i].used.load(std::memory_order_acquire))
+			return true;
+	}
+	return false;
+}
+
+static inline uint64_t phobosLowMask(uint32_t last_bit)
+{
+	return last_bit >= 63u ? ~0ull : ((1ull << (last_bit + 1u)) - 1ull);
+}
+
+static inline void phobosMarkLineSpan(std::atomic<uint64_t> *bits, uint32_t line0, uint32_t line1)
+{
+	uint32_t w0 = line0 >> 6u;
+	uint32_t w1 = line1 >> 6u;
+	uint32_t b0 = line0 & 63u;
+	uint32_t b1 = line1 & 63u;
+	if (w0 == w1) {
+		bits[w0].fetch_or((~0ull << b0) & phobosLowMask(b1), std::memory_order_relaxed);
+		return;
+	}
+	bits[w0].fetch_or(~0ull << b0, std::memory_order_relaxed);
+	for (uint32_t w = w0 + 1u; w < w1; w++)
+		bits[w].fetch_or(~0ull, std::memory_order_relaxed);
+	bits[w1].fetch_or(phobosLowMask(b1), std::memory_order_relaxed);
+}
+
+static inline bool phobosTestLineSpan(const std::atomic<uint64_t> *bits, uint32_t line0, uint32_t line1)
+{
+	uint32_t w0 = line0 >> 6u;
+	uint32_t w1 = line1 >> 6u;
+	uint32_t b0 = line0 & 63u;
+	uint32_t b1 = line1 & 63u;
+	if (w0 == w1)
+		return (bits[w0].load(std::memory_order_relaxed) & (~0ull << b0) & phobosLowMask(b1)) != 0;
+	if (bits[w0].load(std::memory_order_relaxed) & (~0ull << b0))
+		return true;
+	for (uint32_t w = w0 + 1u; w < w1; w++)
+		if (bits[w].load(std::memory_order_relaxed) != 0)
+			return true;
+	return (bits[w1].load(std::memory_order_relaxed) & phobosLowMask(b1)) != 0;
+}
+
+static inline uint32_t phobosBusyNumLines(uint32_t total_size)
+{
+	if (total_size < kPhobosBusyLineBytes)
+		return 0;
+	uint32_t lines = total_size / kPhobosBusyLineBytes;
+	if (lines > kPhobosBusyWords * 64u)
+		lines = kPhobosBusyWords * 64u;
+	return lines;
+}
+
+static void phobosApplyRangeBits(std::atomic<uint64_t> *bits, uint32_t addr, uint32_t bytes, uint32_t total_size,
+                                 uint32_t num_lines, uint64_t (*lowMask)(uint32_t))
+{
+	uint32_t mask = total_size - 1u;
+	if (bytes >= total_size) {
+		uint32_t words = (num_lines + 63u) >> 6u;
+		for (uint32_t w = 0; w < words; w++) {
+			uint64_t m = (w + 1u == words) ? lowMask((num_lines - 1u) & 63u) : ~0ull;
+			bits[w].fetch_or(m, std::memory_order_relaxed);
+		}
+	} else {
+		uint32_t start = addr & mask;
+		uint32_t last = (addr + bytes - 1u) & mask;
+		uint32_t l0 = start / kPhobosBusyLineBytes;
+		uint32_t l1 = last / kPhobosBusyLineBytes;
+		if (l0 <= l1) {
+			phobosMarkLineSpan(bits, l0, l1);
+		} else {
+			phobosMarkLineSpan(bits, l0, num_lines - 1u);
+			phobosMarkLineSpan(bits, 0, l1);
+		}
+	}
+}
+
+void phobosMarkGpuBusyRange(PhobosBusyMap map, uint32_t addr, uint32_t bytes, uint32_t total_size)
+{
+	uint32_t num_lines = phobosBusyNumLines(total_size);
+	if (!bytes || !num_lines)
+		return;
+	{
+		std::lock_guard<std::mutex> holder{phobosBusyLock};
+		uint32_t writer = phobosBusyWriter.load(std::memory_order_acquire);
+		if (writer >= kPhobosBusyBanks)
+			return;
+		PhobosBusyBank &bank = phobosBusyBanks[writer];
+		if (bank.state.load(std::memory_order_acquire) != kPhobosBusyStateWriter)
+			return;
+		phobosApplyRangeBits(phobosBusyMapBits(bank, map), addr, bytes, total_size, num_lines, phobosLowMask);
+		phobosApplyRangeBits(phobosBusyAggBits(map), addr, bytes, total_size, num_lines, phobosLowMask);
+		bank.used.store(1, std::memory_order_release);
+		phobosGpuBusyEpoch.fetch_add(1, std::memory_order_relaxed);
+	}
+	// Publish the pending-work flag only after the map bits are visible, so a
+	// CPU/RSP barrier that observes the flag also observes every marked line.
+	::ares::Nintendo64::n64MarkGpuWorkPending();
+}
+
+static bool phobosTestRangeBits(const std::atomic<uint64_t> *bits, uint32_t addr, uint32_t bytes, uint32_t total_size)
+{
+	uint32_t num_lines = phobosBusyNumLines(total_size);
+	if (!bytes || !num_lines)
+		return false;
+	if (bytes >= total_size) {
+		uint32_t words = (num_lines + 63u) >> 6u;
+		for (uint32_t w = 0; w < words; w++)
+			if (bits[w].load(std::memory_order_relaxed) != 0)
+				return true;
+		return false;
+	}
+	uint32_t mask = total_size - 1u;
+	uint32_t start = addr & mask;
+	uint32_t last = (addr + bytes - 1u) & mask;
+	uint32_t l0 = start / kPhobosBusyLineBytes;
+	uint32_t l1 = last / kPhobosBusyLineBytes;
+	if (l0 <= l1)
+		return phobosTestLineSpan(bits, l0, l1);
+	return phobosTestLineSpan(bits, l0, num_lines - 1u) || phobosTestLineSpan(bits, 0, l1);
+}
+
+bool phobosGpuBusyRangeHit(PhobosBusyMap map, uint32_t addr, uint32_t bytes, uint32_t total_size)
+{
+	if (phobosAggDirty.load(std::memory_order_acquire))
+	{
+		std::lock_guard<std::mutex> holder{phobosBusyLock};
+		if (phobosAggDirty.exchange(0, std::memory_order_acq_rel))
+			phobosRebuildBusyAggregatesLocked();
+	}
+	return phobosTestRangeBits(phobosBusyAggBits(map), addr, bytes, total_size);
+}
+
 Renderer::Renderer(CommandProcessor &processor_)
 	: processor(processor_)
 {
@@ -110,6 +496,7 @@ bool Renderer::init_renderer(const RendererOptions &options)
 		device->set_name(*span_setups, "span-setups");
 	}
 
+	upscale_fb_state.clear();
 	init_blender_lut();
 	init_buffers(options);
 	if (options.upscaling_factor > 1 && !init_internal_upscaling_factor(options))
@@ -670,11 +1057,124 @@ void Renderer::set_tmem(Vulkan::Buffer *buffer)
 	device->set_name(*tmem, "tmem");
 }
 
+void Renderer::invalidate_rdram()
+{
+	if (is_host_coherent || incoherent.num_pages == 0)
+		return;
+	// Save-state load/reset replaced or cleared host RDRAM. Mark every page
+	// for a direct host->GPU copy (which also clears GPU write masks in
+	// command order), and drop stale readback tracking so pre-load GPU bytes
+	// cannot be copied back over the restored state. The caller has drained
+	// GPU work first, so pending write counters are already zero.
+	std::fill(incoherent.page_to_direct_copy.begin(), incoherent.page_to_direct_copy.end(), ~0u);
+	std::fill(incoherent.page_to_masked_copy.begin(), incoherent.page_to_masked_copy.end(), 0u);
+	std::fill(incoherent.page_to_pending_readback.begin(), incoherent.page_to_pending_readback.end(), 0u);
+	for (unsigned i = 0; i < incoherent.num_pages; i++)
+		incoherent.pending_writes_for_page[i].store(0, std::memory_order_relaxed);
+}
+
+void Renderer::reset_rdp_state()
+{
+	fb = {};
+	constants = {};
+	for (auto &tile : tiles)
+		tile = {};
+	stream.scissor_state = {};
+	stream.static_raster_state = {};
+	stream.depth_blend_state = {};
+	upscale_fb_state.clear();
+	pass_skip_upscaled = false;
+	pass_skip_offscreen = false;
+	reset_context();
+}
+
 void Renderer::flush_and_signal()
 {
 	flush_queues();
 	submit_to_queue();
 	assert(!stream.cmd);
+}
+
+void Renderer::submit_closed_passes()
+{
+	if (stream.cmd)
+		submit_to_queue();
+}
+
+bool Renderer::has_pending_work() const
+{
+	return !stream.triangle_setup.empty() || !stream.tmem_upload_infos.empty() ||
+	       !stream.span_info_jobs.empty();
+}
+
+static bool phobosRangesOverlap(uint32_t a_start, uint32_t a_size,
+                                uint32_t b_start, uint32_t b_size,
+                                uint32_t mask);
+
+// Flush pending work for scanout only when it can affect the VI scanout range.
+// Off-screen passes (depth clears at 0x400, alternate framebuffers) stay queued
+// for later batching when the pending framebuffers are disjoint from scanout.
+void Renderer::flush_for_scanout(uint32_t offset, uint32_t length)
+{
+	bool need_flush = true;
+	if (!stream.tmem_upload_infos.empty() || !stream.span_info_jobs.empty())
+	{
+		need_flush = false;
+		uint32_t mask = rdram_size - 1u;
+		if (fb.color_write_pending)
+		{
+			uint32_t bytes_per_pixel;
+			switch (fb.fmt)
+			{
+			case FBFormat::RGBA8888:
+				bytes_per_pixel = 4;
+				break;
+			case FBFormat::RGBA5551:
+			case FBFormat::IA88:
+				bytes_per_pixel = 2;
+				break;
+			default:
+				bytes_per_pixel = 1;
+				break;
+			}
+			if (phobosRangesOverlap(fb.addr, fb.width * fb.deduced_height * bytes_per_pixel, offset, length, mask))
+				need_flush = true;
+		}
+		if (fb.depth_write_pending)
+		{
+			if (phobosRangesOverlap(fb.depth_addr, fb.width * fb.deduced_height * 2u, offset, length, mask))
+				need_flush = true;
+		}
+	}
+
+	if (need_flush)
+	{
+		flush_queues();
+		submit_to_queue();
+	}
+	else
+	{
+		uint32_t pending = uint32_t(stream.triangle_setup.size());
+		submit_to_queue();
+		pending_primitives = pending;
+	}
+	assert(!stream.cmd);
+}
+
+void Renderer::note_scanout_range(uint32_t offset, uint32_t length)
+{
+	if (length == 0 || rdram_size == 0)
+		return;
+	uint32_t mask = uint32_t(rdram_size - 1u);
+	for (auto &entry : upscale_fb_state)
+	{
+		auto &state = entry.second;
+		if (state.width == 0 || state.height == 0 || state.bytes_per_pixel == 0)
+			continue;
+		uint32_t bytes = state.width * state.height * state.bytes_per_pixel;
+		if (phobosRangesOverlap(entry.first, bytes, offset, length, mask))
+			state.scanout_seen = true;
+	}
 }
 
 void Renderer::set_color_framebuffer(uint32_t addr, uint32_t width, FBFormat fmt)
@@ -1515,6 +2015,7 @@ void Renderer::draw_shaded_primitive(TriangleSetup &setup, const AttributeSetup 
 	fb.color_write_pending = true;
 	if (stream.depth_blend_state.flags & DEPTH_BLEND_DEPTH_UPDATE_BIT)
 		fb.depth_write_pending = true;
+	mark_pending_framebuffer_writes();
 	pending_primitives++;
 
 	if (need_flush())
@@ -2178,7 +2679,7 @@ void Renderer::submit_depth_blend(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &tm
 
 	push.depth_addr_index = fb.depth_addr >> 1;
 	unsigned num_primitives_32 = (stream.triangle_setup.size() + 31) / 32;
-	push.group_mask = (1u << num_primitives_32) - 1;
+	push.group_mask = num_primitives_32 >= 32 ? ~0u : ((1u << num_primitives_32) - 1u);
 	cmd.push_constants(&push, 0, sizeof(push));
 
 	if (caps.ubershader)
@@ -2221,6 +2722,41 @@ void Renderer::submit_depth_blend(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &tm
 	cmd.end_region();
 }
 
+bool Renderer::can_skip_upscaled_native() const
+{
+	if (caps.super_sample_readback || fb.width == 0 || fb.deduced_height == 0 || stream.span_info_jobs.empty())
+		return false;
+	if (!should_render_upscaled())
+		return false;
+	if (fb.addr == fb.depth_addr)
+		return false;
+
+	size_t count = stream.triangle_setup.size();
+	auto *tris = stream.triangle_setup.data();
+	auto *indices = stream.state_indices.data();
+	auto *states = stream.static_raster_state_cache.data();
+	auto *blends = stream.depth_blend_state_cache.data();
+	for (size_t i = 0; i < count; i++)
+	{
+		const auto &setup = tris[i];
+		// Native-resolution primitives (texture/fill rectangles) evaluate
+		// shading once per N64 pixel and replicate to the 4x grid. The 1x
+		// pass already computes that result; leave the reference stale so the
+		// next upscaled pass or scanout Pre update materializes the changed
+		// words in the upscaled domain, instead of running a full 4x
+		// rasterize/depth-blend pass here.
+		if ((setup.flags & TRIANGLE_SETUP_DISABLE_UPSCALING_BIT) == 0)
+			return false;
+		const auto &st = states[indices[i].static_index];
+		if ((st.flags & RASTERIZATION_COPY_BIT) != 0)
+			return false;
+		const auto &db = blends[indices[i].depth_blend_index];
+		if ((db.flags & DEPTH_BLEND_DEPTH_UPDATE_BIT) != 0)
+			return false;
+	}
+	return true;
+}
+
 void Renderer::submit_render_pass(Vulkan::CommandBuffer &cmd)
 {
 	bool need_render_pass = fb.width != 0 && fb.deduced_height != 0 && !stream.span_info_jobs.empty();
@@ -2228,6 +2764,12 @@ void Renderer::submit_render_pass(Vulkan::CommandBuffer &cmd)
 	bool need_submit = need_render_pass || need_tmem_upload;
 	if (!need_submit)
 		return;
+	if (need_render_pass)
+	{
+		phobosRendererPerf.passes1x.fetch_add(1, std::memory_order_relaxed);
+		phobosRendererPerf.prims1x.fetch_add(stream.triangle_setup.size(), std::memory_order_relaxed);
+		phobosRendererPerf.pixels1x.fetch_add((unsigned long long)fb.width * fb.deduced_height, std::memory_order_relaxed);
+	}
 
 	Vulkan::QueryPoolHandle render_pass_start, render_pass_end;
 	if (caps.timestamp >= 1)
@@ -2242,7 +2784,7 @@ void Renderer::submit_render_pass(Vulkan::CommandBuffer &cmd)
 	{
 		submit_span_setup_jobs(cmd, false);
 		submit_tile_binning_combined(cmd, false);
-		if (caps.upscaling > 1)
+		if (caps.upscaling > 1 && render_pass_is_upscaled())
 			submit_update_upscaled_domain(cmd, ResolveStage::Pre);
 	}
 
@@ -2287,6 +2829,9 @@ void Renderer::submit_render_pass(Vulkan::CommandBuffer &cmd)
 
 void Renderer::submit_render_pass_upscaled(Vulkan::CommandBuffer &cmd)
 {
+	phobosRendererPerf.passesUpscaled.fetch_add(1, std::memory_order_relaxed);
+	phobosRendererPerf.primsUpscaled.fetch_add(stream.triangle_setup.size(), std::memory_order_relaxed);
+	phobosRendererPerf.pixelsUpscaled.fetch_add((unsigned long long)fb.width * fb.deduced_height * caps.upscaling * caps.upscaling, std::memory_order_relaxed);
 	cmd.begin_region("render-pass-upscaled");
 	Vulkan::QueryPoolHandle start_ts, end_ts;
 	if (caps.timestamp >= 1)
@@ -2499,6 +3044,12 @@ void Renderer::reset_context()
 	fb.deduced_height = 0;
 	fb.color_write_pending = false;
 	fb.depth_write_pending = false;
+	busy_mark_color_addr = ~0u;
+	busy_mark_depth_addr = ~0u;
+	busy_mark_color_bytes = 0;
+	busy_mark_depth_bytes = 0;
+	pass_skip_upscaled = false;
+	pass_skip_offscreen = false;
 
 	stream.tmem_upload_infos.clear();
 }
@@ -2762,15 +3313,12 @@ void Renderer::resolve_coherency_host_to_gpu(Vulkan::CommandBuffer &cmd)
 				                          ImplementationConstants::IncoherentPageSize * index,
 				                          ImplementationConstants::IncoherentPageSize * count);
 
-				mapped_rdram = device->map_host_buffer(*rdram, Vulkan::MEMORY_ACCESS_WRITE_BIT,
-				                                       ImplementationConstants::IncoherentPageSize * index + rdram_size,
-				                                       ImplementationConstants::IncoherentPageSize * count);
-
-				memset(mapped_rdram, 0, ImplementationConstants::IncoherentPageSize * count);
-
-				device->unmap_host_buffer(*rdram, Vulkan::MEMORY_ACCESS_WRITE_BIT,
-				                          ImplementationConstants::IncoherentPageSize * index + rdram_size,
-				                          ImplementationConstants::IncoherentPageSize * count);
+				// Clear the write mask on the GPU in command-stream order instead of
+				// memsetting the mapped mask region from the CPU. CPU writes to the
+				// shared RDRAM allocation while GPU work is still in flight can race
+				// with in-flight submissions on Turnip's host-mapped cached path.
+				for (unsigned i = 0; i < count; i++)
+					to_clear_write_mask.push_back(index + i);
 			});
 			direct = 0;
 		}
@@ -2923,6 +3471,36 @@ void Renderer::resolve_coherency_host_to_gpu(Vulkan::CommandBuffer &cmd)
 	cmd.end_region();
 }
 
+void Renderer::mark_pending_framebuffer_writes()
+{
+	if (is_host_coherent || rdram_size == 0 || fb.width == 0 || fb.deduced_height == 0)
+		return;
+	if (!fb.color_write_pending && !fb.depth_write_pending)
+		return;
+	uint32_t bpp = fb.fmt == FBFormat::RGBA8888 ? 4u : (fb.fmt == FBFormat::RGBA5551 || fb.fmt == FBFormat::IA88) ? 2u : 1u;
+	uint32_t color_bytes = fb.width * bpp * fb.deduced_height;
+	uint32_t depth_bytes = fb.width * 2u * fb.deduced_height;
+	uint32_t mask = uint32_t(rdram_size - 1u);
+	uint32_t color_addr = fb.addr & mask;
+	uint32_t depth_addr = fb.depth_addr & mask;
+	if (fb.color_write_pending &&
+	    (color_addr != busy_mark_color_addr || color_bytes > busy_mark_color_bytes))
+	{
+		phobosMarkGpuBusyRange(PhobosBusyMap::WriteRdram, fb.addr, color_bytes, uint32_t(rdram_size));
+		phobosMarkGpuBusyRange(PhobosBusyMap::WriteHidden, fb.addr >> 1u, (color_bytes + 1u) >> 1u, uint32_t(rdram_size >> 1u));
+		busy_mark_color_addr = color_addr;
+		busy_mark_color_bytes = color_bytes;
+	}
+	if (fb.depth_write_pending &&
+	    (depth_addr != busy_mark_depth_addr || depth_bytes > busy_mark_depth_bytes))
+	{
+		phobosMarkGpuBusyRange(PhobosBusyMap::WriteRdram, fb.depth_addr, depth_bytes, uint32_t(rdram_size));
+		phobosMarkGpuBusyRange(PhobosBusyMap::WriteHidden, fb.depth_addr >> 1u, (depth_bytes + 1u) >> 1u, uint32_t(rdram_size >> 1u));
+		busy_mark_depth_addr = depth_addr;
+		busy_mark_depth_bytes = depth_bytes;
+	}
+}
+
 void Renderer::flush_queues()
 {
 	if (stream.tmem_upload_infos.empty() && stream.span_info_jobs.empty())
@@ -2931,6 +3509,125 @@ void Renderer::flush_queues()
 		reset_context();
 		return;
 	}
+	uint32_t orig_fb_addr = fb.addr;
+	uint32_t orig_depth_addr = fb.depth_addr;
+	uint32_t y_shift_lines = 0;
+
+	if (fb.width != 0 && fb.deduced_height != 0 && !stream.span_info_jobs.empty() && rdram_size != 0)
+	{
+		uint32_t bpp = fb.fmt == FBFormat::RGBA8888 ? 4u : (fb.fmt == FBFormat::RGBA5551 || fb.fmt == FBFormat::IA88) ? 2u : 1u;
+		uint32_t color_bytes = fb.width * bpp * fb.deduced_height;
+		uint32_t depth_bytes = fb.width * 2u * fb.deduced_height;
+		phobosMarkGpuBusyRange(PhobosBusyMap::WriteRdram, orig_fb_addr, color_bytes, uint32_t(rdram_size));
+		phobosMarkGpuBusyRange(PhobosBusyMap::WriteHidden, orig_fb_addr >> 1u, (color_bytes + 1u) >> 1u, uint32_t(rdram_size >> 1u));
+		phobosMarkGpuBusyRange(PhobosBusyMap::WriteRdram, orig_depth_addr, depth_bytes, uint32_t(rdram_size));
+		phobosMarkGpuBusyRange(PhobosBusyMap::WriteHidden, orig_depth_addr >> 1u, (depth_bytes + 1u) >> 1u, uint32_t(rdram_size >> 1u));
+	}
+
+	// Track render targets to identify off-screen/scratch framebuffers that
+	// are never scanned out. Their upscaled color/depth output is not read by
+	// anything (texture loads and CPU readback use the 1x RDRAM domain), so
+	// the 4x rasterization/clear passes are redundant GPU work.
+	if (fb.width != 0 && fb.deduced_height != 0 && !stream.span_info_jobs.empty() && rdram_size != 0)
+	{
+		uint32_t bpp = fb.fmt == FBFormat::RGBA8888 ? 4u : (fb.fmt == FBFormat::RGBA5551 || fb.fmt == FBFormat::IA88) ? 2u : 1u;
+		uint32_t key = fb.addr & uint32_t(rdram_size - 1u);
+		auto &state = upscale_fb_state[key];
+		state.width = fb.width;
+		if (fb.deduced_height > state.height)
+			state.height = fb.deduced_height;
+		state.bytes_per_pixel = bpp;
+		state.passes++;
+	}
+
+	// Resolve the off-screen-target upscale decision before y_shift trimming
+	// rewrites fb.addr/fb.depth_addr below. The target state map is keyed by
+	// the original framebuffer address, and render_pass_is_upscaled() runs
+	// after the trim, so caching the decision here keeps the keys consistent.
+	pass_skip_offscreen = false;
+	if (fb.width != 0 && fb.deduced_height != 0 && !stream.span_info_jobs.empty() && rdram_size != 0)
+	{
+		uint32_t key = fb.addr & uint32_t(rdram_size - 1u);
+		auto it = upscale_fb_state.find(key);
+		if (it != upscale_fb_state.end() && !it->second.scanout_seen && it->second.passes > 8)
+			pass_skip_offscreen = true;
+	}
+
+	// [Phobos] Trim empty top lines from upscaled render passes. Round to 4-line
+	// boundaries to preserve dither/interlace phase; disable when noise is used.
+	if (fb.width != 0 && fb.deduced_height != 0 && !stream.span_info_jobs.empty() &&
+	    fb.fmt != FBFormat::I4 && fb.fmt != FBFormat::I8)
+	{
+		uint32_t bytes_per_pixel = fb.fmt == FBFormat::RGBA8888 ? 4u : 2u;
+		bool alias_conflict = fb.addr == fb.depth_addr && bytes_per_pixel != 2u;
+		if (!alias_conflict)
+		{
+			int min_line = 0x7fffffff;
+			bool uses_noise = false;
+			size_t count = stream.triangle_setup.size();
+			auto *tris = stream.triangle_setup.data();
+			auto *scissors = stream.scissor_setup.data();
+			auto *indices = stream.state_indices.data();
+			auto *states = stream.static_raster_state_cache.data();
+			for (size_t i = 0; i < count; i++)
+			{
+				const auto &setup = tris[i];
+				const auto &scissor = scissors[i];
+				int min_sub = std::max<int>(setup.yh, int(scissor.ylo));
+				int max_sub = std::min<int>(int(setup.yl) - 1, int(scissor.yhi) - 1);
+				if (max_sub < min_sub)
+					continue;
+				int line = std::max(min_sub >> 2, 0);
+				min_line = std::min(min_line, line);
+				if ((states[indices[i].static_index].flags &
+				     (RASTERIZATION_NEED_NOISE_BIT | RASTERIZATION_NEED_NOISE_DUAL_BIT)) != 0)
+					uses_noise = true;
+			}
+			if (!uses_noise && min_line != 0x7fffffff && min_line > 0)
+			{
+				y_shift_lines = uint32_t(min_line) & ~3u;
+				if (y_shift_lines >= fb.deduced_height)
+					y_shift_lines = 0;
+			}
+		}
+	}
+
+	if (y_shift_lines != 0)
+	{
+		uint32_t bytes_per_pixel = fb.fmt == FBFormat::RGBA8888 ? 4u : 2u;
+		int32_t shift_sub = int32_t(y_shift_lines) << 2;
+		size_t count = stream.triangle_setup.size();
+		auto *tris = stream.triangle_setup.data();
+		auto *scissors = stream.scissor_setup.data();
+		auto *span_offsets = stream.span_info_offsets.data();
+		for (size_t i = 0; i < count; i++)
+		{
+			tris[i].yl = int16_t(tris[i].yl - shift_sub);
+			tris[i].ym = int16_t(tris[i].ym - shift_sub);
+			tris[i].yh = int16_t(tris[i].yh - shift_sub);
+			scissors[i].ylo -= uint32_t(shift_sub);
+			scissors[i].yhi -= uint32_t(shift_sub);
+			if (span_offsets[i].yhi >= 0)
+			{
+				span_offsets[i].ylo -= int32_t(y_shift_lines);
+				span_offsets[i].yhi -= int32_t(y_shift_lines);
+			}
+		}
+		auto *jobs = stream.span_info_jobs.data();
+		size_t job_count = stream.span_info_jobs.size();
+		for (size_t i = 0; i < job_count; i++)
+		{
+			jobs[i].base_y = uint16_t(jobs[i].base_y - y_shift_lines);
+			jobs[i].max_y = uint16_t(jobs[i].max_y - y_shift_lines);
+		}
+		fb.addr += y_shift_lines * fb.width * bytes_per_pixel;
+		fb.depth_addr += y_shift_lines * fb.width * 2u;
+		fb.deduced_height -= y_shift_lines;
+	}
+
+	pass_skip_upscaled = false;
+	if (caps.upscaling > 1)
+		pass_skip_upscaled = can_skip_upscaled_native();
 
 	if (!is_host_coherent)
 	{
@@ -2998,6 +3695,11 @@ void Renderer::flush_queues()
 
 	submit_render_pass_end(*stream.cmd);
 
+	fb.addr = orig_fb_addr;
+	fb.depth_addr = orig_depth_addr;
+	if (y_shift_lines != 0)
+		fb.deduced_height += y_shift_lines;
+	phobosRotateGpuBusyGeneration();
 	begin_new_context();
 	maintain_queues();
 }
@@ -3008,18 +3710,28 @@ bool Renderer::render_pass_is_upscaled() const
 		return true;
 
 	bool need_render_pass = fb.width != 0 && fb.deduced_height != 0 && !stream.span_info_jobs.empty();
-	return need_render_pass && should_render_upscaled();
+	return need_render_pass && !pass_skip_upscaled && should_render_upscaled();
 }
 
 bool Renderer::should_render_upscaled() const
 {
 	if (caps.upscaling > 1)
 	{
-		// A heuristic. There is no point to render upscaled for purely off-screen passes.
-		// We should ideally only upscale the final pass which hits screen.
-		// From a heuristic point-of-view we expect only 16-bit/32-bit frame buffers to be relevant,
-		// and only frame buffers with at least 256 pixels.
-		return (fb.fmt == FBFormat::RGBA5551 || fb.fmt == FBFormat::RGBA8888) && fb.width >= 256;
+		// Only 16-bit/32-bit frame buffers with at least 256 pixels are
+		// candidates for internal upscaling.
+		if (!((fb.fmt == FBFormat::RGBA5551 || fb.fmt == FBFormat::RGBA8888) && fb.width >= 256))
+			return false;
+
+		// After a few passes, skip upscaling for targets that have never been
+		// observed in a VI scanout range. These are off-screen/scratch buffers
+		// (e.g. Mario Tennis' fade/scratch target and Rogue's depth-address
+		// fills); the 1x pass still updates host RDRAM for texture loads and
+		// CPU reads, so 4x output for this target is never consumed. The
+		// decision is cached before y_shift rewrites fb.addr. Never skip
+		// super-sampled readback.
+		if (!caps.super_sample_readback && pass_skip_offscreen)
+			return false;
+		return true;
 	}
 	else
 		return false;
@@ -3062,35 +3774,69 @@ void Renderer::set_tile_size(uint32_t tile, uint32_t slo, uint32_t shi, uint32_t
 
 void Renderer::notify_idle_command_thread()
 {
-	maintain_queues_idle();
+	// Phobos: do not flush the renderer from the command-ring idle path. Display
+	// lists separated by SyncFull are kept in the stream until the frame/scanout
+	// flush (or an explicit CPU hazard drain), letting them merge into one pass.
+	// An idle flush here split Rogue's 2x SyncFull frame into two full-size 4x
+	// passes every frame.
 }
 
-bool Renderer::tmem_upload_needs_flush(uint32_t addr) const
+static bool phobosRangesOverlap(uint32_t a_start, uint32_t a_size,
+                                uint32_t b_start, uint32_t b_size,
+                                uint32_t mask)
 {
-	// Not perfect, since TMEM upload could slice into framebuffer,
-	// but I doubt this will be an issue (famous last words ...)
+	if (a_size == 0 || b_size == 0)
+		return false;
+
+	uint32_t mod = mask + 1u;
+	if (a_size >= mod || b_size >= mod)
+		return true;
+
+	a_start &= mask;
+	b_start &= mask;
+	uint32_t a_end = a_start + a_size;
+	uint32_t b_end = b_start + b_size;
+
+	auto overlap = [](uint32_t as, uint32_t ae, uint32_t bs, uint32_t be) {
+		return as < be && bs < ae;
+	};
+
+	if (a_end <= mod && b_end <= mod)
+		return overlap(a_start, a_end, b_start, b_end);
+	if (a_end > mod && b_end <= mod)
+		return overlap(a_start, mod, b_start, b_end) || overlap(0, a_end - mod, b_start, b_end);
+	if (a_end <= mod && b_end > mod)
+		return overlap(a_start, a_end, b_start, mod) || overlap(a_start, a_end, 0, b_end - mod);
+	return overlap(a_start, mod, b_start, mod) || overlap(a_start, mod, 0, b_end - mod) ||
+	       overlap(0, a_end - mod, b_start, mod) || overlap(0, a_end - mod, 0, b_end - mod);
+}
+
+bool Renderer::tmem_upload_needs_flush(uint32_t addr, uint32_t size) const
+{
+	uint32_t mask = rdram_size - 1u;
 
 	if (fb.color_write_pending)
 	{
-		uint32_t offset = (addr - fb.addr) & (rdram_size - 1);
 		uint32_t pending_pixels = fb.deduced_height * fb.width;
-
+		uint32_t bytes_per_pixel;
 		switch (fb.fmt)
 		{
-		case FBFormat::RGBA5551:
-		case FBFormat::I8:
-			offset >>= 1;
+		case FBFormat::RGBA8888:
+			bytes_per_pixel = 4;
 			break;
 
-		case FBFormat::RGBA8888:
-			offset >>= 2;
+		case FBFormat::RGBA5551:
+		case FBFormat::IA88:
+			bytes_per_pixel = 2;
 			break;
 
 		default:
+			// Matches get_byte_size_for_bound_color_framebuffer().
+			bytes_per_pixel = 1;
 			break;
 		}
 
-		if (offset < pending_pixels)
+		if (phobosRangesOverlap(addr, size, fb.addr, pending_pixels * bytes_per_pixel, mask))
 		{
 			//LOGI("Flushing render pass due to coherent TMEM fetch from color buffer.\n");
 			return true;
@@ -3099,11 +3845,8 @@ bool Renderer::tmem_upload_needs_flush(uint32_t addr) const
 
 	if (fb.depth_write_pending)
 	{
-		uint32_t offset = (addr - fb.depth_addr) & (rdram_size - 1);
 		uint32_t pending_pixels = fb.deduced_height * fb.width;
-		offset >>= 1;
-
-		if (offset < pending_pixels)
+		if (phobosRangesOverlap(addr, size, fb.depth_addr, pending_pixels * 2, mask))
 		{
 			//LOGI("Flushing render pass due to coherent TMEM fetch from depth buffer.\n");
 			return true;
@@ -3124,45 +3867,48 @@ void Renderer::load_tile(uint32_t tile, const LoadTileInfo &info)
 		}
 	}
 
-	if (tmem_upload_needs_flush(info.tex_addr))
-		flush_queues();
-
 	// Detect noop cases.
+	unsigned pixel_count;
+	unsigned offset_pixels;
 	if (info.mode != UploadMode::Block)
 	{
 		if ((info.thi >> 2) < (info.tlo >> 2))
 			return;
 
-		unsigned pixel_count = (((info.shi >> 2) - (info.slo >> 2)) + 1) & 0xfff;
-		if (!pixel_count)
+		unsigned width_pixels = (((info.shi >> 2) - (info.slo >> 2)) + 1) & 0xfff;
+		if (!width_pixels)
 			return;
+
+		unsigned max_y = (info.thi >> 2) - (info.tlo >> 2);
+		pixel_count = max_y * info.tex_width + width_pixels;
+		offset_pixels = (info.slo >> 2) + info.tex_width * (info.tlo >> 2);
 	}
 	else
 	{
-		unsigned pixel_count = ((info.shi - info.slo) + 1) & 0xfff;
+		pixel_count = ((info.shi - info.slo) + 1) & 0xfff;
 		if (!pixel_count || pixel_count > 2048)
 			return;
+
+		offset_pixels = info.slo + info.tex_width * info.tlo;
+	}
+
+	{
+		uint32_t read_base = info.tex_addr;
+		uint32_t read_size = 1;
+		if (info.size != TextureSize::Bpp4 && !(info.mode == UploadMode::Block && info.thi != 0))
+		{
+			unsigned shift = unsigned(info.size) - 1;
+			read_size = (pixel_count << shift);
+			read_size = (read_size + 7) & ~7u;
+			read_base += offset_pixels << shift;
+		}
+		if (tmem_upload_needs_flush(read_base, read_size))
+			flush_queues();
 	}
 
 	if (!is_host_coherent)
 	{
-		unsigned pixel_count;
-		unsigned offset_pixels;
 		unsigned base_addr = info.tex_addr;
-
-		if (info.mode == UploadMode::Block)
-		{
-			pixel_count = (info.shi - info.slo + 1) & 0xfff;
-			offset_pixels = info.slo + info.tex_width * info.tlo;
-		}
-		else
-		{
-			unsigned max_x = ((info.shi >> 2) - (info.slo >> 2)) & 0xfff;
-			unsigned max_y = (info.thi >> 2) - (info.tlo >> 2);
-			pixel_count = max_y * info.tex_width + max_x + 1;
-			offset_pixels = (info.slo >> 2) + info.tex_width * (info.tlo >> 2);
-		}
-
 		unsigned byte_size = pixel_count << (unsigned(info.size) - 1);
 		byte_size = (byte_size + 7) & ~7;
 		base_addr += offset_pixels << (unsigned(info.size) - 1);
@@ -3489,6 +4235,19 @@ void Renderer::load_tile_iteration(uint32_t tile, const LoadTileInfo &info, uint
 	upload.vram_addr = info.tex_addr + ((info.tex_width * upload_y + upload_x) << (unsigned(info.size) - 1));
 	upload.vram_width = upload_mode == UploadMode::Block ? upload.vram_effective_width : info.tex_width;
 	upload.vram_size = int32_t(info.size);
+
+	if (rdram_size)
+	{
+		unsigned shift = unsigned(upload.vram_size) - 1;
+		uint32_t row_stride = uint32_t(upload.vram_width) << shift;
+		uint32_t row_bytes = uint32_t(upload.vram_effective_width) << shift;
+		// Unaligned TLUT uploads can read up to 6 bytes past the nominal row.
+		if (upload_mode == UploadMode::TLUT && (uint32_t(upload.vram_addr) & 1u))
+			row_bytes += 8u;
+		uint32_t rows = upload.height > 0 ? uint32_t(upload.height) : 1u;
+		uint32_t span = (rows > 1 ? (rows - 1u) * row_stride : 0u) + row_bytes;
+		phobosMarkGpuBusyRange(PhobosBusyMap::ReadRdram, uint32_t(upload.vram_addr), span, uint32_t(rdram_size));
+	}
 
 	upload.tmem_offset = (meta.offset + tmem_offset) & 0xfff;
 	upload.tmem_size = int32_t(meta.size);

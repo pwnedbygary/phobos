@@ -134,8 +134,8 @@ namespace ares {
   // clean and no per-second core-state reads cost CPU. Toggle ON from Settings
   // (N64 Experimental) or the pause menu when debugging freezes.
   std::atomic<bool> n64DebugLoggingAtomic{false};
-  // Accessor for the ares core files (vi.cpp, rdp_device.cpp) so the
-  // PhobosVI/PhobosRDP diagnostics are gated behind the same toggle.
+  // Accessor for the ares core files (vi.cpp) so the PhobosVI diagnostics
+  // are gated behind the same toggle.
   auto n64DebugLoggingEnabled() -> bool { return n64DebugLoggingAtomic.load(); }
   pthread_t emuThread = 0;
   std::atomic<bool> emuThreadRunning{false};
@@ -302,6 +302,14 @@ namespace ares {
   // written by the video thread and read by the UI for aspect-correct sizing.
   static std::atomic<f32> videoDisplayWidth{0.0f};
   static std::atomic<f32> videoDisplayHeight{0.0f};
+  // Actual pixel resolution of the running renderer/output (HUD SYS row): the N64 Vulkan scanout size,
+  // the PSP renderer's internal resolution, or every other core's screen viewport (frame buffer) size,
+  // oriented as presented. Packed into one atomic so the pair is always coherent when live resolution
+  // changes (a 64-bit relaxed load/store, lock-free on arm64). 0x0 before the first frame.
+  static std::atomic<u64> renderResolutionAtomic{0};
+  static auto packRenderResolution(u32 width, u32 height) -> u64 {
+    return (u64)width << 32 | height;
+  }
 
   // Display size as ares desktop computes it: the core's scale and pixel aspect
   // describe the unrotated image, so undo ares' own 90/270 rotation first; the
@@ -314,8 +322,10 @@ namespace ares {
     bool coreRotated = screen->rotation() == 90 || screen->rotation() == 270;
     f64 sourceWidth = coreRotated ? height : width;
     f64 sourceHeight = coreRotated ? width : height;
-    f64 scaleX = screen->scaleX() > 0 ? screen->scaleX() : 1.0;
-    f64 scaleY = screen->scaleY() > 0 ? screen->scaleY() : 1.0;
+    f64 scaleX = screen->scaleX();
+    if (scaleX <= 0) scaleX = 1.0;
+    f64 scaleY = screen->scaleY();
+    if (scaleY <= 0) scaleY = 1.0;
     f64 aspectX = screen->aspectX() > 0 ? screen->aspectX() : 1.0;
     f64 aspectY = screen->aspectY() > 0 ? screen->aspectY() : 1.0;
     f64 displayHeight = sourceHeight * scaleY;
@@ -342,6 +352,13 @@ namespace ares {
   static std::atomic<u64> lastFrameTime{0};
   static std::atomic<f64> currentFps{0.0};
   static std::atomic<f64> avgFrameTime{0.0};
+  // N64 frontend presentation timing (screen thread, ns).
+  static std::atomic<u64> n64PresentTotalNs{0};
+  static std::atomic<u64> n64PresentCopyNs{0};
+  static inline auto n64MonoNs() -> u64 {
+    return (u64)std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+  }
   static auto lastStatsUpdateTime = std::chrono::steady_clock::now();
   // Frame-to-frame intervals (ms) for the performance HUD's frame-time graph. Written by
   // the emulation thread; getFrameTimes() tolerates reading an element mid-update.
@@ -863,10 +880,17 @@ namespace ares {
     updateAudioRateControl(state);
   }
 
-  static bool fastBootAtomic = false;
+  static std::atomic<bool> fastBootAtomic{false};
   static bool autoSaveMemoryAtomic = false;  // "Auto-Save Memory" — disabled by default
   static bool autoLoadMemoryAtomic = false;   // "Auto-Load Memory" — disabled by default
   static s32 regionPreference = 0;
+  // N64 resolution factors are powers of two; clamp 3 to 2 and anything above 4 (which the
+  // JNI setter caps at 4) to match the flags parallel-RDP actually implements.
+  static auto normalizeN64Upscale(s32 factor) -> s32 {
+    if (factor >= 4) return 4;
+    if (factor >= 2) return 2;
+    return 1;
+  }
   static std::atomic<s32>  n64UpscaleFactor{1};
   static std::atomic<bool> n64Recompiler{true};
   static std::atomic<bool> n64ExpansionPak{true};
@@ -893,10 +917,16 @@ namespace ares {
   static std::atomic<bool> pinFastestCore{true};
   // Busy-wait for the next N64 frame instead of sleeping (Settings > Emulation, default off).
   static std::atomic<bool> busyWaitPacing{false};
+  // N64 Experimental live settings: setters update the desired atomics and flag this dirty;
+  // applyPendingN64Settings() applies them under runMutex at a frame boundary. The CPU/VI
+  // timing options are consumed live by their atomics; the upscale path drains the RDP and
+  // reconfigures the parallel-RDP processor/screen there.
+  static std::atomic<bool> n64SettingsDirty{false};
   // Settings > Video. Overscan shows the border around the picture; cores without one ignore it.
   static std::atomic<bool> videoOverscan{false};
   static std::atomic<bool> videoColorEmulation{true};
   static std::atomic<bool> videoInterframeBlending{true};
+  static std::atomic<bool> videoSettingsDirty{false};
   // Settings > Emulation > Performance and the pause menu: how much faster than real time a Neo Geo
   // CD game runs while its drive reads data (1 = real time). The drive itself keeps its speed.
   static std::atomic<s32> ngcdLoadSpeed{1};
@@ -910,18 +940,26 @@ namespace ares {
   static std::atomic<bool> zxTapeAuto{true};
 
   // setValue() skips modify() when the value is unchanged, and the cores only turn interframe
-  // blending on in modify(), so it is called either way.
+  // blending on in modify(), so it is called either way. Call on the emulation thread under
+  // runMutex (or during load before the emulation thread starts): it mutates Screen and core
+  // setting state.
   static auto applyVideoSettings() -> void {
     if (!root) return;
-    for (auto& screen : root->find<Node::Video::Screen>()) screen->setOverscan(videoOverscan);
+    const bool overscan = videoOverscan.load(std::memory_order_relaxed);
+    const bool colorEmulation = videoColorEmulation.load(std::memory_order_relaxed);
+    const bool interframeBlending = videoInterframeBlending.load(std::memory_order_relaxed);
+    for (auto& screen : root->find<Node::Video::Screen>()) screen->setOverscan(overscan);
     for (auto& setting : root->find<Node::Setting::Boolean>()) {
       bool value;
-      if (setting->name() == "Color Emulation") value = videoColorEmulation;
-      else if (setting->name() == "Interframe Blending") value = videoInterframeBlending;
+      if (setting->name() == "Color Emulation") value = colorEmulation;
+      else if (setting->name() == "Interframe Blending") value = interframeBlending;
       else continue;
       setting->setValue(value);
       setting->modify(value);
     }
+  }
+  static auto applyPendingVideoSettings() -> void {
+    if (videoSettingsDirty.exchange(false, std::memory_order_acq_rel)) applyVideoSettings();
   }
 
   // A thread that sleeps part of every frame reads to Android as a medium load: the fastest
@@ -981,6 +1019,13 @@ namespace ares {
     return root && root->name() == "Arcade" &&
         root->attribute("configuration") == "[SETA] Aleck 64";
   }
+  static auto isN64Session() -> bool {
+    #if defined(CORE_N64)
+    return root && (root->name() == "Nintendo 64" || isAleck64Session());
+    #else
+    return false;
+    #endif
+  }
   static auto isN64VulkanSession() -> bool {
     #if defined(CORE_N64)
     return root && ::ares::Nintendo64::vulkan.enable &&
@@ -996,15 +1041,17 @@ namespace ares {
   static auto drainN64RdpIfAsync() -> void {
     #if defined(CORE_N64)
     auto& vulkan = ::ares::Nintendo64::vulkan;
-    if (isN64VulkanSession() &&
-        (vulkan.asynchronousRdp.load() || vulkan.rdpWorkPending.load())) {
+    // Always drain N64 Vulkan work for save/load/reset: with deferred SyncFull
+    // and multiple frame contexts, rdpWorkPending can be cleared by an earlier
+    // hazard drain while later GPU work is still in flight.
+    if (isN64VulkanSession()) {
       vulkan.drainRdp();
     }
     #endif
   }
   static std::atomic<bool> skipBootRom{false};
   static bool ps1AnalogMode = true;
-  static bool orientationVertical = false;
+  static std::atomic<bool> orientationVertical{false};
   static string customDriverPath;
   static string nativeLibraryDir;
   static string tempFilePath;
@@ -1031,15 +1078,17 @@ namespace ares {
   // File requests at the host's speed rather than the PSP's disc's and memory stick's (the core's "File I/O" "Fast",
   // experimental; Settings' "PSP Fast File I/O", off by default).
   static std::atomic<bool> pspFastFileIo{false};
-  // Live PSP graphics settings: set by the setters from any thread, applied at a frame boundary on the emulation
-  // thread under runMutex (Resolution, Drawing Threads and Graphics Overlap don't need a game restart).
+  // Live PSP settings: set by the setters from any thread, applied at a frame boundary on the emulation thread
+  // under runMutex (Resolution, Drawing Threads, Graphics Overlap and File I/O don't need a game restart).
   static std::atomic<bool> pspResolutionDirty{false};
   static std::atomic<bool> pspDrawingThreadsDirty{false};
   static std::atomic<bool> pspGraphicsOverlapDirty{false};
+  static std::atomic<bool> pspFastFileIoDirty{false};
 
   // Applies pending live PSP graphics changes at a frame boundary, on the emulation thread (runMutex held), only
   // with a PSP loaded: overlap first (the GE thread settled before threads or resolution change), then the drawing
-  // threads, then resolution (which drains the active GE and lets the GPU's targets go).
+  // threads, then resolution (which drains the active GE and lets the GPU's targets go). File I/O timing is a live
+  // kernel flag read on the emulation thread, so it is safe to update at the same boundary.
   static auto applyPendingPspGraphicsSettings() -> void {
     if (pspGraphicsOverlapDirty.exchange(false, std::memory_order_acq_rel))
       ::ares::PlayStationPortable::applyGraphicsOverlap(pspGraphicsOverlap.load() == 1);
@@ -1047,6 +1096,8 @@ namespace ares {
       ::ares::PlayStationPortable::applyDrawingThreads((u32)std::max(0, pspDrawingThreads.load()));
     if (pspResolutionDirty.exchange(false, std::memory_order_acq_rel))
       ::ares::PlayStationPortable::applyResolution((u32)std::clamp(pspResolution.load(), 1, 10));
+    if (pspFastFileIoDirty.exchange(false, std::memory_order_acq_rel))
+      ::ares::PlayStationPortable::applyFastFileIo(pspFastFileIo.load());
   }
   // The whole multiple video() draws the PSP's picture at, from the view's size (Kotlin's pictureMultiple()).
   static std::atomic<s32> pictureMultiple{1};
@@ -1177,6 +1228,7 @@ namespace ares {
   // Rumble state is polled from Kotlin; player1PakDir backs the Controller
   // Pak's save.pak (created on demand in pak() when a Controller Pak attaches).
   static string n64Pak = "None";
+  static std::mutex n64PakMutex;
   static std::atomic<bool> rumbleState{false};
   static std::chrono::steady_clock::time_point lastRumbleOnTime{};
   static std::shared_ptr<vfs::directory> player1PakDir;
@@ -1324,6 +1376,80 @@ namespace ares {
   // called from unloadSystem() and the pause path).
   static auto flushSavesToDisk() -> void;
 
+  // Applies pending live N64 settings at a frame boundary, on the emulation thread with runMutex held,
+  // only with an N64/Aleck64 session loaded. CPU/VI timing knobs are atomics consumed live by the core;
+  // the upscale/supersample change drains and reconfigures parallel-RDP on its existing VkDevice and
+  // then resizes VI's Screen to the actual output scale (which may be the previous/1x scale if GPU
+  // memory allocation failed). The controller pak is hot-swapped here so the core's port nodes are only
+  // mutated between frames.
+  static auto applyPendingN64Settings() -> void {
+    if (!n64SettingsDirty.exchange(false, std::memory_order_acq_rel)) return;
+    #if defined(CORE_N64)
+    if (!isN64Session()) return;
+    ::ares::Nintendo64::vi.overclockPercent = n64ViOverclock.load(std::memory_order_relaxed);
+    ::ares::Nintendo64::cpu.countPerOp = n64CountPerOp.load(std::memory_order_relaxed);
+    ::ares::Nintendo64::cpu.overclockFactor = n64CpuOverclock.load(std::memory_order_relaxed);
+    ::ares::Nintendo64::cpu.fasterSync = n64FasterSync.load(std::memory_order_relaxed);
+    ::ares::Nintendo64::cpu.skipCaches = n64SkipCaches.load(std::memory_order_relaxed);
+    ::ares::Nintendo64::rsp.taskMode = n64RspTaskMode.load(std::memory_order_relaxed);
+    ::ares::Nintendo64::vulkan.asynchronousRdp = n64AsyncRdp.load(std::memory_order_relaxed);
+    // The CPU/RSP recompiler is reset/reload-only: toggling the interpreter/JIT
+    // state in a running game can leave the game frozen or corrupt its JIT state.
+    ::ares::Nintendo64::vulkan.disableVideoInterfaceProcessing = n64DisableVIProcessing.load(std::memory_order_relaxed);
+    ::ares::Nintendo64::vulkan.weaveDeinterlacing = n64WeaveDeinterlacing.load(std::memory_order_relaxed);
+
+    const u32 requestedInternal = (u32)normalizeN64Upscale(n64UpscaleFactor.load(std::memory_order_relaxed));
+    const bool requestedSupersample = n64SupersampleScanout.load(std::memory_order_relaxed);
+    ::ares::Nintendo64::vulkan.applyUpscaleSettings(requestedInternal, requestedSupersample);
+    // Use the values the Vulkan layer actually settled on (it may have restored the old scale or
+    // fallen back to 1x CPU scanout if allocation failed). outputUpscale is always supersample ? 1 :
+    // internal when Vulkan is active, and 1 for the CPU fallback, so the Screen geometry follows the
+    // real scanout size.
+    const u32 appliedInternal = ::ares::Nintendo64::vulkan.internalUpscale.load(std::memory_order_relaxed);
+    const bool appliedSupersample = ::ares::Nintendo64::vulkan.supersampleScanout.load(std::memory_order_relaxed);
+    // If allocation failed and the Vulkan layer kept/fell back to another factor, mirror the actual
+    // factor so unrelated setting changes don't keep retrying the failed allocation (a fresh game
+    // load or picking the factor again will retry it).
+    if (appliedInternal != requestedInternal) n64UpscaleFactor.store((s32)appliedInternal, std::memory_order_relaxed);
+    const u32 outputUpscale = ::ares::Nintendo64::vulkan.outputUpscale.load(std::memory_order_relaxed);
+    if(::ares::Nintendo64::vi.screen) ::ares::Nintendo64::vi.applyOutputUpscale(outputUpscale, appliedSupersample);
+    LOGI("N64 live settings applied: internal=%ux output=%ux supersample=%d disableVI=%d weave=%d viOverclock=%d%% countPerOp=%d cpuOverclock=%d fasterSync=%d skipCaches=%d rspTaskMode=%d asyncRdp=%d",
+         (unsigned)appliedInternal, (unsigned)outputUpscale, (int)appliedSupersample,
+         (int)n64DisableVIProcessing.load(std::memory_order_relaxed),
+         (int)n64WeaveDeinterlacing.load(std::memory_order_relaxed),
+         (int)n64ViOverclock.load(std::memory_order_relaxed),
+         (int)n64CountPerOp.load(std::memory_order_relaxed),
+         (int)n64CpuOverclock.load(std::memory_order_relaxed),
+         (int)n64FasterSync.load(std::memory_order_relaxed),
+         (int)n64SkipCaches.load(std::memory_order_relaxed),
+         (int)n64RspTaskMode.load(std::memory_order_relaxed),
+         (int)n64AsyncRdp.load(std::memory_order_relaxed));
+
+    // Player 1 pak hot-swap (Rumble Pak / Controller Pak / None).
+    if (root && root->name() == "Nintendo 64" && cachedPlayer1) {
+      string desired;
+      {
+        std::lock_guard<std::mutex> pakLock(n64PakMutex);
+        desired = n64Pak;
+      }
+      for (auto& pakPort : cachedPlayer1->find<Node::Port>()) {
+        if (pakPort->type() != "Pak") continue;
+        auto current = pakPort->connected();
+        if ((desired == "None" && !current) || (current && current->name() == desired)) break;
+        // allocate() disconnects the old pak first; Gamepad::disconnect() flushes Controller Pak RAM
+        // into player1PakDir — export it, then connect the newly allocated slot.
+        pakPort->allocate(desired);
+        exportControllerPak();
+        if (desired != "None" && pakPort->connected()) {
+          pakPort->connect();
+          LOGI("VFS: Attached %s to Player 1 (N64)", (const char*)desired);
+        }
+        break;
+      }
+    }
+    #endif
+  }
+
   // N64 JIT hang-detector state (see emulationLoop).
   static u32 hangZeroSeconds = 0;
   // Stall-spin detector: if the guest PC is identical across consecutive 1s
@@ -1424,6 +1550,30 @@ namespace ares {
     #endif
     u32 slowFrames = 0;
     s64 longestFrameIntervalUs = 0;
+    std::array<f32, 512> statFrameTimes{};
+    u32 statFrameTimeCount = 0;
+    u64 statRunNs = 0;
+    u32 statWindowFrames = 0;
+    #if defined(CORE_N64)
+    u64 statPrevSyncNs = ::ares::Nintendo64::vulkan.statSyncWaitNs.load(std::memory_order_relaxed);
+    u64 statPrevScanWaitNs = ::ares::Nintendo64::vulkan.statScanoutWaitNs.load(std::memory_order_relaxed);
+    u64 statPrevScanTotalNs = ::ares::Nintendo64::vulkan.statScanoutTotalNs.load(std::memory_order_relaxed);
+    u64 statPrevReadWaitNs = ::ares::Nintendo64::vulkan.statReadWaitNs.load(std::memory_order_relaxed);
+    u64 statPrevReadTotalNs = ::ares::Nintendo64::vulkan.statReadTotalNs.load(std::memory_order_relaxed);
+    u64 statPrevLockWaitNs = ::ares::Nintendo64::vulkan.statLockWaitNs.load(std::memory_order_relaxed);
+    u64 statPrevFrameWaitNs = ::ares::Nintendo64::vulkan.statFrameWaitNs.load(std::memory_order_relaxed);
+    u64 statPrevBarrierRdHits = ::ares::Nintendo64::vulkan.statBarrierRdHits.load(std::memory_order_relaxed);
+    u64 statPrevBarrierWrHits = ::ares::Nintendo64::vulkan.statBarrierWrHits.load(std::memory_order_relaxed);
+    u64 statPrevBarrierDrainNs = ::ares::Nintendo64::vulkan.statBarrierDrainNs.load(std::memory_order_relaxed);
+    u64 statPrevPresentNs = n64PresentTotalNs.load(std::memory_order_relaxed);
+    u64 statPrevCopyNs = n64PresentCopyNs.load(std::memory_order_relaxed);
+    u64 statPrevRdpPasses1x = ::RDP::phobosRendererPerf.passes1x.load(std::memory_order_relaxed);
+    u64 statPrevRdpPassesUpscaled = ::RDP::phobosRendererPerf.passesUpscaled.load(std::memory_order_relaxed);
+    u64 statPrevRdpPrims1x = ::RDP::phobosRendererPerf.prims1x.load(std::memory_order_relaxed);
+    u64 statPrevRdpPrimsUpscaled = ::RDP::phobosRendererPerf.primsUpscaled.load(std::memory_order_relaxed);
+    u64 statPrevRdpPixels1x = ::RDP::phobosRendererPerf.pixels1x.load(std::memory_order_relaxed);
+    u64 statPrevRdpPixelsUpscaled = ::RDP::phobosRendererPerf.pixelsUpscaled.load(std::memory_order_relaxed);
+    #endif
 
     // Absolute frame deadline for pacing (see below). Persists across the
     // loop so sleep overshoot never compounds frame-to-frame.
@@ -1456,6 +1606,23 @@ namespace ares {
         std::lock_guard<std::recursive_mutex> lock(*runMutex);
         if (localRoot) {
             drainN64RdpIfAsync();
+            // Boot-time options: Fast Boot is latched by GB/NGP/PS1 power(), so refresh its
+            // setting node before the soft reset. Pending live N64/PSP changes are applied
+            // before powering on so a reset right after a settings change takes them too.
+            for (auto& setting : localRoot->find<Node::Setting::Boolean>()) {
+              if (setting->name() == "Fast Boot") setting->setValue(fastBootAtomic.load(std::memory_order_relaxed));
+            }
+            applyPendingVideoSettings();
+            if (isN64Session()) applyPendingN64Settings();
+            #if defined(CORE_N64)
+            if (isN64Session()) {
+              const bool recompiler = n64Recompiler.load(std::memory_order_relaxed);
+              ::ares::Nintendo64::cpu.recompiler.enabled = recompiler;
+              ::ares::Nintendo64::rsp.recompiler.enabled = recompiler;
+              LOGI("N64 recompiler on reset: %s", recompiler ? "JIT" : "interpreter");
+            }
+            #endif
+            if (localRoot->name() == "PlayStation Portable") applyPendingPspGraphicsSettings();
             // power(true) = soft reset. Node::System::power() defaults to
             // reset=false, which would take the N64 cold-boot path and
             // destroy/recreate the Vulkan device (poisoning it on Turnip).
@@ -1475,6 +1642,8 @@ namespace ares {
           if (intervalUs > 0) playedMicros.fetch_add((u64)intervalUs, std::memory_order_relaxed);
           if (intervalUs > 20000) slowFrames++;
           longestFrameIntervalUs = std::max(longestFrameIntervalUs, intervalUs);
+          if (intervalUs > 0 && statFrameTimeCount < statFrameTimes.size())
+            statFrameTimes[statFrameTimeCount++] = (f32)intervalUs / 1000.0f;
         }
         lastFrameStart = start;
         haveLastFrameStart = true;
@@ -1512,10 +1681,16 @@ namespace ares {
                 // Set before the frame, so a change made in the pause menu applies from the first frame after it.
                 bool zx = isZxKeyboardSystem(localRoot->name());
                 if (zx) ::ares::ZXSpectrum::tapeDeck.autoControl = zxTapeAuto.load(std::memory_order_relaxed);
-                // Live PSP graphics settings, applied at the frame boundary before the frame is drawn (and right
+                // Live settings, applied at the frame boundary before the frame is drawn (and right
                 // after Resume from the pause menu, when this loop resumes).
+                applyPendingVideoSettings();
+                if (isN64Session()) applyPendingN64Settings();
                 if (localRoot->name() == "PlayStation Portable") applyPendingPspGraphicsSettings();
+                const auto runStart = std::chrono::steady_clock::now();
                 localRoot->run();
+                statRunNs += (u64)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - runStart).count();
+                statWindowFrames++;
                 if (localRoot->name() == "PlayStation") checkPs1MemoryCards();
                 if (ngcdLoadSpeed.load(std::memory_order_relaxed) > 1 && localRoot->name() == "Neo Geo CD") {
                     auto& cdd = ::ares::NeoGeo::cdd;
@@ -1615,12 +1790,88 @@ namespace ares {
             #if defined(CORE_N64)
             if (root && root->name() == "Nintendo 64") {
               auto& rc = ::ares::Nintendo64::cpu.recompiler;
-              LOGI("Emulation Stats: FPS=%.1f, AvgFrameTime=%.2fms LongestFrame=%.1fms Over20ms=%u Target=%.3f linkTaken=%llu cand=%llu miss=%llu budget=%llu irq=%llu dirty=%llu",
+              std::array<f32, 512> sorted = statFrameTimes;
+              std::sort(sorted.begin(), sorted.begin() + statFrameTimeCount);
+              auto pct = [&](f32 p) -> f32 {
+                if (!statFrameTimeCount) return 0.0f;
+                u32 i = std::min(statFrameTimeCount - 1, (u32)(p * (f32)statFrameTimeCount));
+                return sorted[i];
+              };
+              const f64 nf = (f64)std::max<u32>(1, statWindowFrames);
+              auto& vk = ::ares::Nintendo64::vulkan;
+              const u64 syncNow = vk.statSyncWaitNs.load(std::memory_order_relaxed);
+              const u64 scanWaitNow = vk.statScanoutWaitNs.load(std::memory_order_relaxed);
+              const u64 scanTotalNow = vk.statScanoutTotalNs.load(std::memory_order_relaxed);
+              const u64 readWaitNow = vk.statReadWaitNs.load(std::memory_order_relaxed);
+              const u64 readTotalNow = vk.statReadTotalNs.load(std::memory_order_relaxed);
+              const u64 lockWaitNow = vk.statLockWaitNs.load(std::memory_order_relaxed);
+              const u64 frameWaitNow = vk.statFrameWaitNs.load(std::memory_order_relaxed);
+              const u64 barrierRdNow = vk.statBarrierRdHits.load(std::memory_order_relaxed);
+              const u64 barrierWrNow = vk.statBarrierWrHits.load(std::memory_order_relaxed);
+              const u64 barrierDrainNow = vk.statBarrierDrainNs.load(std::memory_order_relaxed);
+              const u64 presentNow = n64PresentTotalNs.load(std::memory_order_relaxed);
+              const u64 copyNow = n64PresentCopyNs.load(std::memory_order_relaxed);
+              const u64 rdpPasses1xNow = ::RDP::phobosRendererPerf.passes1x.load(std::memory_order_relaxed);
+              const u64 rdpPassesUpscaledNow = ::RDP::phobosRendererPerf.passesUpscaled.load(std::memory_order_relaxed);
+              const u64 rdpPrims1xNow = ::RDP::phobosRendererPerf.prims1x.load(std::memory_order_relaxed);
+              const u64 rdpPrimsUpscaledNow = ::RDP::phobosRendererPerf.primsUpscaled.load(std::memory_order_relaxed);
+              const u64 rdpPixels1xNow = ::RDP::phobosRendererPerf.pixels1x.load(std::memory_order_relaxed);
+              const u64 rdpPixelsUpscaledNow = ::RDP::phobosRendererPerf.pixelsUpscaled.load(std::memory_order_relaxed);
+              const double syncMs = (syncNow - statPrevSyncNs) / nf / 1e6;
+              const double scanWaitMs = (scanWaitNow - statPrevScanWaitNs) / nf / 1e6;
+              const double scanTotalMs = (scanTotalNow - statPrevScanTotalNs) / nf / 1e6;
+              const double readWaitMs = (readWaitNow - statPrevReadWaitNs) / nf / 1e6;
+              const double readTotalMs = (readTotalNow - statPrevReadTotalNs) / nf / 1e6;
+              const double lockWaitMs = (lockWaitNow - statPrevLockWaitNs) / nf / 1e6;
+              const double frameWaitMs = (frameWaitNow - statPrevFrameWaitNs) / nf / 1e6;
+              const double barrierRd = (barrierRdNow - statPrevBarrierRdHits) / nf;
+              const double barrierWr = (barrierWrNow - statPrevBarrierWrHits) / nf;
+              const double barrierDrainMs = (barrierDrainNow - statPrevBarrierDrainNs) / nf / 1e6;
+              const double presentMs = (presentNow - statPrevPresentNs) / nf / 1e6;
+              const double copyMs = (copyNow - statPrevCopyNs) / nf / 1e6;
+              const double runMs = statRunNs / nf / 1e6;
+              const double cpuActiveMs = std::max(0.0, runMs - syncMs - scanWaitMs);
+              const double rdpPasses1x = (rdpPasses1xNow - statPrevRdpPasses1x) / nf;
+              const double rdpPassesUpscaled = (rdpPassesUpscaledNow - statPrevRdpPassesUpscaled) / nf;
+              const double rdpPrims1x = (rdpPrims1xNow - statPrevRdpPrims1x) / nf;
+              const double rdpPrimsUpscaled = (rdpPrimsUpscaledNow - statPrevRdpPrimsUpscaled) / nf;
+              const double rdpPixels1x = (rdpPixels1xNow - statPrevRdpPixels1x) / nf;
+              const double rdpPixelsUpscaled = (rdpPixelsUpscaledNow - statPrevRdpPixelsUpscaled) / nf;
+              u32 scanW = 0, scanH = 0;
+              vk.scanoutSize(scanW, scanH);
+              LOGI("Emulation Stats: FPS=%.1f, AvgFrameTime=%.2fms LongestFrame=%.1fms Over20ms=%u Target=%.3f linkTaken=%llu cand=%llu miss=%llu budget=%llu irq=%llu dirty=%llu p50=%.1fms p95=%.1fms p99=%.1fms scan=%ux%u run=%.2fms cpu=%.2fms syncWait=%.2fms scanWait=%.2fms scanTotal=%.2fms lockWait=%.2fms frameWait=%.2fms readWait=%.2fms readTotal=%.2fms present=%.2fms copy=%.2fms rdp1x=%.1fp/%.0ft/%.0fpx rdp4x=%.1fp/%.0ft/%.0fpx barrier=%.2f/%.2f/%.2fms",
                 (f64)currentFps, (f64)avgFrameTime / 1000.0,
                 (f64)longestFrameIntervalUs / 1000.0, slowFrames, refreshRate,
                 (unsigned long long)rc.linkTaken, (unsigned long long)rc.linkCandidates,
                 (unsigned long long)rc.linkAbortNoTarget, (unsigned long long)rc.linkAbortBudget,
-                (unsigned long long)rc.linkAbortIrq, (unsigned long long)rc.linkAbortDirty);
+                (unsigned long long)rc.linkAbortIrq, (unsigned long long)rc.linkAbortDirty,
+                (f64)pct(0.50f), (f64)pct(0.95f), (f64)pct(0.99f),
+                (unsigned)scanW, (unsigned)scanH, runMs, cpuActiveMs,
+                syncMs, scanWaitMs, scanTotalMs, lockWaitMs, frameWaitMs,
+                readWaitMs, readTotalMs, presentMs, copyMs,
+                rdpPasses1x, rdpPrims1x, rdpPixels1x, rdpPassesUpscaled, rdpPrimsUpscaled, rdpPixelsUpscaled,
+                barrierRd, barrierWr, barrierDrainMs);
+              statPrevSyncNs = syncNow;
+              statPrevScanWaitNs = scanWaitNow;
+              statPrevScanTotalNs = scanTotalNow;
+              statPrevReadWaitNs = readWaitNow;
+              statPrevReadTotalNs = readTotalNow;
+              statPrevLockWaitNs = lockWaitNow;
+              statPrevFrameWaitNs = frameWaitNow;
+              statPrevBarrierRdHits = barrierRdNow;
+              statPrevBarrierWrHits = barrierWrNow;
+              statPrevBarrierDrainNs = barrierDrainNow;
+              statPrevPresentNs = presentNow;
+              statPrevCopyNs = copyNow;
+              statPrevRdpPasses1x = rdpPasses1xNow;
+              statPrevRdpPassesUpscaled = rdpPassesUpscaledNow;
+              statPrevRdpPrims1x = rdpPrims1xNow;
+              statPrevRdpPrimsUpscaled = rdpPrimsUpscaledNow;
+              statPrevRdpPixels1x = rdpPixels1xNow;
+              statPrevRdpPixelsUpscaled = rdpPixelsUpscaledNow;
+              statFrameTimeCount = 0;
+              statRunNs = 0;
+              statWindowFrames = 0;
             } else
             #endif
             {
@@ -1938,11 +2189,11 @@ namespace ares {
 
       // Invalidate bind-once caches if the WonderSwan orientation mode changed
       // (it remaps several button names). Cheap bool compare per call.
-      if (inputCacheOrientation != (s32)orientationVertical) {
+      if (inputCacheOrientation != (s32)orientationVertical.load(std::memory_order_relaxed)) {
           std::lock_guard<std::mutex> lock(inputCacheMutex);
           inputButtonCache.clear();
           inputAxisCache.clear();
-          inputCacheOrientation = (s32)orientationVertical;
+          inputCacheOrientation = (s32)orientationVertical.load(std::memory_order_relaxed);
       }
 
       if (auto button = input->cast<Node::Input::Button>()) {
@@ -1963,7 +2214,7 @@ namespace ares {
                   ButtonBinding fresh;
                   fresh.playerOne = controllerPlayerIndex(button) == 0;
                   if (fresh.playerOne) {
-                      fresh.bits = resolveButtonBit(button->name(), systemName, orientationVertical);
+                      fresh.bits = resolveButtonBit(button->name(), systemName, orientationVertical.load(std::memory_order_relaxed));
                   }
                   fresh.zxKeyboardKey = isZxKeyboardSystem(systemName) && isZxKeyboardKey(button->name());
                   fresh.seenPresses = pressGeneration(fresh.bits);
@@ -2059,10 +2310,27 @@ namespace ares {
       if (!firstFrameRendered) firstFrameRendered = true;
 
       // WonderSwan vertical games are rotated here, in the frontend.
-      bool rotate = root && root->name().beginsWith("WonderSwan") && orientationVertical;
+      bool rotate = root && root->name().beginsWith("WonderSwan") && orientationVertical.load(std::memory_order_relaxed);
       bool tvPicture = root && (root->name() == "Nintendo 64" || root->name() == "PlayStation"
           || isAleck64Session());
       recordVideoGeometry(screen, width, height, rotate, tvPicture);
+
+      // Actual renderer/output resolution: N64 Vulkan's viewport is its scanout size (so Internal Upscale and
+      // Supersample are reflected live), every other core's viewport is its rendered frame size (following mode
+      // switches). The PSP screen is capped at 4x for readback, so ask the core for the actual Vulkan scale.
+      // Match the frame's presented orientation: ares rotates GBA/System E/WonderSwan screens itself (swapping
+      // width/height before video()); the frontend's WonderSwan rotation swaps the axes once more below.
+      bool psp = root && root->name() == "PlayStation Portable";
+      u32 renderW = rotate ? height : width;
+      u32 renderH = rotate ? width : height;
+      if (psp) {
+          u32 pspW = 0, pspH = 0;
+          if (::ares::PlayStationPortable::renderResolution(pspW, pspH)) {
+              renderW = pspW;
+              renderH = pspH;
+          }
+      }
+      renderResolutionAtomic.store(packRenderResolution(renderW, renderH), std::memory_order_relaxed);
 
       bool isN64Vulkan = false;
       #if defined(CORE_N64)
@@ -2085,7 +2353,6 @@ namespace ares {
       // fainter than others (Peace Walker's title, a picture of such lines, looked striped).
       // (A picture larger than the PSP's, read back from a GPU drawing at a higher resolution, is that many times
       // the PSP's already: the multiple is shared out between the two.)
-      bool psp = root && root->name() == "PlayStation Portable";
       u32 multiple = psp && !rotate && !scale2x ? pictureMultiple.load() : 1;
       if (psp && width > 480) multiple = std::max<u32>(1, (multiple * 480 + width / 2) / width);
       u32 targetW = rotate ? height : (scale2x ? width * 2 : width * multiple);
@@ -2168,10 +2435,12 @@ namespace ares {
     // scanoutAsync (the old N64 reset hang).
     static auto presentN64Scanout(u32* dest, u32 destStride, u32 width, u32 height) -> void {
       #if defined(CORE_N64)
+      const u64 presentStart = n64MonoNs();
       const u8* vData = nullptr;
       u32 vW = 0, vH = 0;
       u32 copyW = 0, copyH = 0;
       ::ares::Nintendo64::vulkan.mapScanoutRead(vData, vW, vH);
+      const u64 copyStart = n64MonoNs();
       if (vData) {
           copyW = std::min(width, vW);
           copyH = std::min(height, vH);
@@ -2199,7 +2468,10 @@ namespace ares {
           u32* destLine = dest + y * destStride;
           for (u32 x = y < copyH ? copyW : 0; x < width; x++) destLine[x] = 0xFF000000;
       }
+      const u64 copyEnd = n64MonoNs();
+      n64PresentCopyNs.fetch_add(copyEnd - copyStart, std::memory_order_relaxed);
       ::ares::Nintendo64::vulkan.unmapScanoutRead();
+      n64PresentTotalNs.fetch_add(n64MonoNs() - presentStart, std::memory_order_relaxed);
       #endif
     }
 
@@ -2814,6 +3086,7 @@ namespace ares {
     // The next game reports its own geometry with its first frame.
     videoDisplayWidth.store(0.0f);
     videoDisplayHeight.store(0.0f);
+    renderResolutionAtomic.store(0, std::memory_order_relaxed);
     // Don't leave the previous core's rate on the next load (PAL → NTSC, etc.).
     refreshRateAtomic.store(60.0);
     // A reset requested during a hung session must NOT carry into the next
@@ -3191,14 +3464,21 @@ namespace ares {
                 // Attach the configured controller pak (Rumble / Controller Pak)
                 // to Player 1's Gamepad. The Pak sub-port is hot-swappable, so a
                 // later setN64Pak() call can swap it without a reload.
-                if (root && root->name() == "Nintendo 64" && n64Pak != "None") {
-                    for (auto& pakPort : pNode->find<Node::Port>()) {
-                        if (pakPort->type() != "Pak") continue;
-                        if (auto slot = pakPort->allocate(n64Pak)) {
-                            pakPort->connect();
-                            LOGI("VFS: Attached %s to Player 1 (N64)", (const char*)n64Pak);
+                if (root && root->name() == "Nintendo 64") {
+                    string desired;
+                    {
+                        std::lock_guard<std::mutex> pakLock(n64PakMutex);
+                        desired = n64Pak;
+                    }
+                    if (desired != "None") {
+                        for (auto& pakPort : pNode->find<Node::Port>()) {
+                            if (pakPort->type() != "Pak") continue;
+                            if (auto slot = pakPort->allocate(desired)) {
+                                pakPort->connect();
+                                LOGI("VFS: Attached %s to Player 1 (N64)", (const char*)desired);
+                            }
+                            break;
                         }
-                        break;
                     }
                 }
             }
@@ -3648,8 +3928,7 @@ else if (port->type() == "Keyboard") {
         ::ares::Nintendo64::vulkan.pipelineCachePath = string{cacheDir, "/n64_vulkan_pipeline_cache.bin"};
         LOGI("N64: Pipeline cache path: %s", (const char*)::ares::Nintendo64::vulkan.pipelineCachePath);
       }
-      if (n64UpscaleFactor < 1) n64UpscaleFactor = 1;
-    if (n64UpscaleFactor > 4) n64UpscaleFactor = 4; // memory safety: see setN64Upscale()
+      n64UpscaleFactor = normalizeN64Upscale(n64UpscaleFactor.load());
       ::ares::Nintendo64::vulkan.internalUpscale = (u32)n64UpscaleFactor.load();
       ::ares::Nintendo64::vulkan.outputUpscale = n64SupersampleScanout.load() ? 1 : (u32)n64UpscaleFactor.load();
       ::ares::Nintendo64::vulkan.disableVideoInterfaceProcessing = n64DisableVIProcessing.load();
@@ -3687,8 +3966,7 @@ else if (port->type() == "Keyboard") {
         if (cacheDir && strlen(cacheDir) > 0) {
           ::ares::Nintendo64::vulkan.pipelineCachePath = string{cacheDir, "/n64_vulkan_pipeline_cache.bin"};
         }
-        if (n64UpscaleFactor < 1) n64UpscaleFactor = 1;
-        if (n64UpscaleFactor > 4) n64UpscaleFactor = 4;
+        n64UpscaleFactor = normalizeN64Upscale(n64UpscaleFactor.load());
         ::ares::Nintendo64::vulkan.internalUpscale = (u32)n64UpscaleFactor.load();
         ::ares::Nintendo64::vulkan.outputUpscale = n64SupersampleScanout.load() ? 1 : (u32)n64UpscaleFactor.load();
         ::ares::Nintendo64::vulkan.disableVideoInterfaceProcessing = n64DisableVIProcessing.load();
@@ -3816,6 +4094,7 @@ else if (port->type() == "Keyboard") {
       pspResolutionDirty = false;
       pspDrawingThreadsDirty = false;
       pspGraphicsOverlapDirty = false;
+      pspFastFileIoDirty = false;
       success = ::ares::PlayStationPortable::load(root, "[Sony] PlayStation Portable");
     } else if (identifiedSystem == "Game Boy Advance") {
       success = ::ares::GameBoyAdvance::load(root, "[Nintendo] Game Boy Advance");
@@ -3904,7 +4183,7 @@ else if (port->type() == "Keyboard") {
 
     if (success && root) {
       for (auto& setting : root->find<Node::Setting::Boolean>()) {
-          if (setting->name() == "Fast Boot") setting->setValue(fastBootAtomic);
+          if (setting->name() == "Fast Boot") setting->setValue(fastBootAtomic.load(std::memory_order_relaxed));
           if (setting->name() == "Expansion Pak") setting->setValue(n64ExpansionPak);
           if (setting->name() == "Recompiler" && (identifiedSystem == "Nintendo 64" || identifiedSystem == "Nintendo 64DD")) {
               setting->setValue(n64Recompiler);
@@ -4005,7 +4284,7 @@ else if (port->type() == "Keyboard") {
           return false;
         }
         for (auto& setting : root->find<Node::Setting::Boolean>()) {
-          if (setting->name() == "Fast Boot") setting->setValue(fastBootAtomic);
+          if (setting->name() == "Fast Boot") setting->setValue(fastBootAtomic.load(std::memory_order_relaxed));
         }
         for (auto& setting : root->find<Node::Setting::Setting>()) setting->setLatch();
       }
@@ -4056,6 +4335,10 @@ else if (port->type() == "Keyboard") {
           }
       }
 
+      // The new system was configured from the current settings above; clear any pending
+      // live-apply flags so the first frame does not redo the load-time setup.
+      videoSettingsDirty.store(false, std::memory_order_relaxed);
+      n64SettingsDirty.store(false, std::memory_order_relaxed);
       // The old system's teardown (unloadSystem at the top) is complete and
       // the new root is fully loaded — re-allow thread spawns, then start.
       systemUnloading.store(false);
@@ -4067,7 +4350,7 @@ else if (port->type() == "Keyboard") {
     return false;
   }
 
-  auto setFastBoot(bool enabled) -> void { fastBootAtomic = enabled; LOGI("Fast boot %s", enabled ? "enabled" : "disabled"); }
+  auto setFastBoot(bool enabled) -> void { fastBootAtomic.store(enabled, std::memory_order_relaxed); LOGI("Fast boot %s (applies after Reset System or reload)", enabled ? "enabled" : "disabled"); }
   auto setAutoSaveMemory(bool enabled) -> void { autoSaveMemoryAtomic = enabled; LOGI("Auto-save memory %s", enabled ? "enabled" : "disabled"); }
   auto setAutoLoadMemory(bool enabled) -> void { autoLoadMemoryAtomic = enabled; LOGI("Auto-load memory %s", enabled ? "enabled" : "disabled"); }
 
@@ -4212,9 +4495,8 @@ else if (port->type() == "Keyboard") {
     // resets N64 with the device alive (System::power(true) keeps it when
     // discardPipelineCache is false), which is both correct and fast — the
     // pipeline cache survives, so no post-reset shader-recompile storm.
-    // The VI/deinterlace/supersample atomics below are read live by
-    // scanoutAsync every frame, so the new values simply take effect
-    // immediately.
+    // Pending live N64 changes are applied on the emulation thread before
+    // power(true) (see emulationLoop's reset path).
     //
     // Defensive: clear any stale teardown flags so a reset never inherits
     // a device-teardown decision from an earlier path. (The abandon path
@@ -4223,19 +4505,7 @@ else if (port->type() == "Keyboard") {
     // branch.)
     ::ares::Nintendo64::Vulkan::discardPipelineCache = false;
     ::ares::Nintendo64::Vulkan::skipCachePersist = false;
-    ::ares::Nintendo64::vulkan.disableVideoInterfaceProcessing = n64DisableVIProcessing.load();
-    ::ares::Nintendo64::vulkan.weaveDeinterlacing = n64WeaveDeinterlacing.load();
-    ::ares::Nintendo64::vulkan.supersampleScanout = n64SupersampleScanout.load();
-    ::ares::Nintendo64::vi.overclockPercent = n64ViOverclock.load();
-    ::ares::Nintendo64::cpu.countPerOp = n64CountPerOp.load();
-    ::ares::Nintendo64::cpu.overclockFactor = n64CpuOverclock.load();
-    ::ares::Nintendo64::cpu.fasterSync = n64FasterSync.load();
-    ::ares::Nintendo64::cpu.skipCaches = n64SkipCaches.load();
-    ::ares::Nintendo64::vulkan.outputUpscale = n64SupersampleScanout.load() ? 1 : (u32)n64UpscaleFactor.load();
-    ::ares::Nintendo64::cpu.recompiler.enabled = n64Recompiler.load();
-    ::ares::Nintendo64::rsp.recompiler.enabled = n64Recompiler.load();
-    ::ares::Nintendo64::rsp.taskMode = n64RspTaskMode.load();
-    ::ares::Nintendo64::vulkan.asynchronousRdp = n64AsyncRdp.load();
+    n64SettingsDirty = true;
     #endif
     LOGI("System reset requested");
   }
@@ -4246,6 +4516,8 @@ else if (port->type() == "Keyboard") {
     lock_guard<recursive_mutex> lock(*runMutex);
     if (!root) return;
     pausedFramesToDraw += steppedSincePause.exchange(true) ? 1 : 2;
+    applyPendingVideoSettings();
+    if (isN64Session()) applyPendingN64Settings();
     bool psp = root->name() == "PlayStation Portable";
     if (psp) {
       applyPendingPspGraphicsSettings();
@@ -4306,7 +4578,7 @@ else if (port->type() == "Keyboard") {
         keyboard = node->name().endsWith("Keyboard");
       }
       if (keyboard) continue;
-      u32 bits = resolveButtonBit(button->name(), systemName, orientationVertical);
+      u32 bits = resolveButtonBit(button->name(), systemName, orientationVertical.load(std::memory_order_relaxed));
       for (u32 bit = 1; bits; bit <<= 1) {
         if (!(bits & bit)) continue;
         bits &= ~bit;
@@ -4378,6 +4650,14 @@ else if (port->type() == "Keyboard") {
     drainN64RdpIfAsync(); // in-flight GPU writes must not land in the restored RDRAM
     nall::serializer s(data.data(), data.size());
     bool result = root->unserialize(s);
+    #if defined(CORE_N64)
+    if (result && isN64VulkanSession()) {
+      // VI::serialize restores io.* directly; push the restored register
+      // state into parallel-RDP so the first scanout after load uses the
+      // restored VI origin/width/mode instead of the pre-load frame state.
+      ::ares::Nintendo64::vi.syncVulkanRegisters();
+    }
+    #endif
     auto unserializeEnd = std::chrono::steady_clock::now();
 
     auto totalEnd = std::chrono::steady_clock::now();
@@ -4393,87 +4673,83 @@ else if (port->type() == "Keyboard") {
   auto setLogLevel(s32 level) -> void { /* retained for JNI API compatibility; log verbosity no longer filters frontend logs */ }
   auto setRegion(s32 regionIndex) -> void { regionPreference = regionIndex; }
   auto setN64Upscale(s32 factor) -> void {
-    if (factor < 1) factor = 1;
     // Hard cap at 4x: 8x on a 640x240 framebuffer creates ~5120x3840
     // internal targets (~150MB per buffer, multiple in flight) which
     // exhausts device memory — kswapd thrashes, dequeueBuffer fails,
     // ANR (observed in the field). Clamping here (the JNI entry point)
-    // protects both the pause menu and the settings menu.
-    if (factor > 4) factor = 4;
+    // protects both the pause menu and the settings menu. The positive
+    // factors parallel-RDP implements are 1, 2 and 4.
+    factor = normalizeN64Upscale(factor);
     n64UpscaleFactor = factor;
-    LOGI("N64 upscale factor set to %dx (applies on next reset)", factor);
+    n64SettingsDirty = true;
+    LOGI("N64 upscale factor set to %dx (applies immediately)", factor);
   }
   auto setN64Recompiler(bool enabled) -> void {
     n64Recompiler = enabled;
-    LOGI("N64 recompiler set to %s (applies on next reset)", enabled ? "enabled" : "disabled");
+    // Reset/reload-only: changing the JIT/interpreter mode under a running game
+    // can freeze it or leave stale JIT state. Applied in resetSystem/load paths.
+    LOGI("N64 recompiler set to %s (applies after Reset System or reloading the game)", enabled ? "enabled" : "disabled");
   }
-  auto setSkipBootRom(bool enabled) -> void { skipBootRom = enabled; LOGI("Skip Boot ROM set to %s", enabled ? "enabled" : "disabled"); }
-  // VI/deinterlace/supersample settings cannot be applied live — they
-  // alter the RDP scanout pipeline which is actively rendering frames.
-  // Mutating them mid-frame causes GPU fence deadlocks (the emulation
-  // thread blocks indefinitely in scanoutAsync waiting for a fence that
-  // the GPU can no longer signal with the changed VI config).
-  // Instead, just persist the preference; it takes effect on the next
-  // System Reset or fresh load.
+  auto setSkipBootRom(bool enabled) -> void { skipBootRom = enabled; LOGI("Skip Boot ROM set to %s (applies on next load)", enabled ? "enabled" : "disabled"); }
+  // VI/deinterlace/supersample settings are read by scanoutAsync each frame; the setters
+  // flag them for applyPendingN64Settings() at the next frame boundary under runMutex.
   auto setN64DisableVIProcessing(bool enabled) -> void {
     n64DisableVIProcessing = enabled;
-    LOGI("N64 disable VI processing set to %d (applies on next reset)", enabled);
+    n64SettingsDirty = true;
+    LOGI("N64 disable VI processing set to %d (applies immediately)", enabled);
   }
   auto setN64WeaveDeinterlacing(bool enabled) -> void {
     n64WeaveDeinterlacing = enabled;
-    LOGI("N64 weave deinterlacing set to %d (applies on next reset)", enabled);
+    n64SettingsDirty = true;
+    LOGI("N64 weave deinterlacing set to %d (applies immediately)", enabled);
   }
   auto setN64SupersampleScanout(bool enabled) -> void {
     n64SupersampleScanout = enabled;
-    LOGI("N64 supersample scanout set to %d (applies on next reset)", enabled);
+    n64SettingsDirty = true;
+    LOGI("N64 supersample scanout set to %d (applies immediately)", enabled);
   }
   auto setN64ViOverclock(s32 percent) -> void {
     if (percent < 100) percent = 100;
     if (percent > 300) percent = 300;
     n64ViOverclock = percent;
-    LOGI("N64 VI overclock set to %d%% (applies on next reset)", percent);
+    n64SettingsDirty = true;
+    LOGI("N64 VI overclock set to %d%% (applies immediately)", percent);
   }
   auto setN64CountPerOp(s32 value) -> void {
     if (value < 1) value = 1;
     if (value > 3) value = 3;
     n64CountPerOp = value;
-    LOGI("N64 count per op set to %d (applies on next reset)", value);
+    n64SettingsDirty = true;
+    LOGI("N64 count per op set to %d (applies immediately)", value);
   }
   auto setN64CpuOverclock(s32 factor) -> void {
     if (factor < 0) factor = 0;
     if (factor > 5) factor = 5;
     n64CpuOverclock = factor;
-    LOGI("N64 CPU overclock factor set to %d (2^%d) (applies on next reset)", factor, factor);
+    n64SettingsDirty = true;
+    LOGI("N64 CPU overclock factor set to %d (2^%d) (applies immediately)", factor, factor);
   }
-  // Unlike the VI settings above this only changes whether SyncFull waits for
-  // the GPU, so it is safe to apply live. Turning it off takes effect at the
-  // next SyncFull, which waits for all earlier work.
+  // These only change whether SyncFull waits for the GPU / CPU interleaving /
+  // cache stall timing / RSP scheduling; the emulation thread reads their atomics
+  // at the next frame boundary (applyPendingN64Settings).
   auto setN64AsyncRdp(bool enabled) -> void {
     n64AsyncRdp = enabled;
-    #if defined(CORE_N64)
-    ::ares::Nintendo64::vulkan.asynchronousRdp = enabled;
-    #endif
+    n64SettingsDirty = true;
     LOGI("N64 asynchronous RDP %s (applies immediately)", enabled ? "enabled" : "disabled");
   }
   auto setN64FasterSync(bool enabled) -> void {
     n64FasterSync = enabled;
-    #if defined(CORE_N64)
-    ::ares::Nintendo64::cpu.fasterSync = enabled;
-    #endif
+    n64SettingsDirty = true;
     LOGI("N64 faster sync %s (applies immediately)", enabled ? "enabled" : "disabled");
   }
   auto setN64SkipCaches(bool enabled) -> void {
     n64SkipCaches = enabled;
-    #if defined(CORE_N64)
-    ::ares::Nintendo64::cpu.skipCaches = enabled;
-    #endif
+    n64SettingsDirty = true;
     LOGI("N64 skip cache timing %s (applies immediately)", enabled ? "enabled" : "disabled");
   }
   auto setN64RspTaskMode(bool enabled) -> void {
     n64RspTaskMode = enabled;
-    #if defined(CORE_N64)
-    ::ares::Nintendo64::rsp.taskMode = enabled;
-    #endif
+    n64SettingsDirty = true;
     LOGI("N64 RSP task mode %s (applies immediately)", enabled ? "enabled" : "disabled");
   }
   auto setPinFastestCore(bool enabled) -> void {
@@ -4485,24 +4761,19 @@ else if (port->type() == "Keyboard") {
     LOGI("N64 frame pacing %s between frames", enabled ? "busy-waits" : "sleeps");
   }
   auto setVideoSettings(bool overscan, bool colorEmulation, bool interframeBlending) -> void {
-    videoOverscan = overscan;
-    videoColorEmulation = colorEmulation;
-    videoInterframeBlending = interframeBlending;
-    LOGI("Video: overscan %s, color emulation %s, interframe blending %s",
+    videoOverscan.store(overscan, std::memory_order_relaxed);
+    videoColorEmulation.store(colorEmulation, std::memory_order_relaxed);
+    videoInterframeBlending.store(interframeBlending, std::memory_order_relaxed);
+    videoSettingsDirty = true;
+    LOGI("Video: overscan %s, color emulation %s, interframe blending %s (applies immediately)",
          overscan ? "on" : "off", colorEmulation ? "on" : "off", interframeBlending ? "on" : "off");
-    lock_guard<std::recursive_mutex> lock(systemMutex);
-    applyVideoSettings();
   }
+  // RDRAM is allocated at System::load(): toggling the Expansion Pak needs a fresh game load
+  // (a soft reset does not reallocate it), so this stays reload-only. The UI says so.
   auto setN64ExpansionPak(bool enabled) -> void {
     if (n64ExpansionPak == enabled) return;
     n64ExpansionPak = enabled;
-    LOGI("N64 expansion pak set to %d", enabled);
-    lock_guard<std::recursive_mutex> lock(systemMutex);
-    if (root && root->name() == "Nintendo 64") {
-        for (auto& setting : root->find<Node::Setting::Boolean>()) {
-            if (setting->name() == "Expansion Pak") setting->setValue(enabled);
-        }
-    }
+    LOGI("N64 expansion pak set to %d (applies when the game is next loaded)", enabled);
   }
 
   // N64 Player 1 controller pak (Rumble Pak / Controller Pak). Hot-swappable:
@@ -4531,26 +4802,14 @@ else if (port->type() == "Keyboard") {
   }
 
   auto setN64Pak(const char* pakName) -> void {
-    lock_guard<std::recursive_mutex> lock(systemMutex);
     string desired = pakName ? pakName : "None";
-    if (n64Pak == desired) return;
-    n64Pak = desired;
-    LOGI("N64 controller pak set to %s", (const char*)desired);
-    if (root && root->name() == "Nintendo 64" && cachedPlayer1) {
-      for (auto& pakPort : cachedPlayer1->find<Node::Port>()) {
-        if (pakPort->type() != "Pak") continue;
-        // allocate() disconnects the old pak first; Gamepad::disconnect()
-        // flushes Controller Pak RAM into player1PakDir — export it, then
-        // connect the newly allocated slot.
-        pakPort->allocate(desired);
-        exportControllerPak();
-        if (desired != "None" && pakPort->connected()) {
-          pakPort->connect();
-          LOGI("VFS: Attached %s to Player 1 (N64)", (const char*)desired);
-        }
-        break;
-      }
+    {
+      std::lock_guard<std::mutex> lock(n64PakMutex);
+      if (n64Pak == desired) return;
+      n64Pak = desired;
     }
+    n64SettingsDirty = true;
+    LOGI("N64 controller pak set to %s (applies immediately)", (const char*)desired);
   }
 
   auto getRumbleState() -> bool {
@@ -4583,7 +4842,7 @@ else if (port->type() == "Keyboard") {
     // Deprecated
   }
   auto setCustomDriverPath(const char* path) -> void { customDriverPath = path ? (string)path : ""; LOGI("Custom driver path set: %s", (const char*)customDriverPath); }
-  auto setOrientationMode(bool vertical) -> void { orientationVertical = vertical; LOGI("Orientation mode set to %s", vertical ? "Vertical" : "Horizontal"); }
+  auto setOrientationMode(bool vertical) -> void { orientationVertical.store(vertical, std::memory_order_relaxed); LOGI("Orientation mode set to %s", vertical ? "Vertical" : "Horizontal"); }
   auto setRomFd(s32 fd) -> void { lock_guard<recursive_mutex> lock(systemMutex); if (romFd != -1) ::close(romFd); romFd = fd; }
   auto setSecondaryRomFd(s32 fd) -> void { lock_guard<recursive_mutex> lock(systemMutex); if (secondaryRomFd != -1) ::close(secondaryRomFd); secondaryRomFd = fd; }
   auto setRomPath(const char* path) -> void { lock_guard<recursive_mutex> lock(systemMutex); romPath = path ? (string)path : ""; }
@@ -4949,7 +5208,11 @@ else if (port->type() == "Keyboard") {
   }
   auto setPspThreadPlacement(bool enabled) -> void { pspThreadPlacement = enabled; }
   auto setPspGeTiming(bool psp) -> void { pspGeTiming = psp; }
-  auto setPspFastFileIo(bool fast) -> void { pspFastFileIo = fast; }
+  auto setPspFastFileIo(bool fast) -> void {
+    pspFastFileIo = fast;
+    pspFastFileIoDirty = true;
+    LOGI("PSP fast file I/O %s (applies immediately)", fast ? "enabled" : "disabled");
+  }
   auto takePspNotice() -> std::string {
     std::string text = (const char*)::ares::PlayStationPortable::notice();
     if (!text.empty()) addLog(LogLevel::Warn, {"PSP: ", text.c_str()});
@@ -5271,6 +5534,9 @@ else if (port->type() == "Keyboard") {
     stats.emuTid = emuThreadTid.load(std::memory_order_relaxed);
     stats.targetFps = refreshRateAtomic.load();
     stats.playTimeMs = (s64)(playedMicros.load(std::memory_order_relaxed) / 1000);
+    const u64 renderResolution = renderResolutionAtomic.load(std::memory_order_relaxed);
+    stats.renderWidth = (u32)(renderResolution >> 32);
+    stats.renderHeight = (u32)renderResolution;
     #if defined(CORE_N64)
     stats.pipelineFailures = ::ares::Nintendo64::Vulkan::pipelineFailureCount.load(std::memory_order_relaxed);
     stats.isAdrenoDriver = (bool)::ares::Nintendo64::Vulkan::gpuDeviceName.find("Adreno");

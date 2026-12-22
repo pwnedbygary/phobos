@@ -92,7 +92,7 @@ struct UploadInfo
 
 layout(set = 1, binding = 0, std140) uniform UploadInfos
 {
-    UploadInfo upload_info[256];
+    UploadInfo upload_info[1000];
 };
 
 bool tmem_dirty;

@@ -9,6 +9,7 @@ struct Vulkan {
 
   auto render() -> bool;
   auto frame() -> void;
+  auto hostRdramAccessBarrier(u32 address, u32 size, bool write) -> void;
   auto writeWord(u32 address, u32 data) -> void;
   auto scanoutAsync(bool field) -> bool;
   auto mapScanoutRead(const u8*& rgba, u32& width, u32& height) -> void;
@@ -26,6 +27,17 @@ struct Vulkan {
   // scanoutAsync/mapScanoutRead after reset does not wait forever on a
   // fence Turnip may never signal.
   auto resetScanoutFence() -> void;
+  // [Phobos] Apply a live internal upscale / supersample change at a frame
+  // boundary: drains the RDP and waits for the scanout fence, then recreates
+  // the RDP::CommandProcessor on the existing VkDevice when the internal
+  // upscale factor changes, clears rdram.hidden.data before deleting its old
+  // owner and reattaches it to the new processor (or to a fallback buffer),
+  // and clears the stale scanout fence/buffer. outputUpscale is updated to the
+  // actual scanout scale (supersample ? 1 : internal when Vulkan is active, 1
+  // for the CPU fallback). Returns true when applied (including a 1x fallback
+  // on allocation failure); the caller reconfigures VI's Screen from the
+  // resulting internalUpscale/supersampleScanout/outputUpscale values.
+  auto applyUpscaleSettings(u32 internalUpscale, bool supersampleScanout) -> bool;
 
   struct Implementation;
   Implementation* implementation = nullptr;
@@ -61,16 +73,20 @@ struct Vulkan {
   // fences that never signal, deadlocking the emulation thread.
   static std::atomic<bool> discardPipelineCache;
 
-  // Serializes access to `implementation` (and its scanout buffer) between the
-  // emulation thread (load/unload/render/scanoutAsync/...) and the video screen
-  // thread (VI::refresh, platform->video).
-  //
-  // mapScanoutRead() acquires this lock and holds it until unmapScanoutRead(),
-  // so the implementation (and its mapped scanout buffer) cannot be destroyed
-  // by a concurrent reset (System::power -> vulkan.unload/load) while the
-  // screen thread is copying pixels out of it.
+  // Serializes access to `implementation` (and its command/scanout state)
+  // between the emulation thread (load/unload/render/scanoutAsync/...) and the
+  // video screen thread (VI::refresh, platform->video).
   std::recursive_mutex mutex;
+  // Serializes scanout presentation against implementation teardown/recreation
+  // (load/unload/applyUpscaleSettings). The screen thread holds this across
+  // mapScanoutRead()/unmapScanoutRead(), but releases `mutex` while waiting on
+  // the GPU scanout fence so emulation can keep submitting RDP work. Lock
+  // order: scanoutPresentMutex before mutex.
+  std::recursive_mutex scanoutPresentMutex;
   std::unique_lock<std::recursive_mutex> scanoutLock;
+  ::Vulkan::BufferHandle scanoutReadBuffer;
+  bool scanoutReadMapped = false;
+  s32 scanoutReadSlot = -1;
 
   bool enable = true;
   // [Phobos] Set by the Android frontend, which presents the scanout buffer
@@ -89,6 +105,11 @@ struct Vulkan {
   // may have just been switched off).
   std::atomic<bool> asynchronousRdp = false;
   std::atomic<bool> rdpWorkPending = false;
+  std::atomic<u64> rdpPendingTimeline{0};
+  std::atomic<u64> rdpPendingEpoch{0};
+  std::atomic<u64> statBarrierRdHits{0};
+  std::atomic<u64> statBarrierWrHits{0};
+  std::atomic<u64> statBarrierDrainNs{0};
   auto drainRdp() -> void;
   // Written by the JNI thread (PhobosRunner::resetSystem) and read by the
   // emulation thread (scanoutAsync) every frame, so these must be atomic.
@@ -97,6 +118,15 @@ struct Vulkan {
   std::atomic<u32>  internalUpscale = 1;  //1, 2, 4, 8
   std::atomic<bool> supersampleScanout = false;
   std::atomic<u32>  outputUpscale = 1;
+
+  // [Phobos] Lightweight timing counters for Emulation Stats (ns, monotonic).
+  std::atomic<u64> statSyncWaitNs{0};
+  std::atomic<u64> statScanoutWaitNs{0};
+  std::atomic<u64> statScanoutTotalNs{0};
+  std::atomic<u64> statReadWaitNs{0};
+  std::atomic<u64> statReadTotalNs{0};
+  std::atomic<u64> statLockWaitNs{0};
+  std::atomic<u64> statFrameWaitNs{0};
 };
 
 extern Vulkan vulkan;

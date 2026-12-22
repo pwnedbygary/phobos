@@ -74,15 +74,16 @@ class PspVideoTest {
     fun liveSettingsDoNotNeedARestartButStartSettingsDo() {
         val base = PspStartSettings.of(PspRenderer.VULKAN, 2, 4, graphicsOverlap = PspGraphicsOverlap.OFF, fastFileIo = false)
         assertTrue(base.runsAs(PspStartSettings.of(PspRenderer.VULKAN, 2, 4, graphicsOverlap = PspGraphicsOverlap.OFF, fastFileIo = false)))
-        // Resolution, drawing threads and graphics overlap apply immediately: changing them never needs a restart.
+        // Resolution, drawing threads, graphics overlap and fast file I/O apply immediately: changing them never needs
+        // a restart.
         assertTrue(base.runsAs(PspStartSettings.of(PspRenderer.VULKAN, 7, 4, graphicsOverlap = PspGraphicsOverlap.OFF, fastFileIo = false)))
         assertTrue(base.runsAs(PspStartSettings.of(PspRenderer.VULKAN, 2, 0, graphicsOverlap = PspGraphicsOverlap.OFF, fastFileIo = false)))
         assertTrue(base.runsAs(PspStartSettings.of(PspRenderer.VULKAN, 2, 4, graphicsOverlap = PspGraphicsOverlap.ON, fastFileIo = false)))
         assertTrue(base.runsAs(PspStartSettings.of(PspRenderer.VULKAN, 10, 8, graphicsOverlap = PspGraphicsOverlap.ON, fastFileIo = false)))
-        // Renderer, GE timing and file I/O are taken as the game starts: changing any of them needs a restart.
+        assertTrue(base.runsAs(PspStartSettings.of(PspRenderer.VULKAN, 2, 4, fastFileIo = true)))
+        // Renderer and GE timing are taken as the game starts: changing either needs a restart.
         assertFalse(base.runsAs(PspStartSettings.of(PspRenderer.SOFTWARE, 2, 4, fastFileIo = false)))
         assertFalse(base.runsAs(PspStartSettings.of(PspRenderer.VULKAN, 2, 4, geTiming = false, fastFileIo = false)))
-        assertFalse(base.runsAs(PspStartSettings.of(PspRenderer.VULKAN, 2, 4, fastFileIo = true)))
         // The software renderer draws at Native whatever the resolution; a saved fast choice (2) and a saved accurate
         // one (1) are both Vulkan now: the same game.
         val software = PspStartSettings.of(PspRenderer.SOFTWARE, 1, 0)

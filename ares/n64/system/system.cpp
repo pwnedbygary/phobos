@@ -430,6 +430,15 @@ auto System::save() -> void {
 auto System::power(bool reset) -> void {
   for(auto& setting : node->find<Node::Setting::Setting>()) setting->setLatch();
 
+  #if defined(VULKAN)
+  // Drain and invalidate any in-flight RDP/GPU work BEFORE resetting or wiping
+  // RDRAM below. RDRAM::power(false) fills host RDRAM and refreshes the
+  // host-mapped hidden RDRAM buffer; on the iGPU incoherent path, pre-load GPU
+  // work still writing those mappings races with that fill and can corrupt the
+  // state restored immediately afterwards (Rogue title -> Slot 1 freeze).
+  vulkan.resetScanoutFence();
+  #endif
+
   if(!reset) {
     if(deterministicEntropy) {
       random.entropy(Random::Entropy::High);
@@ -467,6 +476,7 @@ auto System::power(bool reset) -> void {
   if (vulkan.implementation && !Vulkan::discardPipelineCache.load()) {
     _vulkanNeedsLoad = false;
   } else {
+    std::lock_guard<std::recursive_mutex> presentLock(vulkan.scanoutPresentMutex);
     std::lock_guard<std::recursive_mutex> lock(vulkan.mutex);
     Vulkan::skipCachePersist = true;
     // Do NOT force discardPipelineCache here. Unconditionally discarding on

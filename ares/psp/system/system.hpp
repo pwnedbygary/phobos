@@ -73,8 +73,8 @@ struct System {
                                  //default, or "Fast")
   bool geCacheTiming = false;    //CPU data/instruction cache tag simulation beside GE Timing = PSP (option "GE Cache Timing")
   bool fastFileIo = false;       //file requests take no device time (option "File I/O": "PSP", the default, or "Fast",
-                                 //experimental: loads, saves and installs at the host's speed); taken at the next
-                                 //power on (Kernel::fastFileIo)
+                                 //experimental: loads, saves and installs at the host's speed); applied live by
+                                 //applyFastFileIo() to Kernel::fastFileIo and taken at power on too
   void* vulkanLoader = nullptr;  //the host's vkGetInstanceProcAddr (vulkanLoader()), none for the system's loader
   //The screen's picture: shown times the PSP's 480x272 each way, the GPU's read back at that size where it draws at
   //a higher resolution (at most MostShown: 1920x1088, a big window's), the software renderer's enlarged to it.
@@ -167,6 +167,7 @@ private:
   friend auto applyResolution(u32 scale) -> void;
   friend auto applyDrawingThreads(u32 threads) -> void;
   friend auto applyGraphicsOverlap(bool on) -> void;
+  friend auto applyFastFileIo(bool fast) -> void;
   //(unload()) A GE thread left stuck, kept till it has come back (unwedge()); the machine under it left as it was
   std::unique_ptr<GeThread> stuckGE;
   auto unwedge(u32 milliseconds) -> bool;

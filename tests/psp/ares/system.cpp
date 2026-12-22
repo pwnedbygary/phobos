@@ -182,10 +182,33 @@ auto nodeTree() -> void {
   root->unload();
 }
 
+//The shared ares Screen canvas can be resized with its logical geometry/scale together (the N64 live upscale path):
+//the backing buffers are reallocated, old pixels cleared, and the reported sizes/scales/spans follow.
+auto screenGeometry() -> void {
+  std::printf("the screen canvas resized for live output scales\n");
+  auto screen = std::make_shared<ares::Core::Video::Screen>("Screen", 640u, 480u);
+  CHECK(screen->canvasWidth() == 640 && screen->canvasHeight() == 480, "the initial canvas size");
+  CHECK(screen->pixels(0).size() == 640 * 480 && screen->pixels(1).size() == 640 * 480, "the initial spans");
+  screen->setCanvasGeometry(1280, 960, 1280, 960, 0.5, 0.5);
+  CHECK(screen->canvasWidth() == 1280 && screen->canvasHeight() == 960, "a 2x canvas");
+  CHECK(screen->width() == 1280 && screen->height() == 960, "a 2x logical size");
+  CHECK(screen->scaleX() == 0.5 && screen->scaleY() == 0.5, "a 2x display scale");
+  CHECK(screen->pixels(0).size() == 1280 * 960 && screen->pixels(1).size() == 1280 * 960, "the 2x spans");
+  CHECK(screen->viewportWidth() == 1280 && screen->viewportHeight() == 960, "the 2x viewport");
+  screen->setCanvasGeometry(640, 576, 640, 480, 1.0, 1.0);
+  CHECK(screen->canvasWidth() == 640 && screen->canvasHeight() == 576, "back to a 1x canvas (PAL height bound)");
+  CHECK(screen->width() == 640 && screen->height() == 480, "back to the 1x logical size");
+  CHECK(screen->scaleX() == 1.0 && screen->scaleY() == 1.0, "back to the 1x display scale");
+  CHECK(screen->pixels(0).size() == 640 * 576, "the 1x span");
+  screen->setCanvasGeometry(640, 576, 640, 480, 1.0, 1.0);
+  CHECK(screen->canvasWidth() == 640 && screen->pixels(0).size() == 640 * 576, "a same-size update is harmless");
+}
+
 //(option "File I/O": "PSP" by default, "Fast" taken at the next power on — the kernel's flag follows the option,
-//and back — so the app's switch and the runner's flag have a way into the core that is checked on both sides.)
+//and back — so the app's switch and the runner's flag have a way into the core that is checked on both sides.
+//applyFastFileIo() changes it live between frames too.)
 auto fileIoOption() -> void {
-  std::printf("the option \"File I/O\" at power on\n");
+  std::printf("the option \"File I/O\" at power on and live\n");
   Node::System root;
   if(!CHECK(PlayStationPortable::load(root, "[Sony] PlayStation Portable"), "the PSP loads")) return;
   root->power();  //(the option is taken at the next power on, so the machine is powered between each)
@@ -203,6 +226,10 @@ auto fileIoOption() -> void {
     CHECK(!psp.kernel.fastFileIo, "File I/O PSP reaches the kernel");
   }
   root->unload();
+  PlayStationPortable::applyFastFileIo(true);
+  CHECK(psp.fastFileIo && psp.kernel.fastFileIo, "File I/O Fast applied live");
+  PlayStationPortable::applyFastFileIo(false);
+  CHECK(!psp.fastFileIo && !psp.kernel.fastFileIo, "File I/O PSP applied live");
 }
 
 //A program run from its own folder, which stands for its disc; its picture through to the front end; the controls.
@@ -1672,6 +1699,7 @@ auto main() -> int {
   cpuFpuToWordRegressions();
   names();
   nodeTree();
+  screenGeometry();
   fileIoOption();
   drawingThreads();
   liveGraphicsSettings();

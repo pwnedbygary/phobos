@@ -17,8 +17,8 @@ struct Screen : Video {
   auto viewportHeight() const -> u32 { return _viewportHeight; }
   auto width() const -> u32 { return _width; }
   auto height() const -> u32 { return _height; }
-  auto scaleX() const -> f64 { return _scaleX; }
-  auto scaleY() const -> f64 { return _scaleY; }
+  auto scaleX() const -> f64 { return _scaleX.load(std::memory_order_relaxed); }
+  auto scaleY() const -> f64 { return _scaleY.load(std::memory_order_relaxed); }
   auto aspectX() const -> f64 { return _aspectX; }
   auto aspectY() const -> f64 { return _aspectY; }
   auto overscan() const -> bool { return _overscan; }
@@ -46,6 +46,11 @@ struct Screen : Video {
 
   auto setSize(u32 width, u32 height) -> void;
   auto setScale(f64 scaleX, f64 scaleY) -> void;
+  // [Phobos] Resize the allocated canvas and update the logical geometry/scale together under
+  // the screen lock. Refreshes in flight keep the old buffers alive (shared ownership) while
+  // platform->video() finishes presenting them, so the N64's live upscale can change its
+  // output canvas safely without disturbing other cores.
+  auto setCanvasGeometry(u32 canvasWidth, u32 canvasHeight, u32 width, u32 height, f64 scaleX, f64 scaleY) -> void;
   auto setAspect(f64 aspectX, f64 aspectY) -> void;
   auto setOverscan(bool overscan) -> void;
   auto setDirtyBounds(u32 width, u32 height) -> void;
@@ -92,8 +97,8 @@ protected:
   u32  _canvasHeight = 0;
   u32  _width = 0;
   u32  _height = 0;
-  f64  _scaleX = 1.0;
-  f64  _scaleY = 1.0;
+  std::atomic<f64> _scaleX{1.0};
+  std::atomic<f64> _scaleY{1.0};
   f64  _aspectX = 1.0;
   f64  _aspectY = 1.0;
   u32  _colors = 0;
@@ -109,10 +114,10 @@ protected:
   u32  _rotation = 0;  //counter-clockwise (90 = left, 270 = right)
 
   std::function<n64 (n32)> _color;
-  std::unique_ptr<u32[]> _inputA;
-  std::unique_ptr<u32[]> _inputB;
-  std::unique_ptr<u32[]> _output;
-  std::unique_ptr<u32[]> _rotate;
+  std::shared_ptr<u32[]> _inputA;
+  std::shared_ptr<u32[]> _inputB;
+  std::shared_ptr<u32[]> _output;
+  std::shared_ptr<u32[]> _rotate;
   std::unique_ptr<u32[]> _palette;
   std::unique_ptr<u32[]> _deinterlaceHistory;
   std::vector<n1> _lineOverrideActive;

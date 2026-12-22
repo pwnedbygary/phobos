@@ -173,8 +173,8 @@ struct InstanceIndices
 {
 	uint8_t static_index;
 	uint8_t depth_blend_index;
-	uint8_t tile_instance_index;
-	uint8_t padding[5];
+	uint16_t tile_instance_index;
+	uint8_t padding[4];
 	uint8_t tile_indices[8];
 };
 static_assert((sizeof(InstanceIndices) & 15) == 0, "InstanceIndices must be aligned to 16 bytes.");
@@ -299,6 +299,11 @@ public:
 		return elements;
 	}
 
+	T *data()
+	{
+		return elements;
+	}
+
 	void reset()
 	{
 		count = 0;
@@ -346,6 +351,11 @@ public:
 		return elements;
 	}
 
+	T *data()
+	{
+		return elements;
+	}
+
 	void reset()
 	{
 		count = 0;
@@ -363,15 +373,15 @@ private:
 
 namespace Limits
 {
-constexpr unsigned MaxPrimitives = 256;
+constexpr unsigned MaxPrimitives = 1024;
 constexpr unsigned MaxStaticRasterizationStates = 64;
 constexpr unsigned MaxDepthBlendStates = 64;
 constexpr unsigned MaxTileInfoStates = 256;
 constexpr unsigned NumSyncStates = 256;
 constexpr unsigned MaxReadbacksInFlight = 32;
 constexpr unsigned MaxNumTiles = 8;
-constexpr unsigned MaxTMEMInstances = 256;
-constexpr unsigned MaxSpanSetups = 32 * 1024;
+constexpr unsigned MaxTMEMInstances = 1000;
+constexpr unsigned MaxSpanSetups = 256 * 1024;
 constexpr unsigned MaxWidth = 1024;
 constexpr unsigned MaxHeight = 1024;
 constexpr unsigned MaxTileInstances = 0x8000;
@@ -381,7 +391,7 @@ namespace ImplementationConstants
 {
 constexpr unsigned DefaultWorkgroupSize = 64;
 
-constexpr unsigned TileWidth = 8;
+constexpr unsigned TileWidth = 16;
 constexpr unsigned TileHeight = 8;
 constexpr unsigned MaxTilesX = Limits::MaxWidth / TileWidth;
 constexpr unsigned MaxTilesY = Limits::MaxHeight / TileHeight;
