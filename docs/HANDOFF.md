@@ -3,9 +3,10 @@
 ## Repository state
 
 - **Worktree:** `/home/garyb/.local/share/opencode/worktree/14ba61ece2e2fd3d42ecc9bca53129ffe1ad035b/live-upscaling`
-- **Branch:** `openchamber/live-upscaling` (not pushed, no PR opened)
+- **Branch:** `openchamber/live-upscaling` (pushed; PR #379 open against master)
 - **HEAD:** `fb2e682a59a08936183948a7df2983f03de69d39` — `perf(n64): hold 4x 60 FPS across N64 litany with accurate sync`
-- **Working tree:** clean at the time of writing; all 15 files in the final performance pass are committed.
+- **Working tree:** clean after the CI fix commit below; all work is committed and pushed.
+- **CI fix:** `ares/ares/node/video/screen.cpp` used `std::make_shared<u32[]>`, which GCC 11 (Linux AppImage CI) rejects; replaced with `std::shared_ptr<u32[]>(new u32[n]())` (same zero-init).
 - **Base:** `24ecfd787` (`Merge pull request #378 from pwnedbygary/perf/psp-pass5-combined`), 54 commits on the branch.
 - **Android test build installed on RP6:** versionCode `216487`, versionName `2.4.0-786`
   - APK: `android/app/build/outputs/apk/modern/release/app-modern-release.apk`

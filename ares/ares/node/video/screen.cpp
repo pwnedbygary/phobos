@@ -9,10 +9,10 @@ Screen::Screen(string name, u32 width, u32 height) : Video(name) {
   _prevDirtyHeight = height;
 
   if(width && height) {
-    _inputA = std::make_shared<u32[]>(width * height);
-    _inputB = std::make_shared<u32[]>(width * height);
-    _output = std::make_shared<u32[]>(width * height);
-    _rotate = std::make_shared<u32[]>(width * height);
+    _inputA = std::shared_ptr<u32[]>(new u32[width * height]());
+    _inputB = std::shared_ptr<u32[]>(new u32[width * height]());
+    _output = std::shared_ptr<u32[]>(new u32[width * height]());
+    _rotate = std::shared_ptr<u32[]>(new u32[width * height]());
     _lineOverrideActive.resize(width * height, false);
     _lineOverride.resize(width * height, nullptr);
 
@@ -140,10 +140,10 @@ auto Screen::setCanvasGeometry(u32 canvasWidth, u32 canvasHeight, u32 width, u32
     std::shared_ptr<u32[]> inputA, inputB, output, rotate;
     if(canvasWidth && canvasHeight) {
       const u64 pixels = (u64)canvasWidth * canvasHeight;
-      inputA = std::make_shared<u32[]>(pixels);
-      inputB = std::make_shared<u32[]>(pixels);
-      output = std::make_shared<u32[]>(pixels);
-      rotate = std::make_shared<u32[]>(pixels);
+      inputA = std::shared_ptr<u32[]>(new u32[pixels]());
+      inputB = std::shared_ptr<u32[]>(new u32[pixels]());
+      output = std::shared_ptr<u32[]>(new u32[pixels]());
+      rotate = std::shared_ptr<u32[]>(new u32[pixels]());
       memory::fill<u32>(inputA.get(), (u32)pixels, _fillColor);
       memory::fill<u32>(inputB.get(), (u32)pixels, _fillColor);
       memory::fill<u32>(output.get(), (u32)pixels, _fillColor);
