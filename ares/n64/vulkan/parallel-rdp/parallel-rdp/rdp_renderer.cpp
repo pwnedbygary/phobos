@@ -57,8 +57,6 @@ static constexpr uint32_t kPhobosBusyStateClosed = 2u;
 static constexpr uint32_t kPhobosBusyStateSealed = 3u;
 static constexpr uint32_t kPhobosBusyStateRetiring = 4u;
 
-static constexpr uint32_t kPhobosBusyMaxFences = 4u;
-
 struct PhobosBusyBank
 {
 	std::atomic<uint64_t> write_rdram[kPhobosBusyWords];
@@ -68,16 +66,6 @@ struct PhobosBusyBank
 	std::atomic<uint64_t> timeline{0};
 	std::atomic<uint32_t> state{0};
 	std::atomic<uint32_t> used{0};
-	// Submission fences covering the work recorded in this generation. Guarded by
-	// phobosBusyLock; barriers wait on these directly instead of draining the
-	// renderer or waiting for a whole-frame timeline.
-	Vulkan::Fence read_fences[kPhobosBusyMaxFences];
-	uint32_t read_fence_count = 0;
-	uint32_t read_fence_overflow = 0;
-	Vulkan::Fence write_fences[kPhobosBusyMaxFences];
-	uint32_t write_fence_count = 0;
-	uint32_t write_fence_overflow = 0;
-	uint32_t unsubmitted = 0;
 };
 
 static PhobosBusyBank phobosBusyBanks[kPhobosBusyBanks];
@@ -126,43 +114,6 @@ static void phobosClearBusyBankBits(PhobosBusyBank &bank)
 	}
 	bank.timeline.store(0, std::memory_order_relaxed);
 	bank.used.store(0, std::memory_order_relaxed);
-	for (uint32_t i = 0; i < kPhobosBusyMaxFences; i++)
-	{
-		bank.read_fences[i].reset();
-		bank.write_fences[i].reset();
-	}
-	bank.read_fence_count = 0;
-	bank.read_fence_overflow = 0;
-	bank.write_fence_count = 0;
-	bank.write_fence_overflow = 0;
-	bank.unsubmitted = 0;
-}
-
-static void phobosClearBusyBankMapLocked(PhobosBusyBank &bank, PhobosBusyMap map)
-{
-	uint32_t words = (map == PhobosBusyMap::WriteHidden || map == PhobosBusyMap::ReadHidden) ? 4096u : kPhobosBusyWords;
-	std::atomic<uint64_t> *bits = phobosBusyMapBits(bank, map);
-	for (uint32_t w = 0; w < words; w++)
-		bits[w].store(0, std::memory_order_relaxed);
-	bool read_map = map == PhobosBusyMap::ReadRdram || map == PhobosBusyMap::ReadHidden;
-	if (read_map)
-	{
-		for (uint32_t i = 0; i < kPhobosBusyMaxFences; i++)
-			bank.read_fences[i].reset();
-		bank.read_fence_count = 0;
-		bank.read_fence_overflow = 0;
-	}
-	else
-	{
-		for (uint32_t i = 0; i < kPhobosBusyMaxFences; i++)
-			bank.write_fences[i].reset();
-		bank.write_fence_count = 0;
-		bank.write_fence_overflow = 0;
-	}
-	if (map == PhobosBusyMap::WriteRdram)
-		phobosClearBusyBankMapLocked(bank, PhobosBusyMap::WriteHidden);
-	if (map == PhobosBusyMap::ReadRdram)
-		phobosClearBusyBankMapLocked(bank, PhobosBusyMap::ReadHidden);
 }
 
 static void phobosRebuildBusyAggregatesLocked()
@@ -254,51 +205,7 @@ void phobosRotateGpuBusyGeneration()
 	PhobosBusyBank &nb = phobosBusyBanks[next];
 	nb.state.store(kPhobosBusyStateWriter, std::memory_order_release);
 	phobosBusyWriter.store(next, std::memory_order_release);
-	cur.unsubmitted = 1;
 	cur.state.store(kPhobosBusyStateClosed, std::memory_order_release);
-}
-
-void phobosAttachGpuBusyReadFence(const Vulkan::Fence &fence)
-{
-	if (!fence)
-		return;
-	std::lock_guard<std::mutex> holder{phobosBusyLock};
-	uint32_t writer = phobosBusyWriter.load(std::memory_order_acquire);
-	if (writer >= kPhobosBusyBanks)
-		return;
-	PhobosBusyBank &bank = phobosBusyBanks[writer];
-	if (bank.state.load(std::memory_order_acquire) != kPhobosBusyStateWriter)
-		return;
-	if (!bank.used.load(std::memory_order_acquire))
-		return;
-	if (bank.read_fence_count < kPhobosBusyMaxFences)
-		bank.read_fences[bank.read_fence_count++] = fence;
-	else
-		bank.read_fence_overflow = 1;
-}
-
-void phobosAttachGpuBusyWriteFence(const Vulkan::Fence &fence)
-{
-	if (!fence)
-		return;
-	std::lock_guard<std::mutex> holder{phobosBusyLock};
-	for (uint32_t i = 0; i < kPhobosBusyBanks; i++)
-	{
-		PhobosBusyBank &bank = phobosBusyBanks[i];
-		uint32_t state = bank.state.load(std::memory_order_acquire);
-		if (state != kPhobosBusyStateWriter && state != kPhobosBusyStateClosed)
-			continue;
-		if (!bank.used.load(std::memory_order_acquire))
-			continue;
-		if (state == kPhobosBusyStateClosed && !bank.unsubmitted)
-			continue;
-		if (bank.write_fence_count < kPhobosBusyMaxFences)
-			bank.write_fences[bank.write_fence_count++] = fence;
-		else
-			bank.write_fence_overflow = 1;
-		if (state == kPhobosBusyStateClosed)
-			bank.unsubmitted = 0;
-	}
 }
 
 void phobosSealGpuBusyGeneration(uint64_t timeline_value, bool seal_writer)
@@ -506,98 +413,6 @@ static bool phobosTestRangeBits(const std::atomic<uint64_t> *bits, uint32_t addr
 	return phobosTestLineSpan(bits, l0, num_lines - 1u) || phobosTestLineSpan(bits, 0, l1);
 }
 
-//Waits for the submitted work of every bank covering the range and clears the
-//map's busy bits once complete, without flushing open draws. Returns false if
-//the range still depends on unsubmitted or overflowing work.
-bool phobosTryWaitGpuBusyRange(PhobosBusyMap map, uint32_t addr, uint32_t bytes, uint32_t total_size,
-                               uint64_t timeout_ns, bool &waited)
-{
-	waited = false;
-	const uint64_t deadline = Util::get_current_time_nsecs() + timeout_ns;
-	uint32_t total_bits = phobosBusyNumLines(total_size);
-	if (!bytes || !total_bits)
-		return true;
-	Vulkan::Fence fences[kPhobosBusyBanks * kPhobosBusyMaxFences];
-	uint32_t fence_count = 0;
-	uint32_t matching[kPhobosBusyBanks];
-	uint32_t matching_count = 0;
-	bool read_map = map == PhobosBusyMap::ReadRdram || map == PhobosBusyMap::ReadHidden;
-	{
-		std::lock_guard<std::mutex> holder{phobosBusyLock};
-		for (uint32_t i = 0; i < kPhobosBusyBanks; i++)
-		{
-			PhobosBusyBank &bank = phobosBusyBanks[i];
-			uint32_t state = bank.state.load(std::memory_order_acquire);
-			if (state == kPhobosBusyStateFree || state == kPhobosBusyStateRetiring)
-				continue;
-			if (!phobosTestRangeBits(phobosBusyMapBits(bank, map), addr, bytes, total_size))
-				continue;
-			if (state == kPhobosBusyStateWriter)
-				return false;
-			if (read_map)
-			{
-				if (bank.read_fence_overflow || bank.read_fence_count == 0)
-					return false;
-				for (uint32_t f = 0; f < bank.read_fence_count; f++)
-					fences[fence_count++] = bank.read_fences[f];
-			}
-			else
-			{
-				if (bank.unsubmitted || bank.write_fence_overflow || bank.write_fence_count == 0)
-					return false;
-				for (uint32_t f = 0; f < bank.write_fence_count; f++)
-					fences[fence_count++] = bank.write_fences[f];
-			}
-			matching[matching_count++] = i;
-		}
-	}
-	if (!matching_count)
-		return true;
-	for (uint32_t f = 0; f < fence_count; f++)
-	{
-		uint64_t now = Util::get_current_time_nsecs();
-		uint64_t remaining = now < deadline ? deadline - now : 0;
-		if (!fences[f]->wait_timeout(remaining))
-			return false;
-	}
-	{
-		std::lock_guard<std::mutex> holder{phobosBusyLock};
-		for (uint32_t m = 0; m < matching_count; m++)
-		{
-			PhobosBusyBank &bank = phobosBusyBanks[matching[m]];
-			uint32_t state = bank.state.load(std::memory_order_acquire);
-			if (state != kPhobosBusyStateClosed && state != kPhobosBusyStateSealed)
-				continue;
-			phobosClearBusyBankMapLocked(bank, map);
-		}
-		phobosAggDirty.store(1, std::memory_order_release);
-	}
-	waited = true;
-	return true;
-}
-
-bool phobosGpuBusyBankComplete(uint32_t bank_index)
-{
-	if (bank_index >= kPhobosBusyBanks)
-		return true;
-	Vulkan::Fence fences[kPhobosBusyMaxFences * 2];
-	uint32_t fence_count = 0;
-	{
-		std::lock_guard<std::mutex> holder{phobosBusyLock};
-		PhobosBusyBank &bank = phobosBusyBanks[bank_index];
-		if (bank.unsubmitted || bank.read_fence_overflow || bank.write_fence_overflow)
-			return false;
-		for (uint32_t i = 0; i < bank.read_fence_count; i++)
-			fences[fence_count++] = bank.read_fences[i];
-		for (uint32_t i = 0; i < bank.write_fence_count; i++)
-			fences[fence_count++] = bank.write_fences[i];
-	}
-	for (uint32_t i = 0; i < fence_count; i++)
-		if (!fences[i]->wait_timeout(0))
-			return false;
-	return true;
-}
-
 bool phobosGpuBusyRangeHit(PhobosBusyMap map, uint32_t addr, uint32_t bytes, uint32_t total_size)
 {
 	if (phobosAggDirty.load(std::memory_order_acquire))
@@ -635,9 +450,7 @@ bool Renderer::init_renderer(const RendererOptions &options)
 	caps.max_height = options.upscaling_factor * Limits::MaxHeight;
 	caps.max_tiles_x = options.upscaling_factor * ImplementationConstants::MaxTilesX;
 	caps.max_tiles_y = options.upscaling_factor * ImplementationConstants::MaxTilesY;
-	caps.max_num_tile_instances = options.upscaling_factor * options.upscaling_factor *
-	                              (Limits::MaxTileInstances * 64u /
-	                               (ImplementationConstants::TileWidth * ImplementationConstants::TileHeight));
+	caps.max_num_tile_instances = options.upscaling_factor * options.upscaling_factor * Limits::MaxTileInstances;
 
 #ifdef PARALLEL_RDP_SHADER_DIR
 	pipeline_worker.reset(new WorkerThread<Vulkan::DeferredPipelineCompile, PipelineExecutor>(
@@ -2194,7 +2007,7 @@ void Renderer::draw_shaded_primitive(TriangleSetup &setup, const AttributeSetup 
 	InstanceIndices indices = {};
 	indices.static_index = stream.static_raster_state_cache.add(normalize_static_state(stream.static_raster_state));
 	indices.depth_blend_index = stream.depth_blend_state_cache.add(stream.depth_blend_state);
-	indices.tile_instance_index = uint16_t(stream.tmem_upload_infos.size());
+	indices.tile_instance_index = uint8_t(stream.tmem_upload_infos.size());
 	for (unsigned i = 0; i < 8; i++)
 		indices.tile_indices[i] = stream.tile_info_state_cache.add(tiles[i]);
 	stream.state_indices.add(indices);
@@ -2262,7 +2075,7 @@ bool Renderer::need_flush() const
 	bool span_info_full =
 			(stream.span_info_jobs.size() * ImplementationConstants::DefaultWorkgroupSize + Limits::MaxHeight > Limits::MaxSpanSetups);
 	bool max_shaded_tiles =
-			(stream.max_shaded_tiles > caps.max_num_tile_instances);
+			(stream.max_shaded_tiles + caps.max_tiles_x * caps.max_tiles_y > caps.max_num_tile_instances);
 
 #ifdef VULKAN_DEBUG
 	if (cache_full)
@@ -2898,8 +2711,7 @@ void Renderer::submit_depth_blend(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &tm
 	if (caps.timestamp >= 2)
 		start_ts = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 
-	cmd.dispatch((push.fb_width + ImplementationConstants::TileWidth - 1) / ImplementationConstants::TileWidth,
-	             (push.fb_height + ImplementationConstants::TileHeight - 1) / ImplementationConstants::TileHeight, 1);
+	cmd.dispatch((push.fb_width + 7) / 8, (push.fb_height + 7) / 8, 1);
 
 	if (caps.timestamp >= 2)
 	{
@@ -2976,8 +2788,9 @@ void Renderer::submit_render_pass(Vulkan::CommandBuffer &cmd)
 			submit_update_upscaled_domain(cmd, ResolveStage::Pre);
 	}
 
-	// TMEM uploads are recorded and submitted in their own earlier submission in
-	// flush_queues(); keep tmem_instances bound for rasterization/depth_blend.
+	if (need_tmem_upload)
+		update_tmem_instances(cmd);
+
 	cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
 	            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | (!caps.ubershader ? VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT : 0),
 	            VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
@@ -3032,6 +2845,8 @@ void Renderer::submit_render_pass_upscaled(Vulkan::CommandBuffer &cmd)
 	{
 		submit_update_upscaled_domain(cmd, ResolveStage::Pre);
 		submit_clear_super_sample_write_mask(cmd, fb.width, fb.deduced_height);
+		if (need_tmem_upload)
+			update_tmem_instances(cmd);
 	}
 
 	cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
@@ -3168,7 +2983,6 @@ void Renderer::submit_to_queue()
 	if (is_host_coherent)
 	{
 		device->submit(stream.cmd, &fence);
-		phobosAttachGpuBusyWriteFence(fence);
 		if (pending_host_visible_render_passes)
 			enqueue_fence_wait(fence);
 	}
@@ -3190,7 +3004,6 @@ void Renderer::submit_to_queue()
 		}
 
 		device->submit(stream.cmd, &fence);
-		phobosAttachGpuBusyWriteFence(fence);
 
 		if (pending_host_visible_render_passes)
 		{
@@ -3705,16 +3518,10 @@ void Renderer::flush_queues()
 		uint32_t bpp = fb.fmt == FBFormat::RGBA8888 ? 4u : (fb.fmt == FBFormat::RGBA5551 || fb.fmt == FBFormat::IA88) ? 2u : 1u;
 		uint32_t color_bytes = fb.width * bpp * fb.deduced_height;
 		uint32_t depth_bytes = fb.width * 2u * fb.deduced_height;
-		if (fb.color_write_pending)
-		{
-			phobosMarkGpuBusyRange(PhobosBusyMap::WriteRdram, orig_fb_addr, color_bytes, uint32_t(rdram_size));
-			phobosMarkGpuBusyRange(PhobosBusyMap::WriteHidden, orig_fb_addr >> 1u, (color_bytes + 1u) >> 1u, uint32_t(rdram_size >> 1u));
-		}
-		if (fb.depth_write_pending)
-		{
-			phobosMarkGpuBusyRange(PhobosBusyMap::WriteRdram, orig_depth_addr, depth_bytes, uint32_t(rdram_size));
-			phobosMarkGpuBusyRange(PhobosBusyMap::WriteHidden, orig_depth_addr >> 1u, (depth_bytes + 1u) >> 1u, uint32_t(rdram_size >> 1u));
-		}
+		phobosMarkGpuBusyRange(PhobosBusyMap::WriteRdram, orig_fb_addr, color_bytes, uint32_t(rdram_size));
+		phobosMarkGpuBusyRange(PhobosBusyMap::WriteHidden, orig_fb_addr >> 1u, (color_bytes + 1u) >> 1u, uint32_t(rdram_size >> 1u));
+		phobosMarkGpuBusyRange(PhobosBusyMap::WriteRdram, orig_depth_addr, depth_bytes, uint32_t(rdram_size));
+		phobosMarkGpuBusyRange(PhobosBusyMap::WriteHidden, orig_depth_addr >> 1u, (depth_bytes + 1u) >> 1u, uint32_t(rdram_size >> 1u));
 	}
 
 	// Track render targets to identify off-screen/scratch framebuffers that
@@ -3832,31 +3639,6 @@ void Renderer::flush_queues()
 		lock_pages_for_gpu_write(fb.depth_addr, get_byte_size_for_bound_depth_framebuffer());
 	}
 
-	// Submit TMEM uploads as their own small submission before the shading pass.
-	// A CPU write racing with a texture read then only waits for this upload's
-	// fence instead of the whole render pass. Previous pending passes must be
-	// submitted first so ordering (render-to-texture) is preserved, and if a
-	// previous upload's shading command buffer is still open it is submitted
-	// here before the shared tmem_instances buffer is rewritten. The shading
-	// command buffer's compute-shader barrier orders its reads after this
-	// earlier submission on the same queue.
-	if (!stream.tmem_upload_infos.empty())
-	{
-		if (pending_render_passes || pending_render_passes_upscaled)
-			submit_to_queue();
-		ensure_command_buffer();
-		auto upload_cmd = device->request_command_buffer(Vulkan::CommandBuffer::Type::AsyncCompute);
-		upload_cmd->barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-		                    VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-		                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-		                    VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-		update_tmem_instances(*upload_cmd);
-		Vulkan::Fence upload_fence;
-		device->submit(upload_cmd, &upload_fence);
-		phobosAttachGpuBusyReadFence(upload_fence);
-		enqueue_fence_wait(upload_fence);
-	}
-
 	auto &instance = buffer_instances[buffer_instance];
 	auto &sync = internal_sync[buffer_instance];
 	if (sync_indices_needs_flush.test(buffer_instance))
@@ -3882,8 +3664,6 @@ void Renderer::flush_queues()
 	if (!is_host_coherent)
 		resolve_coherency_host_to_gpu(*stream.cmd);
 	instance.upload(*device, stream, *stream.cmd);
-
-
 
 	// If we have super-sampled readback, then this is meaningless.
 	bool has_single_sampled_render_pass = !caps.super_sample_readback;
@@ -4477,9 +4257,7 @@ void Renderer::load_tile_iteration(uint32_t tile, const LoadTileInfo &info, uint
 	upload.inv_tmem_stride_words = 1.0f / float(upload.tmem_stride_words);
 
 	stream.tmem_upload_infos.push_back(upload);
-	const unsigned max_tmem_instances =
-			(caps.ubershader || !caps.supports_small_integer_arithmetic) ? 256u : Limits::MaxTMEMInstances;
-	if (stream.tmem_upload_infos.size() + 1 >= max_tmem_instances)
+	if (stream.tmem_upload_infos.size() + 1 >= Limits::MaxTMEMInstances)
 		flush_queues();
 }
 
