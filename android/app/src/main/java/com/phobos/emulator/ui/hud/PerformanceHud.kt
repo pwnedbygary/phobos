@@ -9,8 +9,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -69,6 +67,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -117,7 +116,7 @@ private object HudColors {
 }
 
 /** One styled run of HUD text. */
-private data class Seg(
+internal data class Seg(
     val text: String,
     val color: Color = HudColors.text,
     val bold: Boolean = false,
@@ -264,6 +263,82 @@ private fun systemSegs(systemLabel: String?, resolution: String?): List<Seg>? {
 private fun clockSegs(sessionSeconds: Long): List<Seg> =
     listOf(value(LocalTime.now().format(clockFormat)), gap(), Seg(sessionText(sessionSeconds), color = HudColors.dim))
 
+/** A labelled stat row (CPU, GPU, ...), or null when the device gives nothing to show. */
+internal fun hudRow(
+    item: HudItem,
+    config: HudConfig,
+    stats: PerformanceStats,
+    host: HostSample,
+    systemLabel: String?,
+    resolution: String?,
+    sessionSeconds: Long,
+): Triple<String, Color, List<Seg>>? = when (item) {
+    HudItem.CPU -> cpuSegs(config, stats, host)?.let { Triple("CPU", HudColors.cpu, it) }
+    HudItem.GPU -> gpuSegs(host)?.let { Triple("GPU", HudColors.gpu, it) }
+    HudItem.RAM -> ramSegs(host)?.let { Triple("RAM", HudColors.ram, it) }
+    HudItem.BATTERY -> batterySegs(host)?.let { Triple("BAT", HudColors.battery, it) }
+    HudItem.THERMAL -> thermalSegs(host)?.let { Triple("THM", HudColors.thermal, it) }
+    HudItem.SYSTEM -> systemSegs(systemLabel, resolution)?.let { Triple("SYS", HudColors.engine, it) }
+    HudItem.CLOCK -> Triple("TIME", HudColors.clock, clockSegs(sessionSeconds))
+    HudItem.FPS, HudItem.FRAME_TIME, HudItem.GRAPH -> null
+}
+
+// ── Worst-case readings ────────────────────────────────────────────────────
+//
+// A horizontal HUD breaks its lines on item widths, so a live value gaining or losing a digit
+// (98% -> 100%) would move items between lines. The horizontal layout therefore reserves each
+// item the width its worst reading takes, measured once per configuration. These are the worst
+// readings the samplers and parsers can report; anything a device gives is no wider.
+
+/** The widest a CPU/GPU/battery reading can be: percentages to 100, clocks to four digits, memory to four. */
+internal fun hudWorstHost(): HostSample = HostSample(
+    emuThreadCpuPercent = 100f,
+    processCpuPercent = 100f,
+    emuCoreFreqMhz = 9990,
+    cpuTempC = 149f,
+    gpuBusyPercent = 100,
+    gpuFreqMhz = 9999,
+    gpuTempC = 149f,
+    processRssMb = 9999,
+    systemUsedMb = 101_889,
+    systemTotalMb = 163_840,
+    batteryPercent = 100,
+    batteryCharging = true,
+    batteryPowerW = 60f,
+    batteryTempC = 149f,
+    thermalStatus = 5,
+    thermalHeadroom = 9.99f,
+)
+
+/** The widest a core index can be: the samplers report core numbers up to two digits. */
+internal fun hudWorstStats(): PerformanceStats = PerformanceStats(fps = 0.0, frameTime = 0.0, activeCore = 10)
+
+private const val hudWorstResolution = "7680×4320"
+private const val hudWorstSessionSeconds = 359_999L
+
+/**
+ * The widest [entry]'s text can get from live readings: the same row builders at the worst-case
+ * readings above, label included. Null for the graph, which is a fixed-size canvas.
+ */
+internal fun hudWorstSegs(entry: HudItem, config: HudConfig, systemLabel: String?): List<Seg>? = when (entry) {
+    HudItem.FPS -> listOf(Seg(fmt1(999.9), bold = true), unit(" FPS"))
+    HudItem.FRAME_TIME -> listOf(value(fmt1(999.9)), unit("ms"))
+    HudItem.GRAPH -> null
+    else -> hudRow(entry, config, hudWorstStats(), hudWorstHost(), systemLabel, hudWorstResolution, hudWorstSessionSeconds)
+        ?.let { (label, color, segs) -> listOf(Seg("$label ", color = color, bold = true)) + segs }
+}
+
+/**
+ * The px width each flowing child reserves on its line: every item in [shown] at its worst
+ * reading, then the shader-failure slot when enabled, in the order [PerformanceHud] emits its children.
+ */
+internal fun reservedWidths(shown: List<HudItem>, config: HudConfig, systemLabel: String?, base: TextUnit, measurer: TextMeasurer): List<Int> {
+    fun width(segs: List<Seg>?, size: TextUnit) =
+        if (segs.isNullOrEmpty()) 0 else measurer.measure(segsText(segs, size), hudStyle(size), softWrap = false, maxLines = 1).size.width
+    val itemWidths = shown.map { entry -> width(hudWorstSegs(entry, config, systemLabel), if (entry == HudItem.FPS) base * 1.15f else base) }
+    return if (config.shaderFails) itemWidths + width(listOf(Seg("\u26A0 888", color = HudColors.bad, bold = true)), base) else itemWidths
+}
+
 // ── Presentation ───────────────────────────────────────────────────────────
 
 private fun hudStyle(size: TextUnit): TextStyle = TextStyle(
@@ -351,7 +426,6 @@ private fun recentIntervalMs(times: FloatArray): Float? {
  * hidden. [frameTimes] are frame-to-frame intervals in ms, oldest first. With [fill], for a box
  * sized on screen, it takes the width it's given: rows wrap to it and the graph stretches across.
  */
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun PerformanceHud(
     stats: PerformanceStats,
@@ -373,17 +447,6 @@ fun PerformanceHud(
     val background = Color(0xFF020202).copy(alpha = config.opacity.coerceIn(0f, 1f))
     val shape = RoundedCornerShape((8 * s).dp)
 
-    // A labelled stat row (CPU, GPU, ...), or null when the device gives nothing to show
-    fun row(item: HudItem): Triple<String, Color, List<Seg>>? = when (item) {
-        HudItem.CPU -> cpuSegs(config, stats, host)?.let { Triple("CPU", HudColors.cpu, it) }
-        HudItem.GPU -> gpuSegs(host)?.let { Triple("GPU", HudColors.gpu, it) }
-        HudItem.RAM -> ramSegs(host)?.let { Triple("RAM", HudColors.ram, it) }
-        HudItem.BATTERY -> batterySegs(host)?.let { Triple("BAT", HudColors.battery, it) }
-        HudItem.THERMAL -> thermalSegs(host)?.let { Triple("THM", HudColors.thermal, it) }
-        HudItem.SYSTEM -> systemSegs(systemLabel, resolution)?.let { Triple("SYS", HudColors.engine, it) }
-        HudItem.CLOCK -> Triple("TIME", HudColors.clock, clockSegs(sessionSeconds))
-        HudItem.FPS, HudItem.FRAME_TIME, HudItem.GRAPH -> null
-    }
     val shown = config.order.filter { config.shows(it) }
     val shaderWarning = config.shaderFails && stats.pipelineFailures > 0
 
@@ -395,59 +458,58 @@ fun PerformanceHud(
         val itemSpacing = Arrangement.spacedBy((10 * s).dp)
         val lineSpacing = (2 * s).dp
 
-        @Composable
-        fun Items(item: Modifier) {
+        // Lines break on the width each item's worst reading reserves, so items don't hop between
+        // lines as live values change width; items are placed at their live width, so a line
+        // still hugs what it shows.
+        val measurer = rememberTextMeasurer()
+        val density = LocalDensity.current
+        val reserves = remember(shown, config, systemLabel, measurer) { reservedWidths(shown, config, systemLabel, base, measurer) }
+        val reserveOf = remember(shown, reserves) { shown.withIndex().associate { (i, entry) -> entry to reserves[i] } }
+        val graphWidth = with(density) { (64 * s).dp.toPx().roundToInt() }
+
+        // One entry per flowing child, in flow order: the text it shows (null for the fixed-size
+        // graph) and the width its line reserves.
+        val children = buildList {
             for (entry in shown) {
                 when (entry) {
-                    HudItem.FPS -> {
-                        val fpsSize = base * 1.15f
-                        HudText(
+                    HudItem.FPS -> add(
+                        FlowChild(
                             listOf(Seg(if (stats.fps > 0) fmt1(stats.fps) else "--", color = fpsColor(stats.fps, target), bold = true), unit(" FPS")),
-                            fpsSize,
-                            maxLines = lines,
-                            softWrap = fill,
-                            modifier = item,
+                            base * 1.15f,
+                            reserveOf.getValue(entry),
                         )
-                    }
+                    )
                     HudItem.FRAME_TIME -> if (intervalMs != null) {
-                        HudText(
-                            listOf(value(fmt1(intervalMs)), unit("ms")),
-                            base,
-                            maxLines = lines,
-                            softWrap = fill,
-                            modifier = item,
-                        )
+                        add(FlowChild(listOf(value(fmt1(intervalMs)), unit("ms")), base, reserveOf.getValue(entry)))
                     }
                     HudItem.GRAPH -> if (frameTimes.size >= 2) {
-                        Box(item) { FrameTimeGraph(frameTimes, targetMs, Modifier.size((64 * s).dp, (16 * s).dp)) }
+                        add(FlowChild(null, base, graphWidth))
                     }
-                    else -> row(entry)?.let { (label, color, segs) ->
-                        HudText(
-                            listOf(Seg("$label ", color = color, bold = true)) + segs,
-                            base,
-                            maxLines = lines,
-                            softWrap = fill,
-                            modifier = item,
-                        )
+                    else -> hudRow(entry, config, stats, host, systemLabel, resolution, sessionSeconds)?.let { (label, color, segs) ->
+                        add(FlowChild(listOf(Seg("$label ", color = color, bold = true)) + segs, base, reserveOf.getValue(entry)))
                     }
                 }
             }
-            if (shaderWarning) {
-                HudText(
-                    listOf(Seg("\u26A0 ${stats.pipelineFailures}", color = HudColors.bad, bold = true)),
-                    base,
-                    maxLines = lines,
-                    softWrap = fill,
-                    modifier = item,
+            // The warning keeps its slot when enabled whether or not shaders have failed, so its
+            // appearing doesn't reflow the lines.
+            if (config.shaderFails) {
+                add(
+                    FlowChild(
+                        if (shaderWarning) listOf(Seg("\u26A0 ${stats.pipelineFailures}", color = HudColors.bad, bold = true)) else listOf(Seg("")),
+                        base,
+                        reserves.last(),
+                    )
                 )
             }
         }
 
-        if (fill) {
-            HudFlow(itemSpacing, lineSpacing, container) { Items(Modifier) }
-        } else {
-            FlowRow(container, horizontalArrangement = itemSpacing, verticalArrangement = Arrangement.spacedBy(lineSpacing)) {
-                Items(Modifier.align(Alignment.CenterVertically))
+        HudFlow(itemSpacing, lineSpacing, container, children.map { it.reserved }, fill = fill) {
+            for (child in children) {
+                if (child.segs == null) {
+                    FrameTimeGraph(frameTimes, targetMs, Modifier.size((64 * s).dp, (16 * s).dp))
+                } else {
+                    HudText(child.segs, child.size, maxLines = lines, softWrap = fill)
+                }
             }
         }
         return
@@ -517,7 +579,7 @@ fun PerformanceHud(
                     i++
                 }
                 else -> {
-                    row(entry)?.let { (label, color, segs) ->
+                    hudRow(entry, config, stats, host, systemLabel, resolution, sessionSeconds)?.let { (label, color, segs) ->
                         // A wrapped row keeps its label on its first line.
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             HudText(
@@ -587,51 +649,103 @@ private fun FrameTimeGraph(times: FloatArray, targetMs: Float, modifier: Modifie
     }
 }
 
+/** One flowing child of the horizontal HUD: the text it shows (null for the fixed-size graph) and the width its line reserves. */
+private class FlowChild(val segs: List<Seg>?, val size: TextUnit, val reserved: Int)
+
 /**
  * Children in lines, like FlowRow, for a box sized on screen: each child takes its full width,
  * or the line's if that's less (its text wraps there), and starts a new line when the current
  * one has no room for it; [horizontalArrangement] spaces each line, and each child is centered
  * in its line's height. Its intrinsic height follows the same rules, so a box can fit its text to
  * it; FlowRow's assumes every child shrinks to its narrowest, which a child here never does.
+ *
+ * [reservedWidths], parallel to the children, are the widths lines break on: given, a child's
+ * live width no longer moves items between lines. Children are still measured and placed at
+ * their live width, so a line hugs what it shows.
  */
+/** The children in each line, as index ranges, for children [widths] wide in lines [maxWidth] wide with [gap] between items. */
+internal fun hudFlowLines(widths: List<Int>, maxWidth: Int, gap: Int): List<IntRange> {
+    val lines = ArrayList<IntRange>()
+    var start = 0
+    var x = 0
+    for (i in widths.indices) {
+        if (i > start && x + gap + widths[i] > maxWidth) {
+            lines += start until i
+            start = i
+            x = widths[i]
+        } else {
+            x = if (i == start) widths[i] else x + gap + widths[i]
+        }
+    }
+    if (widths.isNotEmpty()) lines += start until widths.size
+    return lines
+}
+
+/**
+ * Container width for a flowing horizontal HUD: fills [maxWidth] when [fill] is set on a bounded
+ * box, otherwise uses the widest line's reserved width (never narrower than live items and never
+ * wider than [maxWidth]) so an auto-sized HUD stays compact and never hops in width as values tick.
+ */
+internal fun hudFlowWidth(
+    lines: List<IntRange>,
+    reservedLineWidths: List<Int>,
+    liveWidths: List<Int>,
+    gap: Int,
+    maxWidth: Int,
+    fill: Boolean,
+    hasBoundedWidth: Boolean,
+): Int {
+    if (fill && hasBoundedWidth) return maxWidth
+    val widest = lines.maxOfOrNull { line ->
+        line.sumOf { max(reservedLineWidths[it], liveWidths[it]) } + gap * (line.last - line.first)
+    } ?: 0
+    return min(widest, maxWidth)
+}
+
 @Composable
-private fun HudFlow(horizontalArrangement: Arrangement.Horizontal, lineSpacing: Dp, modifier: Modifier, content: @Composable () -> Unit) {
-    val policy = remember(horizontalArrangement, lineSpacing) { HudFlowPolicy(horizontalArrangement, lineSpacing) }
+private fun HudFlow(
+    horizontalArrangement: Arrangement.Horizontal,
+    lineSpacing: Dp,
+    modifier: Modifier,
+    reservedWidths: List<Int> = emptyList(),
+    fill: Boolean = false,
+    content: @Composable () -> Unit,
+) {
+    val policy = remember(horizontalArrangement, lineSpacing, reservedWidths, fill) {
+        HudFlowPolicy(horizontalArrangement, lineSpacing, reservedWidths, fill)
+    }
     Layout(content = content, modifier = modifier, measurePolicy = policy)
 }
 
-private class HudFlowPolicy(private val arrangement: Arrangement.Horizontal, private val lineSpacing: Dp) : MeasurePolicy {
-    /** The children in each line, as index ranges, for children [widths] wide in lines [maxWidth] wide. */
-    private fun Density.lines(widths: List<Int>, maxWidth: Int): List<IntRange> {
-        val gap = arrangement.spacing.roundToPx()
-        val lines = ArrayList<IntRange>()
-        var start = 0
-        var x = 0
-        for (i in widths.indices) {
-            if (i > start && x + gap + widths[i] > maxWidth) {
-                lines += start until i
-                start = i
-                x = widths[i]
-            } else {
-                x = if (i == start) widths[i] else x + gap + widths[i]
-            }
-        }
-        if (widths.isNotEmpty()) lines += start until widths.size
-        return lines
-    }
-
+private class HudFlowPolicy(
+    private val arrangement: Arrangement.Horizontal,
+    private val lineSpacing: Dp,
+    private val reservedWidths: List<Int> = emptyList(),
+    private val fill: Boolean = false,
+) : MeasurePolicy {
     private fun lineWidth(child: IntrinsicMeasurable, maxWidth: Int): Int = min(child.maxIntrinsicWidth(Constraints.Infinity), maxWidth)
+
+    /** The width each child takes on a line: its reserve when one is given, else what it measures. */
+    private fun Density.lineWidths(measurables: List<IntrinsicMeasurable>, maxWidth: Int): List<Int> =
+        measurables.indices.map { i -> reservedWidths.getOrNull(i)?.let { min(it, maxWidth) } ?: lineWidth(measurables[i], maxWidth) }
 
     override fun MeasureScope.measure(measurables: List<Measurable>, constraints: Constraints): MeasureResult {
         val maxWidth = constraints.maxWidth
         val placeables = measurables.map { it.measure(Constraints(maxWidth = maxWidth)) }
-        val lines = lines(measurables.map { lineWidth(it, maxWidth) }, maxWidth)
-        val heights = lines.map { line -> line.maxOf { placeables[it].height } }
+        val widths = lineWidths(measurables, maxWidth)
         val gap = arrangement.spacing.roundToPx()
+        val lines = hudFlowLines(widths, maxWidth, gap)
+        val heights = lines.map { line -> line.maxOf { placeables[it].height } }
         val spacing = lineSpacing.roundToPx()
-        val width = if (constraints.hasBoundedWidth) maxWidth else {
-            lines.maxOfOrNull { line -> line.sumOf { placeables[it].width } + gap * (line.last - line.first) } ?: 0
-        }
+        val width = hudFlowWidth(
+            lines = lines,
+            reservedLineWidths = widths,
+            liveWidths = placeables.map { it.width },
+            gap = gap,
+            maxWidth = maxWidth,
+            fill = fill,
+            hasBoundedWidth = constraints.hasBoundedWidth,
+        )
         val height = heights.sum() + spacing * (lines.size - 1).coerceAtLeast(0)
         return layout(width.coerceIn(constraints.minWidth, constraints.maxWidth), height.coerceIn(constraints.minHeight, constraints.maxHeight)) {
             var y = 0
@@ -649,8 +763,8 @@ private class HudFlowPolicy(private val arrangement: Arrangement.Horizontal, pri
     }
 
     override fun IntrinsicMeasureScope.minIntrinsicHeight(measurables: List<IntrinsicMeasurable>, width: Int): Int {
-        val widths = measurables.map { lineWidth(it, width) }
-        val lines = lines(widths, width)
+        val widths = lineWidths(measurables, width)
+        val lines = hudFlowLines(widths, width, arrangement.spacing.roundToPx())
         return lines.sumOf { line -> line.maxOf { measurables[it].minIntrinsicHeight(widths[it]) } } +
             lineSpacing.roundToPx() * (lines.size - 1).coerceAtLeast(0)
     }
