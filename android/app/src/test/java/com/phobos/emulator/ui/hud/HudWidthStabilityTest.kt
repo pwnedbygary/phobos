@@ -2,6 +2,7 @@ package com.phobos.emulator.ui.hud
 
 import androidx.compose.ui.graphics.Color
 import com.phobos.emulator.PerformanceStats
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -126,6 +127,39 @@ class HudWidthStabilityTest {
             val live = labelledWidth(hudRow(entry, config, hudWorstStats(), hudWorstHost(), "N64", hudRenderResolution(7680, 4320), hudWorstSecondsForTest))
             assertTrue("$entry reserve is narrower than the worst reading", worst >= live)
         }
+    }
+
+    @Test fun autoSizedHorizontalContainerWidthStaysFixedAndCompact() {
+        val reserves = listOf(120, 90, 260)
+        val gap = 20
+        val maxWidth = 1920
+        val lines = hudFlowLines(reserves, maxWidth, gap)
+        assertEquals(listOf(0..2), lines)
+        val lowLive = hudFlowWidth(lines, reserves, listOf(95, 70, 210), gap, maxWidth, fill = false, hasBoundedWidth = true)
+        val highLive = hudFlowWidth(lines, reserves, listOf(120, 90, 260), gap, maxWidth, fill = false, hasBoundedWidth = true)
+        assertEquals(120 + 90 + 260 + 2 * gap, lowLive)
+        assertEquals(lowLive, highLive)
+        assertTrue("auto-sized pill should not stretch to full screen width", lowLive < maxWidth)
+    }
+
+    @Test fun filledHorizontalContainerUsesBoundedMaxWidth() {
+        val reserves = listOf(120, 90)
+        val gap = 20
+        val maxWidth = 800
+        val lines = hudFlowLines(reserves, maxWidth, gap)
+        assertEquals(maxWidth, hudFlowWidth(lines, reserves, listOf(95, 70), gap, maxWidth, fill = true, hasBoundedWidth = true))
+    }
+
+    @Test fun multiLineHorizontalContainerKeepsLinesAndWidthStable() {
+        val reserves = listOf(130, 90, 128, 360, 320, 380, 310, 260, 240, 220)
+        val gap = 20
+        val maxWidth = 1888
+        val lines = hudFlowLines(reserves, maxWidth, gap)
+        assertEquals(listOf(0..6, 7..9), lines)
+        val wLow = hudFlowWidth(lines, reserves, listOf(105, 72, 128, 290, 250, 330, 220, 160, 190, 180), gap, maxWidth, fill = false, hasBoundedWidth = true)
+        val wHigh = hudFlowWidth(lines, reserves, listOf(130, 90, 128, 360, 320, 380, 310, 260, 240, 220), gap, maxWidth, fill = false, hasBoundedWidth = true)
+        assertEquals(wLow, wHigh)
+        assertTrue(wLow <= maxWidth)
     }
 }
 

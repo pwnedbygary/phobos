@@ -330,13 +330,13 @@ internal fun hudWorstSegs(entry: HudItem, config: HudConfig, systemLabel: String
 
 /**
  * The px width each flowing child reserves on its line: every item in [shown] at its worst
- * reading, then the shader-failure slot, in the order [PerformanceHud] emits its children.
+ * reading, then the shader-failure slot when enabled, in the order [PerformanceHud] emits its children.
  */
 internal fun reservedWidths(shown: List<HudItem>, config: HudConfig, systemLabel: String?, base: TextUnit, measurer: TextMeasurer): List<Int> {
     fun width(segs: List<Seg>?, size: TextUnit) =
         if (segs.isNullOrEmpty()) 0 else measurer.measure(segsText(segs, size), hudStyle(size), softWrap = false, maxLines = 1).size.width
-    return shown.map { entry -> width(hudWorstSegs(entry, config, systemLabel), if (entry == HudItem.FPS) base * 1.15f else base) } +
-        width(listOf(Seg("⚠ 888", color = HudColors.bad, bold = true)), base)
+    val itemWidths = shown.map { entry -> width(hudWorstSegs(entry, config, systemLabel), if (entry == HudItem.FPS) base * 1.15f else base) }
+    return if (config.shaderFails) itemWidths + width(listOf(Seg("\u26A0 888", color = HudColors.bad, bold = true)), base) else itemWidths
 }
 
 // ── Presentation ───────────────────────────────────────────────────────────
@@ -490,18 +490,20 @@ fun PerformanceHud(
                     }
                 }
             }
-            // The warning keeps its slot whether or not shaders have failed, so its appearing
-            // doesn't reflow the lines.
-            add(
-                FlowChild(
-                    if (shaderWarning) listOf(Seg("\u26A0 ${stats.pipelineFailures}", color = HudColors.bad, bold = true)) else listOf(Seg("")),
-                    base,
-                    reserves.last(),
+            // The warning keeps its slot when enabled whether or not shaders have failed, so its
+            // appearing doesn't reflow the lines.
+            if (config.shaderFails) {
+                add(
+                    FlowChild(
+                        if (shaderWarning) listOf(Seg("\u26A0 ${stats.pipelineFailures}", color = HudColors.bad, bold = true)) else listOf(Seg("")),
+                        base,
+                        reserves.last(),
+                    )
                 )
-            )
+            }
         }
 
-        HudFlow(itemSpacing, lineSpacing, container, children.map { it.reserved }) {
+        HudFlow(itemSpacing, lineSpacing, container, children.map { it.reserved }, fill = fill) {
             for (child in children) {
                 if (child.segs == null) {
                     FrameTimeGraph(frameTimes, targetMs, Modifier.size((64 * s).dp, (16 * s).dp))
@@ -661,15 +663,57 @@ private class FlowChild(val segs: List<Seg>?, val size: TextUnit, val reserved: 
  * live width no longer moves items between lines. Children are still measured and placed at
  * their live width, so a line hugs what it shows.
  */
+/** The children in each line, as index ranges, for children [widths] wide in lines [maxWidth] wide with [gap] between items. */
+internal fun hudFlowLines(widths: List<Int>, maxWidth: Int, gap: Int): List<IntRange> {
+    val lines = ArrayList<IntRange>()
+    var start = 0
+    var x = 0
+    for (i in widths.indices) {
+        if (i > start && x + gap + widths[i] > maxWidth) {
+            lines += start until i
+            start = i
+            x = widths[i]
+        } else {
+            x = if (i == start) widths[i] else x + gap + widths[i]
+        }
+    }
+    if (widths.isNotEmpty()) lines += start until widths.size
+    return lines
+}
+
+/**
+ * Container width for a flowing horizontal HUD: fills [maxWidth] when [fill] is set on a bounded
+ * box, otherwise uses the widest line's reserved width (never narrower than live items and never
+ * wider than [maxWidth]) so an auto-sized HUD stays compact and never hops in width as values tick.
+ */
+internal fun hudFlowWidth(
+    lines: List<IntRange>,
+    reservedLineWidths: List<Int>,
+    liveWidths: List<Int>,
+    gap: Int,
+    maxWidth: Int,
+    fill: Boolean,
+    hasBoundedWidth: Boolean,
+): Int {
+    if (fill && hasBoundedWidth) return maxWidth
+    val widest = lines.maxOfOrNull { line ->
+        line.sumOf { max(reservedLineWidths[it], liveWidths[it]) } + gap * (line.last - line.first)
+    } ?: 0
+    return min(widest, maxWidth)
+}
+
 @Composable
 private fun HudFlow(
     horizontalArrangement: Arrangement.Horizontal,
     lineSpacing: Dp,
     modifier: Modifier,
     reservedWidths: List<Int> = emptyList(),
+    fill: Boolean = false,
     content: @Composable () -> Unit,
 ) {
-    val policy = remember(horizontalArrangement, lineSpacing, reservedWidths) { HudFlowPolicy(horizontalArrangement, lineSpacing, reservedWidths) }
+    val policy = remember(horizontalArrangement, lineSpacing, reservedWidths, fill) {
+        HudFlowPolicy(horizontalArrangement, lineSpacing, reservedWidths, fill)
+    }
     Layout(content = content, modifier = modifier, measurePolicy = policy)
 }
 
@@ -677,26 +721,8 @@ private class HudFlowPolicy(
     private val arrangement: Arrangement.Horizontal,
     private val lineSpacing: Dp,
     private val reservedWidths: List<Int> = emptyList(),
+    private val fill: Boolean = false,
 ) : MeasurePolicy {
-    /** The children in each line, as index ranges, for children [widths] wide in lines [maxWidth] wide. */
-    private fun Density.lines(widths: List<Int>, maxWidth: Int): List<IntRange> {
-        val gap = arrangement.spacing.roundToPx()
-        val lines = ArrayList<IntRange>()
-        var start = 0
-        var x = 0
-        for (i in widths.indices) {
-            if (i > start && x + gap + widths[i] > maxWidth) {
-                lines += start until i
-                start = i
-                x = widths[i]
-            } else {
-                x = if (i == start) widths[i] else x + gap + widths[i]
-            }
-        }
-        if (widths.isNotEmpty()) lines += start until widths.size
-        return lines
-    }
-
     private fun lineWidth(child: IntrinsicMeasurable, maxWidth: Int): Int = min(child.maxIntrinsicWidth(Constraints.Infinity), maxWidth)
 
     /** The width each child takes on a line: its reserve when one is given, else what it measures. */
@@ -706,13 +732,20 @@ private class HudFlowPolicy(
     override fun MeasureScope.measure(measurables: List<Measurable>, constraints: Constraints): MeasureResult {
         val maxWidth = constraints.maxWidth
         val placeables = measurables.map { it.measure(Constraints(maxWidth = maxWidth)) }
-        val lines = lines(lineWidths(measurables, maxWidth), maxWidth)
-        val heights = lines.map { line -> line.maxOf { placeables[it].height } }
+        val widths = lineWidths(measurables, maxWidth)
         val gap = arrangement.spacing.roundToPx()
+        val lines = hudFlowLines(widths, maxWidth, gap)
+        val heights = lines.map { line -> line.maxOf { placeables[it].height } }
         val spacing = lineSpacing.roundToPx()
-        val width = if (constraints.hasBoundedWidth) maxWidth else {
-            lines.maxOfOrNull { line -> line.sumOf { placeables[it].width } + gap * (line.last - line.first) } ?: 0
-        }
+        val width = hudFlowWidth(
+            lines = lines,
+            reservedLineWidths = widths,
+            liveWidths = placeables.map { it.width },
+            gap = gap,
+            maxWidth = maxWidth,
+            fill = fill,
+            hasBoundedWidth = constraints.hasBoundedWidth,
+        )
         val height = heights.sum() + spacing * (lines.size - 1).coerceAtLeast(0)
         return layout(width.coerceIn(constraints.minWidth, constraints.maxWidth), height.coerceIn(constraints.minHeight, constraints.maxHeight)) {
             var y = 0
@@ -731,7 +764,7 @@ private class HudFlowPolicy(
 
     override fun IntrinsicMeasureScope.minIntrinsicHeight(measurables: List<IntrinsicMeasurable>, width: Int): Int {
         val widths = lineWidths(measurables, width)
-        val lines = lines(widths, width)
+        val lines = hudFlowLines(widths, width, arrangement.spacing.roundToPx())
         return lines.sumOf { line -> line.maxOf { measurables[it].minIntrinsicHeight(widths[it]) } } +
             lineSpacing.roundToPx() * (lines.size - 1).coerceAtLeast(0)
     }
