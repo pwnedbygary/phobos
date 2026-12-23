@@ -635,7 +635,16 @@ auto Vulkan::hostRdramAccessBarrier(u32 address, u32 size, bool write) -> void {
     else statBarrierRdHits.fetch_add(1, std::memory_order_relaxed);
     const u64 waitStart = n64NowNs();
     drainRdp();
-    statBarrierDrainNs.fetch_add(n64NowNs() - waitStart, std::memory_order_relaxed);
+    const u64 waitNs = n64NowNs() - waitStart;
+    statBarrierDrainNs.fetch_add(waitNs, std::memory_order_relaxed);
+    if(::ares::n64DebugLoggingEnabled()) {
+      static u32 barrierLogCount = 0;
+      if((barrierLogCount++ % 30u) == 0u) {
+        __android_log_print(ANDROID_LOG_DEBUG, "PhobosVulkan",
+            "hostRdramAccessBarrier hit: write=%d map=%d addr=0x%08x size=%u drainUs=%.1f",
+            write ? 1 : 0, map, address, size, double(waitNs) / 1000.0);
+      }
+    }
   }
 }
 

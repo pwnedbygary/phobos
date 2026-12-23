@@ -632,6 +632,17 @@ bool Renderer::init_caps()
 			(features.vk11_props.subgroupSupportedOperations & required) == required &&
 			(features.vk11_props.subgroupSupportedOperations & VK_SHADER_STAGE_COMPUTE_BIT) != 0;
 
+#ifdef PARALLEL_RDP_SHADER_DIR
+	caps.max_tmem_instances = Limits::MaxTMEMInstances;
+#else
+	// Only rasterizer_native_spirv (used when !ubershader && SMALL_TYPES=1)
+	// reads the full 16-bit tile_instance_index. Precompiled ubershader and
+	// rasterizer_patched_spirv still read 8-bit states.z, so flush before 256.
+	caps.max_tmem_instances = (!caps.ubershader && caps.supports_small_integer_arithmetic)
+		? Limits::MaxTMEMInstances
+		: 256u;
+#endif
+
 	return true;
 }
 
@@ -2007,7 +2018,7 @@ void Renderer::draw_shaded_primitive(TriangleSetup &setup, const AttributeSetup 
 	InstanceIndices indices = {};
 	indices.static_index = stream.static_raster_state_cache.add(normalize_static_state(stream.static_raster_state));
 	indices.depth_blend_index = stream.depth_blend_state_cache.add(stream.depth_blend_state);
-	indices.tile_instance_index = uint8_t(stream.tmem_upload_infos.size());
+	indices.tile_instance_index = uint16_t(stream.tmem_upload_infos.size());
 	for (unsigned i = 0; i < 8; i++)
 		indices.tile_indices[i] = stream.tile_info_state_cache.add(tiles[i]);
 	stream.state_indices.add(indices);
@@ -2711,7 +2722,8 @@ void Renderer::submit_depth_blend(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &tm
 	if (caps.timestamp >= 2)
 		start_ts = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 
-	cmd.dispatch((push.fb_width + 7) / 8, (push.fb_height + 7) / 8, 1);
+	cmd.dispatch((push.fb_width + ImplementationConstants::TileWidth - 1) / ImplementationConstants::TileWidth,
+	             (push.fb_height + ImplementationConstants::TileHeight - 1) / ImplementationConstants::TileHeight, 1);
 
 	if (caps.timestamp >= 2)
 	{
@@ -3518,10 +3530,16 @@ void Renderer::flush_queues()
 		uint32_t bpp = fb.fmt == FBFormat::RGBA8888 ? 4u : (fb.fmt == FBFormat::RGBA5551 || fb.fmt == FBFormat::IA88) ? 2u : 1u;
 		uint32_t color_bytes = fb.width * bpp * fb.deduced_height;
 		uint32_t depth_bytes = fb.width * 2u * fb.deduced_height;
-		phobosMarkGpuBusyRange(PhobosBusyMap::WriteRdram, orig_fb_addr, color_bytes, uint32_t(rdram_size));
-		phobosMarkGpuBusyRange(PhobosBusyMap::WriteHidden, orig_fb_addr >> 1u, (color_bytes + 1u) >> 1u, uint32_t(rdram_size >> 1u));
-		phobosMarkGpuBusyRange(PhobosBusyMap::WriteRdram, orig_depth_addr, depth_bytes, uint32_t(rdram_size));
-		phobosMarkGpuBusyRange(PhobosBusyMap::WriteHidden, orig_depth_addr >> 1u, (depth_bytes + 1u) >> 1u, uint32_t(rdram_size >> 1u));
+		if (fb.color_write_pending)
+		{
+			phobosMarkGpuBusyRange(PhobosBusyMap::WriteRdram, orig_fb_addr, color_bytes, uint32_t(rdram_size));
+			phobosMarkGpuBusyRange(PhobosBusyMap::WriteHidden, orig_fb_addr >> 1u, (color_bytes + 1u) >> 1u, uint32_t(rdram_size >> 1u));
+		}
+		if (fb.depth_write_pending)
+		{
+			phobosMarkGpuBusyRange(PhobosBusyMap::WriteRdram, orig_depth_addr, depth_bytes, uint32_t(rdram_size));
+			phobosMarkGpuBusyRange(PhobosBusyMap::WriteHidden, orig_depth_addr >> 1u, (depth_bytes + 1u) >> 1u, uint32_t(rdram_size >> 1u));
+		}
 	}
 
 	// Track render targets to identify off-screen/scratch framebuffers that
@@ -3895,7 +3913,7 @@ void Renderer::load_tile(uint32_t tile, const LoadTileInfo &info)
 	{
 		uint32_t read_base = info.tex_addr;
 		uint32_t read_size = 1;
-		if (info.size != TextureSize::Bpp4 && !(info.mode == UploadMode::Block && info.thi != 0))
+		if (info.size != TextureSize::Bpp4)
 		{
 			unsigned shift = unsigned(info.size) - 1;
 			read_size = (pixel_count << shift);
@@ -3906,7 +3924,7 @@ void Renderer::load_tile(uint32_t tile, const LoadTileInfo &info)
 			flush_queues();
 	}
 
-	if (!is_host_coherent)
+	if (!is_host_coherent && info.size != TextureSize::Bpp4)
 	{
 		unsigned base_addr = info.tex_addr;
 		unsigned byte_size = pixel_count << (unsigned(info.size) - 1);
@@ -4257,7 +4275,7 @@ void Renderer::load_tile_iteration(uint32_t tile, const LoadTileInfo &info, uint
 	upload.inv_tmem_stride_words = 1.0f / float(upload.tmem_stride_words);
 
 	stream.tmem_upload_infos.push_back(upload);
-	if (stream.tmem_upload_infos.size() + 1 >= Limits::MaxTMEMInstances)
+	if (stream.tmem_upload_infos.size() + 1 >= caps.max_tmem_instances)
 		flush_queues();
 }
 
