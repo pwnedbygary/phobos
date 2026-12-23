@@ -1,6 +1,12 @@
 auto CPU::countSinceSync() const -> u64 {
   if(Thread::clock <= 0) return 0;
-  return (u64)(Thread::clock * countPerOp.load(std::memory_order_relaxed) / 4);
+  s32 cpo = countPerOp.load(std::memory_order_relaxed);
+  if(cpo < 1) cpo = 1;
+  if(cpo > 3) cpo = 3;
+  s32 f = overclockFactor.load(std::memory_order_relaxed);
+  if(f < 0) f = 0;
+  if(f > 5) f = 5;
+  return (u64)((Thread::clock * (s64)cpo) >> (f + 2));
 }
 
 auto CPU::getControlRegister(n5 index) -> u64 {

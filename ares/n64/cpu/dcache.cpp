@@ -58,6 +58,7 @@ auto CPU::DataCache::read(u64 vaddr, u32 paddr) -> u64 {
       #endif
     }
     line.fill(paddr);
+    if(cpu.skipCaches.load(std::memory_order_relaxed)) cpu.step(1 * 2);
     #if !defined(NDEBUG)
     self.profile.dcacheMisses++;
     #endif
@@ -93,6 +94,7 @@ auto CPU::DataCache::write(u64 vaddr, u32 paddr, u64 data) -> void {
       #endif
     }
     line.fill(paddr);
+    if(cpu.skipCaches.load(std::memory_order_relaxed)) cpu.step(1 * 2);
     #if !defined(NDEBUG)
     self.profile.dcacheMisses++;
     #endif

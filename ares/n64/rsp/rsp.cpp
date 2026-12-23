@@ -44,7 +44,10 @@ auto RSP::main() -> void {
   // the CPU; the instruction guard bounds a runaway. Remaining time (normally
   // halted idle) falls through to the regular loop so DMA keeps progressing.
   if(taskMode.load(std::memory_order_relaxed) && !status.halted) {
-    constexpr s64 MaxLead = 187'500'000 / 60;
+    // Keep burst lead under ~0.52 ms (~97.6k clocks, still 24x JitInterleaving)
+    // so back-to-back tasks don't sprint ahead of AI DMA and overwrite active
+    // RDRAM audio buffers when skipCaches is also enabled.
+    constexpr s64 MaxLead = 187'500'000 / 60 / 32;
     constexpr u32 Guard = 2'000'000;
     for(u32 n = 0; n < Guard && !status.halted && Thread::clock < MaxLead; n++) {
       auto clock = Thread::clock;

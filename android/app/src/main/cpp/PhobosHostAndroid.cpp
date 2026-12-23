@@ -141,6 +141,20 @@ static auto primeAndStartAudio() -> void {
     written += n;
   }
   AAudioStream_requestStart(audioStream);
+  // Resuming a STOPPED stream rejects pre-start writes (INVALID_STATE), leaving
+  // written == 0. Prime ~8 bursts (~32ms) right after requestStart so the first
+  // emulated frames don't underrun on unpause.
+  if (written == 0) {
+    int32_t primeFrames = burst > 0 ? burst * 8 : 1536;
+    if (primeFrames > bufferFrames) primeFrames = bufferFrames;
+    int64_t postWritten = 0;
+    while (postWritten < primeFrames) {
+      int32_t n = AAudioStream_write(audioStream, silence.data() + postWritten * 2,
+          (int32_t)(primeFrames - postWritten), 10'000'000);
+      if (n <= 0) break;
+      postWritten += n;
+    }
+  }
 }
 
 auto openAudio() -> bool {

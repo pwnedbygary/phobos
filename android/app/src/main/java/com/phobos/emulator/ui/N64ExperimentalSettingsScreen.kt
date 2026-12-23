@@ -136,7 +136,7 @@ fun N64ExperimentalSettingsScreen(viewModel: MainViewModel, onBack: () -> Unit) 
                         colors = transparentListItemColors(),
                         modifier = Modifier.alpha(if (countPerOpEnabled) 1f else 0.4f),
                         headlineContent = { Text("Count Per Operation") },
-                        supportingContent = { Text("Count register advance per op. Default 2. 1 = overclock (may be unstable), 3 = underclock. Applies immediately.") },
+                        supportingContent = { Text("Mupen-style CPU/peripheral clock scale. Default 2. 1 = 2x CPU overclock (reduces in-game lag), 3 = 1.5x underclock (easier on host CPU). Applies immediately.") },
                         trailingContent = {
                             Box {
                                 TextButton(
@@ -166,7 +166,7 @@ fun N64ExperimentalSettingsScreen(viewModel: MainViewModel, onBack: () -> Unit) 
                         colors = transparentListItemColors(),
                         modifier = Modifier.alpha(if (cpuOverclockEnabled) 1f else 0.4f),
                         headlineContent = { Text("Overclocking Factor") },
-                        supportingContent = { Text("Overclocks the R4300 by 2^factor (0 = none). Game logic runs faster at the same frame rate. Applies immediately.") },
+                        supportingContent = { Text("Overclocks the R4300 by 2^factor (0 = none) with timers synced to VI/AI like Mupen. Reduces in-game CPU slowdown (1-2 recommended on handhelds). Applies immediately.") },
                         trailingContent = {
                             Box {
                                 TextButton(

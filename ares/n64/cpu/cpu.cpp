@@ -69,14 +69,28 @@ auto CPU::synchronize() -> void {
   Thread::clock = 0;
   jitClockTarget = 0;
 
-  // R4300 overclock (Mupen64Plus-FZ "Overclocking Factor", 2^factor):
-  // peripherals consume CPU cycles 2^factor slower, so the CPU executes
-  // 2^factor more instructions per VI/AI frame — the game simulation runs
-  // faster at the same rendered frame rate. The Count register keeps its
-  // hardware ratio to the (overclocked) CPU clock below (full clocks), so
-  // the game's own timer cadence scales coherently with the faster CPU.
+  // Mupen64Plus-style CPU clock scaling:
+  //   countPerOp (1..3, default 2) + overclockFactor (0..5, 2^factor)
+  // Both peripherals (VI/AI/RSP/RDP/PIF/DMA queue) and CP0 Count scale together
+  // by countPerOp / (2 * 2^overclockFactor), keeping osGetTime()/timers locked
+  // 1:1 with VI and AI while giving the CPU more (cpo=1 or f>0) or fewer (cpo=3)
+  // instructions per VI frame.
+  s32 cpo = countPerOp.load(std::memory_order_relaxed);
+  if(cpo < 1) cpo = 1;
+  if(cpo > 3) cpo = 3;
+  s32 f = overclockFactor.load(std::memory_order_relaxed);
+  if(f < 0) f = 0;
+  if(f > 5) f = 5;
+
   s64 peripheralClocks = clocks;
-  if (s32 f = overclockFactor.load(); f > 0) peripheralClocks >>= f;
+  if(cpo != 2 || f != 0) {
+    s64 denom = 2ll << f;
+    s64 scaled = clocks * (s64)cpo + peripheralClockRemainder;
+    peripheralClocks = scaled / denom;
+    peripheralClockRemainder = scaled % denom;
+  } else {
+    peripheralClockRemainder = 0;
+  }
 
    vi.clock -= peripheralClocks;
    ai.clock -= peripheralClocks;
@@ -108,13 +122,18 @@ auto CPU::synchronize() -> void {
     }
   });
 
-  // Count Per Operation (Mupen64Plus-FZ style): scales the CP0 Count
-  // register increment. Default 2 = stock hardware rate (Count advances
-  // every 2 CPU cycles, i.e. clocks/2). Lower (1) → Count advances slower
-  // per instruction → compare/timer interrupt fires after more instructions
-  // → game overclocked. Higher (3) → underclocked. Count is a CPU register,
-  // so it scales with the full (overclocked) CPU clock.
-  s64 countIncrement = clocks * countPerOp.load() / 4;
+  // CP0 Count advances at half the effective peripheral clock (46.875 MHz
+  // relative to VI/AI), matching Mupen64Plus where Count and peripherals share
+  // the same CountPerOp / 2^overclockFactor clock base.
+  s64 countIncrement = 0;
+  if(cpo == 2 && f == 0) {
+    countIncrement = clocks / 2;
+    countClockRemainder = 0;
+  } else {
+    s64 cScaled = peripheralClocks + countClockRemainder;
+    countIncrement = cScaled >> 1;
+    countClockRemainder = cScaled & 1;
+  }
   if(countIncrement < 0) countIncrement = 0;
   countIncrement -= min<s64>(countIncrement, (s64)countWriteSkip);
   countWriteSkip = 0;
@@ -197,6 +216,19 @@ auto CPU::instruction() -> bool {
         s64 timerDelta = (s64)(((u64)scc.compare - (u64)scc.count) & 0x1'ffff'ffffull);
         s64 queueDelta = queue.timeToNextEvent();
         if(queueDelta < 0) queueDelta = 0;
+        s32 cpo = countPerOp.load(std::memory_order_relaxed);
+        s32 f = overclockFactor.load(std::memory_order_relaxed);
+        if(cpo < 1) cpo = 1;
+        if(cpo > 3) cpo = 3;
+        if(f < 0) f = 0;
+        if(f > 5) f = 5;
+        if(cpo != 2 || f != 0) {
+          // Convert peripheral/Count deltas into CPU clock units so underclock
+          // (cpo=3) never overshoots Compare or queued DMA events.
+          s64 mult = 2ll << f;
+          if(timerDelta < (1ll << 40)) timerDelta = (timerDelta * (mult * 2)) / cpo;
+          if(queueDelta < (1ll << 40)) queueDelta = (queueDelta * mult) / cpo;
+        }
         s64 interleave = Accuracy::CPU::JitInterleaving;
         // Opt-in faster sync (N64 Experimental): 4× interleave.
         if(fasterSync.load(std::memory_order_relaxed)) interleave *= 4;
@@ -347,6 +379,8 @@ auto CPU::raiseCoprocessor1Exception() -> void {
 auto CPU::power(bool reset) -> void {
   Thread::reset();
   countWriteSkip = 0;
+  peripheralClockRemainder = 0;
+  countClockRemainder = 0;
   jitClockTarget = 0;
 
   context.endian = Context::Endian::Big;
