@@ -62,27 +62,32 @@ bool shade_pixel(int x, int y, uint primitive_index, out ShadedData shaded)
 	u8x4 combiner_inputs_rgb1;
 	u8x4 combiner_inputs_alpha1;
 #ifdef RASTERIZER_SPEC_CONSTANT
-	static_state_flags = uint(STATIC_STATE_FLAGS);
-	static_state_dither = DITHER;
+	if ((STATIC_STATE_FLAGS & RASTERIZATION_USE_SPECIALIZATION_CONSTANT_BIT) != 0)
+	{
+		static_state_flags = uint(STATIC_STATE_FLAGS);
+		static_state_dither = DITHER;
 
-	combiner_inputs_rgb0 = u8x4(u8(COMBINER_INPUT_RGB0_MULADD), u8(COMBINER_INPUT_RGB0_MULSUB),
-	                            u8(COMBINER_INPUT_RGB0_MUL), u8(COMBINER_INPUT_RGB0_ADD));
-	combiner_inputs_alpha0 = u8x4(u8(COMBINER_INPUT_ALPHA0_MULADD), u8(COMBINER_INPUT_ALPHA0_MULSUB),
-	                              u8(COMBINER_INPUT_ALPHA0_MUL), u8(COMBINER_INPUT_ALPHA0_ADD));
-	combiner_inputs_rgb1 = u8x4(u8(COMBINER_INPUT_RGB1_MULADD), u8(COMBINER_INPUT_RGB1_MULSUB),
-	                            u8(COMBINER_INPUT_RGB1_MUL), u8(COMBINER_INPUT_RGB1_ADD));
-	combiner_inputs_alpha1 = u8x4(u8(COMBINER_INPUT_ALPHA1_MULADD), u8(COMBINER_INPUT_ALPHA1_MULSUB),
-	                              u8(COMBINER_INPUT_ALPHA1_MUL), u8(COMBINER_INPUT_ALPHA1_ADD));
-#else
-	uint static_state_index = uint(state_indices.elems[primitive_index].static_depth_tmem.x);
-	StaticRasterizationState static_state = load_static_rasterization_state(static_state_index);
-	static_state_flags = static_state.flags;
-	static_state_dither = static_state.dither;
-	combiner_inputs_rgb0 = static_state.combiner_inputs_rgb0;
-	combiner_inputs_alpha0 = static_state.combiner_inputs_alpha0;
-	combiner_inputs_rgb1 = static_state.combiner_inputs_rgb1;
-	combiner_inputs_alpha1 = static_state.combiner_inputs_alpha1;
+		combiner_inputs_rgb0 = u8x4(u8(COMBINER_INPUT_RGB0_MULADD), u8(COMBINER_INPUT_RGB0_MULSUB),
+		                            u8(COMBINER_INPUT_RGB0_MUL), u8(COMBINER_INPUT_RGB0_ADD));
+		combiner_inputs_alpha0 = u8x4(u8(COMBINER_INPUT_ALPHA0_MULADD), u8(COMBINER_INPUT_ALPHA0_MULSUB),
+		                              u8(COMBINER_INPUT_ALPHA0_MUL), u8(COMBINER_INPUT_ALPHA0_ADD));
+		combiner_inputs_rgb1 = u8x4(u8(COMBINER_INPUT_RGB1_MULADD), u8(COMBINER_INPUT_RGB1_MULSUB),
+		                            u8(COMBINER_INPUT_RGB1_MUL), u8(COMBINER_INPUT_RGB1_ADD));
+		combiner_inputs_alpha1 = u8x4(u8(COMBINER_INPUT_ALPHA1_MULADD), u8(COMBINER_INPUT_ALPHA1_MULSUB),
+		                              u8(COMBINER_INPUT_ALPHA1_MUL), u8(COMBINER_INPUT_ALPHA1_ADD));
+	}
+	else
 #endif
+	{
+		uint static_state_index = uint(state_indices.elems[primitive_index].static_depth_tmem.x);
+		StaticRasterizationState static_state = load_static_rasterization_state(static_state_index);
+		static_state_flags = static_state.flags;
+		static_state_dither = static_state.dither;
+		combiner_inputs_rgb0 = static_state.combiner_inputs_rgb0;
+		combiner_inputs_alpha0 = static_state.combiner_inputs_alpha0;
+		combiner_inputs_rgb1 = static_state.combiner_inputs_rgb1;
+		combiner_inputs_alpha1 = static_state.combiner_inputs_alpha1;
+	}
 
 	// This is a great case for specialization constants.
 	bool tlut = (static_state_flags & RASTERIZATION_TLUT_BIT) != 0;

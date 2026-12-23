@@ -461,6 +461,7 @@ private:
 		bool super_sample_readback_dither = false;
 		unsigned upscaling = 1;
 		unsigned max_num_tile_instances = Limits::MaxTileInstances;
+		unsigned max_tmem_instances = Limits::MaxTMEMInstances;
 		unsigned max_tiles_x = ImplementationConstants::MaxTilesX;
 		unsigned max_tiles_y = ImplementationConstants::MaxTilesY;
 		unsigned max_width = Limits::MaxWidth;

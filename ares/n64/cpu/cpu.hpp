@@ -829,6 +829,10 @@ struct CPU : Thread {
   // Count accrued before an MTC0 Count in the current sync period (scc.count units);
   // synchronize() skips it. Not serialized: zero at every frame boundary.
   u64 countWriteSkip = 0;
+  // Fractional remainders for Mupen-style (countPerOp / (2 * 2^overclockFactor))
+  // clock scaling so peripherals and CP0 Count never drift. Not serialized.
+  s64 peripheralClockRemainder = 0;
+  s64 countClockRemainder = 0;
 
   //interpreter-fpu.cpp
   float_env fenv;
