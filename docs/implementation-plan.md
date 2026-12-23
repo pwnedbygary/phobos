@@ -14,6 +14,16 @@ whose final non-operative appendix contains the complete original snapshot
 with former headings and task IDs intact. A historical report is not fresh
 verification, and an open task is not authorization to change code.
 
+- **2026-12-23:** GBA S-3511A RTC rollover fix on `fix/gba-s3511a-rtc-rollover`, branched from
+  `master` `091c3d82a` — which does not have the `perf/non-n64-headroom-sweep` Phase 1 commit yet,
+  so this doc edit is kept minimal to merge cleanly beside that branch: the month-index
+  off-by-one/out-of-bounds read (October–December read past the days-in-month table; Pokemon
+  Unbound's `time.rtc` counted to October 81, 2026 on the RP6), the BCD leap-year and year-wrap
+  bugs, the 12-hour calendar advancing at noon as well as midnight, and `load()` self-healing
+  corrupted saves plus a bounded catch-up loop — the same fixes in the WonderSwan core's copy of
+  the algorithm. New `tests/s3511a-rtc` host test under `PHOBOS_DESKTOP_TESTS` (ASan+UBSan;
+  failing-before/passing-after recorded in the [handoff](handoff.md)). Uncommitted, review
+  pending; the RP6 device check waits for the independent review.
 - **2026-12-06:** PBR re-import of `atari2600.glb` and `gamegear.glb` (vertex normals; roughness
   0.48, metallic 0.0) based on `master` @ `215272b87` with `MANIFEST.json` refreshed in
   lockstep; geometry, triangle counts and 512x512 textures unchanged. Review pending (uncommitted).
