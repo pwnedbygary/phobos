@@ -202,6 +202,8 @@ data class EmulatorSettings(
     val colorEmulation: Boolean = true,
     val interframeBlending: Boolean = true,
     val overscan: Boolean = false,
+    /** SNES, GBA and WonderSwan render dot-accurate instead of by scanline. Default ON (2026-12-23). */
+    val pixelAccuracy: Boolean = true,
     val runAhead: Boolean = false,
     val autoSaveState: Boolean = true,
     val autoLoadState: Boolean = false,
@@ -381,6 +383,7 @@ class SettingsStore(private val dataStore: DataStore<Preferences>) {
         val COLOR_EMULATION = booleanPreferencesKey("color_emulation")
         val INTERFRAME_BLENDING = booleanPreferencesKey("interframe_blending")
         val OVERSCAN = booleanPreferencesKey("overscan")
+        val PIXEL_ACCURACY = booleanPreferencesKey("pixel_accuracy")
         val RUN_AHEAD = booleanPreferencesKey("run_ahead")
         val AUTO_SAVE_MEMORY = booleanPreferencesKey("auto_save_memory")
         val AUTO_LOAD_MEMORY = booleanPreferencesKey("auto_load_memory")
@@ -639,6 +642,7 @@ class SettingsStore(private val dataStore: DataStore<Preferences>) {
             colorEmulation = safeGet(COLOR_EMULATION, true),
             interframeBlending = safeGet(INTERFRAME_BLENDING, true),
             overscan = safeGet(OVERSCAN, false),
+            pixelAccuracy = safeGet(PIXEL_ACCURACY, true),
             runAhead = safeGet(RUN_AHEAD, false),
             // Keys are legacy-named (auto_save_memory) for DataStore persistence
             // compatibility — they toggle save STATES, not cart/flash saves.
@@ -820,6 +824,7 @@ class SettingsStore(private val dataStore: DataStore<Preferences>) {
     suspend fun setColorEmulation(enabled: Boolean) = dataStore.edit { it[COLOR_EMULATION] = enabled }
     suspend fun setInterframeBlending(enabled: Boolean) = dataStore.edit { it[INTERFRAME_BLENDING] = enabled }
     suspend fun setOverscan(enabled: Boolean) = dataStore.edit { it[OVERSCAN] = enabled }
+    suspend fun setPixelAccuracy(enabled: Boolean) = dataStore.edit { it[PIXEL_ACCURACY] = enabled }
     suspend fun setRunAhead(enabled: Boolean) = dataStore.edit { it[RUN_AHEAD] = enabled }
     suspend fun setAutoSaveState(enabled: Boolean) = dataStore.edit { it[AUTO_SAVE_MEMORY] = enabled }
     suspend fun setAutoLoadState(enabled: Boolean) = dataStore.edit { it[AUTO_LOAD_MEMORY] = enabled }

@@ -1,5 +1,64 @@
 # Phobos — Android Multi-System Emulator (ares fork) — HANDOFF
 
+## Non-N64 headroom sweep & Pixel Accuracy default ON — 2026-12-23
+
+Phase 1 of the accuracy-first plan on branch `perf/non-n64-headroom-sweep` (base `091c3d82a`,
+uncommitted, frozen for review): the RP6 headroom & accuracy-defaults sweep was run and recorded,
+and Pixel Accuracy became the default for SNES, GBA and WonderSwan behind a Settings → Video
+toggle. Every measured number and the full methodology:
+[performance-audit.md](performance-audit.md#2026-12-23-rp6-non-n64-headroom-and-accuracy-defaults-sweep).
+
+- **Scope (device, RP6):** Moorechip Retroid Pocket 6, Android 13 (SDK 33), AC power, battery
+  30.0–32.0 °C, Phobos `2.4.0-666-g091c3d82a`/216377 — the `PROFILE_PERFORMANCE` APK (SHA-256
+  `2b7baae88d4f06abf16c2cbb094f91ed73ff320c89ce182a47f0e4ec2762cf35`) and the `PROFILE_ACCURACY`
+  APK (`3eaabcf72e923bc578a526a76cbb3d5b24c146e3d831f99680dbdf7a4e82434e`), built from the base
+  commit plus these uncommitted changes. Uncapped fast-forward (`debug.phobos.bench.ff=1`),
+  6-row warmup, 10 samples (baseline) / 12 (A/B, 2× interleaved per system); every run
+  self-attests its configuration in logcat. 23 non-N64 systems measured: all run at ≥1.9× their
+  target with the fast defaults (closest: Mega 32X 1.92×, GBA/Mega CD 2.13×; PS1 *Metal Gear
+  Solid* ≈3× steady). Pixel Accuracy costs −50.4% FPS on SNES (395.1→196.2), −7.9% on GBA
+  (117.7→108.3), −50.0% on WonderSwan Color (637.9→318.7) — every system keeps ≥1.81× accurate.
+  `PROFILE_ACCURACY` costs −25.4% on PC Engine (271.9→202.7), −33.4% on PC Engine CD (146.0→97.3,
+  1.62× left — the sweep's tightest) and 0.0% on a no-coprocessor SNES game pending special-chip
+  ROMs.
+- **Code (all uncommitted):** `android/app/src/main/cpp/PhobosRunner.cpp` — the
+  `debug.phobos.bench.ff` latch (`benchFfOverride`; `setFastForward`/`setFastForwardSpeed` can no
+  longer be cleared by the app's own resets, cleared on unload and on failed loads via a scope
+  guard), the `debug.phobos.accuracy.{sfc_ppu,gba_px,ws_px}` per-load overrides
+  (`propertyOverride`: "1"/"on"/"true" forces on, "off"/"false" forces off, unset/""/"0" defers
+  to the setting), the `videoPixelAccuracy` setting (default ON) applied at every
+  SNES/GBA/WonderSwan load on both platforms, and the per-load `Phobos config: profile=…
+  benchFF=… pixelAccuracySetting=… sfcPpuAccurate=… gbaPixelAccurate=… wsPixelAccurate=…`
+  attestation. `PhobosRunner.hpp`/`PhobosJNI.cpp` — `setPixelAccuracy`. `CMakeLists.txt` —
+  `PHOBOS_PROFILE_ACCURACY` (exactly one of `PROFILE_ACCURACY`/`PROFILE_PERFORMANCE` is always
+  defined; `ares/pce/psg/psg.cpp` deadlocks with neither). `android/app/build.gradle.kts` —
+  `-Pphobos.profileAccuracy`. `SettingsStore.kt`, `PhobosCore.kt`, `MainViewModel.kt`,
+  `VideoSettingsScreen.kt` — the Settings → Video "Pixel Accuracy" toggle (default ON, applies on
+  next game load; synced to native in the settings collector and right before every `loadRom`).
+  The 3-arg `setVideoSettings` is untouched, so `desktop/main.cpp` stays unbroken. New
+  `PixelAccuracySettingsTest` (4 tests). The sweep tooling lives outside the repo
+  (`scratch/headroom_sweep.py` + `scratch/test_headroom_sweep.py`, 9/9 host tests).
+- **Verification:** `gradlew :app:testLegacyDebugUnitTest :app:testModernDebugUnitTest --continue`
+  — 814 tests, 0 failures/errors/skipped in each flavor (102 suites; the previous 810 plus the 4
+  new). `gradlew :app:assembleModernRelease -Pphobos.profileAccuracy=OFF` — BUILD SUCCESSFUL;
+  the APK (SHA-256 `68dd485220f7f79bb60f90a8e2f5df48ef9c4de4ede8c95dd633f633bce64caf`, copied to
+  `scratch/apks/phobos-phase1-final-modern-release.apk`) carries `PROFILE_PERFORMANCE` and the new
+  attestation line. The earlier `-Pphobos.profileAccuracy=ON` build (the sweep's ACC APK) also
+  succeeded. No ADB after the default-ON change: the RP6 results above predate it, and the final
+  APK awaits its device pass.
+- **SNES save-state compatibility:** states saved with the scanline PPU are rejected while Pixel
+  Accuracy is ON — `ares/sfc/system/serialization.cpp` records `ppu.accurate` and `unserialize`
+  returns false on a mismatch before reading the rest of the state (the running game is
+  untouched). Turn the setting off, reload the game, then load the state.
+- **Limits:** one representative ROM per system (first sorted; `--rom` overrides exist); the SNES
+  `PROFILE_ACCURACY` coprocessor axis is unmeasured (no special-chip ROM on the device — Yoshi's
+  Island / Kirby Super Star / Star Fox 2 are queued); Arcade `radikalb.zip` is an unsupported
+  board (MIA Result 3) and the ZX Spectrum folder yielded 0 ROMs; the GBA *Pokémon Unbound*
+  baseline (127.41) and the A/B A-variant runs (122.06/113.25) are separate cold sessions. Two
+  bugs surfaced during the sweep and are queued as open plan rows: the GBA S3511A RTC
+  October-rollover out-of-bounds read (2026-10-81 in *Pokémon Unbound*) and PSP *007: From Russia
+  with Love* texture flickering/warping.
+
 ## ConsoleForge PBR re-import of the Atari 2600 / Game Gear console GLBs — 2026-12-06
 
 Uncommitted re-import on `master` after `215272b87`: `assets/carts/consoles/atari2600.glb` and `gamegear.glb` are replaced by PBR-normalled ConsoleForge re-imports, with `tools/cartouche/MANIFEST.json` refreshed in lockstep. Geometry, triangle counts (12,500 each) and the 512x512 embedded textures are unchanged from the previous commit.

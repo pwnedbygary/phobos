@@ -540,6 +540,11 @@ Java_com_phobos_emulator_PhobosCore_setVideoSettings(JNIEnv* env, jobject, jbool
 }
 
 extern "C" JNIEXPORT void JNICALL
+Java_com_phobos_emulator_PhobosCore_setPixelAccuracy(JNIEnv* env, jobject, jboolean enabled) {
+    ares::setPixelAccuracy(enabled == JNI_TRUE);
+}
+
+extern "C" JNIEXPORT void JNICALL
 Java_com_phobos_emulator_PhobosCore_setN64Pak(JNIEnv* env, jobject, jstring pakName) {
     const char* nativePakName = env->GetStringUTFChars(pakName, 0);
     ares::setN64Pak(nativePakName);

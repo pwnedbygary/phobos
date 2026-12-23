@@ -39,6 +39,8 @@ android {
                 arguments += "-DANDROID_ARM_NEON=TRUE"
                 // -Pphobos.ffmpeg=OFF builds without FFmpeg (offline, with no tarball): the PSP has no music or movies.
                 arguments += "-DPHOBOS_FFMPEG=${findProperty("phobos.ffmpeg") ?: "ON"}"
+                // -Pphobos.profileAccuracy=ON builds the cores' PROFILE_ACCURACY instead of PROFILE_PERFORMANCE.
+                arguments += "-DPHOBOS_PROFILE_ACCURACY=${findProperty("phobos.profileAccuracy") ?: "OFF"}"
             }
         }
 

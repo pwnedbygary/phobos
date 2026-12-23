@@ -46,6 +46,12 @@ fun VideoSettingsScreen(
                         onCheckedChange = { viewModel.setOverscan(it) }
                     )
                     SettingsSwitchItem(
+                        title = "Pixel Accuracy",
+                        description = "Uses dot-accurate rendering on SNES, GBA, and WonderSwan instead of faster scanline mode. Applies on next game load.",
+                        checked = settings.pixelAccuracy,
+                        onCheckedChange = { viewModel.setPixelAccuracy(it) }
+                    )
+                    SettingsSwitchItem(
                         title = "Full Screen Mode",
                         description = "Hides the status bar in the menus, and all system bars in games",
                         checked = settings.fullScreenMode,

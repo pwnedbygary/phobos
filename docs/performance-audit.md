@@ -1019,7 +1019,8 @@ The Mega Drive and PC Engine keep ares's accurate VDPs: the Mega Drive's perform
 compiled out (`#if 0`), and the PC Engine sets `vdp.setAccurate(true)`. Each accurate variant
 costs CPU time (the dot-based SNES PPU synchronizes with the CPU every two clocks during active
 display), by an amount not yet measured on the RP6. Switching is the user's decision; the work
-below is what would pay for it.
+below is what would pay for it. (All four were measured on the RP6 on 2026-12-23 — see the
+sweep section at the end of this file.)
 
 ### Ranked opportunities
 
@@ -1116,3 +1117,120 @@ breakpoints (`Accuracy::CPU::Breakpoints` in `ares/ps1/accuracy.hpp`) stay on as
 them off would drop a hardware feature that cheat devices use. The Mega Drive's performance VDP
 ([Task 67](implementation-plan.md#open-task-inventory-and-disposition), which the user wants
 eventually) renders by scanline, so it belongs with the opt-in choices, not this list.
+### 2026-12-23 RP6 non-N64 headroom and accuracy-defaults sweep
+
+Phase 1 of the accuracy-first plan, on branch `perf/non-n64-headroom-sweep` (base `091c3d82a`).
+The sweep the scan above ranked first — "measure each core's headroom on the RP6" — was run with
+the new opt-in `debug.phobos.bench.ff` uncapped fast-forward and the `debug.phobos.accuracy.*`
+overrides, and its results decided the accuracy defaults. Every run's properties, its
+`Phobos config:` attestation line, its steady-state stats rows, 1 Hz process-CPU% samples and
+thermal snapshots are recorded per run in the sweep's JSONs (scratch `results/`:
+`baseline_perf.json`, `baseline_msx2.json`, `baseline_ps1_mgs.json`, `accuracy_runtime_perf.json`,
+`accuracy_profile_perf.json`, `accuracy_profile_acc.json`); every number below comes from those
+files. Headroom is mean (or, where noted, median) FPS divided by the run's recorded `Target`
+refresh rate.
+
+**Identity and methodology.** Moorechip Retroid Pocket 6, Android 13 (SDK 33), AC power, battery
+100% and 30.0–32.0 °C across the runs (SoC zones ~43–54 °C; no throttling transitions recorded).
+Phobos `2.4.0-666-g091c3d82a` (versionCode 216377), built from the base commit plus the
+uncommitted Phase 1 changes: the `PROFILE_PERFORMANCE` APK, SHA-256
+`2b7baae88d4f06abf16c2cbb094f91ed73ff320c89ce182a47f0e4ec2762cf35`, and the `PROFILE_ACCURACY`
+APK (`-Pphobos.profileAccuracy=ON`), SHA-256
+`3eaabcf72e923bc578a526a76cbb3d5b24c146e3d831f99680dbdf7a4e82434e`. Every run cold-starts the app
+through the debug load intent with `debug.phobos.bench.ff=1` (the runner latches uncapped
+fast-forward for the session, past the app's own resets), discards the first 6 `Emulation Stats:`
+rows as warmup, then averages 10 steady rows (baseline) or 12 (both A/B modes), interleaved.
+Runtime A/B runs 2× per system (A, B, A, B) on the same ROM; the profile modes run once per APK.
+N64 is excluded (already profiled); the ZX Spectrum folder yielded 0 ROMs; the `dc`, `3ds`, `ngc`,
+`ps2`, `saturn`, `xbox` and `steam` folders are unmapped (no Phobos core).
+
+**Baseline headroom — all 23 available non-N64 systems** (`baseline_perf.json`: 24 runs, 23 loaded;
+the MSX2 row is the proper re-run from `baseline_msx2.json`, see the note below):
+
+| System | ROM | Mean FPS | Median FPS | Mean frame | CPU % mean/max | Target | Headroom |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Atari 2600 | Asteroids (Japan, USA).zip | 340.67 | 342.35 | 2.97 ms | 123.5 / 132.0 | 59.923 | 5.69× |
+| ColecoVision | BurgerTime (USA, Europe).zip | 804.34 | 805.60 | 1.25 ms | 125.5 / 135.0 | 59.923 | 13.42× |
+| Famicom | 8 Eyes (USA).zip | 247.39 | 248.60 | 4.08 ms | 126.8 / 135.0 | 60.098 | 4.12× |
+| Game Boy | Zelda: Link's Awakening (Rev 2).zip | 276.28 | 270.95 | 3.66 ms | 121.7 / 132.0 | 59.728 | 4.63× |
+| Game Boy Advance | Pokémon Unbound v2.1.1.1.zip | 127.41 | 133.25 | 7.81 ms | 127.0 / 154.0 | 59.728 | 2.13× |
+| Game Boy Color | Zelda: Link's Awakening DX (Rev 2).zip | 225.47 | 218.65 | 4.49 ms | 122.9 / 132.0 | 59.728 | 3.77× |
+| Game Gear | Gunstar Heroes (Japan).zip | 406.50 | 403.30 | 2.43 ms | 124.8 / 134.0 | 59.923 | 6.78× |
+| Master System | Castle of Illusion (Rev 1).zip | 429.41 | 427.85 | 2.35 ms | 125.4 / 134.0 | 59.923 | 7.17× |
+| Mega 32X | Blackthorne (USA).zip | 115.03 | 114.60 | 8.72 ms | 125.2 / 135.0 | 59.923 | 1.92× |
+| Mega CD | Terminator (USA).chd | 127.91 | 127.95 | 7.85 ms | 125.0 / 139.0 | 59.923 | 2.13× |
+| Mega Drive | Sub-Terrania.zip | 184.27 | 184.10 | 5.39 ms | 125.2 / 134.0 | 59.923 | 3.08× |
+| MSX2 | Metal Gear (Nekura-Hoka FRS).rom | 463.86 | 441.50 | 2.26 ms | 128.8 / 139.0 | 59.923 | 7.74× |
+| Neo Geo | alpham2.zip (Alpha Mission II) | 189.66 | 188.55 | 5.31 ms | 128.0 / 136.0 | 59.186 | 3.20× |
+| Neo Geo CD | Real Bout Fatal Fury (World).chd | 205.36 | 198.50 | 4.99 ms | 125.9 / 139.0 | 59.186 | 3.47× |
+| Neo Geo Pocket | KOF R-1.zip | 349.18 | 346.65 | 2.84 ms | 124.8 / 140.0 | 59.950 | 5.82× |
+| Neo Geo Pocket Color | Samurai Shodown! 2.zip | 298.64 | 298.05 | 3.33 ms | 124.0 / 134.0 | 59.950 | 4.98× |
+| PC Engine | Final Lap Twin (USA).zip | 265.83 | 265.35 | 3.76 ms | 127.8 / 139.0 | 60.000 | 4.43× |
+| PC Engine CD | Rondo of Blood (English v1.03).chd | 146.25 | 146.55 | 6.93 ms | 124.0 / 133.0 | 60.000 | 2.44× |
+| PlayStation | Ape Escape.chd | 192.38 | 197.00 | 5.34 ms | 173.1 / 214.0 | 59.826 | 3.22× |
+| PlayStation Portable | 007 From Russia with Love.chd | 445.53 | 532.00 | 7.42 ms | 104.0 / 126.0 | 59.940 | 7.43× |
+| SG-1000 | Dokidoki Penguin Land (Japan).sg | 725.49 | 763.65 | 1.48 ms | 119.2 / 135.0 | 59.923 | 12.11× |
+| Super Famicom | Chrono Trigger (Refined Text v2.0).zip | 391.36 | 388.00 | 2.69 ms | 128.7 / 138.0 | 60.098 | 6.51× |
+| WonderSwan Color | Blue Wing Blitz (Japan).wsc | 623.70 | 625.70 | 1.62 ms | 124.7 / 140.0 | 75.472 | 8.26× |
+
+Notes on the baseline: the `msx` folder's ROM (Metal Gear, the Nekura-Hoka FRS translation) is an
+MSX2 game; the baseline run loaded it as MSX and showed a blue screen — its rows (502.99 mean)
+measure the blue-screen loop, not the game — so the proper MSX2 re-run above (`baseline_msx2.json`,
+`--systems MSX2`) replaces it. *Metal Gear Solid* (Disc 1) was run separately
+(`baseline_ps1_mgs.json`): its ten rows average 147.14 and median 178.55 FPS because rows 0–1 are
+a boot-transition stall (400.14 ms and 896.55 ms frames, 31.2 and 3.3 FPS); the steady rows
+(3–9) hold a 5.56 ms median frame and ≈3× headroom (all-rows median 178.55 ÷ 59.826 = 2.98×;
+steady rows' median 179.70 ÷ 59.826 = 3.00×), at 141.6% CPU mean (247.0% peak). The 24th run,
+Arcade `radikalb.zip`, failed to load — MIA Result 3, an unsupported board. Every other system
+runs at ≥1.9× its target with the fast defaults: no non-N64 core is near its frame budget on this
+device. (The GBA baseline row and the A/B runs below are separate cold sessions — 127.41 vs
+122.06/113.25 — session-to-session variance; the A/B comparison is internally paired.)
+
+**Runtime Pixel Accuracy A/B** (`accuracy_runtime_perf.json`; 2× interleaved A, B, A, B per
+system, 12 samples per run; pooled means over the two repeats; A = the fast default, B =
+`debug.phobos.accuracy.*=1`):
+
+| System | ROM | A mean FPS / frame | B mean FPS / frame | Δ FPS | B headroom |
+|---|---|---|---|---:|---:|
+| Super Famicom | Chrono Trigger (Refined Text v2.0) | 395.13 / 2.612 ms | 196.16 / 5.046 ms | −50.4% | 3.26× |
+| Game Boy Advance | Pokémon Unbound v2.1.1.1 | 117.65 / 8.625 ms | 108.32 / 9.190 ms | −7.9% | 1.81× |
+| WonderSwan Color | Blue Wing Blitz (Japan) | 637.88 / 1.602 ms | 318.71 / 3.150 ms | −50.0% | 4.22× |
+
+Per-repeat means, for transparency: Super Famicom A [399.69, 390.58], B [195.83, 196.49];
+GBA A [122.06, 113.25], B [108.33, 108.31]; WonderSwan Color A [650.50, 625.25], B [329.96,
+307.47]. Targets: 60.098 (SNES), 59.728 (GBA), 75.472 Hz (WonderSwan Color, the core's refresh
+hint). Process CPU% barely moves between A and B (129.7→129.5, 122.3→122.3, 124.0→123.4 mean):
+uncapped fast-forward keeps the CPU saturated either way — the accuracy cost shows up in emulated
+speed, not in CPU%. Even accurate, every system keeps ≥1.81× headroom.
+
+**Compile-time `PROFILE_ACCURACY` A/B** (`accuracy_profile_perf.json` vs
+`accuracy_profile_acc.json`, the paired APKs above; `bench.ff=1`, all runtime accuracy properties
+off, 12 samples per run):
+
+| System | ROM | PERF mean FPS / frame | ACC mean FPS / frame | Δ FPS | ACC headroom |
+|---|---|---|---|---:|---:|
+| Super Famicom | Chrono Trigger (no coprocessor) | 388.10 / 2.658 ms | 388.08 / 2.666 ms | −0.01% | 6.46× |
+| PC Engine | Final Lap Twin (USA) | 271.92 / 3.712 ms | 202.72 / 4.945 ms | −25.4% | 3.38× |
+| PC Engine CD | Rondo of Blood (English v1.03) | 145.99 / 6.872 ms | 97.26 / 10.296 ms | −33.4% | 1.62× |
+
+The SNES row isolates the `PROFILE_PERFORMANCE` coprocessor-sync axis
+(`ares/sfc/cpu/timing.cpp`): Chrono Trigger carries no SA-1/SuperFX/DSP, so nothing synchronizes
+differently and the two builds measure equal (−0.006%, 0.0% at one decimal) — the coprocessor
+overhead stays unmeasured until special-chip ROMs (Yoshi's Island, Kirby Super Star, Star Fox 2)
+are added. The PC Engine rows measure the PSG axis (`ares/pce/psg/psg.cpp`: per-clock `frame<1>`
+with a full-rate stream vs the decimated `frame<64>`): −25.4% on cartridge and −33.4% on CD, and
+the CD system keeps only 1.62× headroom accurate — the tightest margin measured anywhere in the
+sweep.
+
+**Decision (the user's, 2026-12-23).** Pixel Accuracy defaults **ON** for SNES (the dot-based
+PPU), GBA and WonderSwan/WS Color/Pocket Challenge V2, exposed as Settings → Video "Pixel
+Accuracy" (applies on the next game load) so slower devices can opt back out to scanline mode;
+`debug.phobos.accuracy.{sfc_ppu,gba_px,ws_px}` remain per-load adb overrides — "1"/"on"/"true"
+forces on, "off"/"false" forces off, and unset/""/"0" defers to the setting, so a leftover bench
+"0" never silently overrides the user. `PROFILE_PERFORMANCE` stays the default compile profile,
+with `-Pphobos.profileAccuracy=ON` kept available for when special-chip SNES ROMs are measured.
+SNES save-state compatibility: `ares/sfc/system/serialization.cpp` records `ppu.accurate` in
+every state and `unserialize` rejects a state whose recorded accuracy differs from the running
+one (`if(ppuAccurate != ppu.accurate) return false;`, before the rest of the state is read, so a
+rejected load leaves the running game untouched); states saved with the scanline PPU therefore
+need Pixel Accuracy turned off and the game reloaded before they will load.

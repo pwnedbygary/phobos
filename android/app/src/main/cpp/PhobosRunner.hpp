@@ -108,6 +108,9 @@ namespace ares {
   auto setPinFastestCore(bool enabled) -> void;
   auto setBusyWaitPacing(bool enabled) -> void;
   auto setVideoSettings(bool overscan, bool colorEmulation, bool interframeBlending) -> void;
+  // Settings → Video "Pixel Accuracy": SNES, GBA and WonderSwan render dot-accurate instead of by
+  // scanline. Applies on the next game load (the cores read it as their system loads).
+  auto setPixelAccuracy(bool enabled) -> void;
   auto setN64Pak(const char* pakName) -> void;
   auto getRumbleState() -> bool;
   auto setPs1AnalogMode(bool enabled) -> void;
