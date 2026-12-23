@@ -504,22 +504,6 @@ fun CartoucheStudioBackdrop(
     }
 }
 
-/** Soft floor shadow pool under a 3D console or game shell. */
-@Composable
-fun CartouchePlinthShadow(color: Color, modifier: Modifier = Modifier) {
-    Box(
-        modifier.background(
-            Brush.radialGradient(
-                colors = listOf(
-                    color.copy(alpha = 0.12f),
-                    Color.Black.copy(alpha = 0.28f),
-                    Color.Transparent,
-                ),
-            ),
-        ),
-    )
-}
-
 /**
  * Renders a 2D platform icon for [asset] in [art]'s treatment: pixel-art treatments with bundled pixel
  * data use [PixelConsole], while SVG-based treatments (and any missing pixel-art asset) use Coil's
@@ -575,13 +559,6 @@ fun CartoucheHeroStage(
     val hasMedia = CartShapes.cartShape(system) != null
 
     Box(modifier = modifier, contentAlignment = Alignment.Center) {
-        CartouchePlinthShadow(
-            color = facts.color,
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth(0.76f)
-                .height(34.dp),
-        )
         when {
             live && modelSpec != null -> {
                 LiveConsoleView(
