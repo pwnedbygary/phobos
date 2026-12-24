@@ -322,7 +322,7 @@ struct CPU : Thread {
       BiosSectionBase = SegmentSlots * RamPages,              //1536
       SectionCount    = SegmentSlots * (RamPages + BiosPages), //1920 compact slots (15 KiB)
       MaxBlock        = 256,                                  //the longest a block may grow
-      CodeMemory      = 16_MiB,                               //how much compiled code may fill before it all goes
+      CodeMemory      = 64_MiB,                               //how much compiled code may fill before it all goes
     };
 
     struct Section {

@@ -619,7 +619,7 @@ auto CPU::Recompiler::emit(u32 address, u8*& body, u64& codeLines, u8& hasGteSlo
           u32 bFallthrough = scanAddress + 8;
           if(bDynamic
           || !recompilerIsCachedFetchAddr(bTarget) || !recompilerIsCachedFetchAddr(bTarget + 4)
-          || !recompilerIsCachedFetchAddr(bFallthrough) || !recompilerIsCachedFetchAddr(bFallthrough + 4)) {
+          || (!bUncond && (!recompilerIsCachedFetchAddr(bFallthrough) || !recompilerIsCachedFetchAddr(bFallthrough + 4)))) {
             //Stop before dynamic or uncached/KSEG1 target/fallthrough branches while timing state
             //is live so stepOnce() charges real fetchSlow() bus cycles.
             break;
@@ -767,8 +767,10 @@ auto CPU::Recompiler::emit(u32 address, u8*& body, u64& codeLines, u8& hasGteSlo
           addIcacheAddr(timingEntryTuples, staticTarget);
           addIcacheAddr(timingEntryTuples, staticTarget + 4);
         }
-        addIcacheAddr(timingEntryTuples, fallthrough);
-        addIcacheAddr(timingEntryTuples, fallthrough + 4);
+        if(!branchUncond) {
+          addIcacheAddr(timingEntryTuples, fallthrough);
+          addIcacheAddr(timingEntryTuples, fallthrough + 4);
+        }
       }
     }
   }
