@@ -123,7 +123,11 @@ auto DMA::Channel::transferBlock() -> void {
 
   auto writeWord = [&](u32 address, u32 data) -> void {
     if(unmappedRAM(address)) return;
-    if((address & 0x1fff'ffff) <= 0x007f'ffff) return cpu.ram.writeWord(address, data);
+    if((address & 0x1fff'ffff) <= 0x007f'ffff) {
+      cpu.ram.writeWord(address, data);
+      if constexpr(Accuracy::CPU::Recompiler) cpu.recompiler.invalidate(address);  //DMA can copy code into RAM: what was compiled from it may be stale
+      return;
+    }
     bus.write<Word>(address, data);
   };
 

@@ -5,6 +5,7 @@
 #include <span>
 #include <vector>
 #include <nall/hashset.hpp>
+#include <nall/recompiler/generic/generic.hpp>  //the CPU's recompiler is built on it
 #include <component/processor/m68hc05/m68hc05.hpp>
 #include <component/eeprom/parallel-flash/parallel-flash.hpp>
 #include <component/eeprom/m93lcx6/m93lcx6.hpp>

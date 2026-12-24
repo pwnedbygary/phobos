@@ -561,12 +561,13 @@ else()
 
   # The desktop's host tests (tests/desktop: the hotkeys' rules, and settings.ini reading their keys back;
   # tests/gb-boot-rom: the Game Boy Color's boot ROM as the core loads and maps it; tests/sgb-scheduler: the cores'
-  # schedulers, the Game Boy's its own, and the Super Game Boy), built only when asked for with
+  # schedulers, the Game Boy's its own, and the Super Game Boy; tests/ps1-recompiler: the PS1's R3000A recompiler
+  # against its interpreter), built only when asked for with
   # -DPHOBOS_DESKTOP_TESTS=ON; then `cmake --build <folder> --target phobos-desktop-tests gb-boot-rom scheduler-threads
-  # sgb-cores phobos` (on Windows, phobos's build copies FFmpeg's DLLs, which sgb-cores needs) and
+  # sgb-cores ps1-recompiler phobos` (on Windows, phobos's build copies FFmpeg's DLLs, which sgb-cores needs) and
   # `ctest --test-dir <folder>`.
   option(PHOBOS_DESKTOP_TESTS
-    "Build the desktop's host tests (tests/desktop, tests/gb-boot-rom, tests/sgb-scheduler)" OFF)
+    "Build the desktop's host tests (tests/desktop, tests/gb-boot-rom, tests/sgb-scheduler, tests/ps1-recompiler)" OFF)
   if(PHOBOS_DESKTOP_TESTS)
     enable_testing()
     add_executable(phobos-desktop-tests tests/desktop/hotkeys.cpp desktop/Hotkeys.cpp desktop/Input.cpp
@@ -589,7 +590,9 @@ else()
     add_executable(gb-boot-rom tests/gb-boot-rom/gb-boot-rom.cpp)
     add_executable(scheduler-threads tests/sgb-scheduler/threads.cpp)
     add_executable(sgb-cores tests/sgb-scheduler/cores.cpp)
-    foreach(core_test gb-boot-rom scheduler-threads sgb-cores)
+    # tests/ps1-recompiler: the PS1's R3000A recompiler against its interpreter, on phobos_core's own objects
+    add_executable(ps1-recompiler tests/ps1-recompiler/ps1-recompiler.cpp)
+    foreach(core_test gb-boot-rom scheduler-threads sgb-cores ps1-recompiler)
       target_link_libraries(${core_test} PRIVATE phobos_core Threads::Threads ${CMAKE_DL_LIBS})
       # nall needs shlwapi and Winsock on Windows, as the program does, and CoreFoundation on macOS, as tests/ngcd does
       # (the program and phobos-desktop-tests get Apple's frameworks through SDL)
@@ -606,16 +609,18 @@ else()
       target_link_libraries(sgb-cores PRIVATE avcodec avutil)
     endif()
     set_property(SOURCE tests/gb-boot-rom/gb-boot-rom.cpp tests/sgb-scheduler/threads.cpp tests/sgb-scheduler/cores.cpp
-      APPEND PROPERTY COMPILE_OPTIONS ${ARES_DIALECT_OPTIONS})
+      tests/ps1-recompiler/ps1-recompiler.cpp APPEND PROPERTY COMPILE_OPTIONS ${ARES_DIALECT_OPTIONS})
     set(GB_BOOT_ROMS "${CMAKE_CURRENT_SOURCE_DIR}/android/app/src/main/assets/System/Game Boy Color")
     add_test(NAME gb-boot-rom COMMAND gb-boot-rom "${GB_BOOT_ROMS}/boot.cgb-0.rom" "${GB_BOOT_ROMS}/boot.cgb-1.rom")
     add_test(NAME scheduler-threads COMMAND scheduler-threads)
+    add_test(NAME ps1-recompiler COMMAND ps1-recompiler)
     add_test(NAME gb-save-state COMMAND sgb-cores gb-save-state
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/sgb-scheduler/gb-state-v144.bst")
     add_test(NAME sgb-smoke COMMAND sgb-cores sgb-smoke)
     add_test(NAME sgb-owner-files
       COMMAND sgb-cores sgb-owner-files "${CMAKE_CURRENT_SOURCE_DIR}/ares/System/Super Famicom")
-    set_tests_properties(gb-boot-rom scheduler-threads gb-save-state sgb-smoke sgb-owner-files PROPERTIES TIMEOUT 120)
+    set_tests_properties(gb-boot-rom scheduler-threads gb-save-state sgb-smoke sgb-owner-files ps1-recompiler
+      PROPERTIES TIMEOUT 120)
     set_tests_properties(sgb-owner-files PROPERTIES SKIP_RETURN_CODE 77)
   endif()
 endif()

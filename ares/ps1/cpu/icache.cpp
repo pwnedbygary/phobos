@@ -59,11 +59,16 @@ inline auto CPU::InstructionCache::writeTag(u32 address, u32 data) -> void {
   auto& line = lines[address >> 4 & 0xff];
   line.tag = (address & TagMask) | (line.tag & 2);
   line.valid = data & 0x0f;
+  //Cache-isolate tag mutation can change what fetch() reads for any cached section (RAM or BIOS).
+  //Clearing sections lazily lets recompiler.run() rebuild once after isolate mode ends, avoiding
+  //repeated reallocations during boot-time cache-flush loops.
+  if constexpr(Accuracy::CPU::Recompiler) if(!cpu.recompiler.sections.empty()) cpu.recompiler.sections.clear();
 }
 
 inline auto CPU::InstructionCache::writeData(u32 address, u32 data) -> void {
   auto& line = lines[address >> 4 & 0xff];
   line.words[address >> 2 & 3] = data;
+  if constexpr(Accuracy::CPU::Recompiler) if(!cpu.recompiler.sections.empty()) cpu.recompiler.sections.clear();
 }
 
 auto CPU::InstructionCache::enable(bool enable) -> void {
@@ -72,6 +77,7 @@ auto CPU::InstructionCache::enable(bool enable) -> void {
   } else {
     for(auto& line : lines) line.tag &= ~2;
   }
+  if constexpr(Accuracy::CPU::Recompiler) if(!cpu.recompiler.sections.empty()) cpu.recompiler.sections.clear();
 }
 
 auto CPU::InstructionCache::power(bool reset) -> void {

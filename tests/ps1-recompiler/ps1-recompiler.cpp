@@ -1,0 +1,1791 @@
+//The PS1's R3000A recompiler against its interpreter, on the core as the desktop program builds and links
+//it (phobos_core's objects; CMakeLists.txt's target ps1-recompiler, which ctest runs). A program written to
+//RAM runs twice from the same state -- once with the recompiler off (every instruction through the
+//interpreter) and once with it on (whole blocks of native code, every other instruction through the
+//interpreter's own path) -- and the two states after it are compared: the IPU's registers, HI and LO, the
+//program counters, the delay slots, the SCC's cause/epc/status, the GTE's registers, the write queue and
+//the RAM the program touched, and the cycles it accrued.
+//
+//The CPU runs alone: only the memory, timer, disc, peripheral, interrupt and CPU components are powered
+//(the GPU, SPU, MDEC and DMA would each add a scheduler thread, and a block running on the host stack
+//must never co_switch), so the test drives CPU::main() itself and stops it at the exception vector the
+//way an exception would: every program ends by jumping to unmapped KSEG2, whose fetch raises a bus error
+//and answers with the epilogue and a return from main(), leaving the CPU at 0x8000'0080. Both runs stop
+//at exactly that instruction, so their states are compared whole.
+//
+//The groups: the ALU and shifts; multiply and divide (their HI/LO results, timings and the pending
+//multiply/divide cancels); the branches and jumps (taken and not, with their delay slots, and the links);
+//load delay hazards (a load followed immediately by its use, and back to back); self-modifying code and
+//the DMA's writes dropping compiled sections (leaving the icache line untouched, matching the
+//interpreter); exceptions (arithmetic
+//overflow, the reserved instruction, the coprocessor, syscall and break) and the hardware breakpoint;
+//the GTE interleaved with integer code; a save state taken mid-run and loaded back; and the same code
+//run through each of RAM's mirrors.
+//usage: ps1-recompiler
+#include <ps1/ps1.hpp>
+
+#include <cstdio>
+#include <cstring>
+#include <functional>
+#include <string>
+#include <vector>
+
+namespace ares {
+  //what the runner (android/app/src/main/cpp/PhobosRunner.cpp) gives the core, without the runner: the
+  //system's pak holds the BIOS. The synthetic one is all zeroes -- the test starts the CPU in its own
+  //program in RAM, not in the BIOS, and only needs the 512 KiB to exist and to read back.
+  struct TestPlatform : Platform {
+    std::vector<u8> biosROM;
+
+    auto pak(Node::Object node) -> std::shared_ptr<vfs::directory> override {
+      auto pak = std::make_shared<vfs::directory>();
+      if(node->name() == "PlayStation") {
+        pak->append("bios.rom", vfs::memory::open(std::span<const u8>{biosROM.data(), biosROM.size()}));
+      }
+      return pak;
+    }
+  };
+  static TestPlatform testPlatform;
+  Platform* platform = &testPlatform;
+}
+
+namespace {
+
+using namespace ares::PlayStation;
+
+u32 checks = 0, failures = 0;
+
+//the program's home in RAM (KSEG0) and where it signals done; the exception vector and the handler the
+//test writes over it live at their own addresses
+constexpr u32 ProgramBase = 0x8000'1000;
+constexpr u32 Vector      = 0x8000'0080;
+constexpr u32 Sentinel    = 0x8000'2000;
+constexpr u32 BadSegment  = 0xc000'0000;  //KSEG2: fetching from it raises the bus error that ends a run
+
+//MIPS instruction encodings. The core is big-endian and stores the words as the decoder reads them.
+auto special(u32 funct, u32 rs, u32 rt, u32 rd, u32 sa) -> u32 {
+  return (rs << 21) | (rt << 16) | (rd << 11) | (sa << 6) | funct;
+}
+auto regImm(u32 field, u32 rs, s32 imm) -> u32 {
+  return (1u << 26) | (rs << 21) | (field << 16) | (u32(imm) & 0xffff);
+}
+auto immediate(u32 op, u32 rs, u32 rt, s32 imm) -> u32 {
+  return (op << 26) | (rs << 21) | (rt << 16) | (u32(imm) & 0xffff);
+}
+auto jump(u32 op, u32 imm26) -> u32 {
+  return (op << 26) | (imm26 & 0x03ff'ffff);
+}
+
+//the named instructions the tests use, as the decoder and the interpreters name them
+auto ADD(u32 rd, u32 rs, u32 rt)  -> u32 { return special(0x20, rs, rt, rd, 0); }
+auto ADDU(u32 rd, u32 rs, u32 rt) -> u32 { return special(0x21, rs, rt, rd, 0); }
+auto SUB(u32 rd, u32 rs, u32 rt)  -> u32 { return special(0x22, rs, rt, rd, 0); }
+auto SUBU(u32 rd, u32 rs, u32 rt) -> u32 { return special(0x23, rs, rt, rd, 0); }
+auto AND(u32 rd, u32 rs, u32 rt)  -> u32 { return special(0x24, rs, rt, rd, 0); }
+auto OR(u32 rd, u32 rs, u32 rt)   -> u32 { return special(0x25, rs, rt, rd, 0); }
+auto XOR(u32 rd, u32 rs, u32 rt)  -> u32 { return special(0x26, rs, rt, rd, 0); }
+auto NOR(u32 rd, u32 rs, u32 rt)  -> u32 { return special(0x27, rs, rt, rd, 0); }
+auto SLT(u32 rd, u32 rs, u32 rt)  -> u32 { return special(0x2a, rs, rt, rd, 0); }
+auto SLTU(u32 rd, u32 rs, u32 rt) -> u32 { return special(0x2b, rs, rt, rd, 0); }
+auto SLL(u32 rd, u32 rt, u32 sa)  -> u32 { return special(0x00, 0, rt, rd, sa); }
+auto SRL(u32 rd, u32 rt, u32 sa)  -> u32 { return special(0x02, 0, rt, rd, sa); }
+auto SRA(u32 rd, u32 rt, u32 sa)  -> u32 { return special(0x03, 0, rt, rd, sa); }
+auto SLLV(u32 rd, u32 rt, u32 rs) -> u32 { return special(0x04, rs, rt, rd, 0); }
+auto SRLV(u32 rd, u32 rt, u32 rs) -> u32 { return special(0x06, rs, rt, rd, 0); }
+auto SRAV(u32 rd, u32 rt, u32 rs) -> u32 { return special(0x07, rs, rt, rd, 0); }
+auto JR(u32 rs)                   -> u32 { return special(0x08, rs, 0, 0, 0); }
+auto JALR(u32 rd, u32 rs)         -> u32 { return special(0x09, rs, 0, rd, 0); }
+auto SYSCALL()                    -> u32 { return special(0x0c, 0, 0, 0, 0); }
+auto BREAK()                      -> u32 { return special(0x0d, 0, 0, 0, 0); }
+auto MFHI(u32 rd)                 -> u32 { return special(0x10, 0, 0, rd, 0); }
+auto MTHI(u32 rs)                 -> u32 { return special(0x11, rs, 0, 0, 0); }
+auto MFLO(u32 rd)                 -> u32 { return special(0x12, 0, 0, rd, 0); }
+auto MTLO(u32 rs)                 -> u32 { return special(0x13, rs, 0, 0, 0); }
+auto MULT(u32 rs, u32 rt)         -> u32 { return special(0x18, rs, rt, 0, 0); }
+auto MULTU(u32 rs, u32 rt)        -> u32 { return special(0x19, rs, rt, 0, 0); }
+auto DIV(u32 rs, u32 rt)          -> u32 { return special(0x1a, rs, rt, 0, 0); }
+auto DIVU(u32 rs, u32 rt)         -> u32 { return special(0x1b, rs, rt, 0, 0); }
+auto ADDI(u32 rt, u32 rs, s32 i)  -> u32 { return immediate(0x08, rs, rt, i); }
+auto ADDIU(u32 rt, u32 rs, s32 i) -> u32 { return immediate(0x09, rs, rt, i); }
+auto SLTI(u32 rt, u32 rs, s32 i)  -> u32 { return immediate(0x0a, rs, rt, i); }
+auto SLTIU(u32 rt, u32 rs, s32 i) -> u32 { return immediate(0x0b, rs, rt, i); }
+auto ANDI(u32 rt, u32 rs, u32 i)  -> u32 { return immediate(0x0c, rs, rt, i); }
+auto ORI(u32 rt, u32 rs, u32 i)   -> u32 { return immediate(0x0d, rs, rt, i); }
+auto XORI(u32 rt, u32 rs, u32 i)  -> u32 { return immediate(0x0e, rs, rt, i); }
+auto LUI(u32 rt, u32 i)           -> u32 { return immediate(0x0f, 0, rt, i); }
+auto BEQ(u32 rs, u32 rt, s32 i)   -> u32 { return immediate(0x04, rs, rt, i); }
+auto BNE(u32 rs, u32 rt, s32 i)   -> u32 { return immediate(0x05, rs, rt, i); }
+auto BLEZ(u32 rs, s32 i)          -> u32 { return immediate(0x06, rs, 0, i); }
+auto BGTZ(u32 rs, s32 i)          -> u32 { return immediate(0x07, rs, 0, i); }
+auto BLTZ(u32 rs, s32 i)          -> u32 { return regImm(0x00, rs, i); }
+auto BGEZ(u32 rs, s32 i)          -> u32 { return regImm(0x01, rs, i); }
+auto BLTZAL(u32 rs, s32 i)        -> u32 { return regImm(0x10, rs, i); }
+auto BGEZAL(u32 rs, s32 i)        -> u32 { return regImm(0x11, rs, i); }
+auto NOP()                        -> u32 { return special(0x00, 0, 0, 0, 0); }
+auto LB(u32 rt, u32 rs, s32 i)    -> u32 { return immediate(0x20, rs, rt, i); }
+auto LH(u32 rt, u32 rs, s32 i)    -> u32 { return immediate(0x21, rs, rt, i); }
+auto LWL(u32 rt, u32 rs, s32 i)   -> u32 { return immediate(0x22, rs, rt, i); }
+auto LW(u32 rt, u32 rs, s32 i)    -> u32 { return immediate(0x23, rs, rt, i); }
+auto LBU(u32 rt, u32 rs, s32 i)   -> u32 { return immediate(0x24, rs, rt, i); }
+auto LHU(u32 rt, u32 rs, s32 i)   -> u32 { return immediate(0x25, rs, rt, i); }
+auto LWR(u32 rt, u32 rs, s32 i)   -> u32 { return immediate(0x26, rs, rt, i); }
+auto SB(u32 rt, u32 rs, s32 i)    -> u32 { return immediate(0x28, rs, rt, i); }
+auto SH(u32 rt, u32 rs, s32 i)    -> u32 { return immediate(0x29, rs, rt, i); }
+auto SWL(u32 rt, u32 rs, s32 i)   -> u32 { return immediate(0x2a, rs, rt, i); }
+auto SW(u32 rt, u32 rs, s32 i)    -> u32 { return immediate(0x2b, rs, rt, i); }
+auto SWR(u32 rt, u32 rs, s32 i)   -> u32 { return immediate(0x2e, rs, rt, i); }
+auto MFC0(u32 rt, u32 rd)         -> u32 { return (0x10u << 26) | (rd << 11) | (rt << 16); }
+auto MTC0(u32 rt, u32 rd)         -> u32 { return (0x10u << 26) | (4u << 21) | (rd << 11) | (rt << 16); }
+auto MFC2(u32 rt, u32 rd)         -> u32 { return (0x12u << 26) | (rd << 11) | (rt << 16); }
+auto MTC2(u32 rt, u32 rd)         -> u32 { return (0x12u << 26) | (4u << 21) | (rd << 11) | (rt << 16); }
+
+//a branch or jump from index `from` to index `to` of a program at ProgramBase: the offset the decoder
+//and the interpreter use (words from the instruction after the branch)
+auto branchOffset(u32 from, u32 to) -> s32 { return s32(to) - s32(from) - 1; }
+
+//the words of a program: its instructions, then the stop (r31 takes the unmapped segment, the jump's
+//delay slot is a NOP, and the fetch of the target raises the bus error that ends the run)
+auto program(const std::vector<u32>& words) -> std::vector<u32> {
+  std::vector<u32> result = words;
+  result.push_back(LUI(31, 0xc000));
+  result.push_back(JR(31));
+  result.push_back(NOP());
+  return result;
+}
+
+//everything the two runs must agree on when they stop: the CPU's architectural state, the SCC and the
+//GTE, the delay slots and the bus state a run leaves behind, the RAM it touched and the cycles it spent
+struct State {
+  u32 r[32];
+  u32 lo, hi, pb, pc, pd;
+  //the SCC's exception state and status
+  u32 exceptionCode, interruptPending, coprocessorError, branchTaken, branchDelay;
+  u32 epc, targetAddress, badVirtualAddress;
+  u32 frame[3][2];       //interruptEnable, userMode of each saved frame
+  u32 interruptMask, isolate, tlbShutdown, vectorLocation, reverseEndian;
+  u32 coprocessorEnable;
+  //the delay slots and the pending multiply/divide
+  u32 loadTarget[2], loadSource[2], loadPending, branchPending, interruptDelay;
+  u32 branchSlot[2], branchTake[2], branchAddress[2];
+  u32 mulDivRemaining, mulOperand;
+  //the bus state a run leaves behind
+  u32 readRemaining, readTarget, readLatency, readWritebackRemaining, readHold;
+  u32 busAccess, busTransactionClocks, recoveryWait, onDieHalf, recoveryPort;
+  u32 pipelineAddress, pipelineInstruction;
+  u32 prefetchedAddress[2], prefetchedInstruction[2];
+  u32 writeQueueHead, writeQueueCount, writeQueueRemaining, writeQueuePage;
+  u32 writeQueueAddress[4], writeQueueData[4], writeQueueSize[4], writeQueueLanes[4];
+  u32 gtePendingCount;
+  //the GTE's registers
+  u32 gteFlag, gteLm, gteTv, gteMv, gteSf, gteRemaining;
+  u32 gteIr[4], gteV[9], gteMac[4], gteLzcs, gteLzcr, gteOtz;
+  u32 gteRgbc[4], gteScreen[8], gteRgb[4];
+  u32 gteRotation[9], gteTranslation[3], gteBackground[3], gteColor[4], gteFar[3];
+  u32 gteOfx, gteOfy, gteH, gteDqa, gteDqb, gteZsf3, gteZsf4;
+  //the timing and the exception/breakpoint flags
+  u32 accruedCycles, instructionsSinceYield, cyclesUntilForcedSync;
+  u32 exceptionTriggered, breakpointActive, breakpointLastPC;
+  std::vector<u8> ram;
+};
+
+auto capture(State& s) -> void {
+  for(u32 n = 0; n < 32; n++) s.r[n] = cpu.ipu.r[n];
+  s.lo = cpu.ipu.lo; s.hi = cpu.ipu.hi;
+  s.pb = cpu.ipu.pb; s.pc = cpu.ipu.pc; s.pd = cpu.ipu.pd;
+  s.exceptionCode = cpu.scc.cause.exceptionCode;
+  s.interruptPending = cpu.scc.cause.interruptPending;
+  s.coprocessorError = cpu.scc.cause.coprocessorError;
+  s.branchTaken = cpu.scc.cause.branchTaken;
+  s.branchDelay = cpu.scc.cause.branchDelay;
+  s.epc = cpu.scc.epc;
+  s.targetAddress = cpu.scc.targetAddress;
+  s.badVirtualAddress = cpu.scc.badVirtualAddress;
+  for(u32 n = 0; n < 3; n++) {
+    s.frame[n][0] = cpu.scc.status.frame[n].interruptEnable;
+    s.frame[n][1] = cpu.scc.status.frame[n].userMode;
+  }
+  s.interruptMask = cpu.scc.status.interruptMask;
+  s.isolate = cpu.scc.status.cache.isolate;
+  s.tlbShutdown = cpu.scc.status.tlbShutdown;
+  s.vectorLocation = cpu.scc.status.vectorLocation;
+  s.reverseEndian = cpu.scc.status.reverseEndian;
+  s.coprocessorEnable = (cpu.scc.status.enable.coprocessor0 ? 1 : 0) |
+    (cpu.scc.status.enable.coprocessor1 ? 2 : 0) | (cpu.scc.status.enable.coprocessor2 ? 4 : 0) |
+    (cpu.scc.status.enable.coprocessor3 ? 8 : 0);
+  for(u32 n = 0; n < 2; n++) {
+    u32* target = cpu.delay.load[n].target;
+    s.loadTarget[n] = target ? u32(target - cpu.ipu.r) : ~0u;
+    s.loadSource[n] = cpu.delay.load[n].source;
+  }
+  s.loadPending = cpu.delay.loadPending;
+  s.branchPending = cpu.delay.branchPending;
+  s.interruptDelay = cpu.delay.interrupt;
+  for(u32 n = 0; n < 2; n++) {
+    s.branchSlot[n] = cpu.delay.branch[n].slot;
+    s.branchTake[n] = cpu.delay.branch[n].take;
+    s.branchAddress[n] = cpu.delay.branch[n].address;
+  }
+  s.mulDivRemaining = cpu.mulDivRemaining;
+  s.mulOperand = cpu.mulOperand;
+  s.readRemaining = cpu.readRemaining;
+  s.readTarget = cpu.readTarget;
+  s.readLatency = cpu.readLatency;
+  s.readWritebackRemaining = cpu.readWritebackRemaining;
+  s.readHold = cpu.readHold;
+  s.busAccess = cpu.busAccess;
+  s.busTransactionClocks = cpu.busTransactionClocks;
+  s.recoveryWait = cpu.recoveryWait;
+  s.onDieHalf = cpu.onDieHalf;
+  s.recoveryPort = cpu.recoveryPort;
+  s.pipelineAddress = cpu.pipeline.address;
+  s.pipelineInstruction = cpu.pipeline.instruction;
+  for(u32 n = 0; n < 2; n++) {
+    s.prefetchedAddress[n] = cpu.prefetched[n].address;
+    s.prefetchedInstruction[n] = cpu.prefetched[n].instruction;
+  }
+  s.writeQueueHead = cpu.writeQueue.head;
+  s.writeQueueCount = cpu.writeQueue.count;
+  s.writeQueueRemaining = cpu.writeQueue.remaining;
+  s.writeQueuePage = cpu.writeQueue.page;
+  for(u32 n = 0; n < 4; n++) {
+    s.writeQueueAddress[n] = cpu.writeQueue.entries[n].address;
+    s.writeQueueData[n] = cpu.writeQueue.entries[n].data;
+    s.writeQueueSize[n] = cpu.writeQueue.entries[n].size;
+    s.writeQueueLanes[n] = cpu.writeQueue.entries[n].lanes;
+  }
+  s.gtePendingCount = cpu.gtePending.count;
+  s.gteFlag = cpu.gte.flag.value;
+  s.gteLm = cpu.gte.lm; s.gteTv = cpu.gte.tv; s.gteMv = cpu.gte.mv; s.gteSf = cpu.gte.sf;
+  s.gteRemaining = cpu.gte.remaining;
+  s.gteIr[0] = cpu.gte.ir.x; s.gteIr[1] = cpu.gte.ir.y; s.gteIr[2] = cpu.gte.ir.z; s.gteIr[3] = cpu.gte.ir.t;
+  s.gteV[0] = cpu.gte.v.a.x; s.gteV[1] = cpu.gte.v.a.y; s.gteV[2] = cpu.gte.v.a.z;
+  s.gteV[3] = cpu.gte.v.b.x; s.gteV[4] = cpu.gte.v.b.y; s.gteV[5] = cpu.gte.v.b.z;
+  s.gteV[6] = cpu.gte.v.c.x; s.gteV[7] = cpu.gte.v.c.y; s.gteV[8] = cpu.gte.v.c.z;
+  s.gteMac[0] = cpu.gte.mac.x; s.gteMac[1] = cpu.gte.mac.y; s.gteMac[2] = cpu.gte.mac.z; s.gteMac[3] = cpu.gte.mac.t;
+  s.gteLzcs = cpu.gte.lzcs; s.gteLzcr = cpu.gte.lzcr; s.gteOtz = cpu.gte.otz;
+  s.gteRgbc[0] = cpu.gte.rgbc.r; s.gteRgbc[1] = cpu.gte.rgbc.g; s.gteRgbc[2] = cpu.gte.rgbc.b; s.gteRgbc[3] = cpu.gte.rgbc.t;
+  for(u32 n = 0; n < 4; n++) {
+    s.gteScreen[n * 2] = cpu.gte.screen[n].x;
+    s.gteScreen[n * 2 + 1] = cpu.gte.screen[n].y;
+  }
+  for(u32 n = 0; n < 4; n++) s.gteRgb[n] = cpu.gte.rgb[n];
+  s.gteRotation[0] = cpu.gte.rotation.a.x; s.gteRotation[1] = cpu.gte.rotation.a.y; s.gteRotation[2] = cpu.gte.rotation.a.z;
+  s.gteRotation[3] = cpu.gte.rotation.b.x; s.gteRotation[4] = cpu.gte.rotation.b.y; s.gteRotation[5] = cpu.gte.rotation.b.z;
+  s.gteRotation[6] = cpu.gte.rotation.c.x; s.gteRotation[7] = cpu.gte.rotation.c.y; s.gteRotation[8] = cpu.gte.rotation.c.z;
+  s.gteTranslation[0] = cpu.gte.translation.x; s.gteTranslation[1] = cpu.gte.translation.y; s.gteTranslation[2] = cpu.gte.translation.z;
+  s.gteBackground[0] = cpu.gte.backgroundColor.r; s.gteBackground[1] = cpu.gte.backgroundColor.g; s.gteBackground[2] = cpu.gte.backgroundColor.b;
+  s.gteColor[0] = cpu.gte.color.a.r; s.gteColor[1] = cpu.gte.color.a.g; s.gteColor[2] = cpu.gte.color.a.b; s.gteColor[3] = cpu.gte.color.b.r;
+  s.gteFar[0] = cpu.gte.farColor.r; s.gteFar[1] = cpu.gte.farColor.g; s.gteFar[2] = cpu.gte.farColor.b;
+  s.gteOfx = cpu.gte.ofx; s.gteOfy = cpu.gte.ofy; s.gteH = cpu.gte.h;
+  s.gteDqa = cpu.gte.dqa; s.gteDqb = cpu.gte.dqb; s.gteZsf3 = cpu.gte.zsf3; s.gteZsf4 = cpu.gte.zsf4;
+  s.accruedCycles = cpu.accruedCycles;
+  s.instructionsSinceYield = cpu.instructionsSinceYield;
+  s.cyclesUntilForcedSync = cpu.cyclesUntilForcedSync;
+  s.exceptionTriggered = cpu.exception.triggered;
+  s.breakpointActive = cpu.breakpoint.active;
+  s.breakpointLastPC = cpu.breakpoint.lastPC;
+  s.ram.resize(cpu.ram.size);
+  memcpy(s.ram.data(), cpu.ram.data, cpu.ram.size);
+}
+
+//compares two stopped runs; `found` receives the first difference, and the return says whether they
+//agreed whole. Every field is named so a mismatch points at the instruction that caused it.
+auto compare(const State& a, const State& b, std::string& found) -> bool {
+  bool ok = true;
+  auto field = [&](const char* name, u32 x, u32 y) -> void {
+    if(x == y) return;
+    ok = false;
+    if(found.empty()) {
+      char text[96];
+      snprintf(text, sizeof text, "; %s %08x against %08x", name, x, y);
+      found = text;
+    }
+  };
+  for(u32 n = 0; n < 32; n++) {
+    char name[8];
+    snprintf(name, sizeof name, "r%u", n);
+    field(name, a.r[n], b.r[n]);
+  }
+  field("lo", a.lo, b.lo);
+  field("hi", a.hi, b.hi);
+  field("pb", a.pb, b.pb);
+  field("pc", a.pc, b.pc);
+  field("pd", a.pd, b.pd);
+  field("cause.exceptionCode", a.exceptionCode, b.exceptionCode);
+  field("cause.interruptPending", a.interruptPending, b.interruptPending);
+  field("cause.coprocessorError", a.coprocessorError, b.coprocessorError);
+  field("cause.branchTaken", a.branchTaken, b.branchTaken);
+  field("cause.branchDelay", a.branchDelay, b.branchDelay);
+  field("epc", a.epc, b.epc);
+  field("targetAddress", a.targetAddress, b.targetAddress);
+  field("badVirtualAddress", a.badVirtualAddress, b.badVirtualAddress);
+  for(u32 n = 0; n < 3; n++) {
+    char name[24];
+    snprintf(name, sizeof name, "status.frame%u", n);
+    field(name, a.frame[n][0] | a.frame[n][1] << 1, b.frame[n][0] | b.frame[n][1] << 1);
+  }
+  field("status.interruptMask", a.interruptMask, b.interruptMask);
+  field("status.cache.isolate", a.isolate, b.isolate);
+  field("status.tlbShutdown", a.tlbShutdown, b.tlbShutdown);
+  field("status.vectorLocation", a.vectorLocation, b.vectorLocation);
+  field("status.reverseEndian", a.reverseEndian, b.reverseEndian);
+  field("status.enable", a.coprocessorEnable, b.coprocessorEnable);
+  for(u32 n = 0; n < 2; n++) {
+    char name[24];
+    snprintf(name, sizeof name, "delay.load%u.target", n);
+    field(name, a.loadTarget[n], b.loadTarget[n]);
+    snprintf(name, sizeof name, "delay.load%u.source", n);
+    field(name, a.loadSource[n], b.loadSource[n]);
+    snprintf(name, sizeof name, "delay.branch%u.slot", n);
+    field(name, a.branchSlot[n], b.branchSlot[n]);
+    snprintf(name, sizeof name, "delay.branch%u.take", n);
+    field(name, a.branchTake[n], b.branchTake[n]);
+    snprintf(name, sizeof name, "delay.branch%u.address", n);
+    field(name, a.branchAddress[n], b.branchAddress[n]);
+  }
+  field("delay.loadPending", a.loadPending, b.loadPending);
+  field("delay.branchPending", a.branchPending, b.branchPending);
+  field("delay.interrupt", a.interruptDelay, b.interruptDelay);
+  field("mulDivRemaining", a.mulDivRemaining, b.mulDivRemaining);
+  field("mulOperand", a.mulOperand, b.mulOperand);
+  field("readRemaining", a.readRemaining, b.readRemaining);
+  field("readTarget", a.readTarget, b.readTarget);
+  field("readLatency", a.readLatency, b.readLatency);
+  field("readWritebackRemaining", a.readWritebackRemaining, b.readWritebackRemaining);
+  field("readHold", a.readHold, b.readHold);
+  field("busAccess", a.busAccess, b.busAccess);
+  field("busTransactionClocks", a.busTransactionClocks, b.busTransactionClocks);
+  field("recoveryWait", a.recoveryWait, b.recoveryWait);
+  field("onDieHalf", a.onDieHalf, b.onDieHalf);
+  field("recoveryPort", a.recoveryPort, b.recoveryPort);
+  field("pipeline.address", a.pipelineAddress, b.pipelineAddress);
+  field("pipeline.instruction", a.pipelineInstruction, b.pipelineInstruction);
+  for(u32 n = 0; n < 2; n++) {
+    char name[24];
+    snprintf(name, sizeof name, "prefetched%u.address", n);
+    field(name, a.prefetchedAddress[n], b.prefetchedAddress[n]);
+    snprintf(name, sizeof name, "prefetched%u.instruction", n);
+    field(name, a.prefetchedInstruction[n], b.prefetchedInstruction[n]);
+  }
+  field("writeQueue.head", a.writeQueueHead, b.writeQueueHead);
+  field("writeQueue.count", a.writeQueueCount, b.writeQueueCount);
+  field("writeQueue.remaining", a.writeQueueRemaining, b.writeQueueRemaining);
+  field("writeQueue.page", a.writeQueuePage, b.writeQueuePage);
+  for(u32 n = 0; n < 4; n++) {
+    char name[24];
+    snprintf(name, sizeof name, "writeQueue.entries%u", n);
+    u32 x = a.writeQueueAddress[n] | a.writeQueueData[n] << 1 | a.writeQueueSize[n] << 8 | a.writeQueueLanes[n] << 16;
+    u32 y = b.writeQueueAddress[n] | b.writeQueueData[n] << 1 | b.writeQueueSize[n] << 8 | b.writeQueueLanes[n] << 16;
+    field(name, x, y);
+  }
+  field("gtePending.count", a.gtePendingCount, b.gtePendingCount);
+  field("gte.flag", a.gteFlag, b.gteFlag);
+  field("gte.lm/tv/mv/sf", a.gteLm | a.gteTv << 1 | a.gteMv << 2 | a.gteSf << 3,
+    b.gteLm | b.gteTv << 1 | b.gteMv << 2 | b.gteSf << 3);
+  field("gte.remaining", a.gteRemaining, b.gteRemaining);
+  for(u32 n = 0; n < 4; n++) {
+    char name[16];
+    snprintf(name, sizeof name, "gte.ir%u", n);
+    field(name, a.gteIr[n], b.gteIr[n]);
+  }
+  for(u32 n = 0; n < 9; n++) {
+    char name[16];
+    snprintf(name, sizeof name, "gte.v%u", n);
+    field(name, a.gteV[n], b.gteV[n]);
+  }
+  for(u32 n = 0; n < 4; n++) {
+    char name[16];
+    snprintf(name, sizeof name, "gte.mac%u", n);
+    field(name, a.gteMac[n], b.gteMac[n]);
+  }
+  field("gte.lzcs", a.gteLzcs, b.gteLzcs);
+  field("gte.lzcr", a.gteLzcr, b.gteLzcr);
+  field("gte.otz", a.gteOtz, b.gteOtz);
+  for(u32 n = 0; n < 4; n++) {
+    char name[16];
+    snprintf(name, sizeof name, "gte.rgbc%u", n);
+    field(name, a.gteRgbc[n], b.gteRgbc[n]);
+  }
+  for(u32 n = 0; n < 8; n++) {
+    char name[16];
+    snprintf(name, sizeof name, "gte.screen%u", n);
+    field(name, a.gteScreen[n], b.gteScreen[n]);
+  }
+  for(u32 n = 0; n < 4; n++) {
+    char name[16];
+    snprintf(name, sizeof name, "gte.rgb%u", n);
+    field(name, a.gteRgb[n], b.gteRgb[n]);
+  }
+  for(u32 n = 0; n < 9; n++) {
+    char name[16];
+    snprintf(name, sizeof name, "gte.rotation%u", n);
+    field(name, a.gteRotation[n], b.gteRotation[n]);
+  }
+  for(u32 n = 0; n < 3; n++) {
+    char name[24];
+    snprintf(name, sizeof name, "gte.translation%u", n);
+    field(name, a.gteTranslation[n], b.gteTranslation[n]);
+    snprintf(name, sizeof name, "gte.background%u", n);
+    field(name, a.gteBackground[n], b.gteBackground[n]);
+    snprintf(name, sizeof name, "gte.far%u", n);
+    field(name, a.gteFar[n], b.gteFar[n]);
+  }
+  for(u32 n = 0; n < 4; n++) {
+    char name[16];
+    snprintf(name, sizeof name, "gte.color%u", n);
+    field(name, a.gteColor[n], b.gteColor[n]);
+  }
+  field("gte.ofx", a.gteOfx, b.gteOfx);
+  field("gte.ofy", a.gteOfy, b.gteOfy);
+  field("gte.h", a.gteH, b.gteH);
+  field("gte.dqa", a.gteDqa, b.gteDqa);
+  field("gte.dqb", a.gteDqb, b.gteDqb);
+  field("gte.zsf3", a.gteZsf3, b.gteZsf3);
+  field("gte.zsf4", a.gteZsf4, b.gteZsf4);
+  field("accruedCycles", a.accruedCycles, b.accruedCycles);
+  field("instructionsSinceYield", a.instructionsSinceYield, b.instructionsSinceYield);
+  field("cyclesUntilForcedSync", a.cyclesUntilForcedSync, b.cyclesUntilForcedSync);
+  field("exception.triggered", a.exceptionTriggered, b.exceptionTriggered);
+  field("breakpoint.active", a.breakpointActive, b.breakpointActive);
+  field("breakpoint.lastPC", a.breakpointLastPC, b.breakpointLastPC);
+  if(a.ram.size() != b.ram.size() || memcmp(a.ram.data(), b.ram.data(), a.ram.size())) {
+    ok = false;
+    if(found.empty()) {
+      u32 offset = 0;
+      while(offset < a.ram.size() && a.ram[offset] == b.ram[offset]) offset++;
+      char text[96];
+      snprintf(text, sizeof text, "; RAM byte %08x: %02x against %02x", offset, a.ram[offset], b.ram[offset]);
+      found = text;
+    }
+  }
+  return ok;
+}
+
+//powers the CPU and the components its synchronize() touches, leaving the GPU, SPU, MDEC and DMA
+//unpowered so no scheduler thread but the CPU's exists; the components are named through the alias
+//because a few of their names (memory above all) are ambiguous against nall's otherwise
+namespace PS = ares::PlayStation;
+auto powerComponents() -> void {
+  PS::expansion.power(true);
+  PS::memory.power(true);
+  PS::cpu.power(true);
+  PS::disc.power(true);
+  PS::interrupt.power(true);
+  PS::peripheral.power(true);
+  PS::timer.power(true);
+  ares::scheduler.power(PS::cpu);
+}
+
+//loads the core once (the synthetic BIOS and the node tree) and powers those components
+ares::Node::System root;
+auto loadSystem() -> bool {
+  ares::testPlatform.biosROM.assign(512_KiB, 0x00);
+  if(!PS::load(root, "[Sony] PlayStation (NTSC-J)")) return false;
+  powerComponents();
+  return true;
+}
+
+//resets the CPU and memory to a known state, writes `words` at `base`, starts the CPU there and sets the
+//recompiler as asked; the run then drives CPU::main() until the bus-error stop or the guard runs out
+auto setup(const std::vector<u32>& words, bool recompiled, u32 base = ProgramBase) -> void {
+  powerComponents();
+  PS::cpu.ram.fill(0);
+  for(u32 n = 0; n < words.size(); n++) PS::cpu.ram.write<Word>(base + n * 4, words[n]);
+  PS::cpu.ipu.pc = base;
+  PS::cpu.ipu.pd = base + 4;
+  PS::cpu.recompiler.enabled = recompiled;
+  PS::cpu.recompiler.reset();
+}
+
+//drives the CPU to the stop (the bus error leaves it at the exception vector) and captures the state;
+//false when the guard ran out first
+auto run(const std::vector<u32>& words, bool recompiled, State& end, u32 base = ProgramBase) -> bool {
+  setup(words, recompiled, base);
+  for(u32 n = 0; n < 20000; n++) {
+    PS::cpu.main();
+    if(PS::cpu.ipu.pc == Vector) break;
+  }
+  capture(end);
+  return PS::cpu.ipu.pc == Vector;
+}
+
+//one check: the program recompiled and interpreted from the same state, compared whole
+auto check(const char* group, const char* name, std::vector<u32> words, u32 base = ProgramBase) -> void {
+  checks++;
+  static State recompiled, interpreted;
+  bool ranA = run(words, false, interpreted, base);
+  bool ranB = run(words, true, recompiled, base);
+  std::string found;
+  if(!ranA || !ranB) {
+    printf("%s: %s did not reach the stop (interpreted %s, recompiled %s)\n", group, name,
+      ranA ? "yes" : "no", ranB ? "yes" : "no");
+    failures++;
+    return;
+  }
+  //the recompiled run must have compiled native code: were the recompiler to fall back to the
+  //interpreter everywhere, the comparison below would be vacuous
+  if(PS::cpu.recompiler.allocator.capacity() == PS::cpu.recompiler.allocator.available()) {
+    printf("%s: %s compiled no code -- the recompiler fell back to the interpreter throughout\n", group, name);
+    failures++;
+    return;
+  }
+  if(!compare(interpreted, recompiled, found)) {
+    printf("%s: %s differs%s\n", group, name, found.c_str());
+    failures++;
+  }
+}
+
+//the branches and jumps: each taken and each not, with the delay slot running either way, the link
+//instructions recording their return address (saved to a register the stop does not touch), and jr and
+//jalr going where a register says. A branch's offset is words from the instruction after it, so an
+//offset of 2 lands three on (the delay slot and the word after it run or are skipped as the branch says).
+auto groupBranches() -> void {
+  const char* group = "branches/jumps";
+  std::vector<u32> words;
+  //0-2: the values the conditions test
+  words.push_back(ADDIU(1, 0, 1));      //0   r1 = 1
+  words.push_back(ADDIU(2, 0, 2));      //1   r2 = 2
+  words.push_back(ADDIU(3, 0, -1));     //2   r3 = -1
+  //3-6: BEQ taken (r1 == r1), landing on 6; the delay slot (4) runs, 5 is skipped
+  words.push_back(BEQ(1, 1, 2));        //3
+  words.push_back(ADDIU(8, 0, 111));    //4   delay slot
+  words.push_back(ADDIU(9, 0, 222));    //5   skipped
+  words.push_back(ADDIU(10, 0, 6));     //6   landed
+  //7-9: BNE not taken (r1 != r2 is false? no: 1 != 2 is true -- so this IS taken); use equal registers
+  words.push_back(BNE(1, 1, 2));        //7   bne r1,r1 not taken
+  words.push_back(ADDIU(11, 0, 11));    //8   delay slot
+  words.push_back(ADDIU(12, 0, 12));    //9   fell through
+  //10-13: BLEZ taken (r3 = -1 <= 0)
+  words.push_back(BLEZ(3, 2));          //10
+  words.push_back(ADDIU(13, 0, 13));    //11  delay slot
+  words.push_back(ADDIU(14, 0, 14));    //12  skipped
+  words.push_back(ADDIU(15, 0, 15));    //13  landed
+  //14-16: BGTZ not taken (r3 = -1 is not > 0)
+  words.push_back(BGTZ(3, 2));          //14
+  words.push_back(ADDIU(16, 0, 16));    //15  delay slot
+  words.push_back(ADDIU(17, 0, 17));    //16  fell through
+  //17-20: BLTZ taken (r3 = -1 < 0)
+  words.push_back(BLTZ(3, 2));          //17
+  words.push_back(ADDIU(18, 0, 18));    //18  delay slot
+  words.push_back(ADDIU(19, 0, 19));    //19  skipped
+  words.push_back(ADDIU(20, 0, 20));    //20  landed
+  //21-24: BGEZ taken (r1 = 1 >= 0)
+  words.push_back(BGEZ(1, 2));          //21
+  words.push_back(ADDIU(22, 0, 22));    //22  delay slot
+  words.push_back(ADDIU(23, 0, 23));    //23  skipped
+  words.push_back(ADDIU(24, 0, 24));    //24  landed
+  //25-27: BLTZAL not taken (r1 = 1) but it still links: r31 takes PD + 4, saved to r27
+  words.push_back(BLTZAL(1, 2));        //25
+  words.push_back(ADDIU(26, 0, 26));    //26  delay slot
+  words.push_back(ADDU(27, 31, 0));     //27  r27 = the link (PD + 4 = 26's address)
+  //28-33: a backward loop counting r28 down to -1, exiting on BGEZ not taken
+  words.push_back(ADDIU(28, 0, 3));     //28  r28 = 3
+  words.push_back(ADDIU(28, 28, -1));   //29  r28--            \ loop
+  words.push_back(BGEZ(28, -2));        //30  bgez r28 -> 29    /
+  words.push_back(NOP());               //31  delay slot
+  words.push_back(ADDIU(29, 28, 0));    //32  r29 = r28 = -1 once the loop has exited
+  words.push_back(ADDIU(30, 0, 33));    //33  (marker)
+  //34-38: J to a forward target (38), landing there; the delay slot (35) runs, 36-37 are skipped
+  words.push_back(jump(0x02, 0x400 + 38));  //34
+  words.push_back(ADDIU(10, 0, 0xee));      //35  delay slot
+  words.push_back(ADDIU(11, 0, 0xdd));      //36  skipped
+  words.push_back(ADDIU(12, 0, 0xcc));      //37  skipped
+  words.push_back(ADDIU(13, 0, 38));        //38  landed from J
+  //39-42: JAL forward; the link (PD + 4 = 41's address) is saved where the stop cannot touch it
+  words.push_back(jump(0x03, 0x400 + 42));  //39  jal -> 42, r31 = 41's address
+  words.push_back(ADDIU(14, 0, 0xbb));      //40  delay slot
+  words.push_back(ADDIU(15, 0, 0xaa));      //41  skipped
+  words.push_back(ADDU(16, 31, 0));         //42  r16 = the link
+  //43-47: JR forward through a register; the target is past the delay slot, so it lands cleanly
+  words.push_back(LUI(5, 0x8000));          //43  r5 = 0x80000000
+  words.push_back(ORI(5, 5, 0x1000 + 4 * 47));  //44 r5 = 47's address
+  words.push_back(JR(5));                   //45  jr r5 -> 47
+  words.push_back(ADDIU(19, 0, 0x99));      //46  delay slot
+  words.push_back(ADDIU(20, 0, 47));        //47  landed from JR
+  //48-53: JALR through a register to a forward target; the link (PD + 4) is this interpreter's own
+  words.push_back(LUI(5, 0x8000));          //48  r5 = 0x80000000
+  words.push_back(ORI(5, 5, 0x1000 + 4 * 52));  //49 r5 = 52's address
+  words.push_back(JALR(30, 5));             //50  jalr r30, r5 -> 52, r30 = PD + 4
+  words.push_back(ADDIU(21, 0, 0x88));      //51  delay slot
+  words.push_back(ADDU(22, 30, 0));         //52  landed from JALR: r22 = the link
+  words.push_back(ADDIU(23, 0, 53));        //53  marker
+  check(group, "branches and jumps, taken and not", program(words));
+
+  //the link branches taken and the forms the first pass left out: BLTZAL and BGEZAL taken (each saving
+  //its link to a register before the stop clobbers r31), BGEZAL with rs == 31 (the tested register and
+  //the link register are the same), and JALR with rd == rs (the jump must read the register before the
+  //link overwrites it)
+  std::vector<u32> linkWords = {
+    ADDIU(3, 0, -1),                          //0  r3 = -1
+    BLTZAL(3, branchOffset(1, 4)),            //1  taken (r3 < 0) -> word 4; r31 = the link
+    ADDIU(23, 0, 0x23),                       //2  delay slot
+    NOP(),                                    //3  (skipped; the link points here)
+    ADDU(24, 31, 0),                          //4  r24 = the link
+    ADDIU(1, 0, 1),                           //5  r1 = 1
+    BGEZAL(1, branchOffset(6, 10)),           //6  taken (r1 >= 0) -> word 10; r31 = the link
+    ADDIU(25, 0, 0x25),                       //7  delay slot
+    NOP(),                                    //8  (skipped; the link points here)
+    NOP(),                                    //9  (skipped)
+    ADDU(26, 31, 0),                          //10 r26 = the link
+    LUI(31, 0x0000),                          //11 r31 = 0
+    ORI(31, 31, 0x0001),                      //12 r31 = 1 (positive)
+    BGEZAL(31, branchOffset(13, 17)),         //13 rs == 31, taken (r31 >= 0) -> word 17; r31 = the link
+    ADDIU(27, 0, 0x27),                       //14 delay slot
+    NOP(),                                    //15 (skipped)
+    NOP(),                                    //16 (skipped)
+    ADDU(28, 31, 0),                          //17 r28 = the link (r31 was both the test and the link)
+    LUI(29, 0x8000),                          //18 r29 = 0x80000000
+    ORI(29, 29, 0x1000 + 4 * 23),             //19 r29 = word 23
+    JALR(29, 29),                             //20 rd == rs: the jump reads r29, then r29 = the link
+    ADDIU(30, 0, 0x30),                       //21 delay slot
+    NOP(),                                    //22 (skipped; the link points here)
+    ADDU(2, 29, 0),                           //23 r2 = the link (r29 after jalr)
+  };
+  check(group, "link branches taken, rs == 31, and JALR rd == rs", program(linkWords));
+
+  //a branch sitting in another branch's delay slot: the block ends at the delay-slot branch, and the
+  //next run() lets the interpreter take its own delay slot (pd is not pc + 4 there)
+  std::vector<u32> slotWords = {
+    ADDIU(1, 0, 0),                           //0  r1 = 0
+    BNE(1, 1, branchOffset(1, 3)),            //1  not taken (r1 == r1); its delay slot (word 2) is a branch
+    BEQ(1, 1, branchOffset(2, 4)),            //2  the delay-slot branch: taken (r1 == r1) -> word 4
+    ADDIU(20, 0, 0x99),                       //3  word 2's delay slot; r20 = 0x99
+    ADDU(21, 1, 0),                           //4  r21 = r1 = 0 (landed from word 2's BEQ)
+  };
+  check(group, "a branch in a delay slot", program(slotWords));
+}
+
+//load delay hazards: a load whose delay slot reads the register it loads, a load followed immediately
+//by another load, and loads of every width and sign, with the write queue's store-to-load forwarding
+//exercised on the way
+auto groupLoadHazards() -> void {
+  const char* group = "load-delay hazards";
+  std::vector<u32> words = {
+    LUI(1, 0x8000),                    //0  r1 = 0x80000000
+    ORI(1, 1, 0x2000),                 //1  r1 = 0x80002000
+    ADDIU(2, 0, 0x41),                 //2  r2 = 0x41
+    SW(2, 1, 0),                       //3  RAM[0x80002000] = 0x41 (queued)
+    LUI(2, 0x8000),                    //4  r2 = 0x80000000
+    ORI(2, 2, 0x2143),                 //5  r2 = 0x80002143
+    SH(2, 1, 4),                       //6  RAM[0x80002004] = 0x2143 (queued)
+    LW(3, 1, 0),                       //7  load 0x41 (delay slot hazard)
+    ADDIU(4, 0, 7),                    //8  delay slot: reads r4, not the load
+    ADDU(5, 3, 0),                     //9  use the loaded r3
+    LW(6, 1, 4),                       //10 load 0x2143
+    LW(7, 1, 0),                       //11 back-to-back load (load-load hazard)
+    ADDU(8, 6, 7),                     //12 use both
+    LB(9, 1, 0),                       //13 byte load
+    LBU(10, 1, 0),                     //14 unsigned byte load
+    LH(11, 1, 4),                      //15 half load
+    LHU(12, 1, 4),                     //16 unsigned half load
+    LWR(13, 1, 2),                     //17 word right (unaligned)
+    LWL(14, 1, 6),                     //18 word left (unaligned)
+    SWL(15, 1, 2),                     //19 store word left
+    SWR(16, 1, 6),                     //20 store word right
+    LW(17, 1, 0),                      //21 read it back
+    ADDU(18, 17, 0),                   //22
+  };
+  check(group, "load delay slots and widths", program(words));
+}
+
+//self-modifying code: a store lands new instructions where code is about to run, and the recompiler's
+//section for that word is dropped through the hook the CPU's write queue, the DMA channel and the
+//debugger all call. The instruction cache is deliberately left untouched because the interpreter never
+//drops an icache line on a store either, so both stay in lockstep. The stub the program stores (an
+//ADDIU, then the stop) is written to a region never fetched before, so its instruction cache line is
+//invalid and both runs read the new words from RAM.
+auto groupSmc() -> void {
+  const char* group = "smc/invalidation";
+  //the stub stored at 0x8000'3000: ADDIU r5, r0, 0x21 (0x2405'0021), then LUI r31, 0xc000
+  //(0x3c1f'c000), then JR r31 (0x03e0'0008), then a NOP -- the stop, stored as data
+  std::vector<u32> words = {
+    LUI(1, 0x8000),                    //0  r1 = 0x80000000
+    ORI(1, 1, 0x3000),                 //1  r1 = 0x80003000 (the stub's home)
+    LUI(2, 0x2405),                    //2  r2 = 0x24050000
+    ORI(2, 2, 0x0021),                 //3  r2 = 0x24050021 = ADDIU r5, r0, 0x21
+    SW(2, 1, 0),                       //4  RAM[0x80003000] = the ADDIU
+    LUI(2, 0x3c1f),                    //5  r2 = 0x3c1f0000
+    ORI(2, 2, 0xc000),                 //6  r2 = 0x3c1fc000 = LUI r31, 0xc000
+    SW(2, 1, 4),                       //7  RAM[0x80003004] = the LUI
+    LUI(2, 0x03e0),                    //8  r2 = 0x03e00000
+    ORI(2, 2, 0x0008),                 //9  r2 = 0x03e00008 = JR r31
+    SW(2, 1, 8),                       //10 RAM[0x80003008] = the JR
+    SW(0, 1, 12),                      //11 RAM[0x8000300c] = a NOP (r0 is 0)
+    LUI(2, 0x8000),                    //12 r2 = 0x80000000
+    ORI(2, 2, 0x3000),                 //13 r2 = 0x80003000
+    JR(2),                             //14 run the stub (delay slot 15)
+    NOP(),                             //15
+    ADDIU(20, 0, 0x77),                //16 (not reached: the stub jumped to the stop)
+  };
+  check(group, "self-modifying code runs", program(words));
+  //the stub's ADDIU must have run: r5 = 0x21
+  static State only;
+  run(words, true, only);
+  if(only.r[5] != 0x21) {
+    printf("%s: the self-modified instruction did not run (r5 %08x)\n", group, only.r[5]);
+    failures++;
+  } else checks++;
+
+  //a second write-queue store over a fresh RAM word, followed by jumping straight to it; real
+  //DMA::Channel and debugger RAM-write live invalidation are tested separately in groupReviewFixes()
+  checks++;
+  std::vector<u32> storeWords = {
+    LUI(1, 0x8000),                    //0  r1 = 0x80000000
+    ORI(1, 1, 0x3100),                 //1  r1 = 0x80003100 (the written word)
+    LUI(2, 0x2406),                    //2  r2 = 0x24060000
+    ORI(2, 2, 0x0033),                 //3  r2 = 0x24060033 = ADDIU r6, r0, 0x33
+    SW(2, 1, 0),                       //4  RAM[0x80003100] = the ADDIU (through the write queue)
+    LUI(2, 0x8000),                    //5
+    ORI(2, 2, 0x3100),                 //6  r2 = 0x80003100
+    JR(2),                             //7  run it (delay slot 8)
+    NOP(),                             //8
+    ADDIU(20, 0, 0x77),                //9  (not reached)
+  };
+  //run it with the recompiler on; the store at 4 drops the compiled section through commitWrite()'s
+  //invalidation hook (while leaving the icache untouched, as the interpreter does)
+  run(storeWords, true, only);
+  if(only.r[6] != 0x33) {
+    printf("%s: the written instruction did not run (r6 %08x)\n", group, only.r[6]);
+    failures++;
+  } else checks++;
+
+  //self-modifying code over an instruction that has already run: the stub at 0x8000'3000 is called once
+  //(ADDIU r5, r0, 0x11), the program overwrites it with ADDIU r6, r0, 0x22, and calls it again. Whether
+  //the second call runs the new word or the instruction cache's stale copy is exactly the coherence
+  //question; the two runs are compared whole.
+  std::vector<u32> smcWords = {
+    LUI(1, 0x8000),                    //0  r1 = 0x80003000
+    ORI(1, 1, 0x3000),
+    LUI(2, 0x2405),                    //2  r2 = 0x24050011 = ADDIU r5, r0, 0x11
+    ORI(2, 2, 0x0011),
+    SW(2, 1, 0),                       //4  RAM[0x80003000] = ADDIU r5
+    LUI(2, 0x03c0),                    //5  r2 = 0x03c00008 = JR r30
+    ORI(2, 2, 0x0008),
+    SW(2, 1, 4),                       //7  RAM[0x80003004] = JR r30
+    JALR(30, 1),                       //8  call the stub (r30 = 10's address)
+    NOP(),                             //9
+    LUI(2, 0x2406),                    //10 r2 = 0x24060022 = ADDIU r6, r0, 0x22
+    ORI(2, 2, 0x0022),
+    SW(2, 1, 0),                       //12 RAM[0x80003000] = ADDIU r6 (over the ADDIU r5)
+    JALR(30, 1),                       //13 call the stub again (r30 = 15's address)
+    NOP(),                             //14
+  };
+  check(group, "self-modifying code over a fetched instruction", program(smcWords));
+}
+
+//exceptions and the hardware breakpoint: arithmetic overflow, the reserved instruction, syscall and
+//break each raise their exception and vector; the test's handler at the vector records the SCC's cause
+//and epc to a sentinel in RAM (flushing the write queue so the record lands) and then stops, so the
+//recorded values are compared. The hardware breakpoint is set through the SCC and fires on the address
+//the program reaches, vectoring to the breakpoint's own address.
+auto groupExceptions() -> void {
+  const char* group = "exceptions/breakpoints";
+
+  //the handler the test writes at a vector: record cause (COP0 13) and epc (COP0 14) to the sentinel,
+  //flush the write queue with a load that hazards the stores, then jump to the unmapped segment to end
+  auto handler = std::vector<u32>{
+    MFC0(8, 13),                          //r8 = cause
+    LUI(9, 0x8000),                       //r9 = 0x80000000
+    ORI(9, 9, 0x2000),                    //r9 = 0x80002000 (the sentinel)
+    SW(8, 9, 0),                          //RAM[sentinel] = cause
+    MFC0(8, 14),                          //r8 = epc
+    SW(8, 9, 4),                          //RAM[sentinel + 4] = epc
+    LW(10, 9, 0),                         //flush: the load hazards the stores above
+    LUI(31, 0xc000),                      //stop
+    JR(31),
+    NOP(),
+  };
+
+  //the cause the handler recorded to the sentinel, from a captured state: the exception code is Cause
+  //bits 2 to 6, as the SCC's Cause register lays it out
+  auto recordedCause = [](const State& s) -> u32 {
+    u32 raw = s.ram[0x2000] | s.ram[0x2001] << 8 | s.ram[0x2002] << 16 | s.ram[0x2003] << 24;
+    return (raw >> 2) & 0x1f;
+  };
+
+  //one exception case: the handler at `vector`, the program at its base, run both ways and compared,
+  //with the recorded cause checked against what the exception must raise
+  auto exceptionCase = [&](const char* name, std::vector<u32> words, u32 vector, u32 expectedCause) -> void {
+    checks++;
+    static State recompiled, interpreted;
+    auto runOne = [&](bool recompiledBit) -> bool {
+      powerComponents();
+      cpu.ram.fill(0);
+      for(u32 n = 0; n < handler.size(); n++) cpu.ram.write<Word>(vector + n * 4, handler[n]);
+      for(u32 n = 0; n < words.size(); n++) cpu.ram.write<Word>(ProgramBase + n * 4, words[n]);
+      cpu.ipu.pc = ProgramBase;
+      cpu.ipu.pd = ProgramBase + 4;
+      cpu.recompiler.enabled = recompiledBit;
+      cpu.recompiler.reset();
+      for(u32 n = 0; n < 20000; n++) {
+        cpu.main();
+        if(cpu.ipu.pc == vector || cpu.ipu.pc == Vector) break;
+      }
+      capture(recompiledBit ? recompiled : interpreted);
+      return cpu.ipu.pc == vector || cpu.ipu.pc == Vector;
+    };
+    bool ranA = runOne(false);
+    bool ranB = runOne(true);
+    std::string found;
+    if(!ranA || !ranB) {
+      printf("%s: %s did not reach the stop (interpreted %s, recompiled %s)\n", group, name,
+        ranA ? "yes" : "no", ranB ? "yes" : "no");
+      failures++;
+      return;
+    }
+    //the recompiled run must have compiled native code: were the recompiler to fall back to the
+    //interpreter throughout, the comparison below would be vacuous
+    if(cpu.recompiler.allocator.capacity() == cpu.recompiler.allocator.available()) {
+      printf("%s: %s compiled no code -- the recompiler fell back to the interpreter throughout\n", group, name);
+      failures++;
+      return;
+    }
+    if((recordedCause(interpreted) & 0x1f) != expectedCause || (recordedCause(recompiled) & 0x1f) != expectedCause) {
+      printf("%s: %s recorded cause %u/%u, not %u\n", group, name, recordedCause(interpreted) & 0x1f,
+        recordedCause(recompiled) & 0x1f, expectedCause);
+      failures++;
+      return;
+    }
+    if(!compare(interpreted, recompiled, found)) {
+      printf("%s: %s differs%s\n", group, name, found.c_str());
+      failures++;
+    }
+  };
+
+  exceptionCase("arithmetic overflow", {
+    LUI(1, 0x4000), ORI(1, 1, 0x4000),    //r1 = 0x40004000
+    LUI(2, 0x4000), ORI(2, 2, 0x4000),    //r2 = 0x40004000
+    ADD(3, 1, 2),                          //0x80008000: both positive, result negative
+    NOP(),
+    NOP(),
+  }, Vector, 12);
+
+  //B1: SUB's overflow is (rs ^ rt) & (rs ^ (rs - rt)) & 0x8000'0000 -- no complement, unlike ADD/ADDI
+  exceptionCase("SUB overflow (INT32_MIN - 1)", {
+    LUI(4, 0x8000),                         //r4 = INT32_MIN
+    ADDIU(5, 0, 1),                         //r5 = 1
+    SUB(6, 4, 5),                           //INT32_MIN - 1 underflows
+    NOP(),
+    NOP(),
+  }, Vector, 12);
+
+  exceptionCase("SUB overflow (INT32_MAX - INT32_MIN)", {
+    LUI(7, 0x7fff), ORI(7, 7, 0xffff),     //r7 = INT32_MAX
+    LUI(4, 0x8000),                         //r4 = INT32_MIN
+    SUB(8, 7, 4),                           //INT32_MAX - INT32_MIN overflows
+    NOP(),
+    NOP(),
+  }, Vector, 12);
+
+  exceptionCase("ADDI overflow", {
+    LUI(9, 0x7fff), ORI(9, 9, 0xffff),     //r9 = INT32_MAX
+    ADDI(10, 9, 1),                         //INT32_MAX + 1 overflows
+    NOP(),
+    NOP(),
+  }, Vector, 12);
+
+  exceptionCase("reserved instruction", {
+    special(0x01, 0, 0, 0, 0),             //SLL with funct 1: reserved
+    NOP(),
+    NOP(),
+  }, Vector, 10);
+
+  exceptionCase("syscall", { SYSCALL(), NOP(), NOP() }, Vector, 8);
+  exceptionCase("break", { BREAK(), NOP(), NOP() }, Vector, 9);
+
+  //the hardware breakpoint: it vectors to its own address (the vector less 0x40), so the handler goes
+  //there. The recompiler defers to the interpreter while a breakpoint is active, as its gate requires.
+  checks++;
+  {
+    static State recompiled, interpreted;
+    auto runOne = [&](bool recompiledBit) -> bool {
+      powerComponents();
+      cpu.ram.fill(0);
+      for(u32 n = 0; n < handler.size(); n++) cpu.ram.write<Word>(0x8000'0040 + n * 4, handler[n]);
+      std::vector<u32> bp = { ADDIU(1, 0, 1), ADDIU(2, 0, 2), ADDIU(3, 0, 3), NOP() };
+      for(u32 n = 0; n < bp.size(); n++) cpu.ram.write<Word>(ProgramBase + n * 4, bp[n]);
+      cpu.ipu.pc = ProgramBase;
+      cpu.ipu.pd = ProgramBase + 4;
+      cpu.scc.breakpoint.address.code = ProgramBase + 4;
+      cpu.scc.breakpoint.mask.code = 0xffff'fffc;
+      cpu.scc.breakpoint.status.code = 1;
+      cpu.scc.breakpoint.test.code = 1;
+      cpu.scc.breakpoint.enable.master = 1;
+      cpu.scc.breakpoint.enable.kernel = 1;  //the address is in KSEG0, a kernel address
+      cpu.scc.breakpoint.enable.trap = 1;
+      cpu.breakpoint.active = true;
+      cpu.recompiler.enabled = recompiledBit;
+      cpu.recompiler.reset();
+      //the breakpoint is a check at the top of main()'s loop, so it returns before the handler at the
+      //breakpoint's vector runs; drive on until the handler's own stop leaves the CPU at the vector
+      for(u32 n = 0; n < 20000; n++) {
+        cpu.main();
+        if(cpu.ipu.pc == Vector) break;
+      }
+      capture(recompiledBit ? recompiled : interpreted);
+      return cpu.ipu.pc == Vector;
+    };
+    bool ranA = runOne(false);
+    bool ranB = runOne(true);
+    std::string found;
+    if(!ranA || !ranB) {
+      printf("%s: the hardware breakpoint did not reach the stop\n", group);
+      failures++;
+    } else if((recordedCause(interpreted) & 0x1f) != 9 || (recordedCause(recompiled) & 0x1f) != 9) {
+      printf("%s: the hardware breakpoint recorded cause %u/%u, not 9\n", group,
+        recordedCause(interpreted) & 0x1f, recordedCause(recompiled) & 0x1f);
+      failures++;
+    } else if(!compare(interpreted, recompiled, found)) {
+      printf("%s: the hardware breakpoint differs%s\n", group, found.c_str());
+      failures++;
+    }
+  }
+}
+
+//the ALU and the shifts: every register and immediate form, with operands chosen so the signed and
+//unsigned comparisons and the overflow checks take both sides, and every shift by a constant and by a
+//register (whose count is masked to five bits). The results are left in the registers and compared.
+auto groupAluShifts() -> void {
+  const char* group = "alu/shifts";
+  std::vector<u32> words = {
+    LUI(1, 0x1234), ORI(1, 1, 0x5678),        //0-1  r1 = 0x12345678
+    LUI(2, 0xffff), ORI(2, 2, 0xffff),        //2-3  r2 = -1
+    LUI(3, 0x0000), ORI(3, 3, 0xffff),        //4-5  r3 = 0xffff
+    LUI(4, 0x7fff), ORI(4, 4, 0x0000),        //6-7  r4 = 0x7fff0000
+    ADDU(8, 1, 2),                            //8
+    ADD(9, 1, 3),                             //9   no overflow (both small positives)
+    SUBU(10, 1, 2),                           //10
+    SUB(11, 1, 3),                            //11
+    AND(12, 1, 2),                            //12
+    OR(13, 1, 2),                             //13
+    XOR(14, 1, 2),                            //14
+    NOR(15, 1, 2),                            //15
+    SLT(16, 1, 2),                            //16  0x12345678 < -1? no
+    SLTU(17, 1, 2),                           //17  unsigned: yes
+    SLT(18, 2, 1),                            //18  -1 < 0x12345678? yes
+    SLTU(19, 2, 1),                           //19  unsigned: no
+    SLL(20, 1, 4),                            //20
+    SRL(21, 1, 4),                            //21
+    SRA(22, 1, 4),                            //22
+    SLLV(23, 1, 3),                           //23  shift by r3 & 31 = 31
+    SRLV(24, 1, 3),                           //24
+    SRAV(25, 2, 3),                           //25  arithmetic shift of -1
+    ADDI(26, 1, 0x100),                       //26
+    ADDIU(27, 1, -1),                         //27
+    SLTI(28, 1, 0x100),                       //28
+    SLTIU(29, 1, 0x100),                      //29
+    ANDI(30, 1, 0x00ff),                      //30
+    ORI(31, 1, 0x00ff),                       //31  (r31 is overwritten by the stop later)
+  };
+  check(group, "ALU and shift operations", program(words));
+
+  //B1's distinguishing case and the immediates and shifts the first pass left out: SUB without overflow
+  //((-1) - (-2) = 1 -- the ADD formula would wrongly flag it and divert), XORI, and arithmetic shifts
+  //of negatives (which keep the sign)
+  std::vector<u32> aluWords = {
+    LUI(1, 0xffff), ORI(1, 1, 0xffff),        //r1 = -1
+    LUI(2, 0xffff), ORI(2, 2, 0xfffe),        //r2 = -2
+    SUB(3, 1, 2),                              //r3 = 1, no overflow: the run goes on to the marker
+    LUI(4, 0x8000),                            //r4 = INT32_MIN
+    SRA(5, 4, 4),                              //r5 = INT32_MIN >> 4 arithmetic = 0xf8000000
+    SRA(6, 1, 16),                             //r6 = -1 >> 16 arithmetic = -1
+    SRAV(7, 4, 1),                             //r7 = INT32_MIN >> (r1 & 31 = 31) arithmetic = -1
+    XORI(8, 1, 0x00ff),                        //r8 = -1 ^ 0xff = 0xffffff00
+    XORI(9, 4, 0xffff),                        //r9 = INT32_MIN ^ 0xffff
+    ADDIU(10, 3, 0x10),                        //r10 = 0x11: confirms SUB did not divert
+  };
+  check(group, "SUB without overflow, XORI and negative arithmetic shifts", program(aluWords));
+}
+
+//multiply and divide: the products and quotients and remainders, the timings they leave pending, the
+//divide-by-zero results, INT32_MIN / -1 through the interpreter's cast to 64 bits, and the pending
+//multiply/divide cancels MTHI and MTLO make
+auto groupMulDiv() -> void {
+  const char* group = "mul/div";
+  std::vector<u32> words = {
+    LUI(1, 0x0000), ORI(1, 1, 0x1234),        //0-1  r1 = 0x1234
+    LUI(2, 0xffff), ORI(2, 2, 0xffff),        //2-3  r2 = -1
+    MULT(1, 2),                               //4
+    MFLO(8),                                  //5   r8 = LO, after the stall
+    MFHI(9),                                  //6   r9 = HI
+    MULTU(1, 2),                              //7
+    MFLO(10),                                 //8
+    MFHI(11),                                 //9
+    DIV(1, 2),                                //10
+    MFLO(12),                                 //11
+    MFHI(13),                                 //12
+    DIVU(1, 2),                               //13
+    MFLO(14),                                 //14
+    MFHI(15),                                 //15
+    ADDIU(16, 0, 0),                          //16  r16 = 0
+    DIV(1, 16),                               //17  divide by zero
+    MFLO(17),                                 //18
+    MFHI(18),                                 //19
+    DIVU(1, 16),                              //20
+    MFLO(19),                                 //21
+    MFHI(20),                                 //22
+    MULT(1, 2),                               //23
+    MTHI(16),                                 //24  cancels: LO takes mulOperand
+    MFLO(21),                                 //25
+    MULT(1, 2),                               //26
+    MTLO(16),                                 //27  cancels: HI takes 0
+    MFHI(22),                                 //28
+    LUI(23, 0x8000),                          //29  r23 = INT32_MIN
+    ADDIU(24, 0, -1),                         //30  r24 = -1
+    DIV(23, 24),                              //31  INT32_MIN / -1
+    MFLO(25),                                 //32
+    MFHI(26),                                 //33
+  };
+  check(group, "multiply and divide", program(words));
+
+  //the divide-by-zero results with a negative dividend, and the multiply timings the multiplicand's
+  //magnitude decides (7, 10 and 14 cycles). Each multiply is followed by MFLO/MFHI, whose stall steps
+  //the pending cycles, so accruedCycles -- compared below -- carries the timing: a wrong magnitude
+  //threshold shows as a cycle-count difference
+  std::vector<u32> mulDivWords = {
+    LUI(1, 0xffff), ORI(1, 1, 0xffff),        //r1 = -1
+    ADDIU(2, 0, 0),                            //r2 = 0
+    DIV(1, 2),                                 //-1 / 0: LO = -1 (rs < 0), HI = rs
+    MFLO(3),
+    MFHI(4),
+    DIVU(1, 2),                                //unsigned by zero: LO = -1, HI = rs
+    MFLO(5),
+    MFHI(6),
+    ADDIU(7, 0, 1),                            //r7 = 1: magnitude < 2^11 -> a 7-cycle multiply
+    MULT(7, 7),
+    MFLO(8),
+    MFHI(9),
+    LUI(10, 0x0008),                           //r10 = 0x00080000: magnitude < 2^20 -> 10 cycles
+    MULT(10, 10),
+    MFLO(11),
+    MFHI(12),
+    LUI(13, 0x8000),                           //r13 = INT32_MIN: magnitude -> 14 cycles
+    MULT(13, 13),
+    MFLO(14),
+    MFHI(15),
+  };
+  check(group, "DIV by zero (negative dividend) and the 7/10/14-cycle multiply timings", program(mulDivWords));
+}
+
+//the GTE interleaved with integer code: COP2 register moves (which the recompiler runs through the
+//interpreter, ending its block) between native integer operations, writing and reading the GTE's input
+//and vector registers so the GTE's state is compared along with the IPU's
+auto groupGte() -> void {
+  const char* group = "gte interleaved";
+  std::vector<u32> words = {
+    ADDIU(1, 0, 0x1111),                      //0
+    MTC2(1, 9),                               //1   ir.x = 0x1111
+    ADDIU(2, 0, 0x2222),                      //2
+    MTC2(2, 10),                              //3   ir.y = 0x2222
+    ADDU(3, 1, 2),                            //4   integer work between the GTE moves
+    MFC2(4, 9),                               //5   r4 = ir.x
+    ADDIU(5, 0, 0x3333),                      //6
+    MTC2(5, 11),                              //7   ir.z = 0x3333
+    SUBU(6, 4, 1),                            //8   more integer work
+    MFC2(7, 11),                              //9   r7 = ir.z
+    ADDIU(8, 0, 0x44),                        //10
+    MTC2(8, 1),                               //11  v.a.z = 0x44
+    MFC2(9, 1),                               //12  r9 = v.a.z
+    LUI(10, 0x5555),                          //13
+    MTC2(10, 0),                              //14  v.a.{x,y} = 0x55555555
+    MFC2(11, 0),                              //15  r11 = v.a.{x,y}
+    ADDU(12, 9, 11),                          //16
+  };
+  check(group, "GTE register moves between integer code", program(words));
+}
+
+//a save state taken mid-run and loaded back: the program is longer than main()'s 512-instruction yield,
+//so the first yield lands mid-program; the state is serialized there, read back (which drops the
+//recompiler's compiled code, as a load must), and the run carried on. It must finish exactly as a run
+//that never stopped to save does.
+auto groupSaveState() -> void {
+  const char* group = "save-state cross-load";
+  std::vector<u32> words;
+  words.push_back(ADDIU(1, 0, 1));            //0
+  words.push_back(ADDU(2, 1, 1));             //1  r2 = 2
+  words.push_back(ADDIU(28, 0, 0x1234));      //2  the midpoint sentinel
+  words.push_back(ADDU(3, 1, 2));             //3  r3 = 3
+  while(words.size() < 600) words.push_back(NOP());  //long enough that the first yield is mid-run
+  auto full = program(words);
+
+  static State withoutState, withState;
+  auto setupOnce = [&]() -> void {
+    powerComponents();
+    cpu.ram.fill(0);
+    for(u32 n = 0; n < full.size(); n++) cpu.ram.write<Word>(ProgramBase + n * 4, full[n]);
+    cpu.ipu.pc = ProgramBase;
+    cpu.ipu.pd = ProgramBase + 4;
+    cpu.recompiler.enabled = true;
+    cpu.recompiler.reset();
+  };
+
+  //the run that never stops to save
+  checks++;
+  setupOnce();
+  for(u32 n = 0; n < 20000; n++) {
+    cpu.main();
+    if(cpu.ipu.pc == Vector) break;
+  }
+  capture(withoutState);
+
+  //the run that saves and loads back at its first yield
+  checks++;
+  setupOnce();
+  bool midpoint = false;
+  for(u32 n = 0; n < 20000; n++) {
+    cpu.main();
+    if(cpu.ipu.r[28] == 0x1234) { midpoint = true; break; }
+  }
+  if(midpoint) {
+    serializer s;
+    cpu.serialize(s);
+    serializer r(s.data(), s.size());
+    cpu.serialize(r);
+    for(u32 n = 0; n < 20000; n++) {
+      cpu.main();
+      if(cpu.ipu.pc == Vector) break;
+    }
+  }
+  capture(withState);
+
+  if(!midpoint) {
+    printf("%s: the midpoint sentinel was never seen\n", group);
+    failures++;
+    return;
+  }
+  std::string found;
+  if(!compare(withoutState, withState, found)) {
+    printf("%s: saving and loading back changed the run%s\n", group, found.c_str());
+    failures++;
+  }
+}
+
+//the same code through each of RAM's mirrors: KUSEG, KSEG0 and KSEG1 all reach the same 2 MiB of RAM,
+//and the recompiler files a block by the RAM's storage rather than by the address it was compiled from,
+//so all three must run the same code to the same state. The program is position-independent (its stop
+//is absolute and it has no jumps into itself), and its loads and stores are aligned, so it runs from
+//any of them.
+auto groupMirroring() -> void {
+  const char* group = "ram mirroring";
+  std::vector<u32> words = {
+    LUI(1, 0x0000), ORI(1, 1, 0x2000),        //r1 = 0x00002000 (an aligned RAM word)
+    LUI(2, 0x0000), ORI(2, 2, 0x0011),        //r2 = 0x11
+    ADDU(3, 1, 2),                            //r3
+    XOR(4, 1, 2),                             //r4
+    SRL(5, 2, 4),                             //r5
+    SLL(6, 1, 4),                             //r6
+    MULT(1, 2),                               //
+    MFLO(7),                                  //
+    MFHI(8),                                  //
+    SW(2, 1, 0),                              //RAM[0x2000] = 0x11
+    LW(9, 1, 0),                              //r9 = RAM[0x2000] = 0x11 (store-to-load forwarding)
+    ADDU(10, 9, 2),                           //r10
+  };
+  auto prog = program(words);
+  struct Mirror { const char* name; u32 base; };
+  const Mirror mirrors[] = {
+    {"KUSEG", 0x0000'1000},
+    {"KSEG0", 0x8000'1000},
+    {"KSEG1", 0xa000'1000},
+  };
+  for(auto& mirror : mirrors) {
+    std::string name = std::string("the same code from ") + mirror.name;
+    check(group, name.c_str(), prog, mirror.base);
+  }
+}
+
+//the review regressions and the write paths that drop a compiled section: each runs a program twice
+//(interpreted and recompiled) from a state the standard helpers do not reach -- an armed interrupt, a
+//specific segment and BEV, a queued write landing mid-block, a DMA channel transfer, a debugger edit --
+//and compares the whole stopped state
+auto groupReviewFixes() -> void {
+  const char* group = "review fixes";
+
+  //the handler an interrupt or exception vectors to: it records cause and epc to the sentinel and stops
+  auto handler = std::vector<u32>{
+    MFC0(8, 13),                          //r8 = cause
+    LUI(9, 0x8000),
+    ORI(9, 9, 0x2000),                    //r9 = the sentinel
+    SW(8, 9, 0),                          //sentinel = cause
+    MFC0(8, 14),                          //r8 = epc
+    SW(8, 9, 4),                          //sentinel + 4 = epc
+    LW(10, 9, 0),                         //flush the stores so the record lands
+    LUI(31, 0xc000),
+    JR(31),
+    NOP(),
+  };
+
+  //run `words` at `base` both ways -- `extra` arms the CPU after the reset and before the run, and the
+  //handler is written at `handlerAt` (0 omits it) -- then compare the two stopped states whole
+  auto reviewRun = [&](const char* name, std::vector<u32> words, u32 base,
+                       const std::function<void()>& extra, u32 handlerAt = Vector,
+                       const std::function<void(const State&, std::string&)>& verify = {}) -> void {
+    checks++;
+    static State recompiled, interpreted;
+    auto runOne = [&](bool recompiledBit) -> bool {
+      powerComponents();
+      cpu.ram.fill(0);
+      if(handlerAt) for(u32 n = 0; n < handler.size(); n++) cpu.ram.write<Word>(handlerAt + n * 4, handler[n]);
+      for(u32 n = 0; n < words.size(); n++) cpu.ram.write<Word>(base + n * 4, words[n]);
+      cpu.ipu.pc = base;
+      cpu.ipu.pd = base + 4;
+      cpu.recompiler.enabled = recompiledBit;
+      cpu.recompiler.reset();
+      extra();
+      for(u32 n = 0; n < 20000; n++) {
+        cpu.main();
+        if(cpu.ipu.pc == Vector) break;
+      }
+      capture(recompiledBit ? recompiled : interpreted);
+      return cpu.ipu.pc == Vector;
+    };
+    bool ranA = runOne(false);
+    bool ranB = runOne(true);
+    std::string found;
+    if(!ranA || !ranB) {
+      printf("%s: %s did not reach the stop (interpreted %s pc %08x r20 %08x r30 %08x, recompiled %s pc %08x r20 %08x r30 %08x)\n",
+        group, name, ranA ? "yes" : "no", interpreted.pc, interpreted.r[20], interpreted.r[30],
+        ranB ? "yes" : "no", recompiled.pc, recompiled.r[20], recompiled.r[30]);
+      failures++;
+      return;
+    }
+    if(cpu.recompiler.allocator.capacity() == cpu.recompiler.allocator.available()) {
+      printf("%s: %s compiled no code -- the recompiler fell back to the interpreter throughout\n", group, name);
+      failures++;
+      return;
+    }
+    if(!compare(interpreted, recompiled, found)) {
+      printf("%s: %s differs%s\n", group, name, found.c_str());
+      failures++;
+      return;
+    }
+    if(verify) {
+      verify(recompiled, found);
+      if(!found.empty()) {
+        printf("%s: %s failed semantic check%s\n", group, name, found.c_str());
+        failures++;
+      }
+    }
+  };
+
+  //an armed interrupt the first epilogue to run takes: V-blank's line (bit 2), masked and enabled
+  auto armInterrupt = [&]() -> void {
+    cpu.scc.status.frame[0].interruptEnable = 1;
+    cpu.scc.status.interruptMask = 0x04;
+    cpu.scc.cause.interruptPending = 0x04;
+    cpu.delay.interrupt = 0;
+  };
+
+  //B2: an interrupt landing in a branch's epilogue discards that branch's delay slot -- the compiled
+  //block used to fall into the discarded delay slot instead of leaving for the vector. The delay slot
+  //here writes r20; with the interrupt armed it must not run, so r20 stays 0 in both runs
+  reviewRun("interrupt in a branch's epilogue discards the delay slot", {
+    BEQ(1, 1, branchOffset(0, 3)),        //0  taken -> word 3; its delay slot (word 1) writes r20
+    ADDIU(20, 0, 0x99),                   //1  the delay slot -- the interrupt must discard it
+    NOP(),                                //2
+    ADDIU(21, 0, 0xAA),                   //3  (the branch's target)
+  }, ProgramBase, armInterrupt, Vector, [](const State& s, std::string& err) {
+    if(s.r[20] != 0) err = "; discarded delay slot ran";
+  });
+
+  //B2: the same interrupt on a plain instruction -- its epilogue vectors, and the instruction is counted
+  reviewRun("interrupt on a plain instruction vectors", {
+    ADDIU(20, 0, 0x99),                   //0  plain; its epilogue takes the interrupt
+    NOP(),
+    NOP(),
+  }, ProgramBase, armInterrupt);
+
+  //B3: the redirect check compares the full 32-bit pc, so an interrupt at the top of one segment's page
+  //that vectors into another segment's page is seen. 0x8000'017c with BEV set vectors to 0xbfc0'0180,
+  //whose low 21 bits are also 0x0180 -- a masked comparison would call that "no move" and run on into
+  //0x8000'0180, where the marker (r22) waits. Both runs must instead vector to the BIOS page, so the
+  //marker never runs and the pc lands in BIOS; the BIOS page is a NOP loop here, so the drive is fixed
+  //and the check is on the vector and the marker rather than the whole state
+  {
+    checks++;
+    static State recompiled, interpreted;
+    auto runOne = [&](bool recompiledBit) -> State& {
+      powerComponents();
+      cpu.ram.fill(0);
+      cpu.ram.write<Word>(0x8000'017c, ADDIU(21, 0, 0x11));   //the instruction whose epilogue vectors
+      cpu.ram.write<Word>(0x8000'0180, ADDIU(22, 0, 0x22));   //the marker a masked check would fall into
+      cpu.ram.write<Word>(0x8000'0184, LUI(31, 0xc000));
+      cpu.ram.write<Word>(0x8000'0188, JR(31));
+      cpu.ram.write<Word>(0x8000'018c, NOP());
+      cpu.ipu.pc = 0x8000'017c;
+      cpu.ipu.pd = 0x8000'0180;
+      cpu.scc.status.vectorLocation = 1;                      //BEV=1: the vector is 0xbfc0'0180 (BIOS)
+      armInterrupt();
+      cpu.recompiler.enabled = recompiledBit;
+      cpu.recompiler.reset();
+      for(u32 n = 0; n < 64; n++) cpu.main();                 //the BIOS vector is a NOP loop; drive on
+      capture(recompiledBit ? recompiled : interpreted);
+      return recompiledBit ? recompiled : interpreted;
+    };
+    State& a = runOne(false);
+    State& b = runOne(true);
+    //both must have run the instruction at 0x8000'017c (r21), vector to the BIOS page (pc in BIOS, not
+    //the 0x8000'0180 fall-through), and left the marker (r22) unrun
+    auto inBios = [](u32 pc) -> bool { return pc >= 0xbfc0'0000 && pc < 0xbfc8'0000; };
+    std::string found;
+    if(a.r[21] != 0x11 || b.r[21] != 0x11) found = "; r21 not set";
+    else if(a.r[22] != 0 || b.r[22] != 0) found = "; the fall-through marker ran";
+    else if(!inBios(a.pc) || !inBios(b.pc)) found = "; did not vector into the BIOS page";
+    else if(cpu.recompiler.allocator.capacity() == cpu.recompiler.allocator.available()) found = "; compiled no code";
+    if(!found.empty()) {
+      printf("%s: an interrupt at a segment page edge did not vector correctly%s\n", group, found.c_str());
+      failures++;
+    }
+  }
+
+  //B4: one physical page run through KSEG0 and KSEG1 in a single execution. KSEG1 reads RAM directly
+  //while KSEG0 goes through the icache, so after a store the two views differ; a section shared between
+  //them would let the KSEG1 block (fresh RAM) run where the stale icache word belongs. The program builds
+  //a stub at Q=0x8000'2000 (W_old, then JR r30, then a NOP) and drains the queue with a load, calls it
+  //through KSEG0 (arming Q's icache line with W_old), stores W_new over it, drains again, calls it
+  //through KSEG1 (fresh RAM: W_new), then calls it through KSEG0 again. Both W_old and W_new write r20,
+  //so the last call's r20 says which word ran: the stale icache W_old (0x11, as the interpreter sees) or
+  //a leaked KSEG1 W_new (0x22)
+  reviewRun("mixed KSEG0 and KSEG1 execution after a write", program({
+    LUI(4, 0x8000),                         //0  r4 = 0x80000000
+    ORI(4, 4, 0x2000),                      //1  r4 = Q, KSEG0
+    LUI(5, 0xa000),                         //2  r5 = 0xa0000000
+    ORI(5, 5, 0x2000),                      //3  r5 = Q, KSEG1
+    LUI(2, 0x2414),                         //4  r2 = 0x24140000
+    ORI(2, 2, 0x0011),                      //5  r2 = W_old = ADDIU r20, r0, 0x11
+    SW(2, 4, 0),                            //6  RAM[Q] = W_old
+    LUI(2, 0x03c0),                         //7  r2 = 0x03c00000
+    ORI(2, 2, 0x0008),                      //8  r2 = JR r30
+    SW(2, 4, 4),                            //9  RAM[Q + 4] = JR r30
+    SW(0, 4, 8),                            //10 RAM[Q + 8] = a NOP (the stub's delay slot)
+    LW(24, 4, 0),                           //11 drain the queue so the stub is in RAM before it is called
+    ADDIU(25, 24, 0),                       //12
+    JALR(30, 4),                            //13 call Q through KSEG0 (r30 = word 15); runs W_old, r20 = 0x11
+    NOP(),                                  //14 delay slot
+    LUI(2, 0x2414),                         //15
+    ORI(2, 2, 0x0022),                      //16 r2 = W_new = ADDIU r20, r0, 0x22
+    SW(2, 4, 0),                            //17 RAM[Q] = W_new (Q's KSEG0 icache line keeps W_old)
+    LW(24, 4, 0),                           //18 drain so KSEG1 reads W_new
+    ADDIU(25, 24, 0),                       //19
+    JALR(30, 5),                            //20 call Q through KSEG1 (r30 = word 22); fresh RAM runs W_new, r20 = 0x22
+    NOP(),                                  //21 delay slot
+    JALR(30, 4),                            //22 call Q through KSEG0 again (r30 = word 24): the stale icache W_old
+    NOP(),                                  //23 delay slot
+    ADDU(23, 20, 0),                        //24 r23 = r20: 0x11 if the stale word ran, 0x22 if a KSEG1 block leaked
+  }), ProgramBase, []{}, Vector, [](const State& s, std::string& err) {
+    if(s.r[23] != 0x11) err = "; expected stale icache word 0x11 on KSEG0 re-entry";
+  });
+
+  //M1: a queued write draining during a running block drops that block's section, so the block leaves
+  //at the next instruction boundary and the next run() recompiles -- it must not run the stale word.
+  //Word 4 queues a store of a new instruction over word 16 (the same 4 KiB section); the next block's
+  //prefetch steps the queue and the write lands mid-block, so word 16 must run the new word (r21 = 0x22)
+  //in both runs -- a block that ignored the invalidation would run the stale word instead (r20 = 0x11)
+  reviewRun("a queued write invalidating a running block", program({
+    LUI(1, 0x8000),                         //0  r1 = 0x80000000
+    ORI(1, 1, 0x1000),                      //1  r1 = the program base
+    LUI(2, 0x2415),                         //2  r2 = 0x24150000
+    ORI(2, 2, 0x0022),                      //3  r2 = ADDIU r21, r0, 0x22 (the new word for word 16)
+    SW(2, 1, 0x40),                         //4  RAM[0x80001040] = the new word (queued; word 16's home)
+    NOP(),                                  //5  -- the next block's prefetch drains the queue around here
+    NOP(),                                  //6
+    NOP(),                                  //7
+    NOP(),                                  //8
+    NOP(),                                  //9
+    NOP(),                                  //10
+    NOP(),                                  //11
+    NOP(),                                  //12
+    NOP(),                                  //13
+    NOP(),                                  //14
+    NOP(),                                  //15
+    ADDIU(20, 0, 0x11),                     //16 at 0x80001040: the stale word -- word 4 overwrites it
+    ADDU(23, 21, 0),                        //17 r23 = r21: 0x22 if the new word ran, 0 if the stale one did
+    LUI(31, 0xc000),                        //18 stop
+    JR(31),                                 //19
+    NOP(),                                  //20
+  }), ProgramBase, []{}, Vector, [](const State& s, std::string& err) {
+    if(s.r[21] != 0x22 || s.r[20] != 0) {
+      char text[64];
+      snprintf(text, sizeof text, "; r20=%08x r21=%08x (expected 0/0x22)", s.r[20], s.r[21]);
+      err = text;
+    }
+  });
+
+  //live invalidation of an already-compiled block via both non-CPU RAM writers: the debugger's memory
+  //node and a real DMA::Channel transfer (CDROM channel 3, whose empty FIFO yields 0x0000'0000 = NOP).
+  //Both use an uncached KSEG1 stub at 0xa000'3000 so the icache cannot mask the RAM overwrite, reset the
+  //recompiler only ONCE before phase 1, verify the stub's section is compiled and cached after phase 1,
+  //overwrite word 0 with NO recompiler.reset(), verify the section is dropped immediately, and run the
+  //stub a second time to verify both runs execute the new instruction and end in identical state.
+  auto liveInvalidationCase = [&](const char* name, const std::function<void()>& overwriteStub,
+                                  u32 expectedPhase2R20) -> void {
+    checks++;
+    constexpr u32 StubAddr = 0xa000'3000;
+    constexpr u32 StopAddr = 0x8000'2400;
+    static State recompiled, interpreted;
+    std::string err;
+
+    auto runOne = [&](bool recompiledBit) -> bool {
+      powerComponents();
+      cpu.ram.fill(0);
+      //Phase 1 caller: call StubAddr via KSEG1, record r20 into r21, then stop via BadSegment -> Vector
+      std::vector<u32> caller = {
+        LUI(4, 0xa000),
+        ORI(4, 4, 0x3000),
+        JALR(30, 4),
+        NOP(),
+        ADDU(21, 20, 0),
+        LUI(31, 0xc000),
+        JR(31),
+        NOP(),
+      };
+      for(u32 n = 0; n < caller.size(); n++) cpu.ram.write<Word>(ProgramBase + n * 4, caller[n]);
+      //Initial stub in RAM (viewed through KSEG1 so icache never caches it)
+      cpu.ram.write<Word>(StubAddr + 0, ADDIU(20, 0, 0x11));
+      cpu.ram.write<Word>(StubAddr + 4, JR(30));
+      cpu.ram.write<Word>(StubAddr + 8, NOP());
+      //Phase 2 return stop
+      cpu.ram.write<Word>(StopAddr + 0, LUI(31, 0xc000));
+      cpu.ram.write<Word>(StopAddr + 4, JR(31));
+      cpu.ram.write<Word>(StopAddr + 8, NOP());
+
+      cpu.ipu.pc = ProgramBase;
+      cpu.ipu.pd = ProgramBase + 4;
+      cpu.recompiler.enabled = recompiledBit;
+      cpu.recompiler.reset();  //reset ONCE for both phases
+
+      //Phase 1: compile and run the initial stub
+      bool p1 = false;
+      for(u32 n = 0; n < 20000; n++) {
+        cpu.main();
+        if(cpu.ipu.pc == Vector) { p1 = true; break; }
+      }
+      if(!p1 || cpu.ipu.r[20] != 0x11 || cpu.ipu.r[21] != 0x11) {
+        err = "; phase 1 did not execute initial stub";
+        return false;
+      }
+      u32 idx = cpu.recompiler.sectionIndex(StubAddr);
+      if(recompiledBit) {
+        if(!cpu.recompiler.holds(idx)) {
+          err = "; stub section was not compiled/cached after phase 1";
+          return false;
+        }
+        if(cpu.recompiler.allocator.capacity() == cpu.recompiler.allocator.available()) {
+          err = "; compiled no code in phase 1";
+          return false;
+        }
+      }
+
+      //Live overwrite with NO recompiler.reset()
+      overwriteStub();
+      if(recompiledBit && cpu.recompiler.holds(idx)) {
+        err = "; live overwrite did not invalidate the compiled stub section";
+        return false;
+      }
+
+      //Phase 2: call the stub again without resetting the recompiler
+      u32 availBeforePhase2 = cpu.recompiler.allocator.available();
+      cpu.ipu.r[20] = 0x77;
+      cpu.ipu.r[30] = StopAddr;
+      cpu.ipu.pc = StubAddr;
+      cpu.ipu.pd = StubAddr + 4;
+      cpu.prefetched[0] = cpu.prefetched[1] = {};
+      bool p2 = false;
+      for(u32 n = 0; n < 20000; n++) {
+        cpu.main();
+        if(cpu.ipu.pc == Vector) { p2 = true; break; }
+      }
+      capture(recompiledBit ? recompiled : interpreted);
+      if(!p2) {
+        err = "; phase 2 did not reach stop";
+        return false;
+      }
+      if(recompiledBit) {
+        if(cpu.recompiler.allocator.capacity() == cpu.recompiler.allocator.available()) {
+          err = "; allocator unused after phase 2";
+          return false;
+        }
+        if(!cpu.recompiler.holds(idx)) {
+          err = "; stub section was not recompiled in phase 2";
+          return false;
+        }
+        if(cpu.recompiler.allocator.available() >= availBeforePhase2) {
+          err = "; phase 2 did not emit new code into the allocator";
+          return false;
+        }
+      }
+      return true;
+    };
+
+    bool ranA = runOne(false);
+    if(!ranA) {
+      printf("%s: %s (interpreted)%s\n", group, name, err.c_str());
+      failures++;
+      return;
+    }
+    bool ranB = runOne(true);
+    if(!ranB) {
+      printf("%s: %s (recompiled)%s\n", group, name, err.c_str());
+      failures++;
+      return;
+    }
+    std::string found;
+    if(interpreted.r[20] != expectedPhase2R20 || recompiled.r[20] != expectedPhase2R20) {
+      printf("%s: %s phase 2 r20 %08x/%08x, expected %08x\n", group, name,
+        interpreted.r[20], recompiled.r[20], expectedPhase2R20);
+      failures++;
+    } else if(!compare(interpreted, recompiled, found)) {
+      printf("%s: %s differs%s\n", group, name, found.c_str());
+      failures++;
+    }
+  };
+
+  //Debugger RAM-write live invalidation: overwrite word 0 (little-endian bytes) with ADDIU r20, r0, 0x33
+  liveInvalidationCase("debugger RAM write invalidates live compiled block", [&]() -> void {
+    u32 word = ADDIU(20, 0, 0x33);
+    for(u32 b = 0; b < 4; b++) cpu.debugger.memory.ram->write(0x003000 + b, (word >> (b * 8)) & 0xff);
+  }, 0x33);
+
+  //Real DMA::Channel RAM-write live invalidation: CDROM channel 3 (empty FIFO yields 0x0000'0000 = NOP)
+  //writes word 0 through dma/channel.cpp's writeWord(), replacing ADDIU r20, r0, 0x11 with NOP so r20
+  //stays 0x77 in phase 2
+  liveInvalidationCase("DMA channel RAM write invalidates live compiled block", [&]() -> void {
+    auto& ch = dma.channels[3];
+    ch.masterEnable = 1;
+    ch.enable = 1;
+    ch.trigger = 1;
+    ch.direction = 0;
+    ch.decrement = 0;
+    ch.address = 0x003000;
+    ch.length = 1;
+    ch.blocks = 1;
+    ch.synchronization = 0;
+    ch.chopping.enable = 0;
+    ch.state = 0;
+    ch.step();
+  }, 0x77);
+
+  //Round-2 Blocking #1: KSEG0 branch to KSEG1 target T prefetches old T into prefetched[1], then the
+  //delay-slot SW overwrites T in uncached KSEG1 RAM and promotes old T into prefetched[0]. The next
+  //run() compiles new T (0x22) from RAM via compileRead(), so recompilerPrelogue(expectedInstruction)
+  //must detect the mismatch against prefetched[0] (0x11) and run the prefetched word via stepAfterFetch().
+  {
+    checks++;
+    constexpr u32 Target   = 0xa000'3200;
+    constexpr u32 StopAddr = 0x8000'2400;
+    static State recompiled, interpreted;
+    auto runOne = [&](bool recompiledBit) -> bool {
+      powerComponents();
+      cpu.ram.fill(0);
+      std::vector<u32> caller = {
+        LUI(4, 0xa000), ORI(4, 4, 0x3200),     //r4 = KSEG1 target T
+        LUI(5, 0x2414), ORI(5, 5, 0x0022),     //r5 = ADDIU r20, r0, 0x22 (new word)
+        LUI(30, 0x8000), ORI(30, 30, 0x2400),  //r30 = StopAddr
+        JR(4),                                  //prefetches old T (0x11) into prefetched[1]
+        SW(5, 4, 0),                            //delay slot writes new T (0x22) and promotes old T to prefetched[0]
+      };
+      for(u32 n = 0; n < caller.size(); n++) cpu.ram.write<Word>(ProgramBase + n * 4, caller[n]);
+      cpu.ram.write<Word>(Target + 0, ADDIU(20, 0, 0x11));
+      cpu.ram.write<Word>(Target + 4, JR(30));
+      cpu.ram.write<Word>(Target + 8, NOP());
+      cpu.ram.write<Word>(StopAddr + 0, LUI(31, 0xc000));
+      cpu.ram.write<Word>(StopAddr + 4, JR(31));
+      cpu.ram.write<Word>(StopAddr + 8, NOP());
+
+      cpu.ipu.pc = ProgramBase;
+      cpu.ipu.pd = ProgramBase + 4;
+      cpu.recompiler.enabled = recompiledBit;
+      cpu.recompiler.reset();
+      bool stopped = false;
+      for(u32 n = 0; n < 20000; n++) {
+        cpu.main();
+        if(cpu.ipu.pc == Vector) { stopped = true; break; }
+      }
+      capture(recompiledBit ? recompiled : interpreted);
+      return stopped;
+    };
+    bool ranA = runOne(false);
+    bool ranB = runOne(true);
+    std::string found;
+    if(!ranA || !ranB) {
+      printf("%s: prefetched KSEG1 mismatch did not reach stop (%s/%s)\n", group,
+        ranA ? "yes" : "no", ranB ? "yes" : "no");
+      failures++;
+    } else if(cpu.recompiler.allocator.capacity() == cpu.recompiler.allocator.available()) {
+      printf("%s: prefetched KSEG1 mismatch compiled no code\n", group);
+      failures++;
+    } else if(interpreted.r[20] != 0x11 || recompiled.r[20] != 0x11) {
+      printf("%s: prefetched KSEG1 mismatch r20 %08x/%08x, expected 0x11\n", group,
+        interpreted.r[20], recompiled.r[20]);
+      failures++;
+    } else if(!compare(interpreted, recompiled, found)) {
+      printf("%s: prefetched KSEG1 mismatch differs%s\n", group, found.c_str());
+      failures++;
+    }
+  }
+
+  //Round-2 Major #2: KSEG0 BIOS icache line differs from backing BIOS ROM (all zeroes = NOPs).
+  //Phase 1 compiles KSEG0 BIOS (0x9fc0'0000), cache-isolate writeTag/writeData poisons the line with
+  //ADDIU r20, r0, 0x55; JR r30; NOP (clearing compiled sections lazily), and phase 2 executes from
+  //0x9fc0'0000 again. compileRead() must consult icache for KSEG0/KUSEG BIOS regions just like fetch().
+  {
+    checks++;
+    constexpr u32 BiosAddr = 0x9fc0'0000;
+    constexpr u32 StopAddr = 0x8000'2400;
+    static State recompiled, interpreted;
+    std::string err;
+    auto runOne = [&](bool recompiledBit) -> bool {
+      powerComponents();
+      cpu.ram.fill(0);
+      cpu.ram.write<Word>(StopAddr + 0, LUI(31, 0xc000));
+      cpu.ram.write<Word>(StopAddr + 4, JR(31));
+      cpu.ram.write<Word>(StopAddr + 8, NOP());
+
+      cpu.recompiler.enabled = recompiledBit;
+      cpu.recompiler.reset();
+
+      //Phase 1: compile/run 0x9fc0'0000 from zeroed BIOS ROM by placing a return-to-stop only in icache
+      //Wait: first run a short single compiled step via BiosAddr (which fills line 0 with NOPs), then
+      //poison line 0 via writeTag/writeData while sections are live.
+      if(recompiledBit) {
+        auto* code = cpu.recompiler.block(BiosAddr);
+        (void)code;
+        if(cpu.recompiler.sections.empty() || !cpu.recompiler.holds(cpu.recompiler.sectionIndex(BiosAddr))) {
+          err = "; phase 1 did not cache BIOS section";
+          return false;
+        }
+      }
+      cpu.icache.writeTag(BiosAddr, 0x0f);
+      cpu.icache.writeData(BiosAddr + 0, ADDIU(20, 0, 0x55));
+      cpu.icache.writeData(BiosAddr + 4, JR(30));
+      cpu.icache.writeData(BiosAddr + 8, NOP());
+      if(recompiledBit && !cpu.recompiler.sections.empty()) {
+        err = "; icache writeTag/writeData did not clear compiled sections";
+        return false;
+      }
+
+      cpu.ipu.r[20] = 0;
+      cpu.ipu.r[30] = StopAddr;
+      cpu.ipu.pc = BiosAddr;
+      cpu.ipu.pd = BiosAddr + 4;
+      cpu.prefetched[0] = cpu.prefetched[1] = {};
+      bool stopped = false;
+      for(u32 n = 0; n < 20000; n++) {
+        cpu.main();
+        if(cpu.ipu.pc == Vector) { stopped = true; break; }
+      }
+      capture(recompiledBit ? recompiled : interpreted);
+      if(!stopped) {
+        err = "; did not reach stop";
+        return false;
+      }
+      if(recompiledBit && cpu.recompiler.allocator.capacity() == cpu.recompiler.allocator.available()) {
+        err = "; compiled no code";
+        return false;
+      }
+      return true;
+    };
+    bool ranA = runOne(false);
+    if(!ranA) {
+      printf("%s: KSEG0 BIOS icache override (interpreted)%s\n", group, err.c_str());
+      failures++;
+    } else {
+      bool ranB = runOne(true);
+      std::string found;
+      if(!ranB) {
+        printf("%s: KSEG0 BIOS icache override (recompiled)%s\n", group, err.c_str());
+        failures++;
+      } else if(interpreted.r[20] != 0x55 || recompiled.r[20] != 0x55) {
+        printf("%s: KSEG0 BIOS icache override r20 %08x/%08x, expected 0x55\n", group,
+          interpreted.r[20], recompiled.r[20]);
+        failures++;
+      } else if(!compare(interpreted, recompiled, found)) {
+        printf("%s: KSEG0 BIOS icache override differs%s\n", group, found.c_str());
+        failures++;
+      }
+    }
+  }
+
+  //Round-2 Minor #2: instructionsSinceYield preserves overshoot when a compiled block crosses 512.
+  //A 5-instruction prefix ending at a taken branch offsets the straight NOP run so a 256-instruction
+  //block crosses 512 with a nonzero remainder; both runs must finish with identical instructionsSinceYield
+  //and identical architectural state (and total cycleCount(), since synchronize() fires slightly later).
+  {
+    checks++;
+    std::vector<u32> words;
+    words.push_back(ADDIU(1, 0, 1));        //0
+    words.push_back(BEQ(1, 1, 1));          //1 -> word 3
+    words.push_back(NOP());                 //2 delay slot
+    //Now 3 instructions executed before the straight run (3 + 256 + 256 = 515 -> remainder 3!)
+    for(u32 n = 0; n < 512; n++) words.push_back(NOP());
+    words.push_back(ADDIU(20, 0, 0x42));
+    auto full = program(words);
+
+    static State recompiled, interpreted;
+    u64 cyclesA = 0, cyclesB = 0;
+    auto runOne = [&](bool recompiledBit, u64& totalCycles) -> bool {
+      powerComponents();
+      cpu.ram.fill(0);
+      for(u32 n = 0; n < full.size(); n++) cpu.ram.write<Word>(ProgramBase + n * 4, full[n]);
+      cpu.ipu.pc = ProgramBase;
+      cpu.ipu.pd = ProgramBase + 4;
+      cpu.recompiler.enabled = recompiledBit;
+      cpu.recompiler.reset();
+      bool stopped = false;
+      for(u32 n = 0; n < 20000; n++) {
+        cpu.main();
+        if(cpu.ipu.pc == Vector) { stopped = true; break; }
+      }
+      totalCycles = cpu.cycleCount();
+      capture(recompiledBit ? recompiled : interpreted);
+      return stopped;
+    };
+    bool ranA = runOne(false, cyclesA);
+    bool ranB = runOne(true, cyclesB);
+    //Align accruedCycles/cyclesUntilForcedSync only for comparing the architectural state when the
+    //single yield happened 3 instructions later on the recompiler; compare total cycleCount() and
+    //instructionsSinceYield strictly.
+    if(!ranA || !ranB) {
+      printf("%s: instructionsSinceYield overshoot did not reach stop (%s/%s)\n", group,
+        ranA ? "yes" : "no", ranB ? "yes" : "no");
+      failures++;
+    } else if(cpu.recompiler.allocator.capacity() == cpu.recompiler.allocator.available()) {
+      printf("%s: instructionsSinceYield overshoot compiled no code\n", group);
+      failures++;
+    } else if(interpreted.instructionsSinceYield != recompiled.instructionsSinceYield
+           || interpreted.instructionsSinceYield == 0) {
+      printf("%s: instructionsSinceYield overshoot %u vs %u (expected equal and > 0)\n", group,
+        interpreted.instructionsSinceYield, recompiled.instructionsSinceYield);
+      failures++;
+    } else if(cyclesA != cyclesB || interpreted.r[20] != 0x42 || recompiled.r[20] != 0x42) {
+      printf("%s: instructionsSinceYield overshoot cycles %llu vs %llu, r20 %08x/%08x\n", group,
+        (unsigned long long)cyclesA, (unsigned long long)cyclesB, interpreted.r[20], recompiled.r[20]);
+      failures++;
+    }
+  }
+}
+
+}
+
+int main() {
+  setvbuf(stdout, nullptr, _IONBF, 0);
+  if(!loadSystem()) {
+    printf("ps1-recompiler: the core wouldn't load\n");
+    return 1;
+  }
+  groupAluShifts();
+  groupMulDiv();
+  groupBranches();
+  groupLoadHazards();
+  groupSmc();
+  groupExceptions();
+  groupGte();
+  groupSaveState();
+  groupMirroring();
+  groupReviewFixes();
+  if(root) root->unload();
+  root.reset();
+  ares::scheduler.reset();
+  printf("ps1-recompiler: %u checks, %u failed\n", checks, failures);
+  return failures ? 1 : 0;
+}

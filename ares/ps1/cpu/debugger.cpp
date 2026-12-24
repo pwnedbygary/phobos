@@ -5,7 +5,8 @@ auto CPU::Debugger::load(Node::Object parent) -> void {
     return cpu.ram.readByte(address);
   });
   memory.ram->setWrite([&](u32 address, u8 data) -> void {
-    return cpu.ram.writeByte(address, data);
+    cpu.ram.writeByte(address, data);
+    if constexpr(Accuracy::CPU::Recompiler) cpu.recompiler.invalidate(address);  //code compiled from this RAM may be stale (the debugger edits it)
   });
 
   memory.scratchpad = parent->append<Node::Debugger::Memory>("CPU Scratchpad");

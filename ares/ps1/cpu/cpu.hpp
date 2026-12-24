@@ -39,7 +39,26 @@ struct CPU : Thread {
   auto load(Node::Object) -> void;
   auto unload() -> void;
 
+  //recompiler.cpp: the paths CPU::main() runs around each instruction, as single calls, so a compiled
+  //block runs them exactly as the interpreter's loop does. stepOnce() is one whole instruction through
+  //the interpreter; the others are main()'s fetch-and-prologue, its prefetches, and its epilogue. The
+  //ones that answer return u32 (0 or 1), not bool: compiled code compares the return register as a
+  //32-bit word (callf() marks it SLJIT_ARG_TYPE_W), and a bool's upper bits are not guaranteed
+  //zero-extended on the SysV x86-64 / AAPCS64 ABIs, so a 32-bit comparison of a bool could read garbage
+  //above the byte. A nonzero answer means the CPU leaves (main() answers that with the epilogue and a
+  //recompilerPrelogue(expectedInstruction) also returns 2 (prefetched word mismatch or invalidated
+  //during fetch, finished this instruction in the interpreter with the epilogue already run; exit
+  //counted) or 3 (same, and left uncounted). The small wrappers exist so compiled code can call them
+  //through sljit (callf() passes the CPU as `this`).
+  auto recompilerPrelogue(u32 expectedInstruction) -> u32;
+  auto recompilerPrefetch(bool controlFlow) -> u32;
+  auto recompilerEpilogue() -> void;
+  auto recompilerMulDivStall() -> void { mulDivStall(); }
+  auto recompilerRaiseOverflow() -> void { exception.arithmeticOverflow(); }
+
   auto main() -> void;
+  auto stepOnce() -> u32;
+  auto stepAfterFetch(u32 instruction) -> u32;
   auto synchronize() -> void;
   auto resetNextEvent() -> void;
   auto setNextEvent(u32 clocks) -> void;
@@ -268,6 +287,91 @@ struct CPU : Thread {
     u32 lastPC;
     bool active;
   } breakpoint{*this};
+
+  //recompiler.cpp: the recompiler (dynamic recompiler): it translates the R3000A's instructions into the
+  //host's own machine code (ARM64, x86-64, ...) a block at a time, and runs that instead of decoding every
+  //instruction again, which is far faster. A block is the straight run of instructions from an address up
+  //to a branch and its delay slot. Pure integer instructions (ALU, shifts, HI/LO, multiply/divide, branches
+  //and jumps) become native code; every other instruction -- loads and stores, the coprocessors, the GTE,
+  //syscall/break/reserved -- is run through CPU::stepOnce(), the interpreter's own path for one instruction,
+  //and ends the block, so the two always agree and the interpreter stays the reference they are tested
+  //against. It's built on ares's sljit framework (nall/recompiler/generic), as the N64's and PSP's CPUs are.
+  //
+  //Blocks are filed by the memory they start in: the 2 MiB of RAM sectioned by its 2 MiB of storage, and
+  //the 512 KiB of BIOS ROM (immutable: never invalidated). KUSEG, KSEG0, KSEG1 and the RAM's mirrors of
+  //one physical page share a section index but not a fetch behaviour -- KSEG1 bypasses the instruction
+  //cache and the cache tags carry the segment and mirror bits -- so each section records the virtual page
+  //(address & 0xffff'f000) its code was compiled for and is dropped and recompiled when a different one
+  //asks for it. A write to RAM -- by the CPU, by DMA or by the debugger -- drops the section's compiled
+  //code (Recompiler::invalidate()); the instruction cache's line is left untouched, because the
+  //interpreter never drops it on a store either, so the two stay in lockstep on a fetch-store-refetch.
+  struct Recompiler : recompiler::generic {
+    CPU& self;
+    Recompiler(CPU& self) : generic(allocator), self(self) {}
+
+    enum : u32 {
+      SectionSize  = 4_KiB,
+      SectionWords = SectionSize / 4,
+      RamSections  = 2_MiB / SectionSize,     //the RAM's sections, by its 2 MiB of storage
+      SectionCount = 0x2'0000,                //the RAM's sections, plus the BIOS region's index space
+      MaxBlock     = 256,                     //the longest a block may grow
+      CodeMemory   = 16_MiB,                  //how much compiled code may fill before it all goes
+    };
+
+    struct Section {
+      //the 4 KiB virtual page (address & 0xffff'f000) this section's code was compiled for. KUSEG, KSEG0,
+      //KSEG1 and the RAM's mirrors of one physical page share a section index but fetch differently (KSEG1
+      //bypasses the icache; the icache tags carry the segment and mirror bits), so a section compiled for
+      //one virtual page is dropped and recompiled for another rather than letting one view's code leak
+      //into another's.
+      u32 virtualBase = 0;
+      u8* blocks[SectionWords] = {};  //the compiled code starting at each word, or nullptr
+    };
+
+    //The compiled code finds the CPU's state through sljit's saved register S0, which holds the CPU's
+    //address: a field is at that address plus its offset within the CPU.
+    auto field(const void* member) const -> mem {
+      return mem(sreg(0), (const u8*)member - (const u8*)&self);
+    }
+    auto gpr(u32 index) const -> mem { return field(&self.ipu.r[index]); }
+
+    //recompiler.cpp
+    auto reset() -> void;
+    auto invalidate(u32 address) -> void;
+    auto holds(u32 index) const -> bool { return index < sections.size() && sections[index]; }
+    auto sectionIndex(u32 address) const -> u32;
+    auto wordIndex(u32 address) const -> u32;
+    auto compilable(u32 address) const -> bool;
+    auto compileRead(u32 address) const -> u32;
+    auto run() -> u32;
+    auto block(u32 address) -> u8*;
+    auto emit(u32 address) -> u8*;
+
+    //recompiler-ipu.cpp
+    static auto isNative(u32 instruction) -> bool;
+    static auto isBranch(u32 instruction) -> bool;
+    auto emitNative(u32 instruction) -> void;
+    auto emitHelper(u32 count) -> void;
+    auto emitStore(u32 rd, const op_base& value) -> void;
+    auto emitBranch(u32 instruction) -> void;
+    auto emitBranchStore(const op_base& target, const op_base& take) -> void;
+    auto emitOverflowCheck(bool subtract) -> sljit_jump*;
+    auto emitMultiply(u32 instruction, bool isSigned) -> void;
+    auto emitDivide(u32 instruction, bool isSigned) -> void;
+
+    bool enabled = false;       //off until the "Recompiler" option turns it on
+    u32 executed = 0;           //how many instructions the last block ran, for CPU::main()'s yield
+    bool left = false;          //whether the last run left CPU::main() (an exception: it returns to its scheduler)
+    //M1: a queued write or a DMA can drain during a running block's step() and drop the section that
+    //block is in, so the words after the current instruction may be stale. invalidate() sets this when it
+    //drops the active section; the compiled code checks it after each instruction's epilogue and leaves at
+    //the boundary (the instruction counted), so the next run() recompiles from fresh memory -- exactly what
+    //the interpreter, fetching fresh, would do. activeSection is the section the running block is in.
+    u32 activeInvalidated = 0;
+    Section* activeSection = nullptr;
+    bump_allocator allocator;
+    std::vector<std::unique_ptr<Section>> sections;
+  } recompiler{*this};
 
   //serialization.cpp
   auto serialize(serializer&) -> void;
