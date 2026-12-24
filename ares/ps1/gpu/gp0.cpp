@@ -99,7 +99,16 @@ auto GPU::stepFifo() -> void {
 
 auto GPU::finishPendingRender() -> void {
   if(!pendingTextureTiming) return;
-  renderer.synchronize();
+  std::chrono::steady_clock::time_point started;
+  if(unlikely(stats.enabled)) started = std::chrono::steady_clock::now();
+  renderer.synchronize(pendingTextureSequence);
+  if(unlikely(stats.enabled)) {
+    auto finished = std::chrono::steady_clock::now();
+    stats.finishWaitCount.fetch_add(1, std::memory_order_relaxed);
+    stats.finishWaitNs.fetch_add(
+      (u64)std::chrono::duration_cast<std::chrono::nanoseconds>(finished - started).count(),
+      std::memory_order_relaxed);
+  }
   io.pcounter += renderer.textureCycles - textureCyclesAtQueue;
   io.pcounter += (u32)((renderer.textureBlendPixels - textureBlendPixelsAtQueue) * (1.298 - 0.858));
   pendingTextureTiming = false;
@@ -232,33 +241,36 @@ auto GPU::executeGP0(u32 value, bool isThread) -> void {
   //print("* GP0(", hex(command, 2L), ") = ", hex(value, 8L), " [", queue.length, "]\n");
   }
 
-  Render render;
-  render.command = command;
-  render.dithering = io.dithering;
-  render.interlacedRendering = io.verticalResolution && io.interlace && !io.drawToDisplay;
-  render.activeLineLSB = displayLineLSB();
-  render.semiTransparency = io.semiTransparency;
-  render.checkMaskBit = io.checkMaskBit;
-  render.forceMaskBit = io.forceMaskBit;
-  render.drawingAreaOriginX1 = io.drawingAreaOriginX1;
-  render.drawingAreaOriginY1 = io.drawingAreaOriginY1;
-  render.drawingAreaOriginX2 = io.drawingAreaOriginX2;
-  render.drawingAreaOriginY2 = io.drawingAreaOriginY2;
-  render.drawingAreaOffsetX = io.drawingAreaOffsetX;
-  render.drawingAreaOffsetY = io.drawingAreaOffsetY;
-  render.textureDepth = io.textureDepth;
-  render.texturePageBaseX = io.texturePageBaseX << 6;
-  render.texturePageBaseY = io.texturePageBaseY << 8 | io.texturePageBaseY2 << 9;
-  render.texturePaletteX = io.texturePaletteX << 4;
-  render.texturePaletteY = io.texturePaletteY << 0;
-  render.texelMaskX = ~(io.textureWindowMaskX * 8);
-  render.texelMaskY = ~(io.textureWindowMaskY * 8);
-  render.texelOffsetX = (io.textureWindowOffsetX & io.textureWindowMaskX) * 8;
-  render.texelOffsetY = (io.textureWindowOffsetY & io.textureWindowMaskY) * 8;
-  render.textureFlipX = io.textureFlipX;
-  render.textureFlipY = io.textureFlipY;
+  auto snapshotRender = [&](n8 command) -> Render {
+    Render render;
+    render.command = command;
+    render.dithering = io.dithering;
+    render.interlacedRendering = io.verticalResolution && io.interlace && !io.drawToDisplay;
+    render.activeLineLSB = displayLineLSB();
+    render.semiTransparency = io.semiTransparency;
+    render.checkMaskBit = io.checkMaskBit;
+    render.forceMaskBit = io.forceMaskBit;
+    render.drawingAreaOriginX1 = io.drawingAreaOriginX1;
+    render.drawingAreaOriginY1 = io.drawingAreaOriginY1;
+    render.drawingAreaOriginX2 = io.drawingAreaOriginX2;
+    render.drawingAreaOriginY2 = io.drawingAreaOriginY2;
+    render.drawingAreaOffsetX = io.drawingAreaOffsetX;
+    render.drawingAreaOffsetY = io.drawingAreaOffsetY;
+    render.textureDepth = io.textureDepth;
+    render.texturePageBaseX = io.texturePageBaseX << 6;
+    render.texturePageBaseY = io.texturePageBaseY << 8 | io.texturePageBaseY2 << 9;
+    render.texturePaletteX = io.texturePaletteX << 4;
+    render.texturePaletteY = io.texturePaletteY << 0;
+    render.texelMaskX = ~(io.textureWindowMaskX * 8);
+    render.texelMaskY = ~(io.textureWindowMaskY * 8);
+    render.texelOffsetX = (io.textureWindowOffsetX & io.textureWindowMaskX) * 8;
+    render.texelOffsetY = (io.textureWindowOffsetY & io.textureWindowMaskY) * 8;
+    render.textureFlipX = io.textureFlipX;
+    render.textureFlipY = io.textureFlipY;
+    return render;
+  };
 
-  auto setPalette = [&](u32 data) -> void {
+  auto setPalette = [&](u32 data, Render& render) -> void {
     io.texturePaletteX = data >> 16 &  0x3f;
     io.texturePaletteY = data >> 22 & 0x1ff;
 
@@ -288,19 +300,19 @@ auto GPU::executeGP0(u32 value, bool isThread) -> void {
 
   };
 
-  auto applyPageToRender = [&](u32 data) -> void {
+  auto applyPageToRender = [&](u32 data, Render& render) -> void {
     render.texturePageBaseX = (data >> 16 & 15) << 6;
     render.texturePageBaseY = (data >> 20 &  1) << 8 | io.texturePageBaseY2 << 9;
     render.semiTransparency =  data >> 21 &  3;
     render.textureDepth     =  data >> 23 &  3;
   };
 
-  auto setPage = [&](u32 data) -> void {
+  auto setPage = [&](u32 data, Render& render) -> void {
     latchPage(data);
-    applyPageToRender(data);
+    applyPageToRender(data, render);
   };
 
-  auto scheduleRender = [&]() -> void {
+  auto scheduleRender = [&](Render& render) -> void {
     if(fill.active) stepFill(fill.clocks);
     u32 cost = drawCycles(render);
     if(render.command == 0x02 && render.size.w && render.size.h) {
@@ -321,18 +333,21 @@ auto GPU::executeGP0(u32 value, bool isThread) -> void {
       if(textured) {
         //Rendering runs alongside the emulated base draw time. Its counters
         //are read only when the draw engine would otherwise become ready.
+        if(pendingTextureTiming) finishPendingRender();
         textureCyclesAtQueue = renderer.textureCycles;
         textureBlendPixelsAtQueue = renderer.textureBlendPixels;
+        pendingTextureSequence = renderer.queue(render);
         pendingTextureTiming = true;
+      } else {
+        renderer.queue(render);
       }
-      renderer.queue(render);
     }
     io.pcounter += cost;
     if(pendingTextureTiming && io.pcounter == 0) finishPendingRender();
   };
 
-  auto finishRender = [&]() -> void {
-    scheduleRender();
+  auto finishRender = [&](Render& render) -> void {
+    scheduleRender(render);
     queue.reset();
   };
 
@@ -358,9 +373,10 @@ auto GPU::executeGP0(u32 value, bool isThread) -> void {
     u16 y = queue.data[1].bit(16,31) & 0x1ff;
     u16 width  = ((queue.data[2].bit( 0,15) & 0x3ff) + 15) & ~15;
     u16 height =  queue.data[2].bit(16,31) & 0x1ff;
+    Render render = snapshotRender(command);
     render.v0 = Vertex().setColor(queue.data[0]).setPoint(x, y);
     render.size = Size().setSize(width, height);
-    return finishRender();
+    return finishRender(render);
   }
 
   if(command == 0x03) {
@@ -389,32 +405,35 @@ auto GPU::executeGP0(u32 value, bool isThread) -> void {
   //monochrome triangle
   if(command == 0x20 || command == 0x21 || command == 0x22 || command == 0x23) {
     if(queue.write(value) < 4) return;
+    Render render = snapshotRender(command);
     render.v0 = Vertex().setColor(queue.data[0]).setPoint(queue.data[1]);
     render.v1 = Vertex().setColor(queue.data[0]).setPoint(queue.data[2]);
     render.v2 = Vertex().setColor(queue.data[0]).setPoint(queue.data[3]);
-    return finishRender();
+    return finishRender(render);
   }
 
   //textured triangle
   if(command == 0x24 || command == 0x25 || command == 0x26 || command == 0x27) {
     auto length = queue.write(value);
     if(length < 7) return;
+    Render render = snapshotRender(command);
     render.v0 = Vertex().setColor(queue.data[0]).setPoint(queue.data[1]).setTexel(queue.data[2]);
     render.v1 = Vertex().setColor(queue.data[0]).setPoint(queue.data[3]).setTexel(queue.data[4]);
     render.v2 = Vertex().setColor(queue.data[0]).setPoint(queue.data[5]).setTexel(queue.data[6]);
-    setPalette(queue.data[2]);
-    setPage(queue.data[4]);
-    return finishRender();
+    setPalette(queue.data[2], render);
+    setPage(queue.data[4], render);
+    return finishRender(render);
   }
 
   //monochrome quadrilateral
   if(command == 0x28 || command == 0x29 || command == 0x2a || command == 0x2b) {
     if(queue.write(value) < 5) return;
+    Render render = snapshotRender(command);
     render.v0 = Vertex().setColor(queue.data[0]).setPoint(queue.data[1]);
     render.v1 = Vertex().setColor(queue.data[0]).setPoint(queue.data[2]);
     render.v2 = Vertex().setColor(queue.data[0]).setPoint(queue.data[3]);
     render.v3 = Vertex().setColor(queue.data[0]).setPoint(queue.data[4]);
-    return finishRender();
+    return finishRender(render);
   }
 
   //textured quadrilateral
@@ -422,44 +441,48 @@ auto GPU::executeGP0(u32 value, bool isThread) -> void {
     auto length = queue.write(value);
     if(length == 7) latchPage(queue.data[4]);
     if(length < 9) return;
+    Render render = snapshotRender(command);
     render.v0 = Vertex().setColor(queue.data[0]).setPoint(queue.data[1]).setTexel(queue.data[2]);
     render.v1 = Vertex().setColor(queue.data[0]).setPoint(queue.data[3]).setTexel(queue.data[4]);
     render.v2 = Vertex().setColor(queue.data[0]).setPoint(queue.data[5]).setTexel(queue.data[6]);
     render.v3 = Vertex().setColor(queue.data[0]).setPoint(queue.data[7]).setTexel(queue.data[8]);
-    setPalette(queue.data[2]);
-    applyPageToRender(queue.data[4]);
-    return finishRender();
+    setPalette(queue.data[2], render);
+    applyPageToRender(queue.data[4], render);
+    return finishRender(render);
   }
 
   //shaded triangle
   if(command == 0x30 || command == 0x31 || command == 0x32 || command == 0x33) {
     if(queue.write(value) < 6) return;
+    Render render = snapshotRender(command);
     render.v0 = Vertex().setColor(queue.data[0]).setPoint(queue.data[1]);
     render.v1 = Vertex().setColor(queue.data[2]).setPoint(queue.data[3]);
     render.v2 = Vertex().setColor(queue.data[4]).setPoint(queue.data[5]);
-    return finishRender();
+    return finishRender(render);
   }
 
   //shaded textured triangle
   if(command == 0x34 || command == 0x35 || command == 0x36 || command == 0x37) {
     auto length = queue.write(value);
     if(length < 9) return;
+    Render render = snapshotRender(command);
     render.v0 = Vertex().setColor(queue.data[0]).setPoint(queue.data[1]).setTexel(queue.data[2]);
     render.v1 = Vertex().setColor(queue.data[3]).setPoint(queue.data[4]).setTexel(queue.data[5]);
     render.v2 = Vertex().setColor(queue.data[6]).setPoint(queue.data[7]).setTexel(queue.data[8]);
-    setPalette(queue.data[2]);
-    setPage(queue.data[5]);
-    return finishRender();
+    setPalette(queue.data[2], render);
+    setPage(queue.data[5], render);
+    return finishRender(render);
   }
 
   //shaded quadrilateral
   if(command == 0x38 || command == 0x39 || command == 0x3a || command == 0x3b) {
     if(queue.write(value) < 8) return;
+    Render render = snapshotRender(command);
     render.v0 = Vertex().setColor(queue.data[0]).setPoint(queue.data[1]);
     render.v1 = Vertex().setColor(queue.data[2]).setPoint(queue.data[3]);
     render.v2 = Vertex().setColor(queue.data[4]).setPoint(queue.data[5]);
     render.v3 = Vertex().setColor(queue.data[6]).setPoint(queue.data[7]);
-    return finishRender();
+    return finishRender(render);
   }
 
   //shaded textured quadrilateral
@@ -467,13 +490,14 @@ auto GPU::executeGP0(u32 value, bool isThread) -> void {
     auto length = queue.write(value);
     if(length == 9) latchPage(queue.data[5]);
     if(length < 12) return;
+    Render render = snapshotRender(command);
     render.v0 = Vertex().setColor(queue.data[ 0]).setPoint(queue.data[ 1]).setTexel(queue.data[ 2]);
     render.v1 = Vertex().setColor(queue.data[ 3]).setPoint(queue.data[ 4]).setTexel(queue.data[ 5]);
     render.v2 = Vertex().setColor(queue.data[ 6]).setPoint(queue.data[ 7]).setTexel(queue.data[ 8]);
     render.v3 = Vertex().setColor(queue.data[ 9]).setPoint(queue.data[10]).setTexel(queue.data[11]);
-    setPalette(queue.data[2]);
-    applyPageToRender(queue.data[5]);
-    return finishRender();
+    setPalette(queue.data[2], render);
+    applyPageToRender(queue.data[5], render);
+    return finishRender(render);
   }
 
   //lines:
@@ -485,9 +509,10 @@ auto GPU::executeGP0(u32 value, bool isThread) -> void {
   if(command == 0x40 || command == 0x41 || command == 0x42 || command == 0x43
   || command == 0x44 || command == 0x45 || command == 0x46 || command == 0x47) {
     if(queue.write(value) < 3) return;
+    Render render = snapshotRender(command);
     render.v0 = Vertex().setColor(queue.data[0]).setPoint(queue.data[1]);
     render.v1 = Vertex().setColor(queue.data[0]).setPoint(queue.data[2]);
-    return finishRender();
+    return finishRender(render);
   }
 
   //monochrome poly-line
@@ -500,9 +525,10 @@ auto GPU::executeGP0(u32 value, bool isThread) -> void {
     io.polylineActive = 1;
     auto length = queue.write(value);
     if(length < 3) return;
+    Render render = snapshotRender(command);
     render.v0 = Vertex().setColor(queue.data[0]).setPoint(queue.data[1]);
     render.v1 = Vertex().setColor(queue.data[0]).setPoint(queue.data[2]);
-    scheduleRender();
+    scheduleRender(render);
     queue.data[1] = queue.data[2];
     queue.length = 2;
     queue.counterX++;
@@ -513,9 +539,10 @@ auto GPU::executeGP0(u32 value, bool isThread) -> void {
   if(command == 0x50 || command == 0x51 || command == 0x52 || command == 0x53
   || command == 0x54 || command == 0x55 || command == 0x56 || command == 0x57) {
     if(queue.write(value) < 4) return;
+    Render render = snapshotRender(command);
     render.v0 = Vertex().setColor(queue.data[0]).setPoint(queue.data[1]);
     render.v1 = Vertex().setColor(queue.data[2]).setPoint(queue.data[3]);
-    return finishRender();
+    return finishRender(render);
   }
 
   //shaded poly-line
@@ -528,9 +555,10 @@ auto GPU::executeGP0(u32 value, bool isThread) -> void {
     io.polylineActive = 1;
     auto length = queue.write(value);
     if(length < 4) return;
+    Render render = snapshotRender(command);
     render.v0 = Vertex().setColor(queue.data[0]).setPoint(queue.data[1]);
     render.v1 = Vertex().setColor(queue.data[2]).setPoint(queue.data[3]);
-    scheduleRender();
+    scheduleRender(render);
     queue.data[0] = queue.data[2];
     queue.data[1] = queue.data[3];
     queue.length = 2;
@@ -547,69 +575,77 @@ auto GPU::executeGP0(u32 value, bool isThread) -> void {
   //monochrome rectangle (variable size)
   if(command == 0x60 || command == 0x61 || command == 0x62 || command == 0x63) {
     if(queue.write(value) < 3) return;
+    Render render = snapshotRender(command);
     render.v0 = Vertex().setColor(queue.data[0]).setPoint(queue.data[1]);
     render.size = Size().setSize(queue.data[2]);
-    return finishRender();
+    return finishRender(render);
   }
 
   //textured rectangle (variable size)
   if(command == 0x64 || command == 0x65 || command == 0x66 || command == 0x67) {
     if(queue.write(value) < 4) return;
+    Render render = snapshotRender(command);
     render.v0 = Vertex().setColor(queue.data[0]).setPoint(queue.data[1]).setTexel(queue.data[2]);
     render.size = Size().setSize(queue.data[3]);
-    setPalette(queue.data[2]);
-    return finishRender();
+    setPalette(queue.data[2], render);
+    return finishRender(render);
   }
 
   //monochrome rectangle (1x1 size)
   if(command == 0x68 || command == 0x69 || command == 0x6a || command == 0x6b) {
     if(queue.write(value) < 2) return;
+    Render render = snapshotRender(command);
     render.v0 = Vertex().setColor(queue.data[0]).setPoint(queue.data[1]);
     render.size = Size().setSize(1, 1);
-    return finishRender();
+    return finishRender(render);
   }
 
   //textured rectangle (1x1 size)
   if(command == 0x6c || command == 0x6d || command == 0x6e || command == 0x6f) {
     if(queue.write(value) < 3) return;
+    Render render = snapshotRender(command);
     render.v0 = Vertex().setColor(queue.data[0]).setPoint(queue.data[1]).setTexel(queue.data[2]);
     render.size = Size().setSize(1, 1);
-    setPalette(queue.data[2]);
-    return finishRender();
+    setPalette(queue.data[2], render);
+    return finishRender(render);
   }
 
   //monochrome rectangle (8x8 size)
   if(command == 0x70 || command == 0x71 || command == 0x72 || command == 0x73) {
     if(queue.write(value) < 2) return;
+    Render render = snapshotRender(command);
     render.v0 = Vertex().setColor(queue.data[0]).setPoint(queue.data[1]);
     render.size = Size().setSize(8, 8);
-    return finishRender();
+    return finishRender(render);
   }
 
   //textured rectangle (8x8 size)
   if(command == 0x74 || command == 0x75 || command == 0x76 || command == 0x77) {
     if(queue.write(value) < 3) return;
+    Render render = snapshotRender(command);
     render.v0 = Vertex().setColor(queue.data[0]).setPoint(queue.data[1]).setTexel(queue.data[2]);
     render.size = Size().setSize(8, 8);
-    setPalette(queue.data[2]);
-    return finishRender();
+    setPalette(queue.data[2], render);
+    return finishRender(render);
   }
 
   //monochrome rectangle (16x16 size)
   if(command == 0x78 || command == 0x79 || command == 0x7a || command == 0x7b) {
     if(queue.write(value) < 2) return;
+    Render render = snapshotRender(command);
     render.v0 = Vertex().setColor(queue.data[0]).setPoint(queue.data[1]);
     render.size = Size().setSize(16, 16);
-    return finishRender();
+    return finishRender(render);
   }
 
   //textured rectangle (16x16 size)
   if(command == 0x7c || command == 0x7d || command == 0x7e || command == 0x7f) {
     if(queue.write(value) < 3) return;
+    Render render = snapshotRender(command);
     render.v0 = Vertex().setColor(queue.data[0]).setPoint(queue.data[1]).setTexel(queue.data[2]);
     render.size = Size().setSize(16, 16);
-    setPalette(queue.data[2]);
-    return finishRender();
+    setPalette(queue.data[2], render);
+    return finishRender(render);
   }
 
   //copy rectangle (VRAM to VRAM)
@@ -776,19 +812,40 @@ auto GPU::flushUploadRow(u32 count) -> void {
 }
 
 auto GPU::stepFill(u32 clocks) -> void {
+  if(unlikely(stats.enabled)) {
+    stats.stepFillCalls.fetch_add(1, std::memory_order_relaxed);
+    if(fill.active) {
+      u32 active = fill.clocks > fill.elapsed ? fill.clocks - fill.elapsed : 0;
+      stats.fillActiveClocks.fetch_add(min(clocks, active), std::memory_order_relaxed);
+    }
+  }
   if(!fill.active) return;
   fill.elapsed = min(fill.clocks, fill.elapsed + min(clocks, fill.clocks));
   u32 target = (u64)fill.width * fill.height * fill.elapsed / fill.clocks;
   vram.mutex.lock();
 
   u32 written = fill.written;
-  if(written < target) {
+  if(written < target && fill.width) {
     u32 x = written % fill.width;
     u32 y = written / fill.width;
     do {
-      if(!fill.restricted || ((fill.y + y) & 1) != fill.parity) vram2D[(fill.y + y) & 511][(fill.x + x) & 1023] = fill.color;
-      written++;
-      if(++x == fill.width) { x = 0; y++; }
+      u32 remaining = target - written;
+      u32 rowRemaining = fill.width - x;
+      u32 count = min(remaining, rowRemaining);
+      if(!fill.restricted || ((fill.y + y) & 1) != fill.parity) {
+        u16* row = vram2D[(fill.y + y) & 511];
+        u32 vx = (fill.x + x) & 1023;
+        if(vx + count <= 1024) {
+          memory::fill<u16>(row + vx, count, (u16)fill.color);
+        } else {
+          u32 first = 1024 - vx;
+          memory::fill<u16>(row + vx, first, (u16)fill.color);
+          memory::fill<u16>(row, count - first, (u16)fill.color);
+        }
+      }
+      written += count;
+      x += count;
+      if(x == fill.width) { x = 0; y++; }
     } while(written < target);
     fill.written = written;
   }

@@ -4000,6 +4000,16 @@ else if (port->type() == "Keyboard") {
     } else if (identifiedSystem == "Famicom") {
       success = ::ares::Famicom::load(root, getRegion("[Nintendo] Famicom (NTSC-U)", "[Nintendo] Famicom (NTSC-J)", "[Nintendo] Famicom (PAL)"));
     } else if (identifiedSystem == "PlayStation") {
+      #if defined(__ANDROID__)
+      // (A measurement property, set over adb as a game starts: debug.phobos.ps1.gpustats (1: the GPU's statistics
+      // counters to the log, for frame-time work). A desktop has no adb, and no properties.)
+      char setting[PROP_VALUE_MAX] = {};
+      if(__system_property_get("debug.phobos.ps1.gpustats", setting) > 0 && setting[0] && setting[0] != '0') {
+        setenv("PHOBOS_PS1_GPU_STATS", "1", 1);
+        redirectCoreStderr();
+        LOGI("PS1: the GPU's statistics counters on (debug.phobos.ps1.gpustats)");
+      }
+      #endif
       success = ::ares::PlayStation::load(root, getRegion("[Sony] PlayStation (NTSC-U)", "[Sony] PlayStation (NTSC-J)", "[Sony] PlayStation (PAL)"));
     } else if (identifiedSystem == "PlayStation Portable") {
       // A PSP emulation thread an unload left stuck inside root->run() (in a GPU driver call) is joined first, as an

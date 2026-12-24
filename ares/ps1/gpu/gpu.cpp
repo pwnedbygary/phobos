@@ -1,10 +1,58 @@
 #include <ps1/ps1.hpp>
 #include <array>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <thread>
 
 namespace ares::PlayStation {
 
 GPU gpu;
 GPU::Color GPU::Color::table[65536];
+
+auto GPU::Stats::reset() -> void {
+  finishWaitCount.store(0, std::memory_order_relaxed);
+  finishWaitNs.store(0, std::memory_order_relaxed);
+  syncWaitCount.store(0, std::memory_order_relaxed);
+  syncWaitNs.store(0, std::memory_order_relaxed);
+  syncSpins.store(0, std::memory_order_relaxed);
+  syncSleeps.store(0, std::memory_order_relaxed);
+  rendererIdleSpins.store(0, std::memory_order_relaxed);
+  rendererIdleSleeps.store(0, std::memory_order_relaxed);
+  fillActiveClocks.store(0, std::memory_order_relaxed);
+  stepFillCalls.store(0, std::memory_order_relaxed);
+  mainInnerIterations.store(0, std::memory_order_relaxed);
+  threadSyncRounds.store(0, std::memory_order_relaxed);
+  dmaCanSkipWaitCalls.store(0, std::memory_order_relaxed);
+  queueFullWaits.store(0, std::memory_order_relaxed);
+  lastReportClock.store(0, std::memory_order_relaxed);
+}
+
+auto GPU::Stats::report(const char* reason) -> void {
+  auto get = [](const std::atomic<u64>& counter) -> u64 {
+    return counter.load(std::memory_order_relaxed);
+  };
+  std::fprintf(stderr,
+    "PHOBOS_PS1_GPU_STATS%s%s: finishWaits=%llu finishWaitNs=%llu syncWaits=%llu syncWaitNs=%llu "
+    "syncSpins=%llu syncSleeps=%llu rendererIdleSpins=%llu rendererSleeps=%llu fillActiveClocks=%llu "
+    "stepFillCalls=%llu mainInnerIterations=%llu threadSyncRounds=%llu dmaCanSkipWait=%llu "
+    "queueFullWaits=%llu\n",
+    reason ? " " : "", reason ? reason : "",
+    (unsigned long long)get(finishWaitCount),
+    (unsigned long long)get(finishWaitNs),
+    (unsigned long long)get(syncWaitCount),
+    (unsigned long long)get(syncWaitNs),
+    (unsigned long long)get(syncSpins),
+    (unsigned long long)get(syncSleeps),
+    (unsigned long long)get(rendererIdleSpins),
+    (unsigned long long)get(rendererIdleSleeps),
+    (unsigned long long)get(fillActiveClocks),
+    (unsigned long long)get(stepFillCalls),
+    (unsigned long long)get(mainInnerIterations),
+    (unsigned long long)get(threadSyncRounds),
+    (unsigned long long)get(dmaCanSkipWaitCalls),
+    (unsigned long long)get(queueFullWaits));
+}
 
 #include "io.cpp"
 #include "gp0.cpp"
@@ -47,6 +95,7 @@ auto GPU::load(Node::Object parent) -> void {
 }
 
 auto GPU::unload() -> void {
+  if(stats.enabled) stats.report("final");
   renderer.kill();
   debugger = {};
   vram.reset();
@@ -123,8 +172,24 @@ auto GPU::frame() -> void {
 
 auto GPU::step(u32 clocks) -> void {
   static constexpr u32 SyncQuantum = 128;
+  const bool statsEnabled = stats.enabled;
+  if(unlikely(statsEnabled)) {
+    const u64 now = clock();
+    const u64 last = stats.lastReportClock.load(std::memory_order_relaxed);
+    if(now < last) {
+      stats.lastReportClock.store(now, std::memory_order_relaxed);
+    } else if(now - last >= Thread::Second) {
+      stats.lastReportClock.store(now, std::memory_order_relaxed);
+      stats.report("periodic");
+    }
+  }
+
   bool timerDotclock = timer.timers[0].clock == 1;
-  bool needsPixelStepping = timerDotclock || scanout.lineVisible || io.dividerClocks;
+  const bool needsPixelStepping = timerDotclock || scanout.lineVisible || io.dividerClocks;
+  const u64 gpuScalar = scalar();
+  const bool lineVisible = scanout.lineVisible;
+  const bool scanoutAccurate = scanout.accurate;
+  const u32 hblankClock = io.hblankClock;
 
   auto advanceCounter = [](i32& counter, u32 stepClocks, u32 div) -> void {
     if(div == 0) return;
@@ -149,11 +214,12 @@ auto GPU::step(u32 clocks) -> void {
     u32 syncClocks = 0;
     bool skipDMAWait = false;
     while(clocks) {
+      if(unlikely(statsEnabled)) stats.mainInnerIterations.fetch_add(1, std::memory_order_relaxed);
       timerDotclock = timer.timers[0].clock == 1;
-      bool stableSpan = scanout.lineVisible && !io.dividerClocks
-        && (scanout.displayCountLatched || (!scanout.accurate && !timerDotclock));
+      bool stableSpan = lineVisible && !io.dividerClocks
+        && (scanout.displayCountLatched || (!scanoutAccurate && !timerDotclock));
       u32 stepClocks = clocks;
-      if(scanout.lineVisible) {
+      if(lineVisible) {
         if(!syncClocks) {
           skipDMAWait = dma.canSkipWait();
           u64 dmaDeadline = skipDMAWait ? cpu.clock() : dma.clock();
@@ -161,10 +227,10 @@ auto GPU::step(u32 clocks) -> void {
           syncClocks = 1;
           if(deadline >= clock()) {
             u64 delta = deadline - clock();
-            if(delta >= (u64)clocks * scalar()) {
+            if(delta >= (u64)clocks * gpuScalar) {
               syncClocks = clocks;
             } else {
-              syncClocks = (u32)(delta / scalar()) + 1;
+              syncClocks = (u32)(delta / gpuScalar) + 1;
             }
           }
         }
@@ -174,7 +240,8 @@ auto GPU::step(u32 clocks) -> void {
           stepClocks = min(stepClocks, start > io.hcounter ? start - io.hcounter : 1u);
         }
       }
-      if(io.dividerClocks || fill.active || (io.pcounter == 0 && (latch.ready || !fifo.empty()))) stepClocks = 1;
+      if(io.dividerClocks || (fill.active && lineVisible && scanoutAccurate)
+      || (io.pcounter == 0 && (latch.ready || !fifo.empty()))) stepClocks = 1;
       if(io.pcounter > 0) stepClocks = min<u32>(stepClocks, (u32)io.pcounter);
       if(!io.dividerClocks && !stableSpan) {
         u32 div = dotclockDivider();
@@ -184,13 +251,13 @@ auto GPU::step(u32 clocks) -> void {
         u32 displayMatch = io.dotcounter < (s32)div ? div - io.dotcounter : 16 - io.dotcounter + div;
         stepClocks = min(stepClocks, displayMatch);
       }
-      if(!io.hblankFired && io.hcounter < io.hblankClock) stepClocks = min(stepClocks, io.hblankClock - io.hcounter);
+      if(!io.hblankFired && io.hcounter < hblankClock) stepClocks = min(stepClocks, hblankClock - io.hcounter);
 
       clocks -= stepClocks;
       if(stableSpan) {
         u32 div = dotclockDivider();
         if(!div) div = 1;
-        if(scanout.accurate) {
+        if(scanoutAccurate) {
           u32 first = io.dotcounter < (s32)div ? div - io.dotcounter : 16 - io.dotcounter + div;
           u32 end = io.hcounter + stepClocks;
           for(u32 edge = io.hcounter + first; edge <= end; edge += div) scanout.pixel(edge);
@@ -208,7 +275,7 @@ auto GPU::step(u32 clocks) -> void {
         io.dotcounter = (io.dotcounter + stepClocks) & 15;
         io.timerDotcounter = (io.timerDotcounter + stepClocks) & 15;
 
-        if(scanout.lineVisible) scanout.clock(io.hcounter + stepClocks);
+        if(lineVisible) scanout.clock(io.hcounter + stepClocks);
 
         u32 displayDiv = dotclockDivider();
         if(displayDiv == 0) displayDiv = 1;
@@ -216,7 +283,7 @@ auto GPU::step(u32 clocks) -> void {
         if(io.dotcounter == (s32)displayDiv) {
           u32 pixelClock = io.hcounter + stepClocks;
           io.dotcounter = 0;
-          if(scanout.lineVisible && scanout.accurate) scanout.pixel(pixelClock);
+          if(lineVisible && scanoutAccurate) scanout.pixel(pixelClock);
         }
 
         u32 timerDiv = dotclockDivider();
@@ -238,21 +305,23 @@ auto GPU::step(u32 clocks) -> void {
       if(unlikely(fill.active)) stepFill(stepClocks);
       Thread::step(stepClocks);
 
-      if(scanout.lineVisible) dma.skipBusWait(clock(), skipDMAWait);
+      if(lineVisible) dma.skipBusWait(clock(), skipDMAWait);
       io.pcounter -= stepClocks;
       if(io.pcounter < 0) io.pcounter = 0;
       if(io.pcounter == 0) finishPendingRender();
       if(io.pcounter == 0 && (latch.ready || !fifo.empty())) {
         stepFifo();
-        if(scanout.lineVisible) syncClocks = stepClocks;
+        if(lineVisible) syncClocks = stepClocks;
       }
       u32 hcounter = io.hcounter;
-      if(scanout.lineVisible) {
+      if(lineVisible) {
         syncClocks -= stepClocks;
         if(!syncClocks) {
+          if(unlikely(statsEnabled)) stats.threadSyncRounds.fetch_add(1, std::memory_order_relaxed);
           Thread::synchronize();
         }
       } else {
+        if(unlikely(statsEnabled)) stats.threadSyncRounds.fetch_add(1, std::memory_order_relaxed);
         Thread::synchronize();
       }
       if(unlikely(io.hcounter != hcounter)) return;
@@ -260,18 +329,18 @@ auto GPU::step(u32 clocks) -> void {
     return;
   }
 
+  u32 dotDiv = dotclockDivider();
+  if(!dotDiv) dotDiv = 1;
   while(clocks) {
+    if(unlikely(statsEnabled)) stats.mainInnerIterations.fetch_add(1, std::memory_order_relaxed);
     if(io.dividerClocks) { step(clocks); return; }
     u32 stepClocks = min<u32>(clocks, SyncQuantum);
     if(io.pcounter > 0) stepClocks = min<u32>(stepClocks, (u32)io.pcounter);
-    if(!io.hblankFired && io.hcounter + stepClocks > io.hblankClock) stepClocks = io.hblankClock - io.hcounter;
+    if(!io.hblankFired && io.hcounter + stepClocks > hblankClock) stepClocks = hblankClock - io.hcounter;
     clocks -= stepClocks;
 
-    u32 displayDiv = dotclockDivider();
-    advanceCounter(io.dotcounter, stepClocks, displayDiv);
-
-    u32 timerDiv = dotclockDivider();
-    advanceCounter(io.timerDotcounter, stepClocks, timerDiv);
+    advanceCounter(io.dotcounter, stepClocks, dotDiv);
+    advanceCounter(io.timerDotcounter, stepClocks, dotDiv);
 
     io.hcounter += stepClocks;
 
@@ -287,6 +356,7 @@ auto GPU::step(u32 clocks) -> void {
     if(io.pcounter == 0) finishPendingRender();
     if(io.pcounter == 0 && (latch.ready || !fifo.empty())) stepFifo();
     u32 hcounter = io.hcounter;
+    if(unlikely(statsEnabled)) stats.threadSyncRounds.fetch_add(1, std::memory_order_relaxed);
     Thread::synchronize();
     if(unlikely(io.hcounter != hcounter)) return;
   }
@@ -308,6 +378,7 @@ auto GPU::power(bool reset) -> void {
   display.previous.height = 0;
   io = {};
   pendingTextureTiming = false;
+  pendingTextureSequence = 0;
   fill = {};
   fifo = {};
   ingress = {};
@@ -316,7 +387,7 @@ auto GPU::power(bool reset) -> void {
   queue.gp1 = {};
 
   frame();
-  renderer.power();
+  renderer.power(true);
   invalidateCache();
   scanout.power();
 }

@@ -843,31 +843,81 @@ auto GPU::Render::execute() -> void {
   }
 }
 
-auto GPU::Renderer::queue(Render& render) -> void {
+static auto completedAtLeast(u32 completed, u32 target) -> bool {
+  return s32(completed - target) >= 0;
+}
+
+auto GPU::Renderer::queue(Render& render) -> u32 {
   if constexpr(Accuracy::GPU::Threaded) {
-    fifo.await_write(render);
-    workSequence.fetch_add(1, std::memory_order_seq_cst);
+    if(unlikely(!fifo.write(render))) {
+      if(unlikely(self.stats.enabled)) self.stats.queueFullWaits.fetch_add(1, std::memory_order_relaxed);
+      do { std::this_thread::yield(); } while(!fifo.write(render));
+    }
+    u32 sequence = workSequence.fetch_add(1, std::memory_order_seq_cst) + 1;
     if(sleeping.load(std::memory_order_seq_cst)) workSequence.notify_one();
+    return sequence;
   } else if constexpr(true) {
     render.execute();
+    return 0;
   }
+  return 0;
 }
 
 auto GPU::Renderer::synchronize() -> void {
+  synchronize(workSequence.load(std::memory_order_acquire));
+}
+
+auto GPU::Renderer::synchronize(u32 target) -> void {
   if constexpr(Accuracy::GPU::Threaded) {
-    u32 target = workSequence.load(std::memory_order_acquire);
-    while(completedSequence.load(std::memory_order_acquire) != target) spinloop();
+    static constexpr u32 SpinLimit = 128;
+    const bool statsEnabled = self.stats.enabled;
+    std::chrono::steady_clock::time_point started;
+    if(unlikely(statsEnabled)) started = std::chrono::steady_clock::now();
+    auto recordStats = [&](u32 spins) -> void {
+      if(unlikely(!statsEnabled)) return;
+      if(spins) self.stats.syncSpins.fetch_add(spins, std::memory_order_relaxed);
+      auto finished = std::chrono::steady_clock::now();
+      self.stats.syncWaitCount.fetch_add(1, std::memory_order_relaxed);
+      self.stats.syncWaitNs.fetch_add(
+        (u64)std::chrono::duration_cast<std::chrono::nanoseconds>(finished - started).count(),
+        std::memory_order_relaxed);
+    };
+
+    for(u32 spins = 0; spins < SpinLimit; spins++) {
+      if(completedAtLeast(completedSequence.load(std::memory_order_acquire), target)) {
+        recordStats(spins);
+        return;
+      }
+      spinloop();
+    }
+
+    waiters.fetch_add(1, std::memory_order_seq_cst);
+    while(true) {
+      u32 current = completedSequence.load(std::memory_order_seq_cst);
+      if(completedAtLeast(current, target)) break;
+      if(unlikely(statsEnabled)) self.stats.syncSleeps.fetch_add(1, std::memory_order_relaxed);
+      completedSequence.wait(current, std::memory_order_seq_cst);
+    }
+    waiters.fetch_sub(1, std::memory_order_release);
+    recordStats(SpinLimit);
   }
 }
 
 auto GPU::Renderer::main(uintptr_t) -> void {
   thread::setName("ps1-gpu-render");
+  static constexpr u32 IdleSpinLimit = 128;
+  const bool statsEnabled = self.stats.enabled;
   while(true) {
-    for(u32 spins = 0; spins < 4096 && fifo.empty(); spins++) spinloop();
+    u32 spins = 0;
+    for(; spins < IdleSpinLimit && fifo.empty(); spins++) spinloop();
+    if(unlikely(statsEnabled)) self.stats.rendererIdleSpins.fetch_add(spins, std::memory_order_relaxed);
     while(fifo.empty()) {
       u32 sequence = workSequence.load(std::memory_order_acquire);
       sleeping.store(true, std::memory_order_seq_cst);
-      if(fifo.empty()) workSequence.wait(sequence, std::memory_order_acquire);
+      if(fifo.empty()) {
+        if(unlikely(statsEnabled)) self.stats.rendererIdleSleeps.fetch_add(1, std::memory_order_relaxed);
+        workSequence.wait(sequence, std::memory_order_acquire);
+      }
       sleeping.store(false, std::memory_order_relaxed);
     }
     self.vram.mutex.lock();
@@ -878,14 +928,19 @@ auto GPU::Renderer::main(uintptr_t) -> void {
       if(render.command == 0x100) {
         terminate = true;
         processed++;
+        completedSequence.fetch_add(1, std::memory_order_release);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if(waiters.load(std::memory_order_relaxed) != 0) completedSequence.notify_all();
         break;
       }
       render.execute();
       processed++;
+      completedSequence.fetch_add(1, std::memory_order_release);
+      std::atomic_thread_fence(std::memory_order_seq_cst);
+      if(waiters.load(std::memory_order_relaxed) != 0) completedSequence.notify_all();
     } while(processed < 64 && !fifo.empty());
     self.vram.mutex.unlock();
-    completedSequence.fetch_add(processed, std::memory_order_release);
-    if(terminate) thread::exit();
+    if(terminate) return;
   }
 }
 
@@ -898,12 +953,19 @@ auto GPU::Renderer::kill() -> void {
   }
 }
 
-auto GPU::Renderer::power() -> void {
+auto GPU::Renderer::power(bool resetStats) -> void {
   if constexpr(Accuracy::GPU::Threaded) {
     kill();
+    if(resetStats) {
+      const char* statsSetting = std::getenv("PHOBOS_PS1_GPU_STATS");
+      self.stats.enabled = statsSetting && statsSetting[0] && statsSetting[0] != '0';
+      self.stats.reset();
+    }
     fifo.flush();
     workSequence = 0;
     completedSequence = 0;
+    waiters = 0;
+    sleeping = false;
     handle = thread::create(std::bind_front(&GPU::Renderer::main, &self.renderer));
   }
 }
