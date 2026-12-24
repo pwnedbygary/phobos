@@ -81,6 +81,41 @@ auto CPU::recompilerPrefetch(bool controlFlow) -> u32 {
   return false;
 }
 
+//main()'s path from fetch through prefetch(false) combined into one call for non-control-flow
+//instructions in the slow body. Return codes match recompilerPrelogue(): 0 = continue to native body;
+//1 = exception after fetch or prefetch (caller runs recompilerEpilogue() and exits uncounted);
+//2 = mismatch/invalidation finished by stepAfterFetch() (exit counted); 3 = same, left uncounted.
+auto CPU::recompilerPreloguePlain(u32 expectedInstruction) -> u32 {
+  u32 status = recompilerPrelogue(expectedInstruction);
+  if(unlikely(status)) return status;
+  if(prefetched[1].address == ipu.pd) prefetched[0] = prefetched[1];
+  else fetchAhead(ipu.pd, prefetched[0]);
+  fetchAhead(ipu.pd + 4, prefetched[1]);
+  if(unlikely(exception())) return 1;
+  return 0;
+}
+
+//Slow-body fallback helpers for LB/LBU/LH/LHU/LW and SB/SH/SW. Match interpreter-ipu.cpp verbatim:
+//note LB/LBU intentionally call load() even if read<Byte>() raised (e.g., breakpoint/bus error), whereas
+//LH/LHU/LW skip load() when exception() is set.
+template<u32 Size, bool Signed>
+auto CPU::recompilerRead(u32 rt, u32 address) -> void {
+  ++recompiler.nativeLoadStores;
+  u32 data = read<Size>(address);
+  if constexpr(Size != Byte) {
+    if(unlikely(exception())) return;
+  }
+  if constexpr(Size == Byte) data = Signed ? (u32)s8(data) : (u32)u8(data);
+  if constexpr(Size == Half) data = Signed ? (u32)s16(data) : (u32)u16(data);
+  load(ipu.r[rt], data);
+}
+
+template<u32 Size>
+auto CPU::recompilerWrite(u32 address, u32 data) -> void {
+  ++recompiler.nativeLoadStores;
+  write<Size>(address, data);
+}
+
 //main()'s instruction epilogue, as one call: the program counters move on, the delay slots and the
 //GTE's pending writes are processed, r0 is zeroed, and a pending interrupt or exception is taken.
 auto CPU::recompilerEpilogue() -> void {
@@ -153,10 +188,14 @@ auto CPU::recompilerFastQuiescent() -> u32 {
 auto CPU::Recompiler::reset() -> void {
   clearSections();
   fastStore = false;
+  fastLoadValue = 0;
   fastBlocksExecuted = 0;
   fastOverflowExits = 0;
   fastTargetBailouts = 0;
   fastIdleExits = 0;
+  fastScratchpadOps = 0;
+  fastMemBailouts = 0;
+  nativeLoadStores = 0;
   if(!enabled) return;
   if(!allocator) allocator.resize(CodeMemory, bump_allocator::executable);
   if(!allocator) {
@@ -434,6 +473,13 @@ auto CPU::Recompiler::emit(u32 address, u8*& fastBody) -> u8* {
     return phys == 0x80 || phys == 0xa0 || phys == 0xb0 || phys == 0xc0;
   };
   bool fastEligible = fastK >= 1;
+  u32 cyclesAt[MaxBlock + 1] = {};
+  for(u32 i = 0; i < fastK; i++) {
+    cyclesAt[i + 1] = cyclesAt[i] + 1 + (isStore(instrs[i].word) ? 1 : 0);
+    //Loads into r0 are rare; exclude them from fast blocks to avoid r0 load-delay-slot edge cases.
+    if(isLoad(instrs[i].word) && (instrs[i].word >> 16 & 31) == 0) fastEligible = false;
+  }
+  u32 fastCycles = cyclesAt[fastK];
   u32 fallthrough = address + fastK * 4;   //the static nextPC: A_k, the address after the fast block
   bool dynamicTarget = false;              //the branch target comes from a register (jr/jalr), not an immediate
   u32 staticTarget = 0;
@@ -550,11 +596,11 @@ auto CPU::Recompiler::emit(u32 address, u8*& fastBody) -> u8* {
       field(&self.prefetched[1].instruction).fst, field(&self.prefetched[1].instruction).snd,
       imm(ins1).fst, imm(ins1).snd));
 
-    //cyclesUntilForcedSync (s32) must be strictly greater than the block's length, so the batched
-    //`cyclesUntilForcedSync -= K` never reaches zero and calls resetNextEvent()/synchronize() mid-block
+    //cyclesUntilForcedSync (s32) must be strictly greater than the block's total cycle cost (fastK plus
+    //+1 per scratchpad store), so batched cycle accounting never crosses a forced-sync boundary mid-block
     guardFail.push_back(sljit_emit_cmp(compiler, SLJIT_SIG_LESS_EQUAL | SLJIT_32,
       field(&self.cyclesUntilForcedSync).fst, field(&self.cyclesUntilForcedSync).snd,
-      imm((sljit_sw)(s32)fastK).fst, imm((sljit_sw)(s32)fastK).snd));
+      imm((sljit_sw)(s32)fastCycles).fst, imm((sljit_sw)(s32)fastCycles).snd));
 
     //every fetchAhead the block would run must be a one-cycle icache hit, never fetchSlow()'s bus
     //transaction: the straight-run lookahead words A_2 .. A_{k+1}, or for a branch block the prefix's
@@ -611,27 +657,149 @@ auto CPU::Recompiler::emit(u32 address, u8*& fastBody) -> u8* {
     fails.push_back(cmp32_jump(reg(2), imm(0), flag_eq));
   };
 
-  //The fast body's per-instruction overflow exits: the jump to each, and the instruction's index.
-  struct FastOverflow { sljit_jump* jump; u32 index; };
+  //The fast body's per-instruction overflow and memory-bailout exits, plus static load-delay tracking.
+  struct FastOverflow { sljit_jump* jump; u32 index; u32 prevPendingLoad; };
+  struct FastMemBail { std::vector<sljit_jump*> jumps; u32 index; u32 prevPendingLoad; };
   std::vector<FastOverflow> overflowExits;
+  std::vector<FastMemBail> memBails;
+  u32 pendingLoadReg = 0;
+
+  auto emitCommitPendingLoad = [&](u32 regIdx) -> void {
+    if(!regIdx) return;
+    mov32(reg(0), field(&self.recompiler.fastLoadValue));
+    mov32(gpr(regIdx), reg(0));
+  };
+
+  auto emitMaterializePendingLoad = [&](u32 regIdx) -> void {
+    if(!regIdx) return;
+    lea(reg(1), sreg(0), (const u8*)&self.ipu.r[regIdx] - (const u8*)&self);
+    mov64(field(&self.delay.load[0].target), reg(1));
+    mov32(reg(0), field(&self.recompiler.fastLoadValue));
+    mov32(field(&self.delay.load[0].source), reg(0));
+    mov32_u8(field(&self.delay.loadPending), imm(1));
+  };
 
   //One fast instruction: its prologue (the pipeline register an overflow's trigger() reads for
-  //coprocessorError, so it must hold this instruction before the body), its body (emitNative, register
-  //writes in the fast form), and -- when it can overflow -- the jump to its overflow exit, collected.
+  //coprocessorError, so it must hold this instruction before the body), its body (inline scratchpad
+  //load/store with memBail fallback, or emitNative in fastStore form), its overflow check, and
+  //compile-time static load-delay slot commit/override tracking.
   auto emitFastInstruction = [&](u32 i, bool collectOverflow) -> void {
     const Instr& in = instrs[i];
+    u32 word = in.word;
+    u32 prevPendingLoad = pendingLoadReg;
     mov32(field(&self.pipeline.address), imm(in.address));
-    mov32(field(&self.pipeline.instruction), imm(in.word));
+    mov32(field(&self.pipeline.instruction), imm(word));
+
+    if(isLoad(word)) {
+      u32 opcode = word >> 26;
+      u32 rs = word >> 21 & 31;
+      u32 rt = word >> 16 & 31;
+      s16 imm16 = s16(word);
+      u32 size = (opcode == 0x20 || opcode == 0x24) ? Byte : (opcode == 0x21 || opcode == 0x25) ? Half : Word;
+      bool isSigned = (opcode == 0x20 || opcode == 0x21 || opcode == 0x23);
+
+      std::vector<sljit_jump*> bails;
+      mov32(reg(0), gpr(rs));
+      add32(reg(0), reg(0), imm(imm16));
+      mov32(reg(1), reg(0));
+      and32(reg(1), reg(1), imm(0x7fff'fc00));
+      bails.push_back(cmp32_jump(reg(1), imm(0x1f80'0000), flag_ne));
+      if(size == Half) {
+        mov32(reg(1), reg(0));
+        and32(reg(1), reg(1), imm(1));
+        bails.push_back(cmp32_jump(reg(1), imm(0), flag_ne));
+      } else if(size == Word) {
+        mov32(reg(1), reg(0));
+        and32(reg(1), reg(1), imm(3));
+        bails.push_back(cmp32_jump(reg(1), imm(0), flag_ne));
+      }
+      memBails.push_back({std::move(bails), i, prevPendingLoad});
+
+      //Match beginBusTransaction(): clear onDieHalf unconditionally on every scratchpad read.
+      static_assert(sizeof(self.onDieHalf) == 1);
+      mov32_u8(field(&self.onDieHalf), imm(0));
+      and32(reg(1), reg(0), imm(0x3ff));
+      mov64_u32(reg(1), reg(1));
+      mov64(reg(2), field(&self.scratchpad.data));
+      add64(reg(2), reg(2), reg(1));
+      if(size == Byte) {
+        if(isSigned) mov32_s8(reg(0), mem(reg(2), 0));
+        else         mov32_u8(reg(0), mem(reg(2), 0));
+      } else if(size == Half) {
+        if(isSigned) mov32_s16(reg(0), mem(reg(2), 0));
+        else         mov32_u16(reg(0), mem(reg(2), 0));
+      } else {
+        mov32(reg(0), mem(reg(2), 0));
+      }
+      mov64(reg(1), field(&self.recompiler.fastScratchpadOps));
+      add64(reg(1), reg(1), imm(1));
+      mov64(field(&self.recompiler.fastScratchpadOps), reg(1));
+      if(prevPendingLoad && prevPendingLoad != rt) {
+        mov32(reg(1), field(&self.recompiler.fastLoadValue));
+        mov32(gpr(prevPendingLoad), reg(1));
+      }
+      mov32(field(&self.recompiler.fastLoadValue), reg(0));
+      pendingLoadReg = rt;
+      return;
+    }
+
+    if(isStore(word)) {
+      u32 opcode = word >> 26;
+      u32 rs = word >> 21 & 31;
+      u32 rt = word >> 16 & 31;
+      s16 imm16 = s16(word);
+      u32 size = opcode == 0x28 ? Byte : opcode == 0x29 ? Half : Word;
+
+      std::vector<sljit_jump*> bails;
+      mov32(reg(0), gpr(rs));
+      add32(reg(0), reg(0), imm(imm16));
+      mov32(reg(1), reg(0));
+      and32(reg(1), reg(1), imm(0x7fff'fc00));
+      bails.push_back(cmp32_jump(reg(1), imm(0x1f80'0000), flag_ne));
+      if(size == Half) {
+        mov32(reg(1), reg(0));
+        and32(reg(1), reg(1), imm(1));
+        bails.push_back(cmp32_jump(reg(1), imm(0), flag_ne));
+      } else if(size == Word) {
+        mov32(reg(1), reg(0));
+        and32(reg(1), reg(1), imm(3));
+        bails.push_back(cmp32_jump(reg(1), imm(0), flag_ne));
+      }
+      memBails.push_back({std::move(bails), i, prevPendingLoad});
+
+      and32(reg(1), reg(0), imm(0x3ff));
+      mov64_u32(reg(1), reg(1));
+      mov64(reg(2), field(&self.scratchpad.data));
+      add64(reg(2), reg(2), reg(1));
+      mov32(reg(0), gpr(rt));
+      if(size == Byte)      mov32_u8(mem(reg(2), 0), reg(0));
+      else if(size == Half) mov32_u16(mem(reg(2), 0), reg(0));
+      else                  mov32(mem(reg(2), 0), reg(0));
+      mov32(field(&self.ioPoll.address), imm(0));
+      mov32(field(&self.ioPoll.pc), imm(0));
+      mov32(field(&self.ioPoll.count), imm(0));
+      mov64(reg(1), field(&self.recompiler.fastScratchpadOps));
+      add64(reg(1), reg(1), imm(1));
+      mov64(field(&self.recompiler.fastScratchpadOps), reg(1));
+      emitCommitPendingLoad(prevPendingLoad);
+      pendingLoadReg = 0;
+      return;
+    }
+
     fastStore = true;
-    emitNative(in.word);
+    emitNative(word);
     fastStore = false;
     if(collectOverflow) {
-      u32 opcode = in.word >> 26, funct = in.word & 0x3f;
+      u32 opcode = word >> 26, funct = word & 0x3f;
       if(opcode == 0x08 || (opcode == 0 && (funct == 0x20 || funct == 0x22))) {  //addi, add, sub
         mov32_u8(reg(0), field(&self.exception.triggered));
-        overflowExits.push_back({cmp32_jump(reg(0), imm(0), flag_ne), i});
+        overflowExits.push_back({cmp32_jump(reg(0), imm(0), flag_ne), i, prevPendingLoad});
       }
     }
+    if(prevPendingLoad && nativeDestReg(word) != prevPendingLoad) {
+      emitCommitPendingLoad(prevPendingLoad);
+    }
+    pendingLoadReg = 0;
   };
 
   //One fast instruction's epilogue mirror: instructionEpilogue() moves ipu.pb <- pc, ipu.pc <- pd and
@@ -655,7 +823,7 @@ auto CPU::Recompiler::emit(u32 address, u8*& fastBody) -> u8* {
   //The branch and its delay slot. The target and whether it takes are computed and recorded in
   //delay.branch[1] first, so the target's line can be checked before the link register -- which for
   //JALR rd == rs or BLTZAL/BGEZAL rs == 31 is also the branch's input -- is written.
-  u32 branchAddress = 0, delayAddress = 0, branchLink = 0;
+  u32 branchAddress = 0, delayAddress = 0, branchLink = 0, branchPrevPendingLoad = 0;
   std::vector<sljit_jump*> targetFails;
   std::vector<sljit_jump*> idleExitJumps;
   sljit_label* targetBadLabel = nullptr;
@@ -663,6 +831,7 @@ auto CPU::Recompiler::emit(u32 address, u8*& fastBody) -> u8* {
     branchAddress = instrs[fastBranch].address;
     delayAddress = instrs[fastBranch + 1].address;
     u32 branchWord = instrs[fastBranch].word;
+    branchPrevPendingLoad = pendingLoadReg;
 
     mov32(field(&self.pipeline.address), imm(branchAddress));
     mov32(field(&self.pipeline.instruction), imm(branchWord));
@@ -687,6 +856,10 @@ auto CPU::Recompiler::emit(u32 address, u8*& fastBody) -> u8* {
       add32(reg(2), reg(2), imm(4));
       fastStore = true; emitStoreFast(branchLink, reg(2)); fastStore = false;
     }
+    if(branchPrevPendingLoad && branchPrevPendingLoad != branchLink) {
+      emitCommitPendingLoad(branchPrevPendingLoad);
+    }
+    pendingLoadReg = 0;
 
     //the branch's epilogue mirror: pb/pc/pd move on, then processDelayBranch(). delay.branch[0] is empty
     //here, so there is no idle check; a taken branch points pd at its target; the shift moves
@@ -773,59 +946,63 @@ auto CPU::Recompiler::emit(u32 address, u8*& fastBody) -> u8* {
     mov64(reg(0), field(&self.recompiler.fastOverflowExits));
     add64(reg(0), reg(0), imm(1));
     mov64(field(&self.recompiler.fastOverflowExits), reg(0));
+    emitMaterializePendingLoad(fo.prevPendingLoad);
     callf(&CPU::recompilerEpilogue);
-    u32 cycles = fo.index + 1;
+    u32 cycles = cyclesAt[fo.index + 1];
     mov32(reg(0), field(&self.accruedCycles)); add32(reg(0), reg(0), imm(cycles));
     mov32(field(&self.accruedCycles), reg(0));
     mov32(reg(0), field(&self.cyclesUntilForcedSync)); sub32(reg(0), reg(0), imm(cycles));
     mov32(field(&self.cyclesUntilForcedSync), reg(0));
-    mov32(reg(0), sreg(1)); add32(reg(0), reg(0), imm(cycles));
+    mov32(reg(0), sreg(1)); add32(reg(0), reg(0), imm(fo.index + 1));
     mov32(field(&self.recompiler.executed), reg(0));
     jumpEpilog();
   }
 
   //The block's normal exit, reached by falling through the last instruction's epilogue mirror. It banks the
-  //block's K cycles and count and zeroes r0 as the interpreter's epilogue does. The program counters and
-  //the pipeline already hold the exit state (the mirrors set them), so the only stores are the prefetched
-  //words -- read from the live instruction cache -- and the count, and those are made on the leave path
-  //alone, so a chained hop stores nothing at all and the target's own epilogue mirror has already left its
-  //program counters and pipeline ready for it.
-  mov32(reg(0), field(&self.accruedCycles)); add32(reg(0), reg(0), imm(fastK));
+  //block's fastCycles and fastK count and zeroes r0 as the interpreter's epilogue does. When the final
+  //instruction was a load (pendingLoadReg != 0), materialize delay.load[0] and exit via leaveLabel so
+  //run() lets the next instruction consume the pending load delay slot instead of tail-chaining.
+  mov32(reg(0), field(&self.accruedCycles)); add32(reg(0), reg(0), imm(fastCycles));
   mov32(field(&self.accruedCycles), reg(0));
-  mov32(reg(0), field(&self.cyclesUntilForcedSync)); sub32(reg(0), reg(0), imm(fastK));
+  mov32(reg(0), field(&self.cyclesUntilForcedSync)); sub32(reg(0), reg(0), imm(fastCycles));
   mov32(field(&self.cyclesUntilForcedSync), reg(0));
   add32(sreg(1), sreg(1), imm(fastK));                                   //S1 += K
   mov32(field(&self.ipu.r[0]), imm(0));
 
-  //tail-chain while the run is under its yield budget; otherwise leave to run()
   std::vector<sljit_jump*> chainLeave;
-  chainLeave.push_back(cmp32_jump(sreg(1), sreg(2), flag_uge));          //S1 >= S2 -> leave
-  //the next program counter is where the mirrors left ipu.pc; find its fast block in the section table
-  mov32(reg(0), field(&self.ipu.pc));                                    //R0 = nextPC
-  mov32(reg(1), reg(0)); and32(reg(1), reg(1), imm(0x1f'ffff)); lshr32(reg(1), reg(1), imm(12));
-  mov64(reg(2), field(&self.recompiler.sectionTableData));               //R2 = the Section* array
-  shl32(reg(3), reg(1), imm(3)); mov64_u32(reg(3), reg(3));              //R3 = index * 8
-  add64(reg(2), reg(2), reg(3));
-  mov64(reg(2), mem(reg(2), 0));                                         //R2 = sectionTable[index]
-  chainLeave.push_back(sljit_emit_cmp(compiler, SLJIT_EQUAL,
-    reg(2).fst, reg(2).snd, SLJIT_IMM, 0));                              //no section -> leave (64-bit)
-  //the section must be the one this nextPC's virtual page was compiled for (B4's mirror guard)
-  mov32(reg(3), reg(0)); and32(reg(3), reg(3), imm(0xffff'f000));
-  {
-    constexpr sljit_s32 vbAt = (sljit_s32)offsetof(Section, virtualBase);
-    constexpr sljit_s32 fbAt = (sljit_s32)offsetof(Section, fastBodies);
-    chainLeave.push_back(cmp32_jump(mem(reg(2), vbAt), reg(3), flag_ne)); //virtualBase mismatch -> leave
-    //fastBodies[word], word = ((nextPC & 0x1f'ffff) >> 2) & (SectionWords - 1)
-    mov32(reg(3), reg(0)); and32(reg(3), reg(3), imm(0x1f'ffff)); lshr32(reg(3), reg(3), imm(2));
-    and32(reg(3), reg(3), imm(SectionWords - 1));
-    shl32(reg(0), reg(3), imm(3)); mov64_u32(reg(0), reg(0));            //R0 = word * 8
-    add64(reg(2), reg(2), imm(fbAt));
-    add64(reg(2), reg(2), reg(0));
-    mov64(reg(0), mem(reg(2), 0));                                        //R0 = fastBodies[word]
+  if(pendingLoadReg) {
+    emitMaterializePendingLoad(pendingLoadReg);
+    chainLeave.push_back(jump());
+  } else {
+    //tail-chain while the run is under its yield budget; otherwise leave to run()
+    chainLeave.push_back(cmp32_jump(sreg(1), sreg(2), flag_uge));        //S1 >= S2 -> leave
+    //the next program counter is where the mirrors left ipu.pc; find its fast block in the section table
+    mov32(reg(0), field(&self.ipu.pc));                                  //R0 = nextPC
+    mov32(reg(1), reg(0)); and32(reg(1), reg(1), imm(0x1f'ffff)); lshr32(reg(1), reg(1), imm(12));
+    mov64(reg(2), field(&self.recompiler.sectionTableData));             //R2 = the Section* array
+    shl32(reg(3), reg(1), imm(3)); mov64_u32(reg(3), reg(3));            //R3 = index * 8
+    add64(reg(2), reg(2), reg(3));
+    mov64(reg(2), mem(reg(2), 0));                                       //R2 = sectionTable[index]
+    chainLeave.push_back(sljit_emit_cmp(compiler, SLJIT_EQUAL,
+      reg(2).fst, reg(2).snd, SLJIT_IMM, 0));                            //no section -> leave (64-bit)
+    //the section must be the one this nextPC's virtual page was compiled for (B4's mirror guard)
+    mov32(reg(3), reg(0)); and32(reg(3), reg(3), imm(0xffff'f000));
+    {
+      constexpr sljit_s32 vbAt = (sljit_s32)offsetof(Section, virtualBase);
+      constexpr sljit_s32 fbAt = (sljit_s32)offsetof(Section, fastBodies);
+      chainLeave.push_back(cmp32_jump(mem(reg(2), vbAt), reg(3), flag_ne)); //virtualBase mismatch -> leave
+      //fastBodies[word], word = ((nextPC & 0x1f'ffff) >> 2) & (SectionWords - 1)
+      mov32(reg(3), reg(0)); and32(reg(3), reg(3), imm(0x1f'ffff)); lshr32(reg(3), reg(3), imm(2));
+      and32(reg(3), reg(3), imm(SectionWords - 1));
+      shl32(reg(0), reg(3), imm(3)); mov64_u32(reg(0), reg(0));          //R0 = word * 8
+      add64(reg(2), reg(2), imm(fbAt));
+      add64(reg(2), reg(2), reg(0));
+      mov64(reg(0), mem(reg(2), 0));                                      //R0 = fastBodies[word]
+    }
+    chainLeave.push_back(sljit_emit_cmp(compiler, SLJIT_EQUAL,
+      reg(0).fst, reg(0).snd, SLJIT_IMM, 0));                            //no fast body -> leave (64-bit)
+    sljit_emit_ijump(compiler, SLJIT_JUMP, SLJIT_R0, 0);                 //tail-jump to it
   }
-  chainLeave.push_back(sljit_emit_cmp(compiler, SLJIT_EQUAL,
-    reg(0).fst, reg(0).snd, SLJIT_IMM, 0));                              //no fast body -> leave (64-bit)
-  sljit_emit_ijump(compiler, SLJIT_JUMP, SLJIT_R0, 0);                   //tail-jump to it
 
   //the leave path: store the prefetched words the next block or run() reads, and the count
   auto leaveLabel = sljit_emit_label(compiler);
@@ -845,9 +1022,9 @@ auto CPU::Recompiler::emit(u32 address, u8*& fastBody) -> u8* {
   if(!idleExitJumps.empty()) {
     auto idleExitLabel = sljit_emit_label(compiler);
     for(auto j : idleExitJumps) sljit_set_label(j, idleExitLabel);
-    mov32(reg(0), field(&self.accruedCycles)); add32(reg(0), reg(0), imm(fastK));
+    mov32(reg(0), field(&self.accruedCycles)); add32(reg(0), reg(0), imm(fastCycles));
     mov32(field(&self.accruedCycles), reg(0));
-    mov32(reg(0), field(&self.cyclesUntilForcedSync)); sub32(reg(0), reg(0), imm(fastK));
+    mov32(reg(0), field(&self.cyclesUntilForcedSync)); sub32(reg(0), reg(0), imm(fastCycles));
     mov32(field(&self.cyclesUntilForcedSync), reg(0));
     add32(sreg(1), sreg(1), imm(fastK));
     callf(&CPU::recompilerIdleIfSelfBranch);
@@ -878,9 +1055,10 @@ auto CPU::Recompiler::emit(u32 address, u8*& fastBody) -> u8* {
     mov32(field(&self.delay.branch[1].address), imm(0));
     mov32_u8(field(&self.delay.branchPending), imm(0));
     u32 committed = fastK - 2;
-    mov32(reg(0), field(&self.accruedCycles)); add32(reg(0), reg(0), imm(committed));
+    u32 committedCycles = cyclesAt[committed];
+    mov32(reg(0), field(&self.accruedCycles)); add32(reg(0), reg(0), imm(committedCycles));
     mov32(field(&self.accruedCycles), reg(0));
-    mov32(reg(0), field(&self.cyclesUntilForcedSync)); sub32(reg(0), reg(0), imm(committed));
+    mov32(reg(0), field(&self.cyclesUntilForcedSync)); sub32(reg(0), reg(0), imm(committedCycles));
     mov32(field(&self.cyclesUntilForcedSync), reg(0));
     mov32(field(&self.prefetched[0].address), imm(instrs[fastBranch].address));
     mov32(field(&self.prefetched[0].instruction), imm(instrs[fastBranch].word));
@@ -891,7 +1069,42 @@ auto CPU::Recompiler::emit(u32 address, u8*& fastBody) -> u8* {
     guardFail.push_back(jump());                                         //nothing counted -> the slow body
     setLabel(progressed);
     mov32(field(&self.recompiler.executed), reg(0));
+    emitMaterializePendingLoad(branchPrevPendingLoad);
     jumpEpilog();
+  }
+
+  //Memory-bailout exits: when a fast-block load or store sees a non-scratchpad or misaligned address.
+  //Before mutating any state for instruction i, bank cyclesAt[i], materialize any live pending load
+  //from i - 1, populate prefetched[0..1] (reading ipu.pd from live icache so delay-slot bailouts work
+  //identically), and leave counted (never returning executed == 0 && !left).
+  std::vector<sljit_jump*> memBailAtZeroChained;
+  for(auto& mb : memBails) {
+    auto label = sljit_emit_label(compiler);
+    for(auto j : mb.jumps) sljit_set_label(j, label);
+    mov64(reg(0), field(&self.recompiler.fastMemBailouts));
+    add64(reg(0), reg(0), imm(1));
+    mov64(field(&self.recompiler.fastMemBailouts), reg(0));
+    if(mb.index == 0) {
+      memBailAtZeroChained.push_back(cmp32_jump(sreg(1), imm(0), flag_ne));
+      guardFail.push_back(jump());
+    } else {
+      u32 cycles = cyclesAt[mb.index];
+      mov32(reg(0), field(&self.accruedCycles)); add32(reg(0), reg(0), imm(cycles));
+      mov32(field(&self.accruedCycles), reg(0));
+      mov32(reg(0), field(&self.cyclesUntilForcedSync)); sub32(reg(0), reg(0), imm(cycles));
+      mov32(field(&self.cyclesUntilForcedSync), reg(0));
+      emitMaterializePendingLoad(mb.prevPendingLoad);
+      mov32(field(&self.ipu.r[0]), imm(0));
+      mov32(field(&self.prefetched[0].address), imm(instrs[mb.index].address));
+      mov32(field(&self.prefetched[0].instruction), imm(instrs[mb.index].word));
+      mov32(reg(0), field(&self.ipu.pd));
+      readIcacheWord();
+      mov32(field(&self.prefetched[1].address), field(&self.ipu.pd));
+      mov32(field(&self.prefetched[1].instruction), reg(1));
+      mov32(reg(0), sreg(1)); add32(reg(0), reg(0), imm(mb.index));
+      mov32(field(&self.recompiler.executed), reg(0));
+      jumpEpilog();
+    }
   }
 
   //--- the chained entry: another fast block, or this block's own back-edge, tail-jumps here ---
@@ -908,7 +1121,7 @@ auto CPU::Recompiler::emit(u32 address, u8*& fastBody) -> u8* {
     reg(0).fst, reg(0).snd, sreg(2).fst, sreg(2).snd));
   chainFail.push_back(sljit_emit_cmp(compiler, SLJIT_SIG_LESS_EQUAL | SLJIT_32,
     field(&self.cyclesUntilForcedSync).fst, field(&self.cyclesUntilForcedSync).snd,
-    imm((sljit_sw)(s32)fastK).fst, imm((sljit_sw)(s32)fastK).snd));
+    imm((sljit_sw)(s32)fastCycles).fst, imm((sljit_sw)(s32)fastCycles).snd));
   for(u32 i = lookaheadFrom; i <= lookaheadTo; i++) {
     u32 a = i < fastK ? instrs[i].address : fallthrough + (i - fastK) * 4;
     lineValid(a, chainFail);
@@ -918,6 +1131,7 @@ auto CPU::Recompiler::emit(u32 address, u8*& fastBody) -> u8* {
 
   auto bailLabel = sljit_emit_label(compiler);
   for(auto j : chainFail) sljit_set_label(j, bailLabel);
+  for(auto j : memBailAtZeroChained) sljit_set_label(j, bailLabel);
   mov32(field(&self.prefetched[0].address), imm(instrs[0].address));
   mov32(field(&self.prefetched[0].instruction), imm(instrs[0].word));
   mov32(field(&self.prefetched[1].address), imm(instrs[0].address + 4));
@@ -948,12 +1162,51 @@ auto CPU::Recompiler::emit(u32 address, u8*& fastBody) -> u8* {
     exits.back().redirected.push_back(sljit_emit_cmp(compiler, SLJIT_EQUAL | SLJIT_32, SLJIT_RETURN_REG, 0, SLJIT_IMM, 2));
     exits.back().uncountedDone.push_back(sljit_emit_cmp(compiler, SLJIT_EQUAL | SLJIT_32, SLJIT_RETURN_REG, 0, SLJIT_IMM, 3));
   };
+  auto beginPlainInstruction = [&](u32 expectedInstruction) -> void {
+    exits.push_back(Exit{});
+    callf(&CPU::recompilerPreloguePlain, imm(sljit_sw(expectedInstruction)));
+    exits.back().uncounted.push_back(sljit_emit_cmp(compiler, SLJIT_EQUAL | SLJIT_32, SLJIT_RETURN_REG, 0, SLJIT_IMM, 1));
+    exits.back().redirected.push_back(sljit_emit_cmp(compiler, SLJIT_EQUAL | SLJIT_32, SLJIT_RETURN_REG, 0, SLJIT_IMM, 2));
+    exits.back().uncountedDone.push_back(sljit_emit_cmp(compiler, SLJIT_EQUAL | SLJIT_32, SLJIT_RETURN_REG, 0, SLJIT_IMM, 3));
+  };
   auto prefetch = [&](bool controlFlow) -> void {
     callf(&CPU::recompilerPrefetch, imm(sljit_sw(controlFlow ? 1 : 0)));
     exits.back().uncounted.push_back(sljit_emit_cmp(compiler, SLJIT_NOT_EQUAL | SLJIT_32, SLJIT_RETURN_REG, 0, SLJIT_IMM, 0));
   };
-  auto endInstruction = [&](bool goesOn, u32 instructionAddress, u32 stepIndex) -> void {
+  auto emitFastSlowEpilogue = [&]() -> void {
+    static_assert(sizeof(self.scc.cause.interruptPending) == 1);
+    static_assert(sizeof(self.scc.status.interruptMask) == 1);
+    static_assert(sizeof(self.exception.triggered) == 1);
+    static_assert(sizeof(self.gte.latch.active) == 1);
+    std::vector<sljit_jump*> slow;
+    mov32_u8(reg(0), field(&self.delay.loadPending));
+    slow.push_back(cmp32_jump(reg(0), imm(0), flag_ne));
+    mov32_u8(reg(0), field(&self.delay.branchPending));
+    slow.push_back(cmp32_jump(reg(0), imm(0), flag_ne));
+    mov32_u8(reg(0), field(&self.gtePending.count));
+    slow.push_back(cmp32_jump(reg(0), imm(0), flag_ne));
+    mov32_u8(reg(0), field(&self.gte.latch.active));
+    slow.push_back(cmp32_jump(reg(0), imm(0), flag_ne));
+    mov32_u8(reg(0), field(&self.exception.triggered));
+    slow.push_back(cmp32_jump(reg(0), imm(0), flag_ne));
+    mov32_u8(reg(0), field(&self.scc.cause.interruptPending));
+    mov32_u8(reg(1), field(&self.scc.status.interruptMask));
+    and32(reg(0), reg(0), reg(1));
+    slow.push_back(cmp32_jump(reg(0), imm(0), flag_ne));
+    mov32(reg(0), field(&self.ipu.pc));
+    mov32(field(&self.ipu.pb), reg(0));
+    mov32(reg(0), field(&self.ipu.pd));
+    mov32(field(&self.ipu.pc), reg(0));
+    add32(reg(0), reg(0), imm(4));
+    mov32(field(&self.ipu.pd), reg(0));
+    mov32(field(&self.ipu.r[0]), imm(0));
+    auto done = jump();
+    for(auto j : slow) setLabel(j);
     callf(&CPU::recompilerEpilogue);
+    setLabel(done);
+  };
+  auto endInstruction = [&](bool goesOn, u32 instructionAddress, u32 stepIndex) -> void {
+    emitFastSlowEpilogue();
     exits.back().redirected.push_back(sljit_emit_cmp(compiler, SLJIT_NOT_EQUAL | SLJIT_32,
       field(&activeInvalidated).fst, field(&activeInvalidated).snd, SLJIT_IMM, 0));
     if(!goesOn) return;
@@ -981,8 +1234,7 @@ auto CPU::Recompiler::emit(u32 address, u8*& fastBody) -> u8* {
       bool slotCompilable = ((slot & (SectionSize - 1)) != 0) && compilable(slot);
       u32 slotInstruction = slotCompilable ? compileRead(slot) : 0;
       if(slotCompilable && isNative(slotInstruction) && !isBranch(slotInstruction)) {
-        beginInstruction(slotInstruction);
-        prefetch(false);
+        beginPlainInstruction(slotInstruction);
         emitNative(slotInstruction);
         endInstruction(false, slot, count);
         count++;
@@ -1000,8 +1252,7 @@ auto CPU::Recompiler::emit(u32 address, u8*& fastBody) -> u8* {
     }
 
     if(isNative(instruction)) {
-      beginInstruction(instruction);
-      prefetch(false);
+      beginPlainInstruction(instruction);
       emitNative(instruction);
       endInstruction(true, address, count);
       count++;

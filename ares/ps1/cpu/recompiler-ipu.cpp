@@ -35,9 +35,44 @@ auto CPU::Recompiler::isNative(u32 instruction) -> bool {
   case 0x02: case 0x03:                                                //j, jal
   case 0x04: case 0x05: case 0x06: case 0x07:                          //beq, bne, blez, bgtz
   case 0x08: case 0x09: case 0x0a: case 0x0b: case 0x0c: case 0x0d: case 0x0e: case 0x0f:
-    return true;                                                       //the immediates, lui
+  case 0x20: case 0x21: case 0x23: case 0x24: case 0x25:               //lb, lh, lw, lbu, lhu
+  case 0x28: case 0x29: case 0x2b:                                     //sb, sh, sw
+    return true;                                                       //the immediates, lui, basic loads/stores
   }
   return false;
+}
+
+auto CPU::Recompiler::isLoad(u32 instruction) -> bool {
+  switch(instruction >> 26) {
+  case 0x20: case 0x21: case 0x23: case 0x24: case 0x25: return true;  //lb, lh, lw, lbu, lhu
+  }
+  return false;
+}
+
+auto CPU::Recompiler::isStore(u32 instruction) -> bool {
+  switch(instruction >> 26) {
+  case 0x28: case 0x29: case 0x2b: return true;                        //sb, sh, sw
+  }
+  return false;
+}
+
+//The GPR written directly by a non-branch, non-load native instruction (0 for none or r0).
+auto CPU::Recompiler::nativeDestReg(u32 instruction) -> u32 {
+  u32 opcode = instruction >> 26;
+  if(opcode == 0x00) {
+    u32 funct = instruction & 0x3f;
+    switch(funct) {
+    case 0x00: case 0x02: case 0x03: case 0x04: case 0x06: case 0x07:  //shifts
+    case 0x10: case 0x12:                                              //mfhi, mflo
+    case 0x20: case 0x21: case 0x22: case 0x23:                        //add, addu, sub, subu
+    case 0x24: case 0x25: case 0x26: case 0x27:                        //and, or, xor, nor
+    case 0x2a: case 0x2b:                                              //slt, sltu
+      return instruction >> 11 & 31;
+    }
+    return 0;
+  }
+  if(opcode >= 0x08 && opcode <= 0x0f) return instruction >> 16 & 31;  //immediates, lui
+  return 0;
 }
 
 //The instructions that change where the CPU goes after their delay slot: the blocks end at them.
@@ -352,7 +387,172 @@ auto CPU::Recompiler::emitNative(u32 instruction) -> void {
     emitStore(rt, reg(0));
     return;
   }
+  case 0x20: case 0x21: case 0x23: case 0x24: case 0x25: {  //LB, LH, LW, LBU, LHU
+    if(!fastStore) emitLoadSlow(instruction);
+    return;
   }
+  case 0x28: case 0x29: case 0x2b: {  //SB, SH, SW
+    if(!fastStore) emitStoreSlow(instruction);
+    return;
+  }
+  }
+}
+
+//Slow-body native load (LB/LBU/LH/LHU/LW). Inline fast path handles aligned KUSEG/KSEG0 scratchpad
+//reads when !breakpoint.active && !scc.status.cache.isolate (0 extra cycles, matching readIO() +
+//beginBusTransaction()/endBusTransaction() + load(), including clearing onDieHalf); everything else
+//calls recompilerRead<Size, Signed>(). Note: run() already gates breakpoint.active and
+//scc.status.cache.isolate to stepOnce(), so those checks here are defensive belt-and-braces.
+auto CPU::Recompiler::emitLoadSlow(u32 instruction) -> void {
+  static_assert(sizeof(self.onDieHalf) == 1);
+  u32 opcode = instruction >> 26;
+  u32 rs = instruction >> 21 & 31;
+  u32 rt = instruction >> 16 & 31;
+  s16 imm16 = s16(instruction);
+
+  u32 size = (opcode == 0x20 || opcode == 0x24) ? Byte : (opcode == 0x21 || opcode == 0x25) ? Half : Word;
+  bool isSigned = (opcode == 0x20 || opcode == 0x21 || opcode == 0x23);
+
+  mov32(reg(0), gpr(rs));
+  add32(reg(0), reg(0), imm(imm16));  //R0 = virtual address
+
+  std::vector<sljit_jump*> fallback;
+  mov32_u8(reg(1), field(&self.breakpoint.active));
+  fallback.push_back(cmp32_jump(reg(1), imm(0), flag_ne));
+  mov32_u8(reg(1), field(&self.scc.status.cache.isolate));
+  fallback.push_back(cmp32_jump(reg(1), imm(0), flag_ne));
+  mov32(reg(1), reg(0));
+  and32(reg(1), reg(1), imm(0x7fff'fc00));
+  fallback.push_back(cmp32_jump(reg(1), imm(0x1f80'0000), flag_ne));
+  if(size == Half) {
+    mov32(reg(1), reg(0));
+    and32(reg(1), reg(1), imm(1));
+    fallback.push_back(cmp32_jump(reg(1), imm(0), flag_ne));
+  } else if(size == Word) {
+    mov32(reg(1), reg(0));
+    and32(reg(1), reg(1), imm(3));
+    fallback.push_back(cmp32_jump(reg(1), imm(0), flag_ne));
+  }
+
+  //Scratchpad fast read: scratchpad.data[addr & 0x3ff]; clear onDieHalf to match beginBusTransaction().
+  mov32_u8(field(&self.onDieHalf), imm(0));
+  and32(reg(1), reg(0), imm(0x3ff));
+  mov64_u32(reg(1), reg(1));
+  mov64(reg(2), field(&self.scratchpad.data));
+  add64(reg(2), reg(2), reg(1));
+  if(size == Byte) {
+    if(isSigned) mov32_s8(reg(0), mem(reg(2), 0));
+    else         mov32_u8(reg(0), mem(reg(2), 0));
+  } else if(size == Half) {
+    if(isSigned) mov32_s16(reg(0), mem(reg(2), 0));
+    else         mov32_u16(reg(0), mem(reg(2), 0));
+  } else {
+    mov32(reg(0), mem(reg(2), 0));
+  }
+  //CPU::load(ipu.r[rt], data) for load opcodes (opcode >= 0x20 does not clear readTarget here)
+  lea(reg(1), sreg(0), (const u8*)&self.ipu.r[rt] - (const u8*)&self);
+  auto keep = sljit_emit_cmp(compiler, flag_ne,
+    field(&self.delay.load[0].target).fst, field(&self.delay.load[0].target).snd,
+    reg(1).fst, reg(1).snd);
+  mov64(field(&self.delay.load[0].target), imm(0));
+  setLabel(keep);
+  mov64(field(&self.delay.load[1].target), reg(1));
+  mov32(field(&self.delay.load[1].source), reg(0));
+  mov32_u8(field(&self.delay.loadPending), imm(2));
+  mov64(reg(1), field(&self.recompiler.nativeLoadStores));
+  add64(reg(1), reg(1), imm(1));
+  mov64(field(&self.recompiler.nativeLoadStores), reg(1));
+  auto done = jump();
+
+  for(auto j : fallback) setLabel(j);
+  switch(opcode) {
+  case 0x20: callf(&CPU::recompilerRead<Byte, true>,  imm(rt), reg(0)); break;
+  case 0x21: callf(&CPU::recompilerRead<Half, true>,  imm(rt), reg(0)); break;
+  case 0x23: callf(&CPU::recompilerRead<Word, true>,  imm(rt), reg(0)); break;
+  case 0x24: callf(&CPU::recompilerRead<Byte, false>, imm(rt), reg(0)); break;
+  case 0x25: callf(&CPU::recompilerRead<Half, false>, imm(rt), reg(0)); break;
+  }
+  setLabel(done);
+}
+
+//Slow-body native store (SB/SH/SW). Inline fast path pushes aligned buffered KUSEG/KSEG0 RAM stores
+//directly into writeQueue when !breakpoint.active && !scc.status.cache.isolate && writeQueue.count < 4;
+//everything else (scratchpad, KSEG1, MMIO, full writeQueue, unaligned, breakpoints, isolate) calls
+//recompilerWrite<Size>(). Note: run() already gates breakpoint.active and scc.status.cache.isolate to
+//stepOnce(), so those checks here are defensive belt-and-braces.
+auto CPU::Recompiler::emitStoreSlow(u32 instruction) -> void {
+  static_assert(sizeof(CPU::WriteQueue::Entry) == 16);
+  u32 opcode = instruction >> 26;
+  u32 rs = instruction >> 21 & 31;
+  u32 rt = instruction >> 16 & 31;
+  s16 imm16 = s16(instruction);
+
+  u32 size = opcode == 0x28 ? Byte : opcode == 0x29 ? Half : Word;
+  u32 lanes = (1u << size) - 1;
+
+  mov32(reg(0), gpr(rs));
+  add32(reg(0), reg(0), imm(imm16));  //R0 = virtual address
+
+  std::vector<sljit_jump*> fallback;
+  mov32_u8(reg(1), field(&self.breakpoint.active));
+  fallback.push_back(cmp32_jump(reg(1), imm(0), flag_ne));
+  mov32_u8(reg(1), field(&self.scc.status.cache.isolate));
+  fallback.push_back(cmp32_jump(reg(1), imm(0), flag_ne));
+  if(size == Half) {
+    mov32(reg(1), reg(0));
+    and32(reg(1), reg(1), imm(1));
+    fallback.push_back(cmp32_jump(reg(1), imm(0), flag_ne));
+  } else if(size == Word) {
+    mov32(reg(1), reg(0));
+    and32(reg(1), reg(1), imm(3));
+    fallback.push_back(cmp32_jump(reg(1), imm(0), flag_ne));
+  }
+  //KUSEG or KSEG0 only (bits 30:29 == 0)
+  mov32(reg(1), reg(0));
+  and32(reg(1), reg(1), imm(0x6000'0000));
+  fallback.push_back(cmp32_jump(reg(1), imm(0), flag_ne));
+  //(addr & 0x7fff'ffff) <= memory.ramLimit
+  mov32(reg(1), reg(0));
+  and32(reg(1), reg(1), imm(0x7fff'ffff));
+  mov64(reg(2), imm((sljit_sw)&memory.ramLimit));
+  mov32(reg(2), mem(reg(2), 0));
+  fallback.push_back(sljit_emit_cmp(compiler, SLJIT_GREATER | SLJIT_32,
+    reg(1).fst, reg(1).snd, reg(2).fst, reg(2).snd));
+  //writeQueue.count < 4
+  mov32(reg(2), field(&self.writeQueue.count));
+  fallback.push_back(sljit_emit_cmp(compiler, SLJIT_GREATER_EQUAL | SLJIT_32,
+    reg(2).fst, reg(2).snd, imm(4).fst, imm(4).snd));
+
+  //Match CPU::write<Size> + queueWrite(): ioPoll = {}, push {physical, data, size, lanes}
+  mov32(field(&self.ioPoll.address), imm(0));
+  mov32(field(&self.ioPoll.pc), imm(0));
+  mov32(field(&self.ioPoll.count), imm(0));
+  add32(reg(3), field(&self.writeQueue.head), reg(2));
+  and32(reg(3), reg(3), imm(3));
+  shl32(reg(3), reg(3), imm(4));  //slot * sizeof(Entry) (16)
+  mov64_u32(reg(3), reg(3));
+  lea(reg(4), sreg(0), (const u8*)&self.writeQueue.entries[0] - (const u8*)&self);
+  add64(reg(4), reg(4), reg(3));
+  mov32(mem(reg(4), (sljit_sw)offsetof(CPU::WriteQueue::Entry, address)), reg(1));
+  mov32(reg(3), gpr(rt));
+  mov32(mem(reg(4), (sljit_sw)offsetof(CPU::WriteQueue::Entry, data)), reg(3));
+  mov32(mem(reg(4), (sljit_sw)offsetof(CPU::WriteQueue::Entry, size)), imm(size));
+  mov32(mem(reg(4), (sljit_sw)offsetof(CPU::WriteQueue::Entry, lanes)), imm(lanes));
+  add32(reg(2), reg(2), imm(1));
+  mov32(field(&self.writeQueue.count), reg(2));
+  mov64(reg(1), field(&self.recompiler.nativeLoadStores));
+  add64(reg(1), reg(1), imm(1));
+  mov64(field(&self.recompiler.nativeLoadStores), reg(1));
+  auto done = jump();
+
+  for(auto j : fallback) setLabel(j);
+  mov32(reg(1), gpr(rt));
+  switch(opcode) {
+  case 0x28: callf(&CPU::recompilerWrite<Byte>, reg(0), reg(1)); break;
+  case 0x29: callf(&CPU::recompilerWrite<Half>, reg(0), reg(1)); break;
+  case 0x2b: callf(&CPU::recompilerWrite<Word>, reg(0), reg(1)); break;
+  }
+  setLabel(done);
 }
 
 //A branch or jump, computed but not committed (interpreter-ipu.cpp): it works out where it goes (R0) and

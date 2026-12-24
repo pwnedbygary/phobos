@@ -185,8 +185,10 @@ struct State {
   u32 gteOfx, gteOfy, gteH, gteDqa, gteDqb, gteZsf3, gteZsf4;
   //the timing and the exception/breakpoint flags
   u32 accruedCycles, instructionsSinceYield, cyclesUntilForcedSync;
+  u32 ioPollAddress, ioPollPC, ioPollCount;
   u32 exceptionTriggered, breakpointActive, breakpointLastPC;
   std::vector<u8> ram;
+  std::vector<u8> scratchpad;
 };
 
 auto capture(State& s) -> void {
@@ -282,11 +284,16 @@ auto capture(State& s) -> void {
   s.accruedCycles = cpu.accruedCycles;
   s.instructionsSinceYield = cpu.instructionsSinceYield;
   s.cyclesUntilForcedSync = cpu.cyclesUntilForcedSync;
+  s.ioPollAddress = cpu.ioPoll.address;
+  s.ioPollPC = cpu.ioPoll.pc;
+  s.ioPollCount = cpu.ioPoll.count;
   s.exceptionTriggered = cpu.exception.triggered;
   s.breakpointActive = cpu.breakpoint.active;
   s.breakpointLastPC = cpu.breakpoint.lastPC;
   s.ram.resize(cpu.ram.size);
   memcpy(s.ram.data(), cpu.ram.data, cpu.ram.size);
+  s.scratchpad.resize(cpu.scratchpad.size);
+  memcpy(s.scratchpad.data(), cpu.scratchpad.data, cpu.scratchpad.size);
 }
 
 //compares two stopped runs; `found` receives the first difference, and the return says whether they
@@ -446,6 +453,9 @@ auto compare(const State& a, const State& b, std::string& found) -> bool {
   field("accruedCycles", a.accruedCycles, b.accruedCycles);
   field("instructionsSinceYield", a.instructionsSinceYield, b.instructionsSinceYield);
   field("cyclesUntilForcedSync", a.cyclesUntilForcedSync, b.cyclesUntilForcedSync);
+  field("ioPoll.address", a.ioPollAddress, b.ioPollAddress);
+  field("ioPoll.pc", a.ioPollPC, b.ioPollPC);
+  field("ioPoll.count", a.ioPollCount, b.ioPollCount);
   field("exception.triggered", a.exceptionTriggered, b.exceptionTriggered);
   field("breakpoint.active", a.breakpointActive, b.breakpointActive);
   field("breakpoint.lastPC", a.breakpointLastPC, b.breakpointLastPC);
@@ -456,6 +466,16 @@ auto compare(const State& a, const State& b, std::string& found) -> bool {
       while(offset < a.ram.size() && a.ram[offset] == b.ram[offset]) offset++;
       char text[96];
       snprintf(text, sizeof text, "; RAM byte %08x: %02x against %02x", offset, a.ram[offset], b.ram[offset]);
+      found = text;
+    }
+  }
+  if(a.scratchpad.size() != b.scratchpad.size() || memcmp(a.scratchpad.data(), b.scratchpad.data(), a.scratchpad.size())) {
+    ok = false;
+    if(found.empty()) {
+      u32 offset = 0;
+      while(offset < a.scratchpad.size() && a.scratchpad[offset] == b.scratchpad[offset]) offset++;
+      char text[96];
+      snprintf(text, sizeof text, "; scratchpad byte %08x: %02x against %02x", offset, a.scratchpad[offset], b.scratchpad[offset]);
       found = text;
     }
   }
@@ -491,6 +511,7 @@ auto loadSystem() -> bool {
 auto setup(const std::vector<u32>& words, bool recompiled, u32 base = ProgramBase) -> void {
   powerComponents();
   PS::cpu.ram.fill(0);
+  PS::cpu.scratchpad.fill(0);
   for(u32 n = 0; n < words.size(); n++) PS::cpu.ram.write<Word>(base + n * 4, words[n]);
   PS::cpu.ipu.pc = base;
   PS::cpu.ipu.pd = base + 4;
@@ -2649,6 +2670,980 @@ auto groupFastPath() -> void {
   }
 }
 
+//Group 12 (Milestone 2A.2b): native LB/LBU/LH/LHU/LW/SB/SH/SW (slow-body inline fast paths +
+//recompilerRead/Write helpers + recompilerPreloguePlain), fast-block inline scratchpad loads/stores,
+//compile-time static load-delay slot tracking, cycle accounting, memBail exits, exceptions, edge cases,
+//and two ~200k-instruction host speedup micro-benchmarks.
+auto groupLoadsStores() -> void {
+  const char* group = "loads/stores (2A.2b)";
+
+  struct Counters {
+    u64 fastBlocks = 0;
+    u64 fastSpad = 0;
+    u64 fastMemBail = 0;
+    u64 nativeMem = 0;
+    u64 fastOverflow = 0;
+    u64 fastTargetBail = 0;
+  };
+
+  auto checkLS = [&](const char* name, const std::vector<u32>& words,
+                     const std::function<void()>& pre = {},
+                     const std::function<void(const State&, const Counters&, std::string&)>& verify = {},
+                     u32 maxMain = 50000, u32 base = ProgramBase,
+                     bool expectVector = true, bool expectCompiled = true) -> void {
+    checks++;
+    static State recompiled, interpreted;
+    Counters c;
+    auto runOne = [&](bool recomp) -> bool {
+      powerComponents();
+      cpu.ram.fill(0);
+      cpu.scratchpad.fill(0);
+      for(u32 n = 0; n < words.size(); n++) cpu.ram.write<Word>(base + n * 4, words[n]);
+      cpu.ipu.pc = base;
+      cpu.ipu.pd = base + 4;
+      cpu.recompiler.enabled = recomp;
+      cpu.recompiler.reset();
+      if(pre) pre();
+      for(u32 n = 0; n < maxMain; n++) {
+        cpu.main();
+        if(expectVector && cpu.ipu.pc == Vector) break;
+      }
+      capture(recomp ? recompiled : interpreted);
+      if(recomp) {
+        c.fastBlocks = cpu.recompiler.fastBlocksExecuted;
+        c.fastSpad = cpu.recompiler.fastScratchpadOps;
+        c.fastMemBail = cpu.recompiler.fastMemBailouts;
+        c.nativeMem = cpu.recompiler.nativeLoadStores;
+        c.fastOverflow = cpu.recompiler.fastOverflowExits;
+        c.fastTargetBail = cpu.recompiler.fastTargetBailouts;
+      }
+      return !expectVector || cpu.ipu.pc == Vector;
+    };
+    bool okA = runOne(false);
+    bool okB = runOne(true);
+    std::string found;
+    if(!okA || !okB) {
+      printf("%s: %s did not reach stop (interp %d, recomp %d)\n", group, name, (int)okA, (int)okB);
+      failures++;
+      return;
+    }
+    if(expectCompiled && cpu.recompiler.allocator.capacity() == cpu.recompiler.allocator.available()) {
+      printf("%s: %s compiled no code\n", group, name);
+      failures++;
+      return;
+    }
+    if(!compare(interpreted, recompiled, found)) {
+      printf("%s: %s differs%s\n", group, name, found.c_str());
+      failures++;
+      return;
+    }
+    if(verify) {
+      verify(recompiled, c, found);
+      if(!found.empty()) {
+        printf("%s: %s failed semantic check%s\n", group, name, found.c_str());
+        failures++;
+      }
+    }
+  };
+
+  auto installTrapHandler = [&]() {
+    std::vector<u32> h = {
+      MFC0(26, 13),              //k0 = cause
+      MFC0(27, 14),              //k1 = epc
+      MFC0(25, 8),               //t9 = badVirtualAddress
+      LUI(31, 0xc000),
+      JR(31),
+      NOP(),
+    };
+    for(u32 n = 0; n < h.size(); n++) cpu.ram.write<Word>(Vector + n * 4, h[n]);
+  };
+
+  //1. All 8 opcodes on scratchpad (KUSEG 0x1f80'0000 and KSEG0 0x9f80'0000), warmed in a 2-pass loop
+  //   so the fast path + inline scratchpad ops execute non-vacuously.
+  for(u32 segIdx = 0; segIdx < 2; segIdx++) {
+    u32 baseHi = segIdx == 0 ? 0x1f80 : 0x9f80;
+    const char* name = segIdx == 0
+      ? "scratchpad all 8 opcodes (KUSEG, fast path)"
+      : "scratchpad all 8 opcodes (KSEG0, fast path)";
+    std::vector<u32> words = program({
+      LUI(1, baseHi),                  //0   r1 = scratchpad base
+      LUI(2, 0x89ab),                  //1
+      ORI(2, 2, 0xcdef),               //2   r2 = 0x89abcdef
+      ADDIU(3, 0, 2),                  //3   r3 = 2 passes
+      NOP(),                           //4
+      SB(2, 1, 0),                     //5   byte 0 = 0xef (-17 signed)
+      SB(2, 1, 1),                     //6   byte 1 = 0xef
+      SH(2, 1, 4),                     //7   half 4 = 0xcdef (-12817 signed)
+      SW(2, 1, 8),                     //8   word 8 = 0x89abcdef
+      LB(4, 1, 0),                     //9   r4 = 0xffffffef
+      LBU(5, 1, 0),                    //10  r5 = 0x000000ef
+      LH(6, 1, 4),                     //11  r6 = 0xffffcdef
+      LHU(7, 1, 4),                    //12  r7 = 0x0000cdef
+      LW(8, 1, 8),                     //13  r8 = 0x89abcdef
+      ADDIU(3, 3, -1),                 //14
+      BGTZ(3, branchOffset(15, 5)),    //15  pass 2 runs in fast path
+      NOP(),                           //16
+    });
+    checkLS(name, words, [&] {
+      cpu.ioPoll = {0x1f80'1814, 0x8000'1000, 9};
+    }, [](const State& s, const Counters& c, std::string& err) {
+      if(c.fastBlocks == 0 || c.fastSpad == 0) {
+        err = "; expected fastBlocksExecuted > 0 && fastScratchpadOps > 0";
+      } else if(s.r[4] != 0xffffffefu || s.r[5] != 0xefu || s.r[6] != 0xffffcdefu || s.r[7] != 0xcdefu || s.r[8] != 0x89abcdefu) {
+        err = "; wrong sign/zero extension from scratchpad";
+      } else if(s.ioPollAddress != 0 || s.ioPollPC != 0 || s.ioPollCount != 0) {
+        err = "; scratchpad store did not clear ioPoll";
+      }
+    });
+  }
+
+  //2. All 8 opcodes on RAM (KUSEG, KSEG0, KSEG1) with loadScheduling = 1 AND loadScheduling = 0,
+  //   plus writeQueue full stall (5 back-to-back SWs) and writeQueue drain across ALU instructions.
+  for(u32 ls = 0; ls <= 1; ls++) {
+    for(u32 segIdx = 0; segIdx < 3; segIdx++) {
+      u32 hi = segIdx == 0 ? 0x0000 : segIdx == 1 ? 0x8000 : 0xa000;
+      const char* segName = segIdx == 0 ? "KUSEG" : segIdx == 1 ? "KSEG0" : "KSEG1";
+      char name[96];
+      snprintf(name, sizeof name, "RAM all 8 opcodes (%s, loadScheduling=%u)", segName, ls);
+      std::vector<u32> words = program({
+        LUI(1, hi),                    //0
+        ORI(1, 1, 0x3000),             //1   RAM data base
+        LUI(2, 0xdead),                //2
+        ORI(2, 2, 0xbeef),             //3
+        SW(2, 1, 0),                   //4   5 back-to-back stores stall writeQueue at count == 4
+        SW(2, 1, 4),                   //5
+        SW(2, 1, 8),                   //6
+        SW(2, 1, 12),                  //7
+        SW(2, 1, 16),                  //8
+        SB(2, 1, 20),                  //9
+        SH(2, 1, 22),                  //10
+        ADDU(9, 2, 0),                 //11  drain window
+        LB(4, 1, 20),                  //12
+        LBU(5, 1, 20),                 //13
+        LH(6, 1, 22),                  //14
+        LHU(7, 1, 22),                 //15
+        LW(8, 1, 0),                   //16
+        ADDU(10, 8, 4),                //17  reads r8 (readInterlock under loadScheduling=1)
+        ADDU(11, 5, 6),                //18
+        ADDU(12, 7, 10),               //19
+      });
+      checkLS(name, words, [ls] {
+        PS::memory.cache.loadScheduling = ls;
+      }, [](const State& s, const Counters& c, std::string& err) {
+        if(c.nativeMem == 0) err = "; expected nativeLoadStores > 0";
+        else if(s.r[8] != 0xdeadbeefu || s.r[4] != 0xffffffefu || s.r[5] != 0xefu || s.r[6] != 0xffffbeefu || s.r[7] != 0xbeefu)
+          err = "; RAM load/store data mismatch";
+      });
+    }
+  }
+
+  //3. readRemaining drain + readInterlock stall (load immediately followed by load AND ALU read of rt)
+  //   under loadScheduling = 1 inside a single compiled block.
+  {
+    std::vector<u32> words = program({
+      LUI(1, 0x8000),
+      ORI(1, 1, 0x3000),
+      LUI(2, 0x1234),
+      ORI(2, 2, 0x5678),
+      SW(2, 1, 0),
+      LUI(3, 0xabcd),
+      ORI(3, 3, 0xef01),
+      SW(3, 1, 4),
+      LW(4, 1, 0),
+      LW(5, 1, 4),             //drains readRemaining for opcode 0x23
+      ADDU(6, 4, 5),           //readInterlock on r5 (r4 already committed)
+      LW(7, 1, 0),
+      ADDU(8, 7, 0),           //sees OLD r7 (0) AND interlocks until writeback
+      ADDU(9, 7, 0),           //sees NEW r7 (0x12345678)
+    });
+    checkLS("readRemaining drain & readInterlock (loadScheduling=1)", words, [] {
+      PS::memory.cache.loadScheduling = 1;
+    }, [](const State& s, const Counters& c, std::string& err) {
+      if(c.nativeMem == 0) err = "; expected nativeLoadStores > 0";
+      else if(s.r[8] != 0 || s.r[9] != 0x12345678u) err = "; unexpected load-delay/interlock values";
+    });
+  }
+
+  //4. RAM store SMC invalidation from native SW inside a compiled block (slow-body writeQueue push).
+  {
+    std::vector<u32> words = program({
+      LUI(1, 0x8000),
+      ORI(1, 1, 0x3200),
+      LUI(2, 0x2405),
+      ORI(2, 2, 0x0042),       //ADDIU r5, r0, 0x42
+      SW(2, 1, 0),
+      LUI(2, 0x03e0),
+      ORI(2, 2, 0x0008),       //JR r31
+      SW(2, 1, 4),
+      SW(0, 1, 8),             //NOP
+      JALR(31, 1),             //call stub at 0x80003200
+      NOP(),
+      ADDU(6, 5, 0),
+    });
+    checkLS("RAM native SW SMC invalidation", words, {}, [](const State& s, const Counters& c, std::string& err) {
+      if(c.nativeMem == 0 || s.r[6] != 0x42) err = "; SMC stub via native SW failed";
+    });
+  }
+
+  //5. Compile-time static load-delay hazards inside fast blocks (scratchpad, 2-pass warmed loop).
+  {
+    //5a: Load -> read same reg (sees OLD), store VALUE=loaded reg (sees OLD), store BASE=loaded reg (sees OLD),
+    //    ALU override (ALU wins), back-to-back load same reg (2nd wins), MTHI reading OLD + MFLO override.
+    std::vector<u32> words = program({
+      LUI(1, 0x1f80),                  //0   scratchpad base
+      LUI(2, 0x0000),                  //1
+      ORI(2, 2, 0x0077),               //2   0x77
+      SW(2, 1, 0),                     //3   spad[0] = 0x77
+      LUI(2, 0x0000),                  //4
+      ORI(2, 2, 0x00aa),               //5   0xaa
+      SW(2, 1, 4),                     //6   spad[4] = 0xaa
+      LUI(2, 0x1f80),                  //7
+      ORI(2, 2, 0x0020),               //8   0x1f800020
+      SW(2, 1, 8),                     //9   spad[8] = 0x1f800020
+      ADDIU(10, 0, 2),                 //10  2 passes
+      //Loop head (word 11): warmed on pass 1, runs fast on pass 2
+      ADDIU(4, 0, 0x11),               //11  old r4 = 0x11
+      LW(4, 1, 0),                     //12  pending r4 = 0x77
+      ADDU(5, 4, 0),                   //13  sees OLD r4 = 0x11, then commits r4 = 0x77
+      ADDU(6, 4, 0),                   //14  sees NEW r4 = 0x77
+      ADDIU(7, 0, 0x22),               //15  old r7 = 0x22
+      LW(7, 1, 0),                     //16  pending r7 = 0x77
+      SW(7, 1, 16),                    //17  stores OLD r7 = 0x22 to spad[16], commits r7 = 0x77
+      LUI(8, 0x1f80),                  //18
+      ORI(8, 8, 0x001c),               //19  old r8 = 0x1f80001c
+      LW(8, 1, 8),                     //20  pending r8 = 0x1f800020
+      SW(4, 8, 0),                     //21  writes r4 (0x77) to OLD r8 (0x1f80001c), commits r8 = 0x1f800020
+      ADDIU(9, 0, 0x33),               //22
+      LW(9, 1, 0),                     //23  pending r9 = 0x77
+      ADDIU(9, 0, 0x55),               //24  ALU override! r9 = 0x55 wins
+      LW(11, 1, 0),                    //25  pending r11 = 0x77
+      LW(11, 1, 4),                    //26  load-load override! pending r11 = 0xaa
+      NOP(),                           //27  commits r11 = 0xaa
+      LW(12, 1, 0),                    //28  pending r12 = 0x77
+      MTHI(12),                        //29  HI gets OLD r12 (0 on pass 1, 0x77 on pass 2), commits r12 = 0x77
+      LW(13, 1, 4),                    //30  pending r13 = 0xaa
+      MFLO(13),                        //31  MFLO overrides r13
+      ADDIU(10, 10, -1),               //32
+      BGTZ(10, branchOffset(33, 11)),  //33
+      NOP(),                           //34
+    });
+    checkLS("fast-block static load-delay hazards (all forms)", words, {}, [](const State& s, const Counters& c, std::string& err) {
+      if(c.fastBlocks == 0 || c.fastSpad == 0) err = "; expected fast path scratchpad ops";
+      else if(s.r[5] != 0x11 || s.r[6] != 0x77 || s.r[9] != 0x55 || s.r[11] != 0xaa) err = "; load-delay hazard wrong result";
+      else if(s.scratchpad[16] != 0x22 || s.scratchpad[0x1c] != 0x77 || s.scratchpad[0x20] != 0) err = "; store base/value hazard wrong scratchpad";
+    });
+
+    //5b: Load -> ADD/ADDI/SUB overflow into SAME reg (overflow cancels ALU write, so pending load MUST commit).
+    for(u32 kind = 0; kind < 3; kind++) {
+      const char* name = kind == 0 ? "load -> ADD overflow preserves pending load"
+                       : kind == 1 ? "load -> ADDI overflow preserves pending load"
+                                   : "load -> SUB overflow preserves pending load";
+      std::vector<u32> words = program({
+        LUI(1, 0x1f80),                //0
+        LUI(2, 0x7fff),                //1
+        ORI(2, 2, 0xffff),             //2   0x7fffffff
+        ADDIU(3, 0, 0),                //3   0 on pass 1, 1 on pass 2
+        LUI(4, 0x8000),                //4   0x80000000
+        ORI(6, 0, 0x1234),             //5
+        SW(6, 1, 0),                   //6   spad[0] = 0x1234
+        ADDIU(7, 0, 1),                //7   pass counter
+        jump(0x02, 0x400 + 10),        //8
+        NOP(),                         //9
+        LW(5, 1, 0),                   //10  pending r5 = 0x1234 (pass 2 runs FAST)
+        kind == 0 ? ADD(5, 2, 3) : kind == 1 ? ADDI(5, 2, 1) : SUB(5, 4, 3),  //11
+        ADDIU(3, 0, 1),                //12  arm overflow for pass 2
+        ADDIU(7, 7, -1),               //13
+        BGEZ(7, branchOffset(14, 10)), //14
+        NOP(),                         //15
+      });
+      if(kind == 1) {
+        words[2] = ORI(2, 2, 0xfffe);
+        words[12] = ORI(2, 2, 0xffff);
+      }
+      checkLS(name, words, installTrapHandler, [](const State& s, const Counters& c, std::string& err) {
+        if(c.fastOverflow == 0 || c.fastSpad == 0) err = "; expected fastOverflowExits > 0 && fastScratchpadOps > 0";
+        else if(s.r[5] != 0x1234u) err = "; pending load was lost on overflow";
+      });
+    }
+
+    //5c: Load -> BGEZAL/BLTZAL (taken & not-taken, link reg == pendingLoadReg override),
+    //    AND cold-target bailout preserving pendingLoadReg.
+    {
+      std::vector<u32> words = program({
+        LUI(1, 0x1f80),                  //0
+        ORI(2, 0, 0x5555),               //1
+        SW(2, 1, 0),                     //2   spad[0] = 0x5555
+        ADDIU(7, 0, 2),                  //3   2 passes
+        ADDIU(8, 0, 0),                  //4
+        ADDIU(31, 0, 1),                 //5   r31 = 1 (positive)
+        LW(31, 1, 0),                    //6   pending r31 = 0x5555
+        BLTZAL(31, branchOffset(7, 10)), //7   NOT taken (reads OLD r31=1), STILL links r31 -> overrides pending load
+        NOP(),                           //8
+        ADDU(9, 31, 0),                  //9   capture link (word 9 addr, NOT 0x5555)
+        ADDIU(31, 0, 0),                 //10  r31 = 0 (non-negative)
+        LW(31, 1, 0),                    //11  pending r31 = 0x5555
+        BGEZAL(31, branchOffset(12, 15)),//12  taken (reads OLD r31=0), links r31 -> overrides pending load
+        NOP(),                           //13
+        NOP(),                           //14
+        ADDU(10, 31, 0),                 //15  capture link (word 14 addr, NOT 0x5555)
+        ADDIU(7, 7, -1),                 //16
+        BGTZ(7, branchOffset(17, 5)),    //17
+        NOP(),                           //18
+      });
+      checkLS("fast-block load -> BGEZAL/BLTZAL link overrides pending load", words, {},
+        [](const State& s, const Counters& c, std::string& err) {
+          if(c.fastBlocks == 0 || c.fastSpad == 0) err = "; expected fast path scratchpad ops";
+          else if(s.r[9] != ProgramBase + 9 * 4 || s.r[10] != ProgramBase + 14 * 4)
+            err = "; link register did not override pending load";
+        });
+
+      std::vector<u32> coldWords(256 + 6, NOP());
+      coldWords[0] = LUI(1, 0x1f80);
+      coldWords[1] = ORI(2, 0, 0x4321);
+      coldWords[2] = SW(2, 1, 0);
+      coldWords[3] = LUI(3, 0x8000);
+      coldWords[4] = ORI(3, 3, 0x1034);                 //word 13: warm target for pass 1
+      coldWords[5] = ADDIU(7, 0, 1);                    //1 -> 0
+      coldWords[6] = LW(5, 1, 0);                       //word 6: warmed on pass 1, fast on pass 2
+      coldWords[7] = JALR(31, 3);                       //pass 1 -> warm word 13, pass 2 -> cold 0x8000'1400
+      coldWords[8] = ADDU(6, 5, 0);                     //delay slot reads OLD r5 (0 on pass 1, 0x4321 on pass 2!)
+      coldWords[9] = NOP();
+      coldWords[10] = NOP();
+      coldWords[11] = NOP();
+      coldWords[12] = NOP();
+      coldWords[13] = LUI(3, 0x8000);
+      coldWords[14] = ORI(3, 3, 0x1400);                //arm cold target 0x8000'1400 for pass 2
+      coldWords[15] = ADDIU(5, 0, 0);                   //reset r5 = 0 before pass 2
+      coldWords[16] = jump(0x02, 0x400 + 6);            //pass 2 enters warm word 6..8 fast!
+      coldWords[17] = NOP();
+      coldWords[256] = ADDU(8, 5, 0);                   //target reads committed r5 (0x4321)
+      coldWords[257] = LUI(31, 0xc000);
+      coldWords[258] = JR(31);
+      coldWords[259] = NOP();
+      checkLS("fast-block load -> cold target bailout preserves pending load", coldWords, [] {
+        cpu.fastBooted = 1;
+      }, [](const State& s, const Counters& c, std::string& err) {
+        //Note: JALR sits between LW(5) and delay-slot ADDU(6,5,0), so r5 commits during JALR's epilogue
+        //and BOTH r6 (delay slot) and r8 (cold target) see 0x4321!
+        if(c.fastTargetBail == 0 || c.fastSpad == 0) err = "; expected fastTargetBailouts > 0 && fastScratchpadOps > 0";
+        else if(s.r[6] != 0x4321u || s.r[8] != 0x4321u) err = "; pending load corrupted across cold target bailout";
+      });
+    }
+
+    //5d: Load at fastK - 1 (last insn of straight block AND inside branch delay slot).
+    {
+      std::vector<u32> words = program({
+        LUI(1, 0x1f80),                  //0
+        ORI(2, 0, 0x6789),               //1
+        SW(2, 1, 0),                     //2   spad[0] = 0x6789
+        ADDIU(7, 0, 2),                  //3   2 passes
+        ADDIU(5, 0, 0x11),               //4   old r5 = 0x11
+        LW(5, 1, 0),                     //5   fastK - 1 before LWL helper
+        LWL(6, 1, 3),                    //6   helper ends the fast block; consumes delay.load[0]
+        ADDU(8, 5, 0),                   //7   sees committed r5 = 0x6789
+        ADDIU(7, 7, -1),                 //8
+        BGTZ(7, branchOffset(9, 4)),     //9
+        NOP(),                           //10
+      });
+      checkLS("fast-block load at straight block end (fastK - 1)", words, {},
+        [](const State& s, const Counters& c, std::string& err) {
+          if(c.fastBlocks == 0 || c.fastSpad == 0) err = "; expected fast path scratchpad ops";
+          else if(s.r[8] != 0x6789u) err = "; materialized delay.load[0] not committed";
+        });
+
+      std::vector<u32> delayWords = program({
+        LUI(1, 0x1f80),                  //0
+        ORI(2, 0, 0x9abc),               //1
+        SW(2, 1, 0),                     //2
+        ADDIU(7, 0, 2),                  //3
+        jump(0x02, 0x400 + 8),           //4   jump to target (delay slot is LW)
+        LW(5, 1, 0),                     //5   fastK - 1 (branch delay slot)
+        NOP(),                           //6
+        NOP(),                           //7
+        ADDU(6, 5, 0),                   //8   reads OLD r5 (0 on pass 1, 0x9abc on pass 2)
+        ADDU(8, 5, 0),                   //9   reads NEW r5 (0x9abc)
+        ADDIU(7, 7, -1),                 //10
+        BGTZ(7, branchOffset(11, 4)),    //11
+        NOP(),                           //12
+      });
+      checkLS("fast-block load in branch delay slot (fastK - 1)", delayWords, {},
+        [](const State& s, const Counters& c, std::string& err) {
+          if(c.fastBlocks == 0 || c.fastSpad == 0) err = "; expected fast path scratchpad ops";
+          else if(s.r[8] != 0x9abcu) err = "; delay-slot load not materialized/committed";
+        });
+    }
+
+    //5e: Mid-block memBailLabel at i > 0 (plain with pendingLoadReg, AND inside branch delay slot
+    //    preserving delay.branch[0]), plus memBail at i == 0 on a chained entry (S1 > 0).
+    {
+      std::vector<u32> words = program({
+        LUI(1, 0x1f80),                  //0   scratchpad
+        ORI(2, 0, 0x3333),               //1
+        SW(2, 1, 0),                     //2
+        LUI(3, 0x1f80),                  //3   pass 1: scratchpad
+        ORI(4, 0, 0x4444),               //4
+        LUI(10, 0x8000),                 //5
+        ORI(10, 10, 0x3000),             //6
+        SW(4, 10, 0),                    //7   RAM[0x80003000] = 0x4444
+        ADDIU(7, 0, 2),                  //8
+        LW(5, 1, 0),                     //9   pending r5 = 0x3333 (scratchpad hit)
+        LW(6, 3, 0),                     //10  i=1: pass 1 scratchpad, pass 2 RAM -> memBail with pendingLoadReg=5
+        ADDU(8, 5, 0),                   //11  sees committed r5 (0x3333)
+        ADDU(9, 6, 0),                   //12  sees loaded r6 (0x4444 on pass 2)
+        ADDU(3, 10, 0),                  //13  switch r3 to RAM for pass 2
+        ADDIU(7, 7, -1),                 //14
+        BGTZ(7, branchOffset(15, 9)),    //15
+        NOP(),                           //16
+      });
+      checkLS("fast-block memBail at i > 0 preserves pending load", words, {},
+        [](const State& s, const Counters& c, std::string& err) {
+          if(c.fastMemBail == 0 || c.fastSpad == 0) err = "; expected fastMemBailouts > 0 && fastScratchpadOps > 0";
+          else if(s.r[8] != 0x3333u || s.r[9] != 0x4444u) err = "; wrong values after mid-block memBail";
+        });
+
+      std::vector<u32> dsWords = program({
+        LUI(1, 0x1f80),
+        ORI(2, 0, 0x7777),
+        SW(2, 1, 0),
+        LUI(3, 0x1f80),
+        LUI(10, 0x8000),
+        ORI(10, 10, 0x3000),
+        ORI(4, 0, 0x8888),
+        SW(4, 10, 0),
+        ADDIU(7, 0, 3),                  //3 passes: r7 = 3 (warm), 2 (fastSpad), 1 (fast memBail)
+        ADDIU(8, 8, 1),                  //9
+        jump(0x02, 0x400 + 13),          //10
+        LW(6, 3, 0),                     //11  delay slot
+        NOP(),                           //12
+        NOP(),                           //13  commit delay-slot load r6
+        ADDU(9, 6, 0),                   //14  capture r6 (0x8888 on pass 3)
+        ADDIU(7, 7, -1),                 //15  3->2, 2->1, 1->0
+        ADDIU(11, 0, 1),                 //16
+        BNE(7, 11, branchOffset(17, 20)),//17  skip word 19 unless r7 == 1 (after pass 2)
+        NOP(),                           //18
+        ADDU(3, 10, 0),                  //19  switch r3 to RAM for pass 3!
+        BGTZ(7, branchOffset(20, 9)),    //20
+        NOP(),                           //21
+      });
+      checkLS("fast-block memBail in branch delay slot preserves branch", dsWords, {},
+        [](const State& s, const Counters& c, std::string& err) {
+          if(c.fastMemBail == 0 || c.fastSpad == 0) err = "; expected fastMemBailouts > 0 && fastScratchpadOps > 0";
+          else if(s.r[9] != 0x8888u) err = "; wrong delay-slot load after memBail";
+        });
+
+      std::vector<u32> chainWords = program({
+        LUI(1, 0x1f80),
+        LUI(3, 0x1f80),
+        LUI(10, 0x8000),
+        ORI(10, 10, 0x3000),
+        ORI(4, 0, 0xbeef),
+        SW(4, 10, 0),
+        ADDIU(7, 0, 2),
+        jump(0x02, 0x400 + 9),           //7
+        NOP(),                           //8
+        BGTZ(7, branchOffset(9, 12)),    //9   Block A tail-chains into Block B
+        NOP(),                           //10
+        jump(0x02, 0x400 + 19),          //11
+        LW(6, 3, 0),                     //12  Block B starts with LW at i == 0 (S1 > 0 on chain)
+        NOP(),                           //13  load delay slot
+        ADDU(9, 6, 0),                   //14  capture r6
+        ADDU(3, 10, 0),                  //15
+        ADDIU(7, 7, -1),                 //16
+        BGTZ(7, branchOffset(17, 9)),    //17
+        NOP(),                           //18
+        NOP(),                           //19
+      });
+      checkLS("fast-block chained memBail at i == 0 (S1 > 0)", chainWords, {},
+        [](const State& s, const Counters& c, std::string& err) {
+          if(c.fastMemBail == 0) err = "; expected fastMemBailouts > 0";
+          else if(s.r[9] != 0xbeefu) err = "; wrong value after chained memBail at i==0";
+        });
+    }
+
+    //5f: Load into r0 excluded from fast blocks + scratchpad store cycle accounting across
+    //    cyclesUntilForcedSync and 512-instruction yield boundaries.
+    {
+      std::vector<u32> r0Words = program({
+        LUI(1, 0x1f80),
+        ADDIU(2, 0, 3),
+        LW(0, 1, 0),                     //word 2: load into r0 must NOT enter fastBodies[]
+        ADDIU(2, 2, -1),
+        BGTZ(2, branchOffset(4, 2)),
+        NOP(),
+      });
+      checkLS("LW r0 excluded from fast path", r0Words, {}, [](const State&, const Counters&, std::string& err) {
+        u32 idx = cpu.recompiler.sectionIndex(ProgramBase + 2 * 4);
+        u32 wi  = cpu.recompiler.wordIndex(ProgramBase + 2 * 4);
+        if(cpu.recompiler.sectionTable[idx] && cpu.recompiler.sectionTable[idx]->fastBodies[wi]) {
+          err = "; LW r0 was admitted into fastBodies[]";
+        }
+      });
+
+      std::vector<u32> cycWords = program({
+        LUI(1, 0x1f80),
+        ADDIU(2, 0, 400),
+        jump(0x02, 0x400 + 4),
+        NOP(),
+        SW(2, 1, 0),                     //4   +1 extra cycle
+        SW(2, 1, 4),                     //5   +1 extra cycle
+        SW(2, 1, 8),                     //6   +1 extra cycle
+        ADDIU(2, 2, -1),                 //7
+        BGTZ(2, branchOffset(8, 4)),     //8
+        NOP(),                           //9
+      });
+      checkLS("scratchpad store cycle accounting across yield & sync boundaries", cycWords, {},
+        [](const State&, const Counters& c, std::string& err) {
+          if(c.fastBlocks < 100 || c.fastSpad < 300) err = "; expected heavy fast-path scratchpad execution";
+        });
+    }
+  }
+
+  //6. Exceptions & edge cases.
+  //6a: Misaligned LH/LHU/LW/SH/SW (both fast-block bailout AND slow body).
+  {
+    auto misalignCase = [&](const char* name, u32 insn, u32 addr, bool warmFirst) {
+      std::vector<u32> words;
+      if(warmFirst) {
+        words = program({
+          LUI(1, 0x1f80),
+          ORI(2, 0, 1),
+          ADDIU(5, 0, 0x55aa),
+          ADDIU(6, 0, 0x1234),
+          jump(0x02, 0x400 + 6),
+          NOP(),
+          insn,                          //6
+          ADDU(7, 5, 0),                 //7
+          ORI(1, 1, addr & 0x3ff),       //8   switch to misaligned offset
+          ADDIU(2, 2, -1),               //9
+          BGEZ(2, branchOffset(10, 6)),  //10
+          NOP(),                         //11
+        });
+      } else {
+        words = program({
+          LUI(1, addr >> 16),
+          ORI(1, 1, addr & 0xffff),
+          ADDIU(5, 0, 0x55aa),
+          ADDIU(6, 0, 0x1234),
+          insn,
+          ADDU(7, 5, 0),
+        });
+      }
+      checkLS(name, words, installTrapHandler, [warmFirst](const State& s, const Counters& c, std::string& err) {
+        u32 code = (s.r[26] >> 2) & 0x1f;
+        if(warmFirst && c.fastMemBail == 0) err = "; expected fastMemBailouts > 0 on misaligned bailout";
+        else if(s.r[25] != s.r[1] || (code != 4 && code != 5))
+          err = "; unexpected badvaddr or exception code";
+      });
+    };
+    misalignCase("misaligned LH (fast bailout)",  LH(5, 1, 0),  0x1f80'0001, true);
+    misalignCase("misaligned LHU (fast bailout)", LHU(5, 1, 0), 0x1f80'0003, true);
+    misalignCase("misaligned LW (fast bailout)",  LW(5, 1, 0),  0x1f80'0002, true);
+    misalignCase("misaligned SH (fast bailout)",  SH(6, 1, 0),  0x1f80'0001, true);
+    misalignCase("misaligned SW (fast bailout)",  SW(6, 1, 0),  0x1f80'0002, true);
+    misalignCase("misaligned LW (slow RAM)",      LW(5, 1, 0),  0x8000'3002, false);
+    misalignCase("misaligned SW (slow RAM)",      SW(6, 1, 0),  0x8000'3001, false);
+  }
+
+  //6b: Data breakpoints on read (LB vs LW!) and write (SW).
+  //Note: run() gates breakpoint.active to stepOnce(), so verify exact parity + exception semantics
+  //with expectCompiled = false; also directly verify recompilerRead<Byte/Word> parity below.
+  {
+    auto bpCase = [&](const char* name, u32 insn, bool isWrite, bool expectPendingLoad) {
+      std::vector<u32> words = program({
+        LUI(1, 0x8000),
+        ORI(1, 1, 0x3000),
+        ADDIU(5, 0, 0x77),
+        insn,
+        ADDU(7, 5, 0),
+      });
+      checkLS(name, words, [&, isWrite] {
+        installTrapHandler();
+        cpu.ram.write<Word>(0x3000, 0x11223344);
+        cpu.scc.breakpoint.address.data = 0x8000'3000;
+        cpu.scc.breakpoint.mask.data = 0xffff'ffff;
+        cpu.scc.breakpoint.test.data = 1;
+        cpu.scc.breakpoint.test.read = !isWrite;
+        cpu.scc.breakpoint.test.write = isWrite;
+        cpu.scc.breakpoint.enable.master = 1;
+        cpu.scc.breakpoint.enable.kernel = 1;
+        cpu.scc.breakpoint.enable.trap = 1;
+        cpu.breakpoint.active = true;
+      }, [expectPendingLoad](const State& s, const Counters&, std::string& err) {
+        if(((s.r[26] >> 2) & 0x1f) != 9) err = "; expected Breakpoint exception code 9";
+        else if(expectPendingLoad && (s.r[5] != 0u)) err = "; LB should have still queued load(rt, 0)";
+        else if(!expectPendingLoad && s.r[5] != 0x77u) err = "; LW/SW should have preserved r5";
+      }, 50000, ProgramBase, true, false);
+    };
+    bpCase("data breakpoint on LB (still loads 0)", LB(5, 1, 0), false, true);
+    bpCase("data breakpoint on LW (skips load)",    LW(5, 1, 0), false, false);
+    bpCase("data breakpoint on SW",                 SW(5, 1, 0), true,  false);
+
+    //Direct check that recompilerRead<Byte,true> still queues load(rt,0) on breakpoint while
+    //recompilerRead<Word,true> skips load(rt,...) identically to interpreter-ipu.cpp.
+    {
+      checks++;
+      auto runDirect = [&](bool isByte, bool useHelper) -> State {
+        powerComponents();
+        cpu.ram.fill(0);
+        cpu.scratchpad.fill(0);
+        cpu.ram.write<Word>(0x3000, 0x11223344);
+        cpu.ipu.r[1] = 0x8000'3000;
+        cpu.ipu.r[5] = 0x77;
+        cpu.scc.breakpoint.address.data = 0x8000'3000;
+        cpu.scc.breakpoint.mask.data = 0xffff'ffff;
+        cpu.scc.breakpoint.test.data = 1;
+        cpu.scc.breakpoint.test.read = 1;
+        cpu.scc.breakpoint.enable.master = 1;
+        cpu.scc.breakpoint.enable.kernel = 1;
+        cpu.scc.breakpoint.enable.trap = 1;
+        cpu.breakpoint.active = true;
+        u32 insn = isByte ? LB(5, 1, 0) : LW(5, 1, 0);
+        cpu.ram.write<Word>(ProgramBase, insn);
+        cpu.ipu.pc = ProgramBase;
+        cpu.ipu.pd = ProgramBase + 4;
+        cpu.prefetched[0] = {ProgramBase, insn};
+        cpu.prefetched[1] = {ProgramBase + 4, NOP()};
+        if(useHelper) {
+          cpu.breakpoint.testCode(cpu.ipu.pc);
+          cpu.recompilerPreloguePlain(insn);
+          if(isByte) cpu.recompilerRead<Byte, true>(5, 0x8000'3000);
+          else       cpu.recompilerRead<Word, true>(5, 0x8000'3000);
+          cpu.recompilerEpilogue();
+        } else {
+          cpu.stepOnce();
+        }
+        State s; capture(s); return s;
+      };
+      std::string err1, err2;
+      if(!compare(runDirect(true, false), runDirect(true, true), err1)
+      || !compare(runDirect(false, false), runDirect(false, true), err2)) {
+        printf("%s: recompilerRead breakpoint parity failed%s%s\n", group, err1.c_str(), err2.c_str());
+        failures++;
+      }
+    }
+  }
+
+  //6c: Isolated cache load/store (scratchpadEnable = 1, codeEnable = 0).
+  //Note: run() gates isolate to stepOnce(), so expectCompiled = false.
+  {
+    std::vector<u32> words = program({
+      LUI(1, 0x8000),
+      ORI(1, 1, 0x3000),
+      LUI(2, 0x1357),
+      ORI(2, 2, 0x2468),
+      SW(2, 1, 0),
+      LW(3, 1, 0),
+      NOP(),
+      ADDU(4, 3, 0),
+    });
+    checkLS("isolated cache load/store (scratchpadEnable=1)", words, [] {
+      cpu.scc.status.cache.isolate = 1;
+      PS::memory.cache.codeEnable = 0;
+      PS::memory.cache.scratchpadEnable = 1;
+    }, [](const State& s, const Counters&, std::string& err) {
+      if(s.r[4] != 0x13572468u) err = "; isolated scratchpad read/write mismatch";
+    }, 50000, ProgramBase, true, false);
+  }
+
+  //6d: dataEnable = 1, scratchpadEnable = 0: RAM read mirrors word into scratchpad.
+  {
+    std::vector<u32> words = program({
+      LUI(1, 0x8000),
+      ORI(1, 1, 0x3010),
+      LW(3, 1, 0),
+      NOP(),
+      ADDU(4, 3, 0),
+    });
+    checkLS("dataEnable=1 scratchpadEnable=0 RAM read mirrors to scratchpad", words, [] {
+      cpu.ram.write<Word>(0x3010, 0xcafebabe);
+      PS::memory.cache.dataEnable = 1;
+      PS::memory.cache.scratchpadEnable = 0;
+    }, [](const State& s, const Counters& c, std::string& err) {
+      if(c.nativeMem == 0) err = "; expected nativeLoadStores > 0";
+      else if(s.r[4] != 0xcafebabeu) err = "; wrong loaded word";
+      else {
+        u32 mirrored = *(const u32*)&s.scratchpad[0x10];
+        if(mirrored != 0xcafebabeu) err = "; RAM word was not mirrored into scratchpad";
+      }
+    });
+  }
+
+  //6e: KSEG1 0xbf80'0000 scratchpad-offset address must NOT hit KUSEG/KSEG0 scratchpad fast path.
+  {
+    std::vector<u32> words = program({
+      LUI(1, 0x1f80),
+      LUI(3, 0xbf80),
+      ORI(2, 0, 0x1122),
+      ADDIU(7, 0, 2),
+      jump(0x02, 0x400 + 6),
+      NOP(),
+      SW(2, 1, 0),                     //warm fast block with KUSEG 0x1f800000
+      LW(4, 1, 0),
+      ADDU(1, 3, 0),                   //switch to KSEG1 0xbf800000 for pass 2 -> must memBail
+      ADDIU(7, 7, -1),
+      BGTZ(7, branchOffset(10, 6)),
+      NOP(),
+    });
+    checkLS("KSEG1 0xbf800000 does not hit scratchpad fast path", words, {},
+      [](const State&, const Counters& c, std::string& err) {
+        if(c.fastMemBail == 0) err = "; KSEG1 0xbf800000 failed to bail out of scratchpad fast path";
+      });
+  }
+
+  //6f: MMIO read/write (timer0 mode/counter at 0x1f80'1100/0x1f80'1104) triggering ioSynchronize().
+  {
+    std::vector<u32> words = program({
+      LUI(1, 0x1f80),
+      ORI(1, 1, 0x1100),               //timer0 base
+      ORI(2, 0, 0x0000),
+      SW(2, 1, 4),                     //timer0 mode = 0
+      ORI(2, 0, 0x1234),
+      SH(2, 1, 0),                     //timer0 counter = 0x1234
+      LW(3, 1, 0),                     //read timer0 counter
+      LHU(4, 1, 4),                    //read timer0 mode
+      ADDU(5, 3, 4),
+    });
+    checkLS("MMIO timer0 read/write (ioSynchronize)", words, {},
+      [](const State&, const Counters& c, std::string& err) {
+        if(c.nativeMem == 0) err = "; expected nativeLoadStores > 0";
+      });
+  }
+
+  //6g: M1 regression -- inline scratchpad loads MUST clear onDieHalf = false (matching beginBusTransaction()).
+  //    Test BOTH the slow-body inline scratchpad path (emitLoadSlow) AND the fast-block inline scratchpad
+  //    load path (fastBlocksExecuted > 0 && fastScratchpadOps > 0) after an on-die LHU from timer0 sets
+  //    onDieHalf = true, followed by an on-die LW to verify cycle-count parity as well!
+  {
+    //Slow-body path: LHU timer0 (sets onDieHalf=1) -> scratchpad LW (must clear onDieHalf=0) -> on-die LW.
+    std::vector<u32> slowWords = program({
+      LUI(1, 0x1f80),
+      ORI(1, 1, 0x1100),               //timer0 base (on-die)
+      LUI(2, 0x1f80),                  //scratchpad base
+      LHU(3, 1, 0),                    //sets onDieHalf = 1
+      LW(4, 2, 0),                     //emitLoadSlow inline scratchpad read: MUST clear onDieHalf = 0
+      LW(5, 1, 0),                     //subsequent on-die LW (compare() checks onDieHalf & accruedCycles!)
+      NOP(),
+    });
+    checkLS("onDieHalf cleared by slow-body inline scratchpad load", slowWords, [] {
+      PS::memory.cache.loadScheduling = 0;
+    }, [](const State& s, const Counters& c, std::string& err) {
+      if(c.nativeMem == 0) err = "; expected nativeLoadStores > 0";
+      else if(s.onDieHalf != 0) err = "; expected onDieHalf == 0 after scratchpad LW";
+    });
+
+    //Fast-block path: LHU timer0 (sets onDieHalf=1, readRemaining=0 under loadScheduling=0) jumps to
+    //a separate warm fast block starting at word 6 (scratchpad LW) which MUST clear onDieHalf = 0!
+    std::vector<u32> fastWords = program({
+      LUI(1, 0x1f80),                  //0
+      ORI(1, 1, 0x1100),               //1  timer0 base (on-die)
+      LUI(2, 0x1f80),                  //2  scratchpad base
+      ADDIU(7, 0, 2),                  //3  2 passes
+      LHU(3, 1, 0),                    //4  sets onDieHalf = 1, readRemaining = 0 (loadScheduling = 0)
+      jump(0x02, 0x400 + 7),           //5  jump cleanly into warm fast block at word 7
+      NOP(),                           //6  delay slot
+      LW(4, 2, 0),                     //7  fast-block scratchpad LW -> MUST clear onDieHalf = 0!
+      ADDIU(7, 7, -1),                 //8
+      BGTZ(7, branchOffset(9, 4)),     //9  loop back to word 4 for pass 2
+      NOP(),                           //10
+    });
+    checkLS("onDieHalf cleared by fast-block inline scratchpad load", fastWords, [] {
+      PS::memory.cache.loadScheduling = 0;
+    }, [](const State& s, const Counters& c, std::string& err) {
+      if(c.fastBlocks == 0 || c.fastSpad == 0) err = "; expected fastBlocksExecuted > 0 && fastScratchpadOps > 0";
+      else if(s.onDieHalf != 0) err = "; expected onDieHalf == 0 after fast-block scratchpad LW";
+    });
+
+    //Direct check of onDieHalf = 1 -> fast-block scratchpad LW -> stop (checks onDieHalf == 0 at exact exit).
+    //Set onDieHalf = 1 right before entering a pre-warmed fast block containing scratchpad LW.
+    {
+      checks++;
+      std::vector<u32> directWords = program({
+        LUI(2, 0x1f80),                //0
+        LW(4, 2, 0),                   //1  fast-block scratchpad LW
+        NOP(),                         //2
+        LWL(0, 2, 0),                  //3  helper ends straight fast block at fastK = 3
+      });
+      auto runDirect = [&](bool recomp, u64& fastBlocks, u64& fastSpad, u32& ranOut, u32 interpSteps) -> State {
+        powerComponents();
+        cpu.ram.fill(0);
+        cpu.scratchpad.fill(0);
+        PS::memory.cache.loadScheduling = 0;
+        for(u32 n = 0; n < directWords.size(); n++) cpu.ram.write<Word>(ProgramBase + n * 4, directWords[n]);
+        for(u32 i = 0; i < 6; i++) {
+          u32 a = ProgramBase + i * 4;
+          auto& line = cpu.icache.lines[a >> 4 & 0xff];
+          line.tag = a & CPU::InstructionCache::TagMask;
+          line.words[a >> 2 & 3] = directWords[i];
+          line.valid |= 1u << (a >> 2 & 3);
+        }
+        cpu.ipu.pc = ProgramBase;
+        cpu.ipu.pd = ProgramBase + 4;
+        cpu.prefetched[0] = {ProgramBase, directWords[0]};
+        cpu.prefetched[1] = {ProgramBase + 4, directWords[1]};
+        cpu.onDieHalf = true;
+        cpu.recompiler.enabled = recomp;
+        cpu.recompiler.reset();
+        if(recomp) {
+          ranOut = cpu.recompiler.run();
+          fastBlocks = cpu.recompiler.fastBlocksExecuted;
+          fastSpad = cpu.recompiler.fastScratchpadOps;
+        } else {
+          for(u32 s = 0; s < interpSteps; s++) cpu.stepOnce();
+        }
+        State st; capture(st); return st;
+      };
+      u64 fb = 0, fs = 0;
+      u32 ran = 0;
+      State sr = runDirect(true, fb, fs, ran, 0);
+      State si = runDirect(false, fb, fs, ran, ran);
+      std::string found;
+      if(fb == 0 || fs == 0) {
+        printf("%s: direct fast-block onDieHalf clear did not run fast (fb=%llu fs=%llu)\n",
+          group, (unsigned long long)fb, (unsigned long long)fs);
+        failures++;
+      } else if(sr.onDieHalf != 0) {
+        printf("%s: direct fast-block onDieHalf clear left onDieHalf=%u\n", group, sr.onDieHalf);
+        failures++;
+      } else if(!compare(si, sr, found)) {
+        printf("%s: direct fast-block onDieHalf clear differs%s\n", group, found.c_str());
+        failures++;
+      }
+    }
+  }
+
+  //Host speedup micro-benchmark #2: ~200k scratchpad load/store + ALU loop (fast path + static load-delay + tail chaining).
+  {
+    checks++;
+    const u32 iterations = 20000;  //20000 * 10 = ~200,000 instructions
+    std::vector<u32> words = program({
+      LUI(1, 0x1f80),                  //0   scratchpad base
+      ADDIU(2, 0, (s32)iterations),    //1   loop counter
+      ADDIU(3, 0, 7),                  //2
+      SW(3, 1, 0),                     //3   spad[0] = 7
+      jump(0x02, 0x400 + 6),           //4
+      NOP(),                           //5
+      LW(4, 1, 0),                     //6   pending r4 = spad[0]
+      ADDU(5, 5, 3),                   //7   independent ALU (commits r4)
+      ADDU(4, 4, 5),                   //8   uses committed r4
+      XOR(3, 3, 4),                    //9
+      SW(3, 1, 0),                     //10  spad[0] = r3 (+1 cycle)
+      LW(6, 1, 0),                     //11  pending r6 = r3
+      ADDIU(2, 2, -1),                 //12  independent ALU (commits r6)
+      ADDU(5, 5, 6),                   //13  uses committed r6
+      BGTZ(2, branchOffset(14, 6)),    //14
+      NOP(),                           //15
+    });
+    static State recompiled, interpreted;
+    auto runTimed = [&](bool recomp, double& msOut, u64& fastOut, u64& spadOut) -> bool {
+      powerComponents();
+      cpu.ram.fill(0);
+      cpu.scratchpad.fill(0);
+      for(u32 n = 0; n < words.size(); n++) cpu.ram.write<Word>(ProgramBase + n * 4, words[n]);
+      cpu.ipu.pc = ProgramBase;
+      cpu.ipu.pd = ProgramBase + 4;
+      cpu.recompiler.enabled = recomp;
+      cpu.recompiler.reset();
+      auto t0 = std::chrono::steady_clock::now();
+      for(u32 n = 0; n < 2000000; n++) {
+        cpu.main();
+        if(cpu.ipu.pc == Vector) break;
+      }
+      auto t1 = std::chrono::steady_clock::now();
+      msOut = std::chrono::duration<double, std::milli>(t1 - t0).count();
+      fastOut = cpu.recompiler.fastBlocksExecuted;
+      spadOut = cpu.recompiler.fastScratchpadOps;
+      capture(recomp ? recompiled : interpreted);
+      return cpu.ipu.pc == Vector;
+    };
+    double interpMs = 0.0, recompMs = 0.0;
+    u64 fastA = 0, fastB = 0, spadA = 0, spadB = 0;
+    bool okA = runTimed(false, interpMs, fastA, spadA);
+    bool okB = runTimed(true, recompMs, fastB, spadB);
+    std::string found;
+    if(!okA || !okB) {
+      printf("%s: scratchpad micro-benchmark did not reach stop (interp %d, recomp %d)\n", group, (int)okA, (int)okB);
+      failures++;
+    } else if(fastB < iterations / 2 || spadB < iterations * 2) {
+      printf("%s: scratchpad micro-benchmark counters too low (fast=%llu spad=%llu)\n",
+        group, (unsigned long long)fastB, (unsigned long long)spadB);
+      failures++;
+    } else if(!compare(interpreted, recompiled, found)) {
+      printf("%s: scratchpad micro-benchmark differs%s\n", group, found.c_str());
+      failures++;
+    } else {
+      double ratio = recompMs > 0.0 ? interpMs / recompMs : 0.0;
+      printf("ps1-recompiler bench (~200k scratchpad ld/st+ALU insns): interp %.2f ms, recomp %.2f ms (%.2fx speedup, %llu fast blocks, %llu spad ops)\n",
+        interpMs, recompMs, ratio, (unsigned long long)fastB, (unsigned long long)spadB);
+    }
+  }
+
+  //Host speedup micro-benchmark #3: ~200k mixed RAM load/store + ALU + branch loop (PS1 default loadScheduling = 1).
+  {
+    checks++;
+    const u32 iterations = 20000;  //20000 * 10 = ~200,000 instructions
+    std::vector<u32> words = program({
+      LUI(1, 0x8000),                  //0
+      ORI(1, 1, 0x3000),               //1   RAM base
+      ADDIU(2, 0, (s32)iterations),    //2
+      ADDIU(3, 0, 11),                 //3
+      SW(3, 1, 0),                     //4
+      jump(0x02, 0x400 + 7),           //5
+      NOP(),                           //6
+      LW(4, 1, 0),                     //7   RAM load (loadScheduling=1)
+      ADDU(5, 5, 3),                   //8   independent ALU
+      ADDU(4, 4, 5),                   //9
+      XOR(3, 3, 4),                    //10
+      SW(3, 1, 0),                     //11  RAM buffered store (inline writeQueue push)
+      ADDU(6, 6, 3),                   //12
+      SLL(7, 6, 1),                    //13
+      ADDIU(2, 2, -1),                 //14
+      BGTZ(2, branchOffset(15, 7)),    //15
+      NOP(),                           //16
+    });
+    static State recompiled, interpreted;
+    auto runTimed = [&](bool recomp, double& msOut, u64& nativeOut) -> bool {
+      powerComponents();
+      cpu.ram.fill(0);
+      cpu.scratchpad.fill(0);
+      PS::memory.cache.loadScheduling = 1;
+      for(u32 n = 0; n < words.size(); n++) cpu.ram.write<Word>(ProgramBase + n * 4, words[n]);
+      cpu.ipu.pc = ProgramBase;
+      cpu.ipu.pd = ProgramBase + 4;
+      cpu.recompiler.enabled = recomp;
+      cpu.recompiler.reset();
+      auto t0 = std::chrono::steady_clock::now();
+      for(u32 n = 0; n < 2000000; n++) {
+        cpu.main();
+        if(cpu.ipu.pc == Vector) break;
+      }
+      auto t1 = std::chrono::steady_clock::now();
+      msOut = std::chrono::duration<double, std::milli>(t1 - t0).count();
+      nativeOut = cpu.recompiler.nativeLoadStores;
+      capture(recomp ? recompiled : interpreted);
+      return cpu.ipu.pc == Vector;
+    };
+    double interpMs = 0.0, recompMs = 0.0;
+    u64 nativeA = 0, nativeB = 0;
+    bool okA = runTimed(false, interpMs, nativeA);
+    bool okB = runTimed(true, recompMs, nativeB);
+    std::string found;
+    if(!okA || !okB) {
+      printf("%s: mixed RAM micro-benchmark did not reach stop (interp %d, recomp %d)\n", group, (int)okA, (int)okB);
+      failures++;
+    } else if(nativeB < iterations * 2) {
+      printf("%s: mixed RAM micro-benchmark nativeLoadStores too low (%llu)\n", group, (unsigned long long)nativeB);
+      failures++;
+    } else if(!compare(interpreted, recompiled, found)) {
+      printf("%s: mixed RAM micro-benchmark differs%s\n", group, found.c_str());
+      failures++;
+    } else {
+      double ratio = recompMs > 0.0 ? interpMs / recompMs : 0.0;
+      printf("ps1-recompiler bench (~200k mixed RAM ld/st+ALU+br insns, loadScheduling=1): interp %.2f ms, recomp %.2f ms (%.2fx speedup, %llu native ld/st, %llu memBail)\n",
+        interpMs, recompMs, ratio, (unsigned long long)nativeB, (unsigned long long)cpu.recompiler.fastMemBailouts);
+    }
+  }
+}
+
 }
 
 int main() {
@@ -2668,6 +3663,7 @@ int main() {
   groupMirroring();
   groupReviewFixes();
   groupFastPath();
+  groupLoadsStores();
   if(root) root->unload();
   root.reset();
   ares::scheduler.reset();

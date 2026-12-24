@@ -51,8 +51,11 @@ struct CPU : Thread {
   //counted) or 3 (same, and left uncounted). The small wrappers exist so compiled code can call them
   //through sljit (callf() passes the CPU as `this`).
   auto recompilerPrelogue(u32 expectedInstruction) -> u32;
+  auto recompilerPreloguePlain(u32 expectedInstruction) -> u32;
   auto recompilerPrefetch(bool controlFlow) -> u32;
   auto recompilerEpilogue() -> void;
+  template<u32 Size, bool Signed> auto recompilerRead(u32 rt, u32 address) -> void;
+  template<u32 Size> auto recompilerWrite(u32 address, u32 data) -> void;
   auto recompilerMulDivStall() -> void { mulDivStall(); }
   auto recompilerRaiseOverflow() -> void { exception.arithmeticOverflow(); }
   //Milestone 2A.2a: processDelayBranch()'s self-branch idle loop plus instructionEpilogue()'s post-idle
@@ -369,7 +372,12 @@ struct CPU : Thread {
     //recompiler-ipu.cpp
     static auto isNative(u32 instruction) -> bool;
     static auto isBranch(u32 instruction) -> bool;
+    static auto isLoad(u32 instruction) -> bool;
+    static auto isStore(u32 instruction) -> bool;
+    static auto nativeDestReg(u32 instruction) -> u32;
     auto emitNative(u32 instruction) -> void;
+    auto emitLoadSlow(u32 instruction) -> void;
+    auto emitStoreSlow(u32 instruction) -> void;
     auto emitHelper(u32 count) -> void;
     auto emitStore(u32 rd, const op_base& value) -> void;
     //Milestone 2A.2a: CPU::store()'s write without the pending-load/readTarget checks a fast block never
@@ -408,10 +416,14 @@ struct CPU : Thread {
     Section** sectionTableData = nullptr;
     //Milestone 2A.2a: non-serialized diagnostics read by the parity suite to prove the fast path and its
     //cold exits actually executed, rather than passing vacuously on the interpreter fallback alone.
+    u32 fastLoadValue = 0;
     u64 fastBlocksExecuted = 0;
     u64 fastOverflowExits = 0;
     u64 fastTargetBailouts = 0;
     u64 fastIdleExits = 0;
+    u64 fastScratchpadOps = 0;
+    u64 fastMemBailouts = 0;
+    u64 nativeLoadStores = 0;
     bump_allocator allocator;
     std::vector<std::unique_ptr<Section>> sections;
   } recompiler{*this};
