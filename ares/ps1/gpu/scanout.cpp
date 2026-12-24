@@ -1,7 +1,77 @@
+static alwaysinline auto loadRGB24Row(const u8* row, u32 sourceX) -> u32 {
+  if(likely(sourceX <= 2044)) {
+    u32 value;
+    memcpy(&value, row + sourceX, sizeof(value));
+    return value & 0x00ff'ffff;
+  }
+  return row[sourceX] | row[(sourceX + 1) & 2047] << 8 | row[(sourceX + 2) & 2047] << 16;
+}
+
+static alwaysinline auto fillColorRun(u32* destination, u32 color, u32 count) -> void {
+#if defined(__aarch64__)
+  uint32x4_t lanes = vdupq_n_u32(color);
+  u32 index = 0;
+  for(; index + 4 <= count; index += 4) vst1q_u32(destination + index, lanes);
+  for(; index < count; index++) destination[index] = color;
+#else
+  for(u32 index = 0; index < count; index++) destination[index] = color;
+#endif
+}
+
+template<u32 Div>
+static alwaysinline auto expandCompactRow(const u32* source, u32* destination, u32 count) -> void {
+  for(s32 x = (s32)count - 1; x >= 0; x--) {
+    u32 color = source[(u32)x];
+    u32* out = destination + (u32)x * Div;
+#if defined(__aarch64__)
+    uint32x4_t lanes = vdupq_n_u32(color);
+    if constexpr(Div == 4) {
+      vst1q_u32(out, lanes);
+    } else if constexpr(Div == 5) {
+      vst1q_u32(out, lanes);
+      out[4] = color;
+    } else if constexpr(Div == 7) {
+      vst1q_u32(out, lanes);
+      out[4] = color;
+      out[5] = color;
+      out[6] = color;
+    } else if constexpr(Div == 8) {
+      vst1q_u32(out, lanes);
+      vst1q_u32(out + 4, lanes);
+    } else if constexpr(Div == 10) {
+      vst1q_u32(out, lanes);
+      vst1q_u32(out + 4, lanes);
+      out[8] = color;
+      out[9] = color;
+    } else {
+      for(u32 i = 0; i < Div; i++) out[i] = color;
+    }
+#else
+    for(u32 i = 0; i < Div; i++) out[i] = color;
+#endif
+  }
+}
+
+static alwaysinline auto expandCompactRowDispatch(const u32* source, u32* destination, u32 count, u32 div) -> void {
+  switch(div) {
+  case 4: expandCompactRow<4>(source, destination, count); break;
+  case 5: expandCompactRow<5>(source, destination, count); break;
+  case 7: expandCompactRow<7>(source, destination, count); break;
+  case 8: expandCompactRow<8>(source, destination, count); break;
+  case 10: expandCompactRow<10>(source, destination, count); break;
+  default:
+    for(s32 x = (s32)count - 1; x >= 0; x--) {
+      u32 color = source[(u32)x];
+      u32* out = destination + (u32)x * div;
+      for(u32 i = 0; i < div; i++) out[i] = color;
+    }
+    break;
+  }
+}
+
 alwaysinline auto GPU::Scanout::readRGB24(u32 sourceX) -> u32 {
   auto* row = self.vram.data + sourceBase;
-  if(likely(sourceX <= 2044)) return nall::memory::readl<4, u32>(row + sourceX) & 0x00ff'ffff;
-  return row[sourceX] | row[(sourceX + 1) & 2047] << 8 | row[(sourceX + 2) & 2047] << 16;
+  return loadRGB24Row(row, sourceX);
 }
 
 auto GPU::Scanout::queue() -> void {
@@ -153,11 +223,7 @@ auto GPU::Scanout::expandCompactToFull() -> void {
   if(interlace) {
     for(s32 y = (s32)compactMaxY; y >= 0; y -= 2) {
       u32* row = base + (u32)y * OutputPitch;
-      for(s32 x = (s32)compactWidth - 1; x >= 0; x--) {
-        u32 c = row[x];
-        u32* dst = row + (u32)x * div;
-        for(u32 i = 0; i < div; i++) dst[i] = c;
-      }
+      expandCompactRowDispatch(row, row, compactWidth, div);
     }
   } else {
     for(s32 y = (s32)compactMaxY; y >= 0; y--) {
@@ -165,11 +231,7 @@ auto GPU::Scanout::expandCompactToFull() -> void {
       u32 dstY = (u32)y * LineScale;
       if(dstY >= OutputHeight) continue;
       u32* dstRow0 = base + dstY * OutputPitch;
-      for(s32 x = (s32)compactWidth - 1; x >= 0; x--) {
-        u32 c = srcRow[x];
-        u32* dst = dstRow0 + (u32)x * div;
-        for(u32 i = 0; i < div; i++) dst[i] = c;
-      }
+      expandCompactRowDispatch(srcRow, dstRow0, compactWidth, div);
       if(dstY + 1 < OutputHeight) {
         memcpy(dstRow0 + OutputPitch, dstRow0, activeWidth * sizeof(u32));
       }
@@ -210,10 +272,10 @@ auto GPU::Scanout::renderLine() -> void {
         u32* row0 = outputPtr;
         u32 outX = firstX / compactDivider;
         u32 outEnd = lastX / compactDivider;
-        while(outX < outEnd && sourcePixel < displayPixelsRemaining) {
-          row0[outX++] = blank;
-          sourcePixel++;
-        }
+        u32 count = outEnd > outX ? outEnd - outX : 0;
+        if(sourcePixel >= displayPixelsRemaining) count = 0;
+        else count = min(count, displayPixelsRemaining - sourcePixel);
+        fillColorRun(row0 + outX, blank, count);
       }
       return;
     }
@@ -222,16 +284,82 @@ auto GPU::Scanout::renderLine() -> void {
     if(canCompact) {
       compactDivider = divider;
       compactMaxY = max(compactMaxY, targetY);
-      u32* row0 = outputPtr;
       u32 outX = firstX / divider;
       u32 outEnd = lastX / divider;
-      while(outX < outEnd && sourcePixel < displayPixelsRemaining) {
-        u32 color = disabled ? blank : depth == 0
-          ? 1u << 24 | (self.vram2D[sourceBase >> 11][sourceX >> 1] & 0x7fff)
-          : readRGB24(sourceX);
-        row0[outX++] = color;
-        sourcePixel++;
-        sourceX = (sourceX + pixelBytes) & 2047;
+      u32 count = outEnd > outX ? outEnd - outX : 0;
+      if(sourcePixel >= displayPixelsRemaining) count = 0;
+      else count = min(count, displayPixelsRemaining - sourcePixel);
+      u32* output = outputPtr + outX;
+      if(depth == 0) {
+        const u16* vramRow = self.vram2D[sourceBase >> 11];
+        u32 sx = sourceX;
+        u32 index = 0;
+#if defined(__aarch64__)
+        const uint16x8_t mask = vdupq_n_u16(0x7fff);
+        const uint32x4_t high = vdupq_n_u32(1u << 24);
+#endif
+        while(index + 8 <= count) {
+          u32 halfX = sx >> 1;
+          if(halfX + 8 <= 1024) {
+#if defined(__aarch64__)
+            uint16x8_t raw = vandq_u16(vld1q_u16((const uint16_t*)(vramRow + halfX)), mask);
+            uint32x4_t lo = vorrq_u32(vmovl_u16(vget_low_u16(raw)), high);
+            uint32x4_t hi = vorrq_u32(vmovl_u16(vget_high_u16(raw)), high);
+            vst1q_u32(output + index, lo);
+            vst1q_u32(output + index + 4, hi);
+#else
+            for(u32 k = 0; k < 8; k++) {
+              output[index + k] = (1u << 24) | (vramRow[halfX + k] & 0x7fff);
+            }
+#endif
+            index += 8;
+            sx = (sx + 16) & 2047;
+          } else {
+            u32 run = min(count - index, 1024 - halfX);
+            for(u32 k = 0; k < run; k++) {
+              output[index + k] = (1u << 24) | (vramRow[halfX + k] & 0x7fff);
+            }
+            index += run;
+            sx = (sx + (run << 1)) & 2047;
+          }
+        }
+        for(; index < count; index++) {
+          output[index] = (1u << 24) | (vramRow[sx >> 1] & 0x7fff);
+          sx = (sx + 2) & 2047;
+        }
+      } else {
+        const u8* vramRow = self.vram.data + sourceBase;
+        u32 sx = sourceX;
+        u32 index = 0;
+        while(index + 8 <= count) {
+          if(sx <= 2024) {
+            const u8* p = vramRow + sx;
+            u32 w0, w1, w2, w3, w4, w5;
+            memcpy(&w0, p +  0, sizeof(w0));
+            memcpy(&w1, p +  4, sizeof(w1));
+            memcpy(&w2, p +  8, sizeof(w2));
+            memcpy(&w3, p + 12, sizeof(w3));
+            memcpy(&w4, p + 16, sizeof(w4));
+            memcpy(&w5, p + 20, sizeof(w5));
+            output[index + 0] = w0 & 0x00ff'ffff;
+            output[index + 1] = (w0 >> 24) | ((w1 & 0xffff) << 8);
+            output[index + 2] = (w1 >> 16) | ((w2 & 0xff) << 16);
+            output[index + 3] = (w2 >> 8) & 0x00ff'ffff;
+            output[index + 4] = w3 & 0x00ff'ffff;
+            output[index + 5] = (w3 >> 24) | ((w4 & 0xffff) << 8);
+            output[index + 6] = (w4 >> 16) | ((w5 & 0xff) << 16);
+            output[index + 7] = (w5 >> 8) & 0x00ff'ffff;
+            index += 8;
+            sx = (sx + 24) & 2047;
+          } else {
+            output[index++] = loadRGB24Row(vramRow, sx);
+            sx = (sx + 3) & 2047;
+          }
+        }
+        for(; index < count; index++) {
+          output[index] = loadRGB24Row(vramRow, sx);
+          sx = (sx + 3) & 2047;
+        }
       }
       return;
     }
@@ -244,20 +372,22 @@ auto GPU::Scanout::renderLine() -> void {
   bool duplicate = !interlace && targetY + 1 < OutputHeight;
   u32* row0 = outputPtr;
   u32* row1 = outputPtr + OutputPitch;
+  const u16* vramRow15 = self.vram2D[sourceBase >> 11];
+  const u8* vramRow24 = self.vram.data + sourceBase;
   u32 x = firstX;
   while(x < lastX && sourcePixel < displayPixelsRemaining) {
-    u32 color = disabled ? blank : depth == 0
-      ? 1u << 24 | (self.vram2D[sourceBase >> 11][sourceX >> 1] & 0x7fff)
-      : readRGB24(sourceX);
+    u32 color = disabled ? blank
+      : depth == 0 ? (1u << 24) | (vramRow15[sourceX >> 1] & 0x7fff)
+      : loadRGB24Row(vramRow24, sourceX);
     u32* out = row0 + x;
     if(phase == 0 && x + divider <= lastX) {
       switch(divider) {
-      case 4: for(u32 i = 0; i < 4; i++) out[i] = color; break;
-      case 5: for(u32 i = 0; i < 5; i++) out[i] = color; break;
-      case 7: for(u32 i = 0; i < 7; i++) out[i] = color; break;
-      case 8: for(u32 i = 0; i < 8; i++) out[i] = color; break;
-      case 10: for(u32 i = 0; i < 10; i++) out[i] = color; break;
-      default: for(u32 i = 0; i < divider; i++) out[i] = color; break;
+      case 4: fillColorRun(out, color, 4); break;
+      case 5: fillColorRun(out, color, 5); break;
+      case 7: fillColorRun(out, color, 7); break;
+      case 8: fillColorRun(out, color, 8); break;
+      case 10: fillColorRun(out, color, 10); break;
+      default: fillColorRun(out, color, divider); break;
       }
       x += divider;
       sourcePixel++;
@@ -265,7 +395,7 @@ auto GPU::Scanout::renderLine() -> void {
       continue;
     }
     u32 run = min(divider - phase, lastX - x);
-    for(u32 i = 0; i < run; i++) out[i] = color;
+    fillColorRun(out, color, run);
     x += run;
     phase += run;
     if(phase >= divider) {

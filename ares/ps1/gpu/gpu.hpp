@@ -300,8 +300,6 @@ struct GPU : Thread, Memory::Interface {
   struct Texel { s32 u, v; };
 
   struct Color {
-    static Color table[65536];
-
     static auto fromRGB(s32 r, s32 g, s32 b) -> Color {
       return {
         u8(std::clamp(r, 0, 255)),
@@ -311,7 +309,16 @@ struct GPU : Thread, Memory::Interface {
     }
 
     static auto from16(u16 data) -> Color {
-      return table[data];
+      //exact inline equivalent of the bit-5-to-8 expansion the old 65,536-entry table held;
+      //the alpha bit (bit 15) is ignored.
+      u32 r = data >> 0 & 31;
+      u32 g = data >> 5 & 31;
+      u32 b = data >> 10 & 31;
+      return {
+        u8(r << 3 | r >> 2),
+        u8(g << 3 | g >> 2),
+        u8(b << 3 | b >> 2)
+      };
     }
 
     static auto to16(u32 data) -> u16 {

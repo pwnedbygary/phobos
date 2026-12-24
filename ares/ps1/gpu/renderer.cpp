@@ -21,20 +21,6 @@ auto GPU::generateTables() -> void {
     }
   }
 
-  for(u32 a : range(2)) {
-    for(u32 r : range(32)) {
-      for(u32 g : range(32)) {
-        for(u32 b : range(32)) {
-          Color color;
-          color.r = r << 3 | r >> 2;
-          color.g = g << 3 | g >> 2;
-          color.b = b << 3 | b >> 2;
-        //color.a = a ? 0xff : 0x00;
-          Color::table[a << 15 | b << 10 | g << 5 | r << 0] = color;
-        }
-      }
-    }
-  }
 }
 
 //compute barycentric weight (area) between three vertices
@@ -287,10 +273,17 @@ auto GPU::Render::writeSpan(s32 x, s32 y, s32 width, Draw&& draw) -> void {
   s32 rendered = 0;
   s32 batch = 17;
   const s32 tail = (x & 1) ? 2 : 1;
+  u16* row = gpu.vram2D[y & 511];
+  const bool noWrap = x >= 0 && x + width <= 1024;
   while(rendered < width) {
     s32 count = min(batch, width - rendered);
-    for(s32 i = 0; i < count; i++) {
-      buffer[pending + i] = gpu.vram2D[y & 511][(x + rendered + i) & 1023];
+    if(noWrap) {
+      const u16* source = row + x + rendered;
+      for(s32 i = 0; i < count; i++) buffer[pending + i] = source[i];
+    } else {
+      for(s32 i = 0; i < count; i++) {
+        buffer[pending + i] = row[(x + rendered + i) & 1023];
+      }
     }
     for(s32 i = 0; i < count; i++) {
       draw(x + rendered + i, &buffer[pending + i]);
@@ -298,12 +291,446 @@ auto GPU::Render::writeSpan(s32 x, s32 y, s32 width, Draw&& draw) -> void {
     rendered += count;
     pending += count;
     s32 drain = rendered == width ? pending : pending - tail;
-    for(s32 i = 0; i < drain; i++) {
-      gpu.vram2D[y & 511][(x + written++) & 1023] = buffer[i];
+    if(noWrap) {
+      u16* destination = row + x + written;
+      for(s32 i = 0; i < drain; i++) destination[i] = buffer[i];
+    } else {
+      for(s32 i = 0; i < drain; i++) {
+        row[(x + written + i) & 1023] = buffer[i];
+      }
     }
+    written += drain;
     pending -= drain;
     for(s32 i = 0; i < pending; i++) buffer[i] = buffer[drain + i];
     batch = 16;
+  }
+}
+
+//Tier 1b rasterizer helpers: depth/semi-transparency/dither/mask specialized span loops with the
+//texture page, CLUT, texture window, dither row and destination row hoisted once per span.
+
+template<u32 Semi>
+static alwaysinline auto alphaBlend16(u16 above, u16 below) -> u16 {
+  if constexpr(Semi == 0) {
+    below |= 0x8000;
+    return ((above + below) - ((above ^ below) & 0x0421)) >> 1;
+  } else if constexpr(Semi == 1) {
+    below &= ~0x8000;
+    u32 sum = above + below;
+    u32 carry = (sum - ((above ^ below) & 0x8421)) & 0x8420;
+    return (sum - carry) | (carry - (carry >> 5));
+  } else if constexpr(Semi == 2) {
+    below |= 0x8000;
+    above &= ~0x8000;
+    u32 diff = below - above + 0x108420;
+    u32 borrow = (diff - ((below ^ above) & 0x108420)) & 0x108420;
+    return (diff - borrow) & (borrow - (borrow >> 5));
+  } else {
+    above = ((above >> 2) & 0x1ce7) | 0x8000;
+    below &= ~0x8000;
+    u32 sum = above + below;
+    u32 carry = (sum - ((above ^ below) & 0x8421)) & 0x8420;
+    return (sum - carry) | (carry - (carry >> 5));
+  }
+}
+
+struct RenderTexelState {
+  const u16* clut;
+  GPU::TextureCache* cache;
+  u16** vramRows;
+  u32* textureCycles;
+  u32 baseX, baseY;
+  u32 maskX, maskY;
+  u32 offsetX, offsetY;
+  u32 errorMask;
+};
+
+static alwaysinline auto makeRenderTexelState(const GPU::Render& render) -> RenderTexelState {
+  RenderTexelState state;
+  state.clut = gpu.clutCache;
+  state.cache = gpu.textureCache;
+  state.vramRows = gpu.vram2D;
+  state.textureCycles = &gpu.renderer.textureCycles;
+  state.baseX = render.texturePageBaseX;
+  state.baseY = render.texturePageBaseY;
+  state.maskX = render.texelMaskX;
+  state.maskY = render.texelMaskY;
+  state.offsetX = render.texelOffsetX;
+  state.offsetY = render.texelOffsetY;
+  state.errorMask = render.texelErrorMask;
+  return state;
+}
+
+template<u32 Depth>
+static alwaysinline auto readTextureFast(const RenderTexelState& state, u32 byteX, u32 y) -> u16 {
+  byteX &= 2047;
+  u32 cacheIndex = Depth == 0
+    ? ((byteX >> 3) & 0x03) | ((y << 2) & 0xfc)
+    : ((byteX >> 3) & 0x07) | ((y << 3) & 0xf8);
+  auto& entry = state.cache[cacheIndex];
+  u32 tag = (y << 11) | (byteX & 0x7f8);
+
+  if(entry.tag != tag) {
+    *state.textureCycles += 13;
+    u32 base = byteX >> 1 & ~3u;
+    if(tag >= 0x100000) {
+      entry.data[0] = 0x7fff;
+      entry.data[1] = 0x7fff;
+      entry.data[2] = 0x7fff;
+      entry.data[3] = 0x7fff;
+    } else {
+      const u16* row = state.vramRows[y & 511] + base;
+      entry.data[0] = row[0];
+      entry.data[1] = row[1];
+      entry.data[2] = row[2];
+      entry.data[3] = row[3];
+    }
+    entry.tag = tag;
+  }
+
+  return entry.data[byteX >> 1 & 3];
+}
+
+template<u32 Depth, bool CheckErrorMask>
+static alwaysinline auto texelFast(const RenderTexelState& state, s32 px, s32 py) -> u16 {
+  u32 tx = u32(px) & 0xff;
+  u32 ty = (u32(py) & 0xff) & state.maskY | state.offsetY;
+
+  if constexpr(CheckErrorMask) {
+    if(state.errorMask && (tx & state.errorMask) == 0) {
+      tx = (tx - 1) & 0xff;
+      tx = (tx & state.maskX | state.offsetX) & 0xff;
+      if constexpr(Depth == 0) {
+        if(!(tx & 8)) tx = (tx + 1) & 0xff;
+      }
+    } else {
+      tx = (tx & state.maskX | state.offsetX) & 0xff;
+    }
+  } else {
+    tx = (tx & state.maskX | state.offsetX) & 0xff;
+  }
+
+  if constexpr(Depth == 0) {
+    u32 byteX = (tx >> 1) + (state.baseX << 1);
+    u16 index = readTextureFast<0>(state, byteX, ty + state.baseY);
+    u16 entry = index >> ((byteX & 1) * 8) >> ((tx & 1) * 4) & 15;
+    return state.clut[entry];
+  } else if constexpr(Depth == 1) {
+    u32 byteX = tx + (state.baseX << 1);
+    u16 index = readTextureFast<1>(state, byteX, ty + state.baseY);
+    u16 entry = index >> (byteX & 1) * 8 & 255;
+    return state.clut[entry];
+  } else {
+    return readTextureFast<2>(state, (tx + state.baseX) << 1, ty + state.baseY);
+  }
+}
+
+static alwaysinline auto clampColor8(s64 value) -> u8 {
+  return value < 0 ? u8(0) : value > 255 ? u8(255) : u8(value);
+}
+
+struct TriangleSpanState {
+  s32 drx = 0, dgx = 0, dbx = 0;
+  s32 dux = 0, dvx = 0;
+  s64 rPoint = 0, gPoint = 0, bPoint = 0;
+  s64 uPoint = 0, vPoint = 0;
+  GPU::Color flatColor{};
+  s32 screenY = 0;
+  bool checkMask = false;
+  bool forceMask = false;
+  RenderTexelState texel{};
+};
+
+template<u32 Flags, u32 Depth, u32 Semi, bool DitherOn, bool MaskFast, bool CheckErrorMask = false>
+struct TriangleSpanPainter {
+  s64 rPoint, gPoint, bPoint, uPoint, vPoint;
+  s32 drx, dgx, dbx;
+  s32 dux, dvx;
+  GPU::Color flatColor;
+  bool checkMask, forceMask;
+  RenderTexelState texel;
+  const u8* ditherBase;
+
+  alwaysinline TriangleSpanPainter(const TriangleSpanState& state)
+    : rPoint(state.rPoint), gPoint(state.gPoint), bPoint(state.bPoint)
+    , uPoint(state.uPoint), vPoint(state.vPoint)
+    , drx(state.drx), dgx(state.dgx), dbx(state.dbx)
+    , dux(state.dux), dvx(state.dvx)
+    , flatColor(state.flatColor)
+    , checkMask(state.checkMask), forceMask(state.forceMask)
+    , texel(state.texel)
+    , ditherBase(nullptr) {
+    if constexpr(DitherOn) ditherBase = &gpu.ditherTable[state.screenY & 3][0][0];
+  }
+
+  alwaysinline auto operator()(s32 x, u16* destination) -> void {
+    paint(x, destination);
+    if constexpr(Flags & GPU::Shade) rPoint += drx, gPoint += dgx, bPoint += dbx;
+    if constexpr(Flags & GPU::Texture) uPoint += dux, vPoint += dvx;
+  }
+
+  alwaysinline auto paint(s32 x, u16* destination) -> void {
+    bool transparent = false;
+    bool maskBit = false;
+    if constexpr(!MaskFast) maskBit = forceMask;
+
+    u16 pixel = 0;
+    if constexpr(Flags & GPU::Texture) {
+      pixel = texelFast<Depth, CheckErrorMask>(texel, s32(uPoint >> 12), s32(vPoint >> 12));
+      if(!pixel) return;
+      transparent = pixel >> 15;
+      if constexpr((Flags & GPU::Alpha) && (Flags & GPU::Rectangle)) {
+        if(transparent) gpu.renderer.textureBlendPixels++;
+      }
+      if constexpr(MaskFast) maskBit = transparent;
+      else maskBit = maskBit || transparent;
+    }
+
+    u16 output;
+    if constexpr(DitherOn) {
+      GPU::Color above{};
+      if constexpr(Flags & GPU::Texture) {
+        GPU::Color rgb;
+        if constexpr(Flags & GPU::Shade) {
+          rgb = GPU::Color::fromRGB(
+            clampColor8(rPoint >> 12),
+            clampColor8(gPoint >> 12),
+            clampColor8(bPoint >> 12)
+          );
+        } else {
+          rgb = flatColor;
+        }
+        GPU::Color converted = GPU::Color::from16(pixel);
+        if constexpr(Flags & GPU::Raw) {
+          above = converted;
+        } else {
+          above.r = u8(std::min(255, (rgb.r * (converted.r & 0xf8)) >> 7));
+          above.g = u8(std::min(255, (rgb.g * (converted.g & 0xf8)) >> 7));
+          above.b = u8(std::min(255, (rgb.b * (converted.b & 0xf8)) >> 7));
+        }
+      } else {
+        if constexpr(Flags & GPU::Shade) {
+          above = GPU::Color::fromRGB(
+            clampColor8(rPoint >> 12),
+            clampColor8(gPoint >> 12),
+            clampColor8(bPoint >> 12)
+          );
+        } else {
+          above = flatColor;
+        }
+      }
+      const u8* dither = ditherBase + ((u32(x) & 3) << 8);
+      above.r = dither[above.r];
+      above.g = dither[above.g];
+      above.b = dither[above.b];
+      output = above.to16();
+    } else if constexpr(Flags & GPU::Texture) {
+      if constexpr(Flags & GPU::Raw) {
+        output = pixel & 0x7fff;
+      } else {
+        u32 rr, gg, bb;
+        if constexpr(Flags & GPU::Shade) {
+          rr = clampColor8(rPoint >> 12);
+          gg = clampColor8(gPoint >> 12);
+          bb = clampColor8(bPoint >> 12);
+        } else {
+          rr = flatColor.r;
+          gg = flatColor.g;
+          bb = flatColor.b;
+        }
+        u32 r5 = pixel >> 0 & 31;
+        u32 g5 = pixel >> 5 & 31;
+        u32 b5 = pixel >> 10 & 31;
+        output = u16(
+          std::min(31u, (rr * r5) >> 7) << 0 |
+          std::min(31u, (gg * g5) >> 7) << 5 |
+          std::min(31u, (bb * b5) >> 7) << 10
+        );
+      }
+    } else {
+      if constexpr(Flags & GPU::Shade) {
+        u32 rr = clampColor8(rPoint >> 12);
+        u32 gg = clampColor8(gPoint >> 12);
+        u32 bb = clampColor8(bPoint >> 12);
+        output = u16((rr >> 3) << 0 | (gg >> 3) << 5 | (bb >> 3) << 10);
+      } else {
+        output = u16((flatColor.r >> 3) << 0 | (flatColor.g >> 3) << 5 | (flatColor.b >> 3) << 10);
+      }
+    }
+
+    u16 input = 0;
+    if constexpr(Flags & GPU::Alpha) {
+      input = *destination;
+    } else if constexpr(!MaskFast) {
+      input = *destination;
+    }
+    if constexpr(!MaskFast) {
+      if(checkMask && (input & 0x8000)) return;
+    }
+
+    if constexpr(Flags & GPU::Texture) {
+      if constexpr(Flags & GPU::Alpha) {
+        if(transparent) output = alphaBlend16<Semi>(u16(output | 0x8000), input);
+      }
+    } else {
+      if constexpr(Flags & GPU::Alpha) {
+        output = alphaBlend16<Semi>(u16(output | 0x8000), input);
+      }
+      output &= 0x7fff;
+    }
+
+    if constexpr(MaskFast) {
+      if constexpr(Flags & GPU::Texture) {
+        if(transparent) output |= 0x8000;
+      }
+    } else {
+      if(maskBit) output |= 0x8000;
+    }
+    *destination = output;
+  }
+};
+
+template<u32 Flags, u32 Depth, u32 Semi, bool DitherOn, bool MaskFast>
+static alwaysinline auto runTexturedTriangleSpan(GPU::Render& render, const TriangleSpanState& state,
+                                                 s32 screenX, s32 width) -> void {
+  TriangleSpanPainter<Flags, Depth, Semi, DitherOn, MaskFast, false> painter(state);
+  render.writeSpan(screenX, state.screenY, width, painter);
+}
+
+template<u32 Flags, u32 Depth, u32 Semi, bool DitherOn>
+static auto drawTexturedTriangleSpanMask(GPU::Render& render, const TriangleSpanState& state,
+                                         s32 screenX, s32 width, bool maskFast) -> void {
+  if(maskFast) runTexturedTriangleSpan<Flags, Depth, Semi, DitherOn, true>(render, state, screenX, width);
+  else runTexturedTriangleSpan<Flags, Depth, Semi, DitherOn, false>(render, state, screenX, width);
+}
+
+template<u32 Flags, u32 Depth, u32 Semi>
+static auto drawTexturedTriangleSpanDither(GPU::Render& render, const TriangleSpanState& state,
+                                           s32 screenX, s32 width, bool dithering, bool maskFast) -> void {
+  if constexpr(Flags & GPU::Dither) {
+    if(dithering) drawTexturedTriangleSpanMask<Flags, Depth, Semi, true>(render, state, screenX, width, maskFast);
+    else drawTexturedTriangleSpanMask<Flags, Depth, Semi, false>(render, state, screenX, width, maskFast);
+  } else {
+    drawTexturedTriangleSpanMask<Flags, Depth, Semi, false>(render, state, screenX, width, maskFast);
+  }
+}
+
+template<u32 Flags, u32 Depth>
+static auto drawTexturedTriangleSpanSemi(GPU::Render& render, const TriangleSpanState& state,
+                                         s32 screenX, s32 width, u32 semi, bool dithering, bool maskFast) -> void {
+  if constexpr(Flags & GPU::Alpha) {
+    switch(semi) {
+    case 0: drawTexturedTriangleSpanDither<Flags, Depth, 0>(render, state, screenX, width, dithering, maskFast); break;
+    case 1: drawTexturedTriangleSpanDither<Flags, Depth, 1>(render, state, screenX, width, dithering, maskFast); break;
+    case 2: drawTexturedTriangleSpanDither<Flags, Depth, 2>(render, state, screenX, width, dithering, maskFast); break;
+    default: drawTexturedTriangleSpanDither<Flags, Depth, 3>(render, state, screenX, width, dithering, maskFast); break;
+    }
+  } else {
+    drawTexturedTriangleSpanDither<Flags, Depth, 0>(render, state, screenX, width, dithering, maskFast);
+  }
+}
+
+template<u32 Flags>
+static auto drawTexturedTriangleSpan(GPU::Render& render, const TriangleSpanState& state,
+                                     s32 screenX, s32 width, u32 textureDepth, u32 semi,
+                                     bool dithering) -> void {
+  bool maskFast = !state.checkMask && !state.forceMask;
+  if(textureDepth == 0) {
+    drawTexturedTriangleSpanSemi<Flags, 0>(render, state, screenX, width, semi, dithering, maskFast);
+  } else if(textureDepth == 1) {
+    drawTexturedTriangleSpanSemi<Flags, 1>(render, state, screenX, width, semi, dithering, maskFast);
+  } else {
+    drawTexturedTriangleSpanSemi<Flags, 2>(render, state, screenX, width, semi, dithering, maskFast);
+  }
+}
+
+template<u32 Flags, u32 Semi, bool DitherOn, bool MaskFast>
+static alwaysinline auto runUntexturedTriangleSpan(GPU::Render& render, const TriangleSpanState& state,
+                                                   s32 screenX, s32 width) -> void {
+  (void)render;
+  TriangleSpanPainter<Flags, 0, Semi, DitherOn, MaskFast> painter(state);
+  u16* row = gpu.vram2D[state.screenY & 511];
+  if(screenX + width <= 1024) {
+    u16* destination = row + screenX;
+    for(s32 i = 0; i < width; i++) painter(screenX + i, destination + i);
+  } else {
+    for(s32 i = 0; i < width; i++) painter(screenX + i, row + ((screenX + i) & 1023));
+  }
+}
+
+template<u32 Flags, u32 Semi, bool DitherOn>
+static auto drawUntexturedTriangleSpanMask(GPU::Render& render, const TriangleSpanState& state,
+                                           s32 screenX, s32 width, bool maskFast) -> void {
+  if(maskFast) runUntexturedTriangleSpan<Flags, Semi, DitherOn, true>(render, state, screenX, width);
+  else runUntexturedTriangleSpan<Flags, Semi, DitherOn, false>(render, state, screenX, width);
+}
+
+template<u32 Flags, u32 Semi>
+static auto drawUntexturedTriangleSpanDither(GPU::Render& render, const TriangleSpanState& state,
+                                             s32 screenX, s32 width, bool dithering, bool maskFast) -> void {
+  if constexpr(Flags & GPU::Dither) {
+    if(dithering) drawUntexturedTriangleSpanMask<Flags, Semi, true>(render, state, screenX, width, maskFast);
+    else drawUntexturedTriangleSpanMask<Flags, Semi, false>(render, state, screenX, width, maskFast);
+  } else {
+    drawUntexturedTriangleSpanMask<Flags, Semi, false>(render, state, screenX, width, maskFast);
+  }
+}
+
+template<u32 Flags>
+static auto drawUntexturedTriangleSpan(GPU::Render& render, const TriangleSpanState& state,
+                                       s32 screenX, s32 width, u32 semi, bool dithering) -> void {
+  bool maskFast = !state.checkMask && !state.forceMask;
+  if constexpr(Flags & GPU::Alpha) {
+    switch(semi) {
+    case 0: drawUntexturedTriangleSpanDither<Flags, 0>(render, state, screenX, width, dithering, maskFast); break;
+    case 1: drawUntexturedTriangleSpanDither<Flags, 1>(render, state, screenX, width, dithering, maskFast); break;
+    case 2: drawUntexturedTriangleSpanDither<Flags, 2>(render, state, screenX, width, dithering, maskFast); break;
+    default: drawUntexturedTriangleSpanDither<Flags, 3>(render, state, screenX, width, dithering, maskFast); break;
+    }
+  } else {
+    drawUntexturedTriangleSpanDither<Flags, 0>(render, state, screenX, width, dithering, maskFast);
+  }
+}
+
+template<u32 Flags, u32 Depth, u32 Semi, bool MaskFast>
+static alwaysinline auto runTexturedRectangleSpan(GPU::Render& render, const TriangleSpanState& state,
+                                                  s32 screenX, s32 width) -> void {
+  TriangleSpanPainter<Flags, Depth, Semi, false, MaskFast, true> painter(state);
+  render.writeSpan(screenX, state.screenY, width, painter);
+}
+
+template<u32 Flags, u32 Depth, u32 Semi>
+static auto drawTexturedRectangleSpanMask(GPU::Render& render, const TriangleSpanState& state,
+                                          s32 screenX, s32 width, bool maskFast) -> void {
+  if(maskFast) runTexturedRectangleSpan<Flags, Depth, Semi, true>(render, state, screenX, width);
+  else runTexturedRectangleSpan<Flags, Depth, Semi, false>(render, state, screenX, width);
+}
+
+template<u32 Flags, u32 Depth>
+static auto drawTexturedRectangleSpanSemi(GPU::Render& render, const TriangleSpanState& state,
+                                          s32 screenX, s32 width, u32 semi, bool maskFast) -> void {
+  if constexpr(Flags & GPU::Alpha) {
+    switch(semi) {
+    case 0: drawTexturedRectangleSpanMask<Flags, Depth, 0>(render, state, screenX, width, maskFast); break;
+    case 1: drawTexturedRectangleSpanMask<Flags, Depth, 1>(render, state, screenX, width, maskFast); break;
+    case 2: drawTexturedRectangleSpanMask<Flags, Depth, 2>(render, state, screenX, width, maskFast); break;
+    default: drawTexturedRectangleSpanMask<Flags, Depth, 3>(render, state, screenX, width, maskFast); break;
+    }
+  } else {
+    drawTexturedRectangleSpanMask<Flags, Depth, 0>(render, state, screenX, width, maskFast);
+  }
+}
+
+template<u32 Flags>
+static auto drawTexturedRectangleSpan(GPU::Render& render, const TriangleSpanState& state,
+                                      s32 screenX, s32 width, u32 textureDepth, u32 semi) -> void {
+  bool maskFast = !state.checkMask && !state.forceMask;
+  if(textureDepth == 0) {
+    drawTexturedRectangleSpanSemi<Flags, 0>(render, state, screenX, width, semi, maskFast);
+  } else if(textureDepth == 1) {
+    drawTexturedRectangleSpanSemi<Flags, 1>(render, state, screenX, width, semi, maskFast);
+  } else {
+    drawTexturedRectangleSpanSemi<Flags, 2>(render, state, screenX, width, semi, maskFast);
   }
 }
 
@@ -383,6 +810,7 @@ auto GPU::Render::triangle() -> void {
     ((Flags & Shade) && !((Flags & Texture) && (Flags & Raw)))
     || ((Flags & Texture) && !(Flags & Raw))
   ) && !(Flags & Rectangle)) ? Dither : 0;
+  static constexpr u32 DrawFlags = Flags | Dithering;
   static constexpr s32 EdgeBits = 20;
   static constexpr s64 EdgeFraction = (1ll << EdgeBits) - 1;
 
@@ -487,35 +915,25 @@ auto GPU::Render::triangle() -> void {
     if constexpr(Flags & Texture) {
       uPoint += s64(du.x) * skip, vPoint += s64(dv.x) * skip;
     }
-    const Color flatColor = Color::fromRGB(g0.r, g0.g, g0.b);
-    auto draw = [&](s32 x, u16* destination) {
-      Point out{x, screenY};
-      if constexpr(Flags & Shade) {
-        Color c = Color::fromRGB(
-          uclamp<8>(rPoint >> 12),
-          uclamp<8>(gPoint >> 12),
-          uclamp<8>(bPoint >> 12)
-        );
-        if constexpr(Flags & Texture) {
-          pixel<Flags | Dithering>(out, c, {s32(uPoint >> 12), s32(vPoint >> 12)}, destination);
-        } else {
-          pixel<Flags | Dithering>(out, c, {}, destination);
-        }
-        rPoint += dr.x, gPoint += dg.x, bPoint += db.x;
-      } else {
-        if constexpr(Flags & Texture) {
-          pixel<Flags | Dithering>(out, flatColor, {s32(uPoint >> 12), s32(vPoint >> 12)}, destination);
-        } else {
-          pixel<Flags | Dithering>(out, flatColor, {}, destination);
-        }
-      }
-      if constexpr(Flags & Texture) uPoint += du.x, vPoint += dv.x;
-    };
+    if(interlacedRendering && (screenY & 1) == activeLineLSB) return 0;
+
+    TriangleSpanState span;
+    span.drx = dr.x;
+    span.dgx = dg.x;
+    span.dbx = db.x;
+    span.dux = du.x;
+    span.dvx = dv.x;
+    span.rPoint = rPoint; span.gPoint = gPoint; span.bPoint = bPoint;
+    span.uPoint = uPoint; span.vPoint = vPoint;
+    span.flatColor = Color::fromRGB(g0.r, g0.g, g0.b);
+    span.screenY = screenY;
+    span.checkMask = checkMaskBit;
+    span.forceMask = forceMaskBit;
     if constexpr(Flags & Texture) {
-      writeSpan(screenX, screenY, width, draw);
+      span.texel = makeRenderTexelState(*this);
+      drawTexturedTriangleSpan<DrawFlags>(*this, span, screenX, width, textureDepth, semiTransparency, dithering);
     } else {
-      s32 first = screenX;
-      for(s32 x = first; x < first + width; x++) draw(x, nullptr);
+      drawUntexturedTriangleSpan<DrawFlags>(*this, span, screenX, width, semiTransparency, dithering);
     }
     return (u32)width;
   };
@@ -525,10 +943,12 @@ auto GPU::Render::triangle() -> void {
     u32 pixels = 0;
     bool up = yEnd < yStart;
     s32 step = up ? -1 : 1;
-    for(s32 row = yStart; row != yEnd; row += step) {
-      s32 y = row - s32(up);
-      s64 xa = edgeXAt(left, y);
-      s64 xb = edgeXAt(right, y);
+    s32 y = yStart - s32(up);
+    s64 xa = edgeXAt(left, y);
+    s64 xb = edgeXAt(right, y);
+    const s64 leftDelta = up ? -left.step : left.step;
+    const s64 rightDelta = up ? -right.step : right.step;
+    for(s32 row = yStart; row != yEnd; row += step, y += step, xa += leftDelta, xb += rightDelta) {
       if(xa < xb) {
         pixels += drawSpan(y, s32(xa >> EdgeBits), s32(xb >> EdgeBits));
       }
@@ -613,21 +1033,25 @@ auto GPU::Render::rectangle() -> void {
     v += (yStart - y0) * vinc;
   }
 
-  u32 pixels = 0;
+  const Color flatColor = Color::fromRGB(v0.r, v0.g, v0.b);
   for(s32 y : range(yStart, yEnd)) {
-    s32 uLine = u;
+    if(interlacedRendering && (y & 1) == activeLineLSB) {
+      if constexpr(Flags & Texture) v += vinc;
+      continue;
+    }
+    TriangleSpanState span;
+    span.flatColor = flatColor;
+    span.screenY = y;
+    span.checkMask = checkMaskBit;
+    span.forceMask = forceMaskBit;
     if constexpr(Flags & Texture) {
-      auto draw = [&](s32 x, u16* destination) {
-        pixel<Flags | Rectangle>({x, y}, v0, {u8(uLine), u8(v)}, destination);
-        uLine += uinc;
-        pixels++;
-      };
-      writeSpan(xStart, y, xEnd - xStart, draw);
+      span.texel = makeRenderTexelState(*this);
+      span.uPoint = s64(u8(u)) << 12;
+      span.vPoint = s64(u8(v)) << 12;
+      span.dux = uinc << 12;
+      drawTexturedRectangleSpan<Flags | Rectangle>(*this, span, xStart, xEnd - xStart, textureDepth, semiTransparency);
     } else {
-      for(s32 x : range(xStart, xEnd)) {
-        pixel<Flags | Rectangle>({x, y}, v0, {}, nullptr);
-        pixels++;
-      }
+      drawUntexturedTriangleSpan<Flags | Rectangle>(*this, span, xStart, xEnd - xStart, semiTransparency, false);
     }
     if constexpr(Flags & Texture) v += vinc;
   }

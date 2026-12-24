@@ -4,11 +4,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <thread>
+#if defined(__aarch64__)
+  #include <arm_neon.h>
+#endif
 
 namespace ares::PlayStation {
 
 GPU gpu;
-GPU::Color GPU::Color::table[65536];
 
 auto GPU::Stats::reset() -> void {
   finishWaitCount.store(0, std::memory_order_relaxed);
