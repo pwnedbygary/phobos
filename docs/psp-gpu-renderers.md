@@ -88,8 +88,9 @@ converts (`gpu.cpp`'s `vertex()`):
   GPU's perspective interpolation is the GE's straight lines in q and s across and t down (each corner's u, v and q
   taken through the GE's reciprocal of w and made 15-bit integers, as `spriteJob()` does: docs/psp-core.md, part 75),
   the GPU dividing by q with its own divide. Where q is 0 or below, the software renderer holds both coordinates at
-  the texture's last texel, as the PSP does with nearest filtering; the GPU doesn't (a sprite's corner there takes
-  w = 1, and a triangle's pixels are the GPU's own divide), which no game is known to draw.
+  the texture's last texel, as the PSP does with nearest filtering; the fragment shader holds a triangle's (and fast
+  mode's 3D vertex) coordinates there too, while a 3D sprite's corner there takes w = 1 and its own divide, which no
+  game is known to draw.
 - **Points and lines** are pixel-sized squares, each with its own values. An anti-aliased line's pixels come from
   `linePixels()` with their coverage for the alpha and the texel at their own middle (docs/psp-core.md, part 78), so
   the GPU draws them as the software renderer does without knowing of anti-aliasing; above 1x a textured one's square

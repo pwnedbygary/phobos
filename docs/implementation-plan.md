@@ -14,6 +14,14 @@ whose final non-operative appendix contains the complete original snapshot
 with former headings and task IDs intact. A historical report is not fresh
 verification, and an open task is not authorization to change code.
 
+- **2026-12-24:** PSP Vulkan texture warping/flickering fixes on branch `fix/psp-vulkan-transform-and-fog-cache`
+  from master `091c3d82a` (uncommitted), from the Phase 3 *007: From Russia with Love* GE/Vulkan audit:
+  fast mode's `Transformed` block guard now covers the PRIM-owned `weights`, `textureWidth`, `textureHeight` and
+  `vertexColor`; `GPU::kept()` covers PRIM-owned `fog` and `depthRange`; projective `q <= 0` holds coordinates at
+  `HeldCoordinate` in `draw.frag` (regenerated with pinned glslang 16.6.0); boxed suspect textures re-watch when the
+  box covers their whole source. Five new `tests/psp` groups fail before and pass after; full `tests/psp` 686 groups,
+  0 failures (RADV; lavapipe unavailable locally), shader check 18/18 valid, Android modern release + 810 JVM tests
+  pass. [Handoff](handoff.md#psp-vulkan-fast-mode-transform-fields-kept-fogdepth-range-and-projective-coordinates--2026-12-24)
 - **2026-12-06:** PBR re-import of `atari2600.glb` and `gamegear.glb` (vertex normals; roughness
   0.48, metallic 0.0) based on `master` @ `215272b87` with `MANIFEST.json` refreshed in
   lockstep; geometry, triangle counts and 512x512 textures unchanged. Review pending (uncommitted).
