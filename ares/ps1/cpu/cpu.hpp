@@ -55,6 +55,16 @@ struct CPU : Thread {
   auto recompilerEpilogue() -> void;
   auto recompilerMulDivStall() -> void { mulDivStall(); }
   auto recompilerRaiseOverflow() -> void { exception.arithmeticOverflow(); }
+  //Milestone 2A.2a: processDelayBranch()'s self-branch idle loop plus instructionEpilogue()'s post-idle
+  //delay-slot shift, r0 clear, and interrupt check. Returns 1 if an interrupt vectored (in which case
+  //Exception::trigger() already cleared prefetched[0..1] and redirected ipu.pc/pd), else 0.
+  auto recompilerIdleIfSelfBranch() -> u32;
+  //Milestone 2A.2a: whether every condition a fast-path block's batched one-cycle-per-instruction accounting
+  //assumes holds right now -- all bus/pipeline/async state quiescent, instruction tracing off (and function
+  //tracing checked against dynamic targets at call time), and no pending interrupt that an epilogue would
+  //take (checked without decrementing delay.interrupt, which a fast block never does). Returns 1 when
+  //quiescent. Compiled code calls this once per block entry.
+  auto recompilerFastQuiescent() -> u32;
 
   auto main() -> void;
   auto stepOnce() -> u32;
@@ -325,7 +335,12 @@ struct CPU : Thread {
       //one virtual page is dropped and recompiled for another rather than letting one view's code leak
       //into another's.
       u32 virtualBase = 0;
-      u8* blocks[SectionWords] = {};  //the compiled code starting at each word, or nullptr
+      u8* blocks[SectionWords] = {};      //the compiled code starting at each word, or nullptr
+      //Milestone 2A.2a: where each word's fast-path body begins (past its prologue), for other fast blocks to
+      //tail-jump to, or nullptr when the block at that word is not fast-eligible or has not been compiled.
+      //Every block is compiled with the same beginFunction() register layout, so the frame one block's
+      //prologue made serves any other's body and epilogue, and a block can tail-jump to any other's body.
+      u8* fastBodies[SectionWords] = {};
     };
 
     //The compiled code finds the CPU's state through sljit's saved register S0, which holds the CPU's
@@ -337,6 +352,10 @@ struct CPU : Thread {
 
     //recompiler.cpp
     auto reset() -> void;
+    //Drops every compiled section and empties sectionTable with it, so a table entry can never outlive the
+    //Section it points at. icache.cpp's cache-isolate mutations (writeTag/writeData/enable) call this instead
+    //of sections.clear() directly, for exactly that reason.
+    auto clearSections() -> void;
     auto invalidate(u32 address) -> void;
     auto holds(u32 index) const -> bool { return index < sections.size() && sections[index]; }
     auto sectionIndex(u32 address) const -> u32;
@@ -345,7 +364,7 @@ struct CPU : Thread {
     auto compileRead(u32 address) const -> u32;
     auto run() -> u32;
     auto block(u32 address) -> u8*;
-    auto emit(u32 address) -> u8*;
+    auto emit(u32 address, u8*& fastBody) -> u8*;
 
     //recompiler-ipu.cpp
     static auto isNative(u32 instruction) -> bool;
@@ -353,7 +372,15 @@ struct CPU : Thread {
     auto emitNative(u32 instruction) -> void;
     auto emitHelper(u32 count) -> void;
     auto emitStore(u32 rd, const op_base& value) -> void;
+    //Milestone 2A.2a: CPU::store()'s write without the pending-load/readTarget checks a fast block never
+    //needs (it starts quiescent and runs no loads): `if(rd) r[rd] = value`. r0 is left to the block's exit.
+    auto emitStoreFast(u32 rd, const op_base& value) -> void;
     auto emitBranch(u32 instruction) -> void;
+    //Milestone 2A.2a: emitBranch() split so a fast-path block can compute a branch's target (R0) and whether
+    //it takes (R1) -- and learn its link register -- before committing them, leaving the link register
+    //(which for JALR rd == rs or BLTZAL/BGEZAL rs == 31 is also the branch's input) untouched until the
+    //target's instruction-cache line has been checked. Returns the link register index, or 0 for none.
+    auto emitBranchCompute(u32 instruction) -> u32;
     auto emitBranchStore(const op_base& target, const op_base& take) -> void;
     auto emitOverflowCheck(bool subtract) -> sljit_jump*;
     auto emitMultiply(u32 instruction, bool isSigned) -> void;
@@ -362,6 +389,10 @@ struct CPU : Thread {
     bool enabled = false;       //off until the "Recompiler" option turns it on
     u32 executed = 0;           //how many instructions the last block ran, for CPU::main()'s yield
     bool left = false;          //whether the last run left CPU::main() (an exception: it returns to its scheduler)
+    //Milestone 2A.2a: set while a fast-path body is being compiled, so emitNative()'s register writes go
+    //through emitStoreFast() (the bare write) instead of emitStore()'s pending-load/readTarget checks, which
+    //a quiescent fast block never needs. It is a compile-time switch only -- reset() clears it.
+    bool fastStore = false;
     //M1: a queued write or a DMA can drain during a running block's step() and drop the section that
     //block is in, so the words after the current instruction may be stale. invalidate() sets this when it
     //drops the active section; the compiled code checks it after each instruction's epilogue and leaves at
@@ -369,6 +400,18 @@ struct CPU : Thread {
     //the interpreter, fetching fresh, would do. activeSection is the section the running block is in.
     u32 activeInvalidated = 0;
     Section* activeSection = nullptr;
+    //Milestone 2A.2a: a flat lookup table over sections[index], so a running fast block can tail-jump to the
+    //fast block at its next program counter without returning to run(). It mirrors sections[] exactly -- an
+    //entry is set when its section is created and cleared by clearSections()/invalidate()/a section drop --
+    //so it never holds a dangling pointer, and sectionTableData is the raw array compiled code indexes.
+    std::vector<Section*> sectionTable;
+    Section** sectionTableData = nullptr;
+    //Milestone 2A.2a: non-serialized diagnostics read by the parity suite to prove the fast path and its
+    //cold exits actually executed, rather than passing vacuously on the interpreter fallback alone.
+    u64 fastBlocksExecuted = 0;
+    u64 fastOverflowExits = 0;
+    u64 fastTargetBailouts = 0;
+    u64 fastIdleExits = 0;
     bump_allocator allocator;
     std::vector<std::unique_ptr<Section>> sections;
   } recompiler{*this};

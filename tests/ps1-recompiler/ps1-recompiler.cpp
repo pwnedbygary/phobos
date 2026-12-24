@@ -24,6 +24,7 @@
 //usage: ps1-recompiler
 #include <ps1/ps1.hpp>
 
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <functional>
@@ -1765,6 +1766,889 @@ auto groupReviewFixes() -> void {
   }
 }
 
+//Milestone 2A.2a: the fast-path and chaining parity group. Every check runs a program twice from the same
+//state -- interpreted and recompiled -- and compares the whole stopped state, as the other groups do. On
+//top of that, the recompiled run must have entered the fast path at least `minFast` times
+//(recompiler.fastBlocksExecuted), so a fast path that silently fell back to the interpreter throughout
+//cannot pass vacuously; `minFast` of 0 asks only for parity, for the checks whose point is the fallback.
+//`extra` arms state after the reset and before the run (a pending write, an armed interrupt, ...), and
+//`verify` receives the recompiled state for a semantic check of its own.
+auto groupFastPath() -> void {
+  const char* group = "fast-path/chaining";
+
+  auto checkFast = [&](const char* name, std::vector<u32> words, u64 minFast,
+                       u32 base = ProgramBase,
+                       const std::function<void()>& extra = {},
+                       const std::function<void(const State&, std::string&)>& verify = {}) -> void {
+    checks++;
+    static State recompiled, interpreted;
+    auto runOne = [&](bool recomp, u64* fastOut) -> bool {
+      powerComponents();
+      cpu.ram.fill(0);
+      for(u32 n = 0; n < words.size(); n++) cpu.ram.write<Word>(base + n * 4, words[n]);
+      cpu.ipu.pc = base;
+      cpu.ipu.pd = base + 4;
+      cpu.recompiler.enabled = recomp;
+      cpu.recompiler.reset();
+      if(extra) extra();
+      for(u32 n = 0; n < 100000; n++) {
+        cpu.main();
+        if(cpu.ipu.pc == Vector) break;
+      }
+      capture(recomp ? recompiled : interpreted);
+      if(fastOut) *fastOut = cpu.recompiler.fastBlocksExecuted;
+      return cpu.ipu.pc == Vector;
+    };
+    bool ranA = runOne(false, nullptr);
+    u64 fastBlocks = 0;
+    bool ranB = runOne(true, &fastBlocks);
+    std::string found;
+    if(!ranA || !ranB) {
+      printf("%s: %s did not reach the stop (interpreted %s, recompiled %s)\n", group, name,
+        ranA ? "yes" : "no", ranB ? "yes" : "no");
+      failures++;
+      return;
+    }
+    if(fastBlocks < minFast) {
+      printf("%s: %s: the fast path ran %llu times, expected at least %llu\n", group, name,
+        (unsigned long long)fastBlocks, (unsigned long long)minFast);
+      failures++;
+      return;
+    }
+    if(cpu.recompiler.allocator.capacity() == cpu.recompiler.allocator.available()) {
+      printf("%s: %s compiled no code -- the recompiler fell back to the interpreter throughout\n", group, name);
+      failures++;
+      return;
+    }
+    if(!compare(interpreted, recompiled, found)) {
+      printf("%s: %s differs%s\n", group, name, found.c_str());
+      failures++;
+      return;
+    }
+    if(verify) {
+      verify(recompiled, found);
+      if(!found.empty()) {
+        printf("%s: %s failed semantic check%s\n", group, name, found.c_str());
+        failures++;
+      }
+    }
+  };
+
+  //A tight self-loop integer countdown. The loop block branches to its own first instruction, so its exit
+  //is a direct back-edge to itself: it must chain to its own fast body rather than return to run() each
+  //iteration, cross main()'s 512-instruction yield several times, and still leave the interpreter's exact
+  //state -- registers, program counters, delay slots, accrued cycles and the yield counter alike.
+  {
+    const u32 iterations = 1200;
+    std::vector<u32> words = {
+      ADDIU(1, 0, (s32)iterations),   //0   r1 = iterations
+      jump(0x02, 0x400 + 3),          //1   J -> the loop at word 3
+      NOP(),                          //2   delay slot
+      ADDIU(1, 1, -1),                //3   r1--            \ the loop: a self-branch back to word 3
+      BGEZ(1, branchOffset(4, 3)),    //4   bgez r1 -> 3    /
+      NOP(),                          //5   delay slot
+    };
+    checkFast("tight self-loop countdown, 1200 iterations", program(words), 100, ProgramBase, {},
+      [](const State& s, std::string& err) {
+        //the countdown ran to completion: r1 wrapped past zero and the loop exited
+        if(s.r[1] != (u32)(s32)-1) {
+          char text[64];
+          snprintf(text, sizeof text, "; r1 %08x, not the exhausted -1", s.r[1]);
+          err = text;
+        }
+      });
+  }
+
+  //Cross-block chaining within one 4 KiB section. Block A (word 20) decrements a counter and branches to
+  //block B (word 16) in the same section; block B does a little work and jumps back to A. After the first
+  //passes have compiled and run both, A's exit must tail-chain straight to B's fast body and B's to A's,
+  //with the whole bounce running to the interpreter's exact state. The counter exhausts to -1 and the exit
+  //falls through to the appended stop.
+  {
+    const u32 bounces = 40;
+    std::vector<u32> words(24, NOP());         //words 0..23; the appended stop follows at 24..26
+    words[0]  = ADDIU(1, 0, (s32)bounces);     //r1 = bounces
+    words[1]  = jump(0x02, 0x400 + 20);        //J -> A (word 20)
+    words[2]  = NOP();
+    words[16] = ADDIU(2, 2, 1);               //B: a little work (r2++)
+    words[17] = jump(0x02, 0x400 + 20);        //J -> A (word 20)
+    words[18] = NOP();
+    words[20] = ADDIU(1, 1, -1);               //A: r1--
+    words[21] = BGEZ(1, branchOffset(21, 16)); //bgez r1 -> B (word 16)
+    words[22] = NOP();
+    //words 3..15, 19, 23 are never run; A's exhausted exit falls through word 23 to the appended stop
+    checkFast("cross-block chaining within one section", program(words), 10, ProgramBase, {},
+      [](const State& s, std::string& err) {
+        if(s.r[1] != (u32)(s32)-1 || s.r[2] == 0) {
+          char t[64]; snprintf(t, sizeof t, "; r1 %08x r2 %08x, the bounce did not complete", s.r[1], s.r[2]); err = t;
+        }
+      });
+  }
+
+  //Cross-block chaining across two 4 KiB sections. Block A lives at 0x8000'1050 (section 1) and block B at
+  //0x8000'2000 (section 2) -- different section indices and virtual pages -- and they bounce between each
+  //other. A's exit must find B's fast body through the section table and tail-jump across the section
+  //boundary, and B's back to A, exactly as the interpreter runs the bounce.
+  {
+    const u32 bounces = 250;  //250 * 6 = 1500 instructions: crosses multiple 512-instruction yield boundaries
+    //A's section is words 0..1023 (0x8000'1000..0x8000'1fff); B lives at 0x8000'2000 == word index 1024.
+    std::vector<u32> words(1024 + 8, NOP());
+    words[0]  = ADDIU(1, 0, (s32)bounces);     //r1 = bounces
+    words[1]  = jump(0x02, 0x400 + 20);        //J -> A (word 20 = 0x8000'1050)
+    words[2]  = NOP();
+    //A (word 20, 0x8000'1050): r1--, branch to B at 0x8000'2000 when r1 >= 0, else fall through to the stop
+    words[20] = ADDIU(1, 1, -1);
+    words[21] = BGEZ(1, (s32)((0x8000'2000 - (0x8000'1050 + 8)) >> 2));  //bgez r1 -> 0x8000'2000
+    words[22] = NOP();
+    //the stop, in A's section, where the exhausted exit falls through
+    words[23] = LUI(31, 0xc000);
+    words[24] = JR(31);
+    words[25] = NOP();
+    //B (word 1024, 0x8000'2000): work, then jump back to A
+    words[1024] = ADDIU(2, 2, 1);
+    words[1025] = jump(0x02, 0x400 + 20);      //J -> A (word 20 = 0x8000'1050)
+    words[1026] = NOP();
+    checkFast("cross-block chaining across two sections", program(words), 10, ProgramBase, {},
+      [](const State& s, std::string& err) {
+        if(s.r[1] != (u32)(s32)-1 || s.r[2] == 0) {
+          char t[64]; snprintf(t, sizeof t, "; r1 %08x r2 %08x, the cross-section bounce did not complete", s.r[1], s.r[2]); err = t;
+        }
+      });
+  }
+
+  //Arithmetic overflow raised by a fast-path block, in both places it can land: mid-block on a plain
+  //instruction, and inside a branch's delay slot. A warmup pass first runs the faulting block through the
+  //interpreter's own recompiler path so its instruction-cache lines are live and the block then runs fast;
+  //the overflow itself vectors, and the handler at the vector records cause and epc to the sentinel exactly
+  //as the exceptions group does, so the compared state pins epc, cause.branchDelay/branchTaken,
+  //targetAddress, the registers and the cycles.
+  {
+    auto handler = std::vector<u32>{
+      MFC0(8, 13),                          //r8 = cause
+      LUI(9, 0x8000), ORI(9, 9, 0x2000),    //r9 = the sentinel
+      SW(8, 9, 0),                          //sentinel = cause
+      MFC0(8, 14),                          //r8 = epc
+      SW(8, 9, 4),                          //sentinel + 4 = epc
+      LW(10, 9, 0),                         //flush
+      LUI(31, 0xc000), JR(31), NOP(),       //stop
+    };
+    //run `words` at ProgramBase with `handler` at the vector, both ways, and compare; `ovfWord` is the
+    //index of the word that must overflow, checked to have vectored with the arithmetic-overflow code.
+    auto overflowCase = [&](const char* name, std::vector<u32> words) -> void {
+      checks++;
+      static State recompiled, interpreted;
+      u64 fastOverflowHits = 0;
+      auto runOne = [&](bool recomp) -> bool {
+        powerComponents();
+        cpu.ram.fill(0);
+        for(u32 n = 0; n < handler.size(); n++) cpu.ram.write<Word>(Vector + n * 4, handler[n]);
+        for(u32 n = 0; n < words.size(); n++) cpu.ram.write<Word>(ProgramBase + n * 4, words[n]);
+        cpu.ipu.pc = ProgramBase;
+        cpu.ipu.pd = ProgramBase + 4;
+        cpu.recompiler.enabled = recomp;
+        cpu.recompiler.reset();
+        for(u32 n = 0; n < 100000; n++) {
+          cpu.main();
+          if(cpu.ipu.pc == Vector) break;
+        }
+        capture(recomp ? recompiled : interpreted);
+        if(recomp) fastOverflowHits = cpu.recompiler.fastOverflowExits;
+        return cpu.ipu.pc == Vector;
+      };
+      bool ranA = runOne(false);
+      bool ranB = runOne(true);
+      std::string found;
+      if(!ranA || !ranB) {
+        printf("%s: %s did not reach the stop (interpreted %s, recompiled %s)\n", "fast-path overflow", name,
+          ranA ? "yes" : "no", ranB ? "yes" : "no");
+        failures++;
+        return;
+      }
+      //the overflow must have vectored with cause code 12 (arithmetic overflow), recorded to the sentinel
+      auto recordedCause = [](const State& s) -> u32 {
+        u32 raw = s.ram[0x2000] | s.ram[0x2001] << 8 | s.ram[0x2002] << 16 | s.ram[0x2003] << 24;
+        return (raw >> 2) & 0x1f;
+      };
+      if(recordedCause(interpreted) != 12 || recordedCause(recompiled) != 12) {
+        printf("%s: %s recorded cause %u/%u, not 12\n", "fast-path overflow", name,
+          recordedCause(interpreted), recordedCause(recompiled));
+        failures++;
+        return;
+      }
+      //and the fast path -- not the interpreter fallback -- must have raised it
+      if(fastOverflowHits == 0) {
+        printf("%s: %s: the fast path did not raise the overflow (it fell back to the interpreter)\n",
+          "fast-path overflow", name);
+        failures++;
+        return;
+      }
+      if(!compare(interpreted, recompiled, found)) {
+        printf("%s: %s differs%s\n", "fast-path overflow", name, found.c_str());
+        failures++;
+      }
+    };
+
+    //mid-block overflow: a preamble sets r2 = 0x7ffffffe and jumps to a self-looping block that increments
+    //r5 and adds r2 to it. The first pass runs slow -- its instruction-cache lines are cold -- and warms the
+    //block's own lookahead; the second pass runs fast and its ADD (r5 = 2 plus 0x7ffffffe = 0x80000000)
+    //overflows partway through the block, vectoring with cause 12 and epc at that ADD. The fast-path
+    //overflow exit must produce exactly the interpreter's state.
+    {
+      std::vector<u32> words = {
+        LUI(2, 0x7fff),                        //0   r2 = 0x7fff0000       \ preamble
+        ORI(2, 2, 0xfffe),                     //1   r2 = 0x7ffffffe        |
+        jump(0x02, 0x400 + 4),                 //2   J -> the loop, word 4  |
+        NOP(),                                 //3   delay slot            /
+        ADDIU(5, 5, 1),                        //4   r5++                 \
+        ADDIU(7, 7, -1),                       //5   r7--                  |  the faulting self-loop
+        ADD(6, 5, 2),                          //6   r6 = r5 + r2: overflows when r5 >= 2
+        BLEZ(7, branchOffset(7, 4)),           //7   blez r7 -> word 4     |
+        NOP(),                                 //8   delay slot            /
+      };
+      overflowCase("arithmetic overflow mid-block", program(words));
+    }
+
+    //overflow inside a branch's delay slot: the same preamble and self-loop, but the overflowing ADD is the
+    //loop branch's delay slot (r7 stays 0, so the branch is always taken back to the warm loop head). The
+    //second pass runs fast and its delay slot overflows. cause.branchDelay and branchTaken must be set and
+    //epc must be the branch's word, not the delay slot's, exactly as Exception::trigger() reads
+    //delay.branch[0].
+    {
+      std::vector<u32> words = {
+        LUI(2, 0x7fff),                        //0   r2 = 0x7fff0000       \ preamble
+        ORI(2, 2, 0xfffe),                     //1   r2 = 0x7ffffffe        |
+        jump(0x02, 0x400 + 4),                 //2   J -> the loop, word 4  |
+        NOP(),                                 //3   delay slot            /
+        ADDIU(5, 5, 1),                        //4   r5++                 \ the faulting self-loop
+        BLEZ(7, branchOffset(5, 4)),           //5   blez r7 -> word 4    /  (r7 = 0: always taken)
+        ADD(6, 5, 2),                          //6   delay slot: r5 + r2 overflows when r5 >= 2
+      };
+      overflowCase("arithmetic overflow in a branch delay slot", program(words));
+    }
+
+    //SUB overflow mid-block: r2 = 0x80000001, r5 increments (1 -> 2), SUB(6, 2, 5) overflows on r5 = 2.
+    {
+      std::vector<u32> words = {
+        LUI(2, 0x8000),                        //0   r2 = 0x80000000
+        ORI(2, 2, 0x0001),                     //1   r2 = 0x80000001
+        jump(0x02, 0x400 + 4),                 //2   J -> the loop, word 4
+        NOP(),                                 //3   delay slot
+        ADDIU(5, 5, 1),                        //4   r5++
+        ADDIU(7, 7, -1),                       //5   r7--
+        SUB(6, 2, 5),                          //6   0x80000001 - r5 overflows when r5 >= 2
+        BLEZ(7, branchOffset(7, 4)),           //7   blez r7 -> word 4
+        NOP(),                                 //8   delay slot
+      };
+      overflowCase("SUB overflow mid-block", program(words));
+    }
+
+    //ADDI overflow mid-block: r5 starts at 0x7ffffffd and increments by +2 with ADDI.
+    {
+      std::vector<u32> words = {
+        LUI(5, 0x7fff),                        //0   r5 = 0x7fff0000
+        ORI(5, 5, 0xfffd),                     //1   r5 = 0x7ffffffd
+        jump(0x02, 0x400 + 4),                 //2   J -> the loop, word 4
+        NOP(),                                 //3   delay slot
+        ADDI(5, 5, 2),                         //4   r5 += 2: 0x7fffffff on pass 1, overflows on pass 2
+        ADDIU(7, 7, -1),                       //5   r7--
+        BLEZ(7, branchOffset(6, 4)),           //6   blez r7 -> word 4
+        NOP(),                                 //7   delay slot
+      };
+      overflowCase("ADDI overflow mid-block", program(words));
+    }
+  }
+
+  //Blocking #1 regression test: a branch whose delay slot is MULT/DIV must NOT be admitted into a fast
+  //block (otherwise mulDivRemaining would turn nonzero inside a fast block and break MFHI/MFLO + cycles).
+  {
+    auto mulDivSlotCase = [&](const char* name, u32 slotWord, u32 branchWordIndex) -> void {
+      std::vector<u32> words = {
+        ADDIU(1, 0, 5),                        //0   r1 = 5
+        ADDIU(2, 0, 1234),                     //1   r2 = 1234
+        ADDIU(3, 0, 7),                        //2   r3 = 7
+        jump(0x02, 0x400 + 5),                 //3   J -> loop at word 5
+        NOP(),                                 //4
+        ADDIU(1, 1, -1),                       //5   r1--
+        BGEZ(1, branchOffset(6, 8)),           //6   bgez r1 -> word 8 (delay slot is MULT/DIV)
+        slotWord,                              //7   delay slot: MULT or DIV
+        MFLO(4),                               //8   reads LO (stalls for mulDivRemaining)
+        MFHI(5),                               //9   reads HI
+        ADDU(6, 6, 4),                         //10  accumulate
+        BGEZ(1, branchOffset(11, 5)),          //11  loop back
+        NOP(),                                 //12
+      };
+      checkFast(name, program(words), 1, ProgramBase, {},
+        [&](const State&, std::string& err) {
+          u32 idx = cpu.recompiler.sectionIndex(ProgramBase + branchWordIndex * 4);
+          u32 wi  = cpu.recompiler.wordIndex(ProgramBase + branchWordIndex * 4);
+          if(cpu.recompiler.sectionTable[idx] && cpu.recompiler.sectionTable[idx]->fastBodies[wi]) {
+            err = "; branch with MULT/DIV delay slot was admitted into fastBodies[]";
+          }
+        });
+    };
+    mulDivSlotCase("branch delay-slot MULT excluded from fast path", MULT(2, 3), 6);
+    mulDivSlotCase("branch delay-slot DIV excluded from fast path", DIV(2, 3), 6);
+  }
+
+  //Cold-icache bailout preserving link registers (JALR rd == rs with fastBooted = 1, and BGEZAL rs == 31).
+  //Both warm their branch block's icache lines and prefetched[0..1] first so the test genuinely enters the
+  //fast body and hits targetBadLabel (asserting fastTargetBailouts > 0), NOT the prefetched entry guard.
+  {
+    auto coldLinkCase = [&](const char* name, std::vector<u32> words, bool setFastBooted,
+                            const std::function<void(const State&, std::string&)>& verify) -> void {
+      checks++;
+      static State recompiled, interpreted;
+      u64 targetBailouts = 0;
+      auto runOne = [&](bool recomp) -> bool {
+        powerComponents();
+        cpu.ram.fill(0);
+        for(u32 n = 0; n < words.size(); n++) cpu.ram.write<Word>(ProgramBase + n * 4, words[n]);
+        cpu.ipu.pc = ProgramBase;
+        cpu.ipu.pd = ProgramBase + 4;
+        cpu.fastBooted = setFastBooted ? 1 : 0;
+        cpu.recompiler.enabled = recomp;
+        cpu.recompiler.reset();
+        for(u32 n = 0; n < 100000; n++) {
+          cpu.main();
+          if(cpu.ipu.pc == Vector) break;
+        }
+        capture(recomp ? recompiled : interpreted);
+        if(recomp) targetBailouts = cpu.recompiler.fastTargetBailouts;
+        return cpu.ipu.pc == Vector;
+      };
+      bool okA = runOne(false);
+      bool okB = runOne(true);
+      std::string found;
+      if(!okA || !okB) {
+        printf("%s: %s did not reach stop (interp %d, recomp %d)\n", group, name, (int)okA, (int)okB);
+        failures++;
+        return;
+      }
+      if(targetBailouts == 0) {
+        printf("%s: %s did not hit targetBadLabel (fastTargetBailouts == 0)\n", group, name);
+        failures++;
+        return;
+      }
+      if(!compare(interpreted, recompiled, found)) {
+        printf("%s: %s differs%s\n", group, name, found.c_str());
+        failures++;
+        return;
+      }
+      if(verify) {
+        verify(recompiled, found);
+        if(!found.empty()) {
+          printf("%s: %s failed semantic check%s\n", group, name, found.c_str());
+          failures++;
+        }
+      }
+    };
+
+    //JALR r3, r3: pass 1 warms lines 0x1010..0x101f via word 4, arms cold target 0x8000'1400, and returns
+    //to word 4. Pass 2 enters word 6 fast and hits targetBadLabel when target 0x8000'1400 is cold.
+    std::vector<u32> words(256 + 4, NOP());
+    words[0] = ADDIU(7, 0, 1);                 //pass counter: 1 then 0
+    words[1] = jump(0x02, 0x400 + 4);          //J -> word 4
+    words[2] = NOP();
+    words[3] = NOP();
+    words[4] = BNE(7, 0, branchOffset(4, 8));  //word 4 (0x1010): pass 1 goes to word 8, pass 2 falls through to JALR
+    words[5] = NOP();
+    words[6] = JALR(3, 3);                     //word 6 (0x1018): fast block? Entered straight from word 4 fallthrough? Yes!
+    words[7] = ADDIU(5, 3, 0);                 //delay slot
+    words[8] = LUI(3, 0x8000);                 //word 8 (0x1020): load cold target 0x8000'1400 into r3
+    words[9] = ORI(3, 3, 0x1400);
+    words[10] = ADDIU(7, 0, 0);                //r7 = 0 for pass 2
+    words[11] = jump(0x02, 0x400 + 4);         //J -> word 4 (0x1010 is warm, 0x1018 is warm, 0x1400 is cold!)
+    words[12] = NOP();
+    words[256] = ADDIU(6, 3, 0);               //target captures JALR's link register r3
+    words[257] = LUI(31, 0xc000);
+    words[258] = JR(31);
+    words[259] = NOP();
+    coldLinkCase("cold-icache bailout preserves JALR rd==rs link", words, true,
+      [](const State& s, std::string& err) {
+        if(s.r[6] != ProgramBase + 8 * 4) {
+          char t[80]; snprintf(t, sizeof t, "; link r6 %08x, expected %08x", s.r[6], ProgramBase + 8 * 4); err = t;
+        }
+      });
+
+    //BGEZAL r31 -> cold 0x8000'1400 with r31 = 0, warmed via the same two-pass preamble so word 6 runs fast.
+    std::vector<u32> words2(256 + 4, NOP());
+    words2[0] = ADDIU(7, 0, 1);
+    words2[1] = jump(0x02, 0x400 + 4);
+    words2[2] = NOP();
+    words2[3] = NOP();
+    words2[4] = BNE(7, 0, branchOffset(4, 8));
+    words2[5] = NOP();
+    words2[6] = BGEZAL(31, branchOffset(6, 256));  //word 6 (0x1018): warm, target 0x1400 is cold!
+    words2[7] = ADDIU(5, 0, 7);
+    words2[8] = ADDIU(31, 0, 0);
+    words2[9] = ADDIU(7, 0, 0);
+    words2[10] = jump(0x02, 0x400 + 4);
+    words2[11] = NOP();
+    words2[256] = ADDIU(6, 31, 0);
+    words2[257] = LUI(31, 0xc000);
+    words2[258] = JR(31);
+    words2[259] = NOP();
+    coldLinkCase("cold-icache bailout preserves BGEZAL rs==31 link", words2, false,
+      [](const State& s, std::string& err) {
+        if(s.r[6] != ProgramBase + 8 * 4) {
+          char t[80]; snprintf(t, sizeof t, "; link r6 %08x, expected %08x", s.r[6], ProgramBase + 8 * 4); err = t;
+        }
+      });
+  }
+
+  //Warmed-up isolated guard bailouts: pre-warm a fast-eligible loop head's icache lines and prefetched[0..1],
+  //then call recompiler.run() once with cyclesUntilForcedSync = 2 / -1 or mulDivRemaining = 5 and verify
+  //fastBlocksExecuted stays 0 (the guard blocked fast entry), while quiescent cufs = 4096 enters fast path.
+  {
+    auto isolatedGuardCase = [&](const char* name, const std::function<void()>& poison) -> void {
+      checks++;
+      static State recompiled, interpreted;
+      std::vector<u32> words = program({
+        ADDIU(1, 1, -1),                //0  fast-eligible loop head (word 0..2, fastK = 3)
+        BGEZ(1, branchOffset(1, 0)),    //1
+        NOP(),                          //2
+      });
+      auto prepWarm = [&](bool recomp) -> void {
+        powerComponents();
+        cpu.ram.fill(0);
+        for(u32 n = 0; n < words.size(); n++) cpu.ram.write<Word>(ProgramBase + n * 4, words[n]);
+        //Populate icache lines for words 0..4 and prefetched[0..1] directly so ONLY the tested guard fires.
+        for(u32 i = 0; i < 5; i++) {
+          u32 a = ProgramBase + i * 4;
+          auto& line = cpu.icache.lines[a >> 4 & 0xff];
+          line.tag = a & CPU::InstructionCache::TagMask;
+          line.words[a >> 2 & 3] = words[i];
+          line.valid |= 1u << (a >> 2 & 3);
+        }
+        cpu.ipu.pc = ProgramBase;
+        cpu.ipu.pd = ProgramBase + 4;
+        cpu.ipu.r[1] = 2;
+        cpu.prefetched[0] = {ProgramBase, words[0]};
+        cpu.prefetched[1] = {ProgramBase + 4, words[1]};
+        cpu.recompiler.enabled = recomp;
+        cpu.recompiler.reset();
+        poison();
+      };
+      prepWarm(true);
+      u32 ran = cpu.recompiler.run();
+      capture(recompiled);
+
+      if(cpu.recompiler.fastBlocksExecuted != 0) {
+        printf("%s: %s entered fast path despite poisoned guard (%llu)\n", group, name,
+          (unsigned long long)cpu.recompiler.fastBlocksExecuted);
+        failures++;
+        return;
+      }
+      prepWarm(false);
+      for(u32 s = 0; s < ran; s++) cpu.stepOnce();
+      capture(interpreted);
+      std::string found;
+      if(!compare(interpreted, recompiled, found)) {
+        printf("%s: %s differs%s\n", group, name, found.c_str());
+        failures++;
+        return;
+      }
+      //Sanity: verify the exact same warm setup WITHOUT poison does enter the fast path.
+      prepWarm(true);
+      cpu.cyclesUntilForcedSync = 4096;
+      cpu.mulDivRemaining = 0;
+      cpu.debugger.tracer.instruction->setEnabled(false);
+      cpu.recompiler.run();
+      if(cpu.recompiler.fastBlocksExecuted == 0) {
+        printf("%s: %s warm baseline failed to enter fast path\n", group, name);
+        failures++;
+        return;
+      }
+    };
+    isolatedGuardCase("small cyclesUntilForcedSync (2) guard bailout", [] { cpu.cyclesUntilForcedSync = 2; });
+    isolatedGuardCase("negative cyclesUntilForcedSync (-1) guard bailout", [] { cpu.cyclesUntilForcedSync = -1; });
+    isolatedGuardCase("non-quiescent mulDivRemaining guard bailout", [] { cpu.mulDivRemaining = 5; });
+    isolatedGuardCase("instruction tracer enabled guard bailout", [] {
+      cpu.debugger.tracer.instruction->setEnabled(true);
+    });
+    cpu.debugger.tracer.instruction->setEnabled(false);
+    //Also check full state parity for poisoned cufs/mulDiv across a whole program run.
+    {
+      std::vector<u32> words = {
+        ADDIU(1, 0, 20),
+        jump(0x02, 0x400 + 3),
+        NOP(),
+        ADDIU(1, 1, -1),
+        BGEZ(1, branchOffset(4, 3)),
+        NOP(),
+      };
+      checkFast("small cyclesUntilForcedSync parity", program(words), 1, ProgramBase, [] { cpu.cyclesUntilForcedSync = 2; });
+      checkFast("non-quiescent mulDivRemaining parity", program(words), 1, ProgramBase, [] { cpu.mulDivRemaining = 5; });
+    }
+  }
+
+  //idle() self-branch: static BGEZ, dynamic JR with fastBooted=1 (asserts fastIdleExits > 0), and
+  //dynamic JR with a timer2 interrupt firing during idle() (exercises post-idle instructionEpilogue()
+  //interrupt vectoring + cleared prefetched[0..1]!).
+  {
+    auto idleCase = [&](const char* name, const std::vector<u32>& words, u32 mainCalls,
+                        bool setFastBooted, u64 minIdleExits,
+                        const std::function<void()>& extra = {},
+                        bool checkInterrupt = false) -> void {
+      checks++;
+      static State recompiled, interpreted;
+      u64 idleExits = 0;
+      auto runOne = [&](bool recomp) -> void {
+        powerComponents();
+        cpu.ram.fill(0);
+        for(u32 n = 0; n < words.size(); n++) cpu.ram.write<Word>(ProgramBase + n * 4, words[n]);
+        cpu.ipu.pc = ProgramBase;
+        cpu.ipu.pd = ProgramBase + 4;
+        cpu.fastBooted = setFastBooted ? 1 : 0;
+        cpu.scc.status.frame[0].interruptEnable = 1;
+        cpu.recompiler.enabled = recomp;
+        cpu.recompiler.reset();
+        if(checkInterrupt) {
+          //Capture cause/epc on interrupt entry, then stop cleanly via KSEG2 bus error.
+          cpu.ram.write<Word>(Vector +  0, MFC0(11, 13));
+          cpu.ram.write<Word>(Vector +  4, MFC0(12, 14));
+          cpu.ram.write<Word>(Vector +  8, ADDIU(10, 10, 1));
+          cpu.ram.write<Word>(Vector + 12, LUI(31, 0xc000));
+          cpu.ram.write<Word>(Vector + 16, JR(31));
+          cpu.ram.write<Word>(Vector + 20, NOP());
+        }
+        if(extra) extra();
+        for(u32 n = 0; n < mainCalls; n++) {
+          cpu.main();
+          if(checkInterrupt && cpu.ipu.r[10]) break;
+        }
+        capture(recomp ? recompiled : interpreted);
+        if(recomp) idleExits = cpu.recompiler.fastIdleExits;
+      };
+      runOne(false);
+      runOne(true);
+      if(idleExits < minIdleExits) {
+        printf("%s: %s: fastIdleExits %llu < expected %llu\n", group, name,
+          (unsigned long long)idleExits, (unsigned long long)minIdleExits);
+        failures++;
+        return;
+      }
+      if(checkInterrupt && (!interpreted.r[10] || !recompiled.r[10])) {
+        printf("%s: %s did not vector to interrupt handler (interp r10=%u, recomp r10=%u)\n", group, name,
+          interpreted.r[10], recompiled.r[10]);
+        failures++;
+        return;
+      }
+      std::string found;
+      if(!compare(interpreted, recompiled, found)) {
+        printf("%s: %s differs%s\n", group, name, found.c_str());
+        failures++;
+      }
+    };
+    //Static self-branch: excluded from fastEligible, must match interpreter exactly.
+    idleCase("idle() static self-branch", {
+      ADDIU(1, 0, 1),
+      BGEZ(1, branchOffset(1, 1)),
+      NOP(),
+    }, 8, false, 0);
+    //Dynamic JR self-branch with fastBooted = 1: hits fast body and idleExitLabel.
+    idleCase("idle() dynamic JR self-branch (fast path)", {
+      LUI(2, 0x8000),
+      ORI(2, 2, 0x1008),
+      JR(2),
+      NOP(),
+    }, 8, true, 1);
+    //Dynamic JR self-branch with timer2 IRQ firing during the fast-path idle() (target=6000 fires after
+    //the cold first pass's 4096-cycle idle). Interrupt::poll() sets delay.interrupt = 2 on a freshly raised
+    //IRQ from a non-pending quiescent entry, so this end-to-end check exercises idleExitLabel's idle() +
+    //post-idle 2 -> 1 decrement path (noInterrupt -> leaveLabel) and subsequent vectoring parity; the
+    //direct helper test below exercises the defensive interrupted == 1 return path.
+    idleCase("idle() dynamic JR self-branch with timer2 IRQ", {
+      LUI(2, 0x8000),
+      ORI(2, 2, 0x1008),
+      JR(2),
+      NOP(),
+    }, 16, true, 1, [] {
+      cpu.scc.status.interruptMask = 0x04;
+      interrupt.timer2.mask = 1;
+      timer.timers[2].target = 6000;
+      timer.timers[2].resetMode = 1;
+      timer.timers[2].irqOnTarget = 1;
+      timer.timers[2].irqMode = 1;
+      timer.timers[2].irqLine = 1;
+    }, true);
+    //Direct check of recompilerIdleIfSelfBranch()'s interrupted == 1 return path (verifies exception.interrupt()
+    //fires, clears prefetched[0..1], zeroes exception.triggered, and matches instructionEpilogue()).
+    {
+      checks++;
+      powerComponents();
+      cpu.ram.fill(0);
+      cpu.ram.write<Word>(ProgramBase, JR(2));
+      cpu.ram.write<Word>(ProgramBase + 4, NOP());
+      cpu.ipu.pb = ProgramBase + 4;
+      cpu.ipu.pc = ProgramBase;
+      cpu.ipu.pd = ProgramBase + 4;
+      cpu.prefetched[0] = {ProgramBase, JR(2)};
+      cpu.prefetched[1] = {ProgramBase + 4, NOP()};
+      cpu.delay.branch[0] = {true, true, ProgramBase};
+      cpu.delay.branchPending = 1;
+      cpu.scc.status.frame[0].interruptEnable = 1;
+      cpu.scc.status.interruptMask = 0x04;
+      cpu.scc.cause.interruptPending = 0x04;
+      cpu.delay.interrupt = 1;
+      u32 interrupted = cpu.recompilerIdleIfSelfBranch();
+      if(interrupted != 1 || cpu.ipu.pc != Vector || cpu.prefetched[0].address != ~0u || cpu.prefetched[1].address != ~0u
+      || cpu.exception.triggered != 0 || cpu.delay.branchPending != 0) {
+        printf("%s: recompilerIdleIfSelfBranch interrupted path mismatch (ret=%u pc=%08x pref0=%08x pref1=%08x trig=%u bp=%u)\n",
+          group, interrupted, cpu.ipu.pc, cpu.prefetched[0].address, cpu.prefetched[1].address,
+          (u32)cpu.exception.triggered, (u32)cpu.delay.branchPending);
+        failures++;
+      }
+    }
+  }
+
+  //BIOS tracer stub PC exclusion (0x8000'00a0) & MemoryControl::updateConfiguration() section clearing.
+  {
+    checks++;
+    powerComponents();
+    cpu.ram.fill(0);
+    cpu.ram.write<Word>(0x8000'00a0, ADDIU(1, 0, 1));
+    cpu.ram.write<Word>(0x8000'00a4, ADDIU(2, 0, 2));
+    cpu.ipu.pc = 0x8000'00a0;
+    cpu.ipu.pd = 0x8000'00a4;
+    cpu.recompiler.enabled = true;
+    cpu.recompiler.reset();
+    cpu.recompiler.block(0x8000'00a0);
+    u32 idx = cpu.recompiler.sectionIndex(0x8000'00a0);
+    u32 wi  = cpu.recompiler.wordIndex(0x8000'00a0);
+    if(cpu.recompiler.sectionTable[idx] && cpu.recompiler.sectionTable[idx]->fastBodies[wi]) {
+      printf("%s: BIOS tracer stub PC 0x800000a0 was admitted into fastBodies[]\n", group);
+      failures++;
+    }
+    //Verify toggling debugger.tracer.function ON at runtime after compiling a dynamic JR block forces
+    //slow execution (fastBlocksExecuted does not increment while enabled) and matches the interpreter.
+    {
+      checks++;
+      static State recompiled, interpreted;
+      std::vector<u32> words = {
+        LUI(2, 0x8000),
+        ORI(2, 2, 0x1010),
+        JR(2),
+        NOP(),
+        ADDIU(3, 0, 42),
+        LUI(31, 0xc000),
+        JR(31),
+        NOP(),
+      };
+      auto prep = [&](bool recomp, bool traceFn) -> void {
+        powerComponents();
+        cpu.ram.fill(0);
+        for(u32 n = 0; n < words.size(); n++) cpu.ram.write<Word>(ProgramBase + n * 4, words[n]);
+        for(u32 i = 0; i < words.size(); i++) {
+          u32 a = ProgramBase + i * 4;
+          auto& line = cpu.icache.lines[a >> 4 & 0xff];
+          line.tag = a & CPU::InstructionCache::TagMask;
+          line.words[a >> 2 & 3] = words[i];
+          line.valid |= 1u << (a >> 2 & 3);
+        }
+        cpu.fastBooted = 1;
+        cpu.ipu.pc = ProgramBase;
+        cpu.ipu.pd = ProgramBase + 4;
+        cpu.prefetched[0] = {ProgramBase, words[0]};
+        cpu.prefetched[1] = {ProgramBase + 4, words[1]};
+        cpu.debugger.tracer.function->setTerminal(traceFn);
+        cpu.recompiler.enabled = recomp;
+        cpu.recompiler.reset();
+      };
+      //Compile the dynamic JR block first with tracer.function OFF (confirming it is fast-eligible).
+      prep(true, false);
+      cpu.recompiler.run();
+      u64 baselineFast = cpu.recompiler.fastBlocksExecuted;
+      //Now re-arm the already-compiled block at ProgramBase and enable tracer.function at runtime.
+      cpu.ipu.pc = ProgramBase;
+      cpu.ipu.pd = ProgramBase + 4;
+      cpu.ipu.r[2] = 0;
+      cpu.accruedCycles = 0;
+      cpu.prefetched[0] = {ProgramBase, words[0]};
+      cpu.prefetched[1] = {ProgramBase + 4, words[1]};
+      cpu.cyclesUntilForcedSync = 4096;
+      cpu.debugger.tracer.function->setTerminal(true);
+      u32 ran = cpu.recompiler.run();
+      u64 afterFast = cpu.recompiler.fastBlocksExecuted;
+      capture(recompiled);
+      //Run matching steps in the interpreter with tracer.function enabled.
+      prep(false, true);
+      for(u32 s = 0; s < ran; s++) cpu.stepOnce();
+      capture(interpreted);
+      cpu.debugger.tracer.function->setTerminal(false);
+      std::string found;
+      if(baselineFast == 0) {
+        printf("%s: runtime tracer.function toggle: baseline dynamic JR block did not run fast\n", group);
+        failures++;
+      } else if(afterFast != baselineFast) {
+        printf("%s: runtime tracer.function toggle: fastBlocksExecuted grew %llu -> %llu while enabled\n",
+          group, (unsigned long long)baselineFast, (unsigned long long)afterFast);
+        failures++;
+      } else if(!compare(interpreted, recompiled, found)) {
+        printf("%s: runtime tracer.function toggle differs%s\n", group, found.c_str());
+        failures++;
+      }
+    }
+    //Verify MemoryControl::updateConfiguration() clears compiled sections when ramLimit changes.
+    checks++;
+    u32 savedRamReg = ares::PlayStation::memory.ram.value;
+    ares::PlayStation::memory.ram.value = savedRamReg ^ (1u << 11);  //toggle RAM size bit
+    ares::PlayStation::memory.updateConfiguration();
+    bool cleared = cpu.recompiler.sections.empty();
+    for(u32 i = 0; i < CPU::Recompiler::RamSections; i++) {
+      if(cpu.recompiler.sectionTable[i] != nullptr) cleared = false;
+    }
+    ares::PlayStation::memory.ram.value = savedRamReg;
+    ares::PlayStation::memory.updateConfiguration();
+    if(!cleared) {
+      printf("%s: MemoryControl::updateConfiguration() did not clear sections/sectionTable on ramLimit change\n", group);
+      failures++;
+    }
+  }
+
+  //!fastBooted jump to 0x8003'0000: must trigger fastBooted = 1 exactly like the interpreter.
+  {
+    checks++;
+    static State recompiled, interpreted;
+    auto runOne = [&](bool recomp) -> bool {
+      powerComponents();
+      cpu.ram.fill(0);
+      std::vector<u32> words = {
+        LUI(2, 0x8003),
+        JR(2),
+        NOP(),
+      };
+      for(u32 n = 0; n < words.size(); n++) cpu.ram.write<Word>(ProgramBase + n * 4, words[n]);
+      //Stop stub at 0x8003'0000
+      cpu.ram.write<Word>(0x8003'0000, LUI(31, 0xc000));
+      cpu.ram.write<Word>(0x8003'0004, JR(31));
+      cpu.ram.write<Word>(0x8003'0008, NOP());
+      cpu.ipu.pc = ProgramBase;
+      cpu.ipu.pd = ProgramBase + 4;
+      cpu.fastBooted = 0;
+      cpu.recompiler.enabled = recomp;
+      cpu.recompiler.reset();
+      for(u32 n = 0; n < 1000; n++) {
+        cpu.main();
+        if(cpu.ipu.pc == Vector) break;
+      }
+      capture(recomp ? recompiled : interpreted);
+      return cpu.ipu.pc == Vector && cpu.fastBooted == 1;
+    };
+    bool okA = runOne(false);
+    bool okB = runOne(true);
+    std::string found;
+    if(!okA || !okB) {
+      printf("%s: !fastBooted 0x80030000 failed (interp %d, recomp %d)\n", group, (int)okA, (int)okB);
+      failures++;
+    } else if(!compare(interpreted, recompiled, found)) {
+      printf("%s: !fastBooted 0x80030000 differs%s\n", group, found.c_str());
+      failures++;
+    }
+  }
+
+  //SMC invalidation clearing sectionTable/fastBodies cleanly: run a fast block in section 1, overwrite one
+  //of its words via SW, confirm sectionTable[sectionIndex] stays in sync with sections[], and verify
+  //re-execution matches the interpreter exactly.
+  {
+    //Clean one-shot re-entry using r6: first entry r6=0, second entry r6=1 falls through to the stop.
+    std::vector<u32> smcWords = {
+      ADDIU(1, 0, 4),                 //0   r1 = 4
+      ADDIU(6, 0, 0),                 //1   r6 = 0 (phase 0)
+      jump(0x02, 0x400 + 4),          //2
+      NOP(),                          //3
+      ADDIU(2, 2, 1),                 //4   fast block target: r2++ (will be patched in RAM to r2 += 10)
+      ADDIU(1, 1, -1),                //5   r1--
+      BGEZ(1, branchOffset(6, 4)),    //6   loop back to word 4 while r1 >= 0
+      NOP(),                          //7
+      BNE(6, 0, branchOffset(8, 17)), //8   if r6 != 0, done -> skip to stop at word 17
+      NOP(),                          //9
+      LUI(3, 0x8000),                 //10  patch word 4 in RAM
+      ORI(3, 3, 0x1010),              //11
+      LUI(4, 0x2442),                 //12
+      ORI(4, 4, 0x000a),              //13
+      SW(4, 3, 0),                    //14  triggers invalidate() -> clears sectionTable[1] & fastBodies
+      ADDIU(6, 0, 1),                 //15  phase 1
+      jump(0x02, 0x400 + 4),          //16  re-enter word 4 (must match interpreter!)
+      NOP(),                          //17 -> Wait, jump delay slot is 17! Stop is at 18..20.
+    };
+    smcWords[8] = BNE(6, 0, branchOffset(8, 18));
+    checkFast("SMC invalidation clears sectionTable/fastBodies", program(smcWords), 1, ProgramBase, {},
+      [](const State& s, std::string& err) {
+        (void)s;
+        //Verify sectionTable is always consistent with sections[] (no dangling pointer).
+        for(u32 i = 0; i < CPU::Recompiler::RamSections; i++) {
+          if(cpu.recompiler.sectionTable[i] != (cpu.recompiler.sections[i] ? cpu.recompiler.sections[i].get() : nullptr)) {
+            err = "; sectionTable out of sync with sections[]";
+            return;
+          }
+        }
+      });
+  }
+
+  //Host speedup micro-benchmark (~200k-instruction integer ALU/countdown loop).
+  //Checks 100% exact state parity AND prints interpreter vs recompiler wall time + speedup ratio.
+  //Does NOT fail on wall-clock speed so CI cannot flake.
+  {
+    checks++;
+    const u32 iterations = 25000;  //25000 * 8 = ~200,000 instructions
+    std::vector<u32> words = program({
+      ADDIU(1, 0, (s32)iterations),   //0   r1 = iterations
+      ADDIU(2, 0, 1),                 //1   r2 = 1
+      ADDIU(3, 0, 3),                 //2   r3 = 3
+      jump(0x02, 0x400 + 5),          //3   J -> loop
+      NOP(),                          //4
+      ADDU(2, 2, 3),                  //5   r2 += r3         \ 8-instruction ALU/countdown loop
+      XOR(3, 3, 2),                   //6   r3 ^= r2          |
+      SLL(4, 2, 1),                   //7   r4 = r2 << 1      |
+      ADDU(3, 3, 4),                  //8   r3 += r4          |
+      SRL(4, 3, 2),                   //9   r4 = r3 >> 2      |
+      ADDIU(1, 1, -1),                //10  r1--              |
+      BGTZ(1, branchOffset(11, 5)),   //11  bgtz r1 -> 5      |
+      NOP(),                          //12  delay slot       /
+    });
+    static State recompiled, interpreted;
+    auto runTimed = [&](bool recomp, double& msOut, u64& fastOut) -> bool {
+      powerComponents();
+      cpu.ram.fill(0);
+      for(u32 n = 0; n < words.size(); n++) cpu.ram.write<Word>(ProgramBase + n * 4, words[n]);
+      cpu.ipu.pc = ProgramBase;
+      cpu.ipu.pd = ProgramBase + 4;
+      cpu.recompiler.enabled = recomp;
+      cpu.recompiler.reset();
+      auto t0 = std::chrono::steady_clock::now();
+      for(u32 n = 0; n < 2000000; n++) {
+        cpu.main();
+        if(cpu.ipu.pc == Vector) break;
+      }
+      auto t1 = std::chrono::steady_clock::now();
+      msOut = std::chrono::duration<double, std::milli>(t1 - t0).count();
+      fastOut = cpu.recompiler.fastBlocksExecuted;
+      capture(recomp ? recompiled : interpreted);
+      return cpu.ipu.pc == Vector;
+    };
+    double interpMs = 0.0, recompMs = 0.0;
+    u64 fastA = 0, fastB = 0;
+    bool okA = runTimed(false, interpMs, fastA);
+    bool okB = runTimed(true, recompMs, fastB);
+    std::string found;
+    if(!okA || !okB) {
+      printf("%s: host speedup micro-benchmark did not reach stop (interp %d, recomp %d)\n", group, (int)okA, (int)okB);
+      failures++;
+    } else if(fastB < iterations / 2) {
+      printf("%s: host speedup micro-benchmark: fast path ran only %llu times\n", group, (unsigned long long)fastB);
+      failures++;
+    } else if(!compare(interpreted, recompiled, found)) {
+      printf("%s: host speedup micro-benchmark differs%s\n", group, found.c_str());
+      failures++;
+    } else {
+      double ratio = recompMs > 0.0 ? interpMs / recompMs : 0.0;
+      printf("ps1-recompiler bench (~200k ALU/countdown insns): interp %.2f ms, recomp %.2f ms (%.2fx speedup, %llu fast blocks)\n",
+        interpMs, recompMs, ratio, (unsigned long long)fastB);
+    }
+  }
+}
+
 }
 
 int main() {
@@ -1783,6 +2667,7 @@ int main() {
   groupSaveState();
   groupMirroring();
   groupReviewFixes();
+  groupFastPath();
   if(root) root->unload();
   root.reset();
   ares::scheduler.reset();

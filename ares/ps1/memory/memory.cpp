@@ -36,9 +36,13 @@ auto MemoryControl::power(bool reset) -> void {
 }
 
 auto MemoryControl::updateConfiguration() -> void {
+  u32 oldRamLimit = ramLimit;
   u32 ras0 = 1u << (ram.value.bit(9) << 1 | ram.value.bit(11));
   u32 ras1 = ram.value.bit(10) ? 1u << (ram.value.bit(8) << 1 | ram.value.bit(11)) : 0;
   ramLimit = min<u32>(ras0 + ras1, 8) * 1_MiB - 1;
+  if constexpr(Accuracy::CPU::Recompiler) {
+    if(ramLimit != oldRamLimit && !cpu.recompiler.sections.empty()) cpu.recompiler.clearSections();
+  }
   exp1Mask = (1u << min<u32>(exp1.addrBits, 23)) - 1;
   exp1Address = (0x1f00'0000 | exp1Base.value.bit(0,23)) & ~exp1Mask;
   exp2Mask = (1u << min<u32>(exp2.addrBits, 13)) - 1;

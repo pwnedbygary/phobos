@@ -56,7 +56,12 @@ auto CPU::Recompiler::isBranch(u32 instruction) -> bool {
 //written. (A block starts with nothing pending and runs no loads of its own, so the cancellation
 //never fires inside one; the check keeps the code identical to the interpreter's regardless.) r0 is
 //written and then zeroed by the epilogue, as the interpreter's r0 is.
+//
+//Milestone 2A.2a: while a fast-path body is being compiled (fastStore), the checks above -- which a
+//quiescent fast block never exercises -- are skipped and only the write is emitted; the block's exit
+//zeroes r0 once, exactly as the interpreter's per-instruction epilogue does.
 auto CPU::Recompiler::emitStore(u32 rd, const op_base& value) -> void {
+  if(fastStore) { emitStoreFast(rd, value); return; }
   //the pointer comparisons and the null write are pointer-sized: delay.load[0].target is a u32*
   lea(reg(1), sreg(0), (const u8*)&self.ipu.r[rd] - (const u8*)&self);
   auto keep = sljit_emit_cmp(compiler, flag_ne,
@@ -70,6 +75,14 @@ auto CPU::Recompiler::emitStore(u32 rd, const op_base& value) -> void {
     setLabel(skip);
   }
   mov32(gpr(rd), value);
+}
+
+//Milestone 2A.2a: CPU::store()'s write for a fast-path block, stripped to the write itself. A fast block
+//starts quiescent (delay.load[0].target null, readTarget zero) and runs no loads, so the pending-load
+//cancellation and the readTarget clear above never fire inside one; r0 is left to the block's exit, which
+//zeroes it once, exactly as the interpreter's per-instruction epilogue does. One host store instead of ten.
+auto CPU::Recompiler::emitStoreFast(u32 rd, const op_base& value) -> void {
+  if(rd) mov32(gpr(rd), value);
 }
 
 //The signed-overflow check ADD, ADDI and SUB make (interpreter-ipu.cpp:8, :13, :300). ADD and ADDI
@@ -158,7 +171,9 @@ auto CPU::Recompiler::emitNative(u32 instruction) -> void {
       return;
     }
     case 0x10: {  //MFHI rd
-      callf(&CPU::recompilerMulDivStall);
+      //Fast blocks guarantee mulDivRemaining == 0 at entry and exclude MULT/MULTU/DIV/DIVU from every
+      //position (including branch delay slots), so no stall call is needed under fastStore.
+      if(!fastStore) callf(&CPU::recompilerMulDivStall);
       mov32(reg(0), field(&self.ipu.hi));
       emitStore(rd, reg(0));
       return;
@@ -175,7 +190,8 @@ auto CPU::Recompiler::emitNative(u32 instruction) -> void {
       return;
     }
     case 0x12: {  //MFLO rd
-      callf(&CPU::recompilerMulDivStall);
+      //See MFHI above: mulDivRemaining is always 0 inside a fast block.
+      if(!fastStore) callf(&CPU::recompilerMulDivStall);
       mov32(reg(0), field(&self.ipu.lo));
       emitStore(rd, reg(0));
       return;
@@ -339,11 +355,12 @@ auto CPU::Recompiler::emitNative(u32 instruction) -> void {
   }
 }
 
-//A branch or jump (interpreter-ipu.cpp): it works out where it goes and whether it takes, records
-//them with CPU::branch(), and -- for the link instructions -- records the return address with
-//CPU::store(), exactly as the interpreter's do. The epilogue's processDelayBranch() then moves the
-//program counter on, checks the idle loop, and handles fastBooted.
-auto CPU::Recompiler::emitBranch(u32 instruction) -> void {
+//A branch or jump, computed but not committed (interpreter-ipu.cpp): it works out where it goes (R0) and
+//whether it takes (R1), and returns the register the link address would go to (0 for none) -- without
+//recording either. emitBranch() below commits them exactly as the interpreter's do; a fast-path block
+//computes first so it can check its target's instruction-cache line before it commits the link register,
+//which for JALR rd == rs or BLTZAL/BGEZAL rs == 31 is also the branch's own input.
+auto CPU::Recompiler::emitBranchCompute(u32 instruction) -> u32 {
   u32 opcode = instruction >> 26;
   u32 rs = instruction >> 21 & 31;
   u32 rt = instruction >> 16 & 31;
@@ -368,7 +385,7 @@ auto CPU::Recompiler::emitBranch(u32 instruction) -> void {
       link = rd;
       break;
     }
-    return;
+    return 0;
   case 0x01: {                   //REGIMM: the decoder maps every rs field to bltz, bgez, bltzal or bgezal
     u32 regImm = instruction >> 16 & 0x1f;
     bool less = (regImm & 1) == 0;                 //even fields test rs < 0, odd fields rs >= 0
@@ -446,6 +463,15 @@ auto CPU::Recompiler::emitBranch(u32 instruction) -> void {
   }
   }
 
+  return link;
+}
+
+//A branch or jump, committed: emitBranchCompute() has worked out where it goes and whether it takes; this
+//records them with CPU::branch() and -- for the link instructions -- the return address with CPU::store(),
+//exactly as the interpreter's do. The epilogue's processDelayBranch() then moves the program counter on,
+//checks the idle loop, and handles fastBooted.
+auto CPU::Recompiler::emitBranch(u32 instruction) -> void {
+  u32 link = emitBranchCompute(instruction);
   emitBranchStore(reg(0), reg(1));
 
   //the link address: PD + 4 (interpreter-ipu.cpp: store(RA, PD + 4), or store(rd, PD + 4) for jalr)
