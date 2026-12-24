@@ -100,6 +100,71 @@ namespace ares {
   std::atomic<bool> emulationRunning{false};
   std::atomic<bool> fastForwardAtomic{false};
   std::atomic<f32>  ffSpeedLimitAtomic{2.0f};
+  // The bench fast-forward latch (debug.phobos.bench.ff=1 read at a game's load): holds fast forward on,
+  // uncapped, for the whole session, past the app's own setFastForward(false) calls (the game screen's entry
+  // resets input right after load). unloadSystem() clears it with the game; on a desktop build, or on every
+  // run whose property is unset or "0", it stays false and nothing changes.
+  std::atomic<bool> benchFfOverride{false};
+  // PS1 recompiler per-second diagnostic log gate (debug.phobos.ps1.stats=1 read at load); zero overhead off.
+  std::atomic<bool> ps1StatsEnabled{false};
+  static std::mutex statPrevPs1Mutex;
+  static u64 statPrevPs1Blocks = 0;
+  static u64 statPrevPs1Chains = 0;
+  static u64 statPrevPs1Loads = 0;
+  static u64 statPrevPs1Stores = 0;
+  static u64 statPrevPs1ColdMem = 0;
+  static u64 statPrevPs1Smc = 0;
+  static u64 statPrevPs1Overflow = 0;
+  static u64 statPrevPs1IdleExits = 0;
+  static u64 statPrevPs1Emits = 0;
+  static u64 statPrevPs1Resets = 0;
+  static u64 statPrevPs1VbaseDrops = 0;
+  static u64 statPrevPs1IcacheClears = 0;
+  static auto resetPs1StatsPrev() -> void {
+    std::lock_guard<std::mutex> lock(statPrevPs1Mutex);
+    statPrevPs1Blocks = 0;
+    statPrevPs1Chains = 0;
+    statPrevPs1Loads = 0;
+    statPrevPs1Stores = 0;
+    statPrevPs1ColdMem = 0;
+    statPrevPs1Smc = 0;
+    statPrevPs1Overflow = 0;
+    statPrevPs1IdleExits = 0;
+    statPrevPs1Emits = 0;
+    statPrevPs1Resets = 0;
+    statPrevPs1VbaseDrops = 0;
+    statPrevPs1IcacheClears = 0;
+  }
+#if defined(__ANDROID__)
+  // Reads an Android system property; true only when it is exactly "1". The debug.phobos.* benchmark
+  // and accuracy overrides use it, so an unset property or "0" leaves every default exactly as before.
+  static auto propertyOn(const char* name) -> bool {
+    char value[PROP_VALUE_MAX] = {};
+    return __system_property_get(name, value) > 0 && !strcmp(value, "1");
+  }
+  // Case-insensitive string equality without dragging in <strings.h>.
+  static auto equalsIgnoreCase(const char* a, const char* b) -> bool {
+    while (*a && *b) {
+      char ca = (*a >= 'A' && *a <= 'Z') ? *a + 32 : *a;
+      char cb = (*b >= 'A' && *b <= 'Z') ? *b + 32 : *b;
+      if (ca != cb) return false;
+      a++; b++;
+    }
+    return *a == *b;
+  }
+  // Reads an override property that may force either way: "1"/"on"/"true" forces true, "off"/"false"
+  // forces false, and unset, "" or a bare "0" leaves [fallback] in charge. A leftover "0" from an old
+  // bench run therefore never silently overrides the user's setting, while bench scripts can still
+  // force either way explicitly.
+  static auto propertyOverride(const char* name, bool fallback) -> bool {
+    char value[PROP_VALUE_MAX] = {};
+    if (__system_property_get(name, value) <= 0 || !value[0]) return fallback;
+    if (!strcmp(value, "1") || equalsIgnoreCase(value, "on")
+        || equalsIgnoreCase(value, "true")) return true;
+    if (equalsIgnoreCase(value, "off") || equalsIgnoreCase(value, "false")) return false;
+    return fallback;
+  }
+#endif
   // Slow motion's speed, below 1 (1 is off): the frames come further apart, and each audio stream makes 1/speed output
   // samples of each emulated one, so the sound keeps coming, slowed with the picture.
   std::atomic<f32>  slowMotionAtomic{1.0f};
@@ -893,6 +958,7 @@ namespace ares {
   }
   static std::atomic<s32>  n64UpscaleFactor{1};
   static std::atomic<bool> n64Recompiler{true};
+  static std::atomic<bool> ps1RecompilerSetting{true};
   static std::atomic<bool> n64ExpansionPak{true};
   static std::atomic<bool> n64DisableVIProcessing{false};
   static std::atomic<bool> n64WeaveDeinterlacing{false};
@@ -1877,6 +1943,52 @@ namespace ares {
             {
               LOGI("Emulation Stats: FPS=%.1f, AvgFrameTime=%.2fms LongestFrame=%.1fms Over20ms=%u Target=%.3f",
                 (f64)currentFps, (f64)avgFrameTime / 1000.0, (f64)longestFrameIntervalUs / 1000.0, slowFrames, refreshRate);
+            }
+            if (ps1StatsEnabled.load(std::memory_order_relaxed) && root && root->name() == "PlayStation") {
+              auto& rc = ::ares::PlayStation::cpu.recompiler;
+              const u64 bl = rc.blocksExecuted;
+              const u64 ch = rc.chainHits;
+              const u64 ld = rc.inlineLoads;
+              const u64 st = rc.inlineStores;
+              const u64 cm = rc.coldMemCalls;
+              const u64 sm = rc.smcInvalidations;
+              const u64 ov = rc.overflowExits;
+              const u64 id = rc.idleExits;
+              const u64 em = rc.totalEmits;
+              const u64 rs = rc.totalResets;
+              const u64 vb = rc.virtualBaseDrops;
+              const u64 ic = rc.icacheClears;
+              auto delta = [](u64 nowVal, u64 prevVal) -> u64 { return nowVal >= prevVal ? nowVal - prevVal : nowVal; };
+              u64 dBl, dCh, dLd, dSt, dCm, dSm, dOv, dId, dEm, dRs, dVb, dIc;
+              {
+                std::lock_guard<std::mutex> lock(statPrevPs1Mutex);
+                dBl = delta(bl, statPrevPs1Blocks);       statPrevPs1Blocks = bl;
+                dCh = delta(ch, statPrevPs1Chains);       statPrevPs1Chains = ch;
+                dLd = delta(ld, statPrevPs1Loads);        statPrevPs1Loads = ld;
+                dSt = delta(st, statPrevPs1Stores);       statPrevPs1Stores = st;
+                dCm = delta(cm, statPrevPs1ColdMem);      statPrevPs1ColdMem = cm;
+                dSm = delta(sm, statPrevPs1Smc);          statPrevPs1Smc = sm;
+                dOv = delta(ov, statPrevPs1Overflow);     statPrevPs1Overflow = ov;
+                dId = delta(id, statPrevPs1IdleExits);    statPrevPs1IdleExits = id;
+                dEm = delta(em, statPrevPs1Emits);        statPrevPs1Emits = em;
+                dRs = delta(rs, statPrevPs1Resets);       statPrevPs1Resets = rs;
+                dVb = delta(vb, statPrevPs1VbaseDrops);   statPrevPs1VbaseDrops = vb;
+                dIc = delta(ic, statPrevPs1IcacheClears); statPrevPs1IcacheClears = ic;
+              }
+              LOGI("PS1 JIT Stats: enabled=%d blocks=%llu chainHits=%llu inlineLoads=%llu inlineStores=%llu coldMem=%llu smc=%llu overflow=%llu idleExits=%llu emits=%llu resets=%llu vbaseDrops=%llu icacheClears=%llu",
+                rc.enabled ? 1 : 0,
+                (unsigned long long)dBl,
+                (unsigned long long)dCh,
+                (unsigned long long)dLd,
+                (unsigned long long)dSt,
+                (unsigned long long)dCm,
+                (unsigned long long)dSm,
+                (unsigned long long)dOv,
+                (unsigned long long)dId,
+                (unsigned long long)dEm,
+                (unsigned long long)dRs,
+                (unsigned long long)dVb,
+                (unsigned long long)dIc);
             }
             frameCount = 0;
             slowFrames = 0;
@@ -3080,6 +3192,9 @@ namespace ares {
     isPausedAtomic = true;
     pausedFramesToDraw = 0;
     fastForwardAtomic = false;
+    benchFfOverride = false;  // the bench fast-forward override ends with the game
+    ps1StatsEnabled.store(false, std::memory_order_relaxed);
+    resetPs1StatsPrev();
     slowMotionAtomic = 1.0f;
     // Keys held on the on-screen keyboard must not carry into the next game.
     clearOnScreenKeys();
@@ -3522,6 +3637,40 @@ else if (port->type() == "Keyboard") {
     // Belt-and-suspenders: a stale reset must never fire on the fresh system.
     resetRequestedAtomic.store(false);
     firstFrameRendered = false;
+
+    bool ps1Recompiler = ps1RecompilerSetting.load(std::memory_order_relaxed);
+#if defined(__ANDROID__)
+    // ── Bench fast-forward override, read at every game load (adb setprop) ──────────────────────────
+    const bool benchFf = propertyOn("debug.phobos.bench.ff");
+    benchFfOverride = benchFf;
+    if (benchFf) {
+      fastForwardAtomic = true;
+      ffSpeedLimitAtomic = 0.0f;  // uncapped
+    }
+    ps1Recompiler = propertyOverride("debug.phobos.ps1.recompiler", ps1Recompiler);
+    const bool ps1Stats = propertyOn("debug.phobos.ps1.stats");
+#else
+    const bool ps1Stats = false;
+#endif
+    // Clear the bench fast-forward latch if load fails before the loaded game owns it.
+    struct BenchFfOnFailure {
+      bool cleared = false;
+      ~BenchFfOnFailure() {
+        if (!cleared) { fastForwardAtomic = false; benchFfOverride = false; }
+      }
+    } benchFfOnFailure;
+    // One line per load reports the exact configuration, so every benchmark log self-attests it.
+    LOGI("Phobos config: profile=%s benchFF=%s ps1Recompiler=%s ps1Stats=%s",
+#if defined(PROFILE_ACCURACY)
+         "PROFILE_ACCURACY"
+#elif defined(PROFILE_PERFORMANCE)
+         "PROFILE_PERFORMANCE"
+#else
+         "none"
+#endif
+         , benchFfOverride.load(std::memory_order_relaxed) ? "on" : "off",
+         ps1Recompiler ? "on" : "off",
+         ps1Stats ? "on" : "off");
 
     scheduler.reset();
     #if defined(CORE_GB)
@@ -4000,6 +4149,10 @@ else if (port->type() == "Keyboard") {
     } else if (identifiedSystem == "Famicom") {
       success = ::ares::Famicom::load(root, getRegion("[Nintendo] Famicom (NTSC-U)", "[Nintendo] Famicom (NTSC-J)", "[Nintendo] Famicom (PAL)"));
     } else if (identifiedSystem == "PlayStation") {
+      ::ares::PlayStation::option("Recompiler", ps1Recompiler ? "true" : "false");
+      LOGI("PlayStation: CPU recompiler %s", ps1Recompiler ? "enabled" : "disabled");
+      ps1StatsEnabled.store(ps1Stats, std::memory_order_relaxed);
+      resetPs1StatsPrev();
       success = ::ares::PlayStation::load(root, getRegion("[Sony] PlayStation (NTSC-U)", "[Sony] PlayStation (NTSC-J)", "[Sony] PlayStation (PAL)"));
     } else if (identifiedSystem == "PlayStation Portable") {
       // A PSP emulation thread an unload left stuck inside root->run() (in a GPU driver call) is joined first, as an
@@ -4339,6 +4492,8 @@ else if (port->type() == "Keyboard") {
       // live-apply flags so the first frame does not redo the load-time setup.
       videoSettingsDirty.store(false, std::memory_order_relaxed);
       n64SettingsDirty.store(false, std::memory_order_relaxed);
+      // The loaded game owns the bench fast-forward state now: disarm the failure guard.
+      benchFfOnFailure.cleared = true;
       // The old system's teardown (unloadSystem at the top) is complete and
       // the new root is fully loaded — re-allow thread spawns, then start.
       systemUnloading.store(false);
@@ -4472,8 +4627,22 @@ else if (port->type() == "Keyboard") {
     phobos::host::pauseAudio(paused);
     LOGI("Emulation %s", paused ? "paused" : "resumed");
   }
-  auto setFastForward(bool enabled) -> void { fastForwardAtomic = enabled; LOGI("Fast forward %s", enabled ? "enabled" : "disabled"); }
-  auto setFastForwardSpeed(f32 speed) -> void { ffSpeedLimitAtomic = speed; LOGI("Fast forward speed set to %.1fx", (f64)speed); }
+  auto setFastForward(bool enabled) -> void {
+    // The bench fast-forward override (debug.phobos.bench.ff=1 at load) holds fast forward on for the
+    // session: the app's own resets — the game screen's entry, a held key's release — must not clear it.
+    if (benchFfOverride && !enabled) {
+      fastForwardAtomic = true;
+      LOGI("Fast forward held on (the bench override, debug.phobos.bench.ff)");
+      return;
+    }
+    fastForwardAtomic = enabled;
+    LOGI("Fast forward %s", enabled ? "enabled" : "disabled");
+  }
+  auto setFastForwardSpeed(f32 speed) -> void {
+    if (benchFfOverride) speed = 0.0f;  // uncapped while the bench override is on
+    ffSpeedLimitAtomic = speed;
+    LOGI("Fast forward speed set to %.1fx", (f64)speed);
+  }
   auto setSlowMotion(f32 speed) -> void {
     slowMotionAtomic = speed;
     if (speed > 0.0f && speed < 1.0f) LOGI("Slow motion at %.2fx", (f64)speed);
@@ -4689,6 +4858,10 @@ else if (port->type() == "Keyboard") {
     // Reset/reload-only: changing the JIT/interpreter mode under a running game
     // can freeze it or leave stale JIT state. Applied in resetSystem/load paths.
     LOGI("N64 recompiler set to %s (applies after Reset System or reloading the game)", enabled ? "enabled" : "disabled");
+  }
+  auto setPs1Recompiler(bool enabled) -> void {
+    ps1RecompilerSetting.store(enabled, std::memory_order_relaxed);
+    LOGI("PlayStation: CPU recompiler setting %s (applies on next game load)", enabled ? "enabled" : "disabled");
   }
   auto setSkipBootRom(bool enabled) -> void { skipBootRom = enabled; LOGI("Skip Boot ROM set to %s (applies on next load)", enabled ? "enabled" : "disabled"); }
   // VI/deinterlace/supersample settings are read by scanoutAsync each frame; the setters
@@ -5305,7 +5478,7 @@ else if (port->type() == "Keyboard") {
         // or it resumes with its stale localRoot.
         isPausedAtomic = true;
         pausedFramesToDraw = 0;
-        fastForwardAtomic = false;
+        fastForwardAtomic = benchFfOverride.load();  // the bench override holds fast forward through the reload
         slowMotionAtomic = 1.0f;
         setEmulationRunning(false);
         bool joined = false;
@@ -5444,7 +5617,7 @@ else if (port->type() == "Keyboard") {
             bool wasPaused = isPausedAtomic.exchange(true);
             lock_guard<recursive_mutex> frame(*runMutex);
             currentMedium = secondaryMedium;
-            fastForwardAtomic = false;
+            fastForwardAtomic = benchFfOverride.load();  // the bench override holds fast forward through the disc swap
             // Disconnect (ejects the current disc), then re-allocate + connect
             // so the core re-reads cd.rom + TOC from the new medium's pak.
             // Disc::connect() expects cd (the peripheral) to exist, so allocate

@@ -94,6 +94,7 @@ namespace ares {
   auto setN64Renderer(s32 mode) -> void;
   auto setN64Upscale(s32 factor) -> void;
   auto setN64Recompiler(bool enabled) -> void;
+  auto setPs1Recompiler(bool enabled) -> void;
   auto setN64ExpansionPak(bool enabled) -> void;
   auto setN64DisableVIProcessing(bool enabled) -> void;
   auto setN64WeaveDeinterlacing(bool enabled) -> void;

@@ -39,35 +39,25 @@ struct CPU : Thread {
   auto load(Node::Object) -> void;
   auto unload() -> void;
 
-  //recompiler.cpp: the paths CPU::main() runs around each instruction, as single calls, so a compiled
-  //block runs them exactly as the interpreter's loop does. stepOnce() is one whole instruction through
-  //the interpreter; the others are main()'s fetch-and-prologue, its prefetches, and its epilogue. The
-  //ones that answer return u32 (0 or 1), not bool: compiled code compares the return register as a
-  //32-bit word (callf() marks it SLJIT_ARG_TYPE_W), and a bool's upper bits are not guaranteed
-  //zero-extended on the SysV x86-64 / AAPCS64 ABIs, so a 32-bit comparison of a bool could read garbage
-  //above the byte. A nonzero answer means the CPU leaves (main() answers that with the epilogue and a
-  //recompilerPrelogue(expectedInstruction) also returns 2 (prefetched word mismatch or invalidated
-  //during fetch, finished this instruction in the interpreter with the epilogue already run; exit
-  //counted) or 3 (same, and left uncounted). The small wrappers exist so compiled code can call them
-  //through sljit (callf() passes the CPU as `this`).
-  auto recompilerPrelogue(u32 expectedInstruction) -> u32;
-  auto recompilerPreloguePlain(u32 expectedInstruction) -> u32;
-  auto recompilerPrefetch(bool controlFlow) -> u32;
+  //recompiler.cpp: cold helpers called out-of-line by compiled blocks when an instruction hits MMIO,
+  //KSEG1, BIOS, unmapped space, misaligned addresses, SMC code pages, exceptions, idle loops, or
+  //the BIOS fast-boot trigger (0x8003'0000).
+  template<u32 Size, bool Signed> auto recompilerLoadSlow(u32 rt, u32 address) -> void;
+  template<u32 Size> auto recompilerStoreSlow(u32 address, u32 data) -> void;
   auto recompilerEpilogue() -> void;
-  template<u32 Size, bool Signed> auto recompilerRead(u32 rt, u32 address) -> void;
-  template<u32 Size> auto recompilerWrite(u32 address, u32 data) -> void;
-  auto recompilerMulDivStall() -> void { mulDivStall(); }
   auto recompilerRaiseOverflow() -> void { exception.arithmeticOverflow(); }
-  //Milestone 2A.2a: processDelayBranch()'s self-branch idle loop plus instructionEpilogue()'s post-idle
-  //delay-slot shift, r0 clear, and interrupt check. Returns 1 if an interrupt vectored (in which case
-  //Exception::trigger() already cleared prefetched[0..1] and redirected ipu.pc/pd), else 0.
   auto recompilerIdleIfSelfBranch() -> u32;
-  //Milestone 2A.2a: whether every condition a fast-path block's batched one-cycle-per-instruction accounting
-  //assumes holds right now -- all bus/pipeline/async state quiescent, instruction tracing off (and function
-  //tracing checked against dynamic targets at call time), and no pending interrupt that an epilogue would
-  //take (checked without decrementing delay.interrupt, which a fast block never does). Returns 1 when
-  //quiescent. Compiled code calls this once per block entry.
-  auto recompilerFastQuiescent() -> u32;
+  auto recompilerFastBootRedirect(u32 target) -> u32;
+  auto recompilerGTE(u32 instruction) -> u32;
+  auto recompilerAdvanceGte(u32 slots, u32 nextFetch) -> void;
+  auto recompilerMulDivStall() -> void;
+  auto recompilerPopulateIcacheWord(u32 address) -> void;
+  auto recompilerPopulateIcacheRange(u32 startAddr, u32 endAddr, u32 prefetch0) -> void;
+  auto recompilerSeedPrefetch() -> void;
+  auto recompilerLwc2(u32 rt, u32 data) -> void;
+  auto recompilerLwc2Slow(u32 rt, u32 address) -> void;
+  auto recompilerGetGteData(u32 rt) -> u32;
+  auto recompilerSwc2Slow(u32 rt, u32 address) -> void;
 
   auto main() -> void;
   auto stepOnce() -> u32;
@@ -323,27 +313,33 @@ struct CPU : Thread {
     Recompiler(CPU& self) : generic(allocator), self(self) {}
 
     enum : u32 {
-      SectionSize  = 4_KiB,
-      SectionWords = SectionSize / 4,
-      RamSections  = 2_MiB / SectionSize,     //the RAM's sections, by its 2 MiB of storage
-      SectionCount = 0x2'0000,                //the RAM's sections, plus the BIOS region's index space
-      MaxBlock     = 256,                     //the longest a block may grow
-      CodeMemory   = 16_MiB,                  //how much compiled code may fill before it all goes
+      SectionSize     = 4_KiB,
+      SectionWords    = SectionSize / 4,
+      SegmentSlots    = 3,                                    //0=KUSEG (seg 0), 1=KSEG0 (seg 4), 2=KSEG1 (seg 5)
+      RamPages        = 2_MiB / SectionSize,                  //512 physical 4 KiB RAM pages
+      RamSections     = RamPages,                             //alias for writePages size and tests
+      BiosPages       = 512_KiB / SectionSize,                //128 physical 4 KiB BIOS pages
+      BiosSectionBase = SegmentSlots * RamPages,              //1536
+      SectionCount    = SegmentSlots * (RamPages + BiosPages), //1920 compact slots (15 KiB)
+      MaxBlock        = 256,                                  //the longest a block may grow
+      CodeMemory      = 16_MiB,                               //how much compiled code may fill before it all goes
     };
 
     struct Section {
-      //the 4 KiB virtual page (address & 0xffff'f000) this section's code was compiled for. KUSEG, KSEG0,
-      //KSEG1 and the RAM's mirrors of one physical page share a section index but fetch differently (KSEG1
-      //bypasses the icache; the icache tags carry the segment and mirror bits), so a section compiled for
-      //one virtual page is dropped and recompiled for another rather than letting one view's code leak
-      //into another's.
+      //the 4 KiB virtual page (address & 0xffff'f000) this section's code was compiled for. KUSEG,
+      //KSEG0, and KSEG1 each have their own segmentSlot so normal cross-segment execution never
+      //collides; virtualBase still guards same-segment RAM mirror aliasing (e.g. 0x8020'0000 vs 0x8000'0000).
       u32 virtualBase = 0;
+      //64-bit codeLines SMC bitmap (one bit per 64-byte line) covering the 4 KiB page.
+      //Writes/DMA landing in non-code lines of a shared page do NOT drop compiled blocks.
+      u64 codeLines = 0;
       u8* blocks[SectionWords] = {};      //the compiled code starting at each word, or nullptr
-      //Milestone 2A.2a: where each word's fast-path body begins (past its prologue), for other fast blocks to
-      //tail-jump to, or nullptr when the block at that word is not fast-eligible or has not been compiled.
-      //Every block is compiled with the same beginFunction() register layout, so the frame one block's
-      //prologue made serves any other's body and epilogue, and a block can tail-jump to any other's body.
-      u8* fastBodies[SectionWords] = {};
+      //Milestone 2A.4: where each word's block body begins (past its prologue), for other compiled blocks
+      //to tail-jump to directly without returning to run(). Every block uses the same beginFunction()
+      //register layout (S0=CPU*, S1=executed, S2=yieldLimit, S3=ram.data, S4=writePagesData).
+      u8* bodies[SectionWords] = {};
+      //1 when the compiled block starting at each word contains any GTE/LWC2/SWC2 instruction.
+      u8 hasGte[SectionWords] = {};
     };
 
     //The compiled code finds the CPU's state through sljit's saved register S0, which holds the CPU's
@@ -355,41 +351,39 @@ struct CPU : Thread {
 
     //recompiler.cpp
     auto reset() -> void;
-    //Drops every compiled section and empties sectionTable with it, so a table entry can never outlive the
-    //Section it points at. icache.cpp's cache-isolate mutations (writeTag/writeData/enable) call this instead
-    //of sections.clear() directly, for exactly that reason.
+    auto resetStats() -> void;
+    auto recycleCache() -> void;
+    //Drops every compiled section and clears sectionTable/writePages with it, so no table entry can
+    //outlive the Section it points at. icache.cpp and MemoryControl::updateConfiguration() call this.
     auto clearSections() -> void;
-    auto invalidate(u32 address) -> void;
+    auto updateWritePage(u32 ramPage) -> void;
+    auto invalidate(u32 address) -> bool;
     auto holds(u32 index) const -> bool { return index < sections.size() && sections[index]; }
     auto sectionIndex(u32 address) const -> u32;
     auto wordIndex(u32 address) const -> u32;
+    static auto isTracerStubPC(u32 address) -> bool {
+      u32 phys = address & 0x1fff'ffff;
+      return phys == 0x80 || phys == 0xa0 || phys == 0xb0 || phys == 0xc0;
+    }
     auto compilable(u32 address) const -> bool;
     auto compileRead(u32 address) const -> u32;
     auto run() -> u32;
     auto block(u32 address) -> u8*;
-    auto emit(u32 address, u8*& fastBody) -> u8*;
+    auto emit(u32 address, u8*& body, u64& codeLines, u8& hasGteSlot) -> u8*;
 
     //recompiler-ipu.cpp
     static auto isNative(u32 instruction) -> bool;
     static auto isBranch(u32 instruction) -> bool;
     static auto isLoad(u32 instruction) -> bool;
     static auto isStore(u32 instruction) -> bool;
+    static auto isLWC2(u32 instruction) -> bool;
+    static auto isSWC2(u32 instruction) -> bool;
+    static auto isGTE(u32 instruction) -> bool;
+    static auto isGTELoad(u32 instruction) -> bool;
     static auto nativeDestReg(u32 instruction) -> u32;
-    auto emitNative(u32 instruction) -> void;
-    auto emitLoadSlow(u32 instruction) -> void;
-    auto emitStoreSlow(u32 instruction) -> void;
-    auto emitHelper(u32 count) -> void;
+    auto emitNative(u32 instruction, sljit_jump** overflowOut = nullptr) -> void;
     auto emitStore(u32 rd, const op_base& value) -> void;
-    //Milestone 2A.2a: CPU::store()'s write without the pending-load/readTarget checks a fast block never
-    //needs (it starts quiescent and runs no loads): `if(rd) r[rd] = value`. r0 is left to the block's exit.
-    auto emitStoreFast(u32 rd, const op_base& value) -> void;
-    auto emitBranch(u32 instruction) -> void;
-    //Milestone 2A.2a: emitBranch() split so a fast-path block can compute a branch's target (R0) and whether
-    //it takes (R1) -- and learn its link register -- before committing them, leaving the link register
-    //(which for JALR rd == rs or BLTZAL/BGEZAL rs == 31 is also the branch's input) untouched until the
-    //target's instruction-cache line has been checked. Returns the link register index, or 0 for none.
-    auto emitBranchCompute(u32 instruction) -> u32;
-    auto emitBranchStore(const op_base& target, const op_base& take) -> void;
+    auto emitBranchCompute(u32 instruction, u32 branchAddress) -> u32;
     auto emitOverflowCheck(bool subtract) -> sljit_jump*;
     auto emitMultiply(u32 instruction, bool isSigned) -> void;
     auto emitDivide(u32 instruction, bool isSigned) -> void;
@@ -397,33 +391,29 @@ struct CPU : Thread {
     bool enabled = false;       //off until the "Recompiler" option turns it on
     u32 executed = 0;           //how many instructions the last block ran, for CPU::main()'s yield
     bool left = false;          //whether the last run left CPU::main() (an exception: it returns to its scheduler)
-    //Milestone 2A.2a: set while a fast-path body is being compiled, so emitNative()'s register writes go
-    //through emitStoreFast() (the bare write) instead of emitStore()'s pending-load/readTarget checks, which
-    //a quiescent fast block never needs. It is a compile-time switch only -- reset() clears it.
-    bool fastStore = false;
-    //M1: a queued write or a DMA can drain during a running block's step() and drop the section that
-    //block is in, so the words after the current instruction may be stale. invalidate() sets this when it
-    //drops the active section; the compiled code checks it after each instruction's epilogue and leaves at
-    //the boundary (the instruction counted), so the next run() recompiles from fresh memory -- exactly what
-    //the interpreter, fetching fresh, would do. activeSection is the section the running block is in.
-    u32 activeInvalidated = 0;
-    Section* activeSection = nullptr;
-    //Milestone 2A.2a: a flat lookup table over sections[index], so a running fast block can tail-jump to the
-    //fast block at its next program counter without returning to run(). It mirrors sections[] exactly -- an
-    //entry is set when its section is created and cleared by clearSections()/invalidate()/a section drop --
-    //so it never holds a dangling pointer, and sectionTableData is the raw array compiled code indexes.
+    //Milestone 2A.4: PSP-style 4 KiB write page table for RAM (writePages[page] = nullptr when the page
+    //holds compiled code, else ram.data + page * 4096). Inline stores skip C++ calls completely when non-null.
+    std::vector<u8*> writePages;
+    u8** writePagesData = nullptr;
+    //Flat lookup table mirroring sections[], for patch-free tail-chaining across RAM and BIOS blocks.
     std::vector<Section*> sectionTable;
     Section** sectionTableData = nullptr;
-    //Milestone 2A.2a: non-serialized diagnostics read by the parity suite to prove the fast path and its
-    //cold exits actually executed, rather than passing vacuously on the interpreter fallback alone.
+    //Non-serialized scratch values and runtime diagnostics (read by parity tests and stats log).
     u32 fastLoadValue = 0;
-    u64 fastBlocksExecuted = 0;
-    u64 fastOverflowExits = 0;
-    u64 fastTargetBailouts = 0;
-    u64 fastIdleExits = 0;
-    u64 fastScratchpadOps = 0;
-    u64 fastMemBailouts = 0;
-    u64 nativeLoadStores = 0;
+    u32 fastGteValue = 0;
+    bool icachePoisoned = false;
+    u64 blocksExecuted = 0;
+    u64 chainHits = 0;
+    u64 inlineLoads = 0;
+    u64 inlineStores = 0;
+    u64 coldMemCalls = 0;
+    u64 smcInvalidations = 0;
+    u64 overflowExits = 0;
+    u64 idleExits = 0;
+    u64 totalEmits = 0;
+    u64 totalResets = 0;
+    u64 virtualBaseDrops = 0;
+    u64 icacheClears = 0;
     bump_allocator allocator;
     std::vector<std::unique_ptr<Section>> sections;
   } recompiler{*this};

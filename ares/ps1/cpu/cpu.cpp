@@ -40,6 +40,7 @@ auto CPU::load(Node::Object parent) -> void {
 auto CPU::unload() -> void {
   debugger = {};
   if constexpr(Accuracy::CPU::Recompiler) {
+    recompiler.resetStats();
     recompiler.reset();
     recompiler.allocator.reset();  //give the compiled code's memory back (ares/psp/system/system.cpp does the same)
   }
@@ -152,7 +153,7 @@ auto CPU::flushGTEWrites() -> void {
 //with the epilogue and a return, and so does this; a false return is an instruction that ran and
 //continued. The recompiler runs every instruction it does not compile natively through here, so a
 //block and the interpreter agree instruction for instruction, and the interpreter stays the reference.
-auto CPU::stepOnce() -> u32 {
+alwaysinline auto CPU::stepOnce() -> u32 {
   if constexpr(Accuracy::CPU::Breakpoints) {
     if(unlikely(breakpoint.active) && unlikely(breakpoint.testCode(ipu.pc))) {
       instructionEpilogue();
@@ -180,7 +181,7 @@ auto CPU::stepOnce() -> u32 {
 
 //The post-fetch half of stepOnce(), shared with recompilerPrelogue() when a fetch() miss drains the
 //write queue and invalidates the running block's section before reading the instruction word.
-auto CPU::stepAfterFetch(u32 instruction) -> u32 {
+alwaysinline auto CPU::stepAfterFetch(u32 instruction) -> u32 {
   if(unlikely(readRemaining)) {
     u32 opcode = instruction >> 26;
     if((opcode >= 0x20 && opcode <= 0x26) || (opcode >= 0x30 && opcode <= 0x33)) {
@@ -369,7 +370,10 @@ auto CPU::power(bool reset) -> void {
   timerStepped = 0;
   resetNextEvent();
   instructionsSinceYield = 0;
-  if constexpr(Accuracy::CPU::Recompiler) recompiler.reset();  //whatever was compiled came from memory as it was before this power-on/reset
+  if constexpr(Accuracy::CPU::Recompiler) {
+    recompiler.resetStats();
+    recompiler.reset();  //whatever was compiled came from memory as it was before this power-on/reset
+  }
   mulDivRemaining = 0;
   gte.remaining = 0;
   gte.command = 0;

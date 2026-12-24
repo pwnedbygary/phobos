@@ -40,6 +40,8 @@ object PhobosCore {
     external fun setN64Upscale(factor: Int)
     /** CPU/RSP JIT recompiler. Takes effect after Reset System or reloading the game. */
     external fun setN64Recompiler(enabled: Boolean)
+    /** PlayStation R3000A JIT recompiler. Takes effect the next time the game is loaded. */
+    external fun setPs1Recompiler(enabled: Boolean)
     external fun setCustomDriverPath(path: String)
     external fun setPs1AnalogMode(enabled: Boolean)
     external fun togglePs1AnalogMode(): Boolean

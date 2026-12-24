@@ -19,6 +19,7 @@
         android:supportsRtl="true"
         android:enableOnBackInvokedCallback="false"
         android:theme="@style/Theme.Phobos">
+        <profileable android:shell="true" />
         <!-- singleTask: one instance, so a game a frontend starts while Phobos runs arrives in onNewIntent. -->
         <activity
             android:name=".MainActivity"
