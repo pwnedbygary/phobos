@@ -22,6 +22,7 @@
 !/LICENSE
 !/COPYING
 !/README.md
+!/AGENTS.md
 !.editorconfig
 !.gitignore
 !.gitattributes
@@ -34,7 +35,6 @@
 !/.replit
 !/.gitmodules
 !/replit.nix
-!/replit.md
 
 # Exclude old macOS Finder metadata
 .DS_Store

@@ -1,11 +1,12 @@
 # New systems: candidates and routes
 
-**Written 2026-09-29, at the user's request.** The user's direction is for Phobos to become a
+**Written 2026-09-29, at the user's request; updated 2026-12-24.** The user's direction is for Phobos to become a
 better RetroArch over time: the popular retro systems in one app, each emulated as accurately as
 the best available emulator allows, behind Phobos's own interface. This page lists the popular
 retro systems Phobos doesn't run yet, how each could be added, and the decisions to take first.
-The [implementation plan](implementation-plan.md#open-task-inventory-and-disposition) has a row
-for each; none of this work has started.
+Several candidates have shipped since this page was written (marked **Shipped** below); the
+[implementation plan](implementation-plan.md#open-tasks) has a row for each; the rest has not
+been started.
 
 ## Scope
 
@@ -14,11 +15,13 @@ for each; none of this work has started.
   Dreamcast, from that generation, is in at the user's request, as are the handhelds of the
   PSP's generation.
 - Newer systems (3DS, Vita, Wii U, Switch) are out.
-- Phobos runs 27 systems today (the table in `android/app/src/main/cpp/PhobosJNI.cpp`): Atari
-  2600, ColecoVision, Famicom (with the Disk System), Super Famicom, Nintendo 64 (with the 64DD),
-  Game Boy, Game Boy Color, Game Boy Advance, SG-1000, Master System, Mega Drive, Game Gear, Mega
-  CD, PlayStation, Neo Geo, Neo Geo CD, Neo Geo Pocket, Neo Geo Pocket Color, ZX Spectrum, ZX
-  Spectrum 128, PC Engine, PC Engine CD, SuperGrafx, WonderSwan, WonderSwan Color, MSX and MSX2.
+- Phobos runs 35 systems today (the table in `android/app/src/main/cpp/PhobosJNI.cpp`): Atari
+  2600, ColecoVision, Famicom (with the Disk System), Super Famicom, Super Game Boy, Nintendo 64
+  (with the 64DD), Game Boy, Game Boy Color, Game Boy Advance, SG-1000, Master System, Mega
+  Drive, Mega 32X, Game Gear, Mega CD, Mega CD 32X, PlayStation, PlayStation Portable, Neo Geo,
+  Neo Geo CD, Neo Geo Pocket, Neo Geo Pocket Color, ZX Spectrum, ZX Spectrum 128, PC Engine, PC
+  Engine CD, SuperGrafx, WonderSwan, WonderSwan Color, Pocket Challenge V2, MSX, MSX2, Arcade
+  (Aleck64 and SG-1000A), Mega LD and PC Engine LD. README.md has the per-system status.
 
 ## Two ways to add a system
 
@@ -85,50 +88,63 @@ ROMs, the SNES's IPL and coprocessor firmware, the ZX Spectrum 48K and 128K ROMs
 the MSX. Firmware ares doesn't ship (the Mega CD, PlayStation, Neo Geo, GBA and other BIOSes)
 stays the user's to supply.
 
-## Systems ares already has
+## Systems ares already has — all shipped
 
 These are native, ISC and raise no licensing question: the ares tree Phobos builds already
-contains them, but Phobos's system table doesn't list them.
+contains them. All are now in Phobos's system table (README.md records the per-system status;
+the last four are "added, not yet tried with a game on-device"):
 
-- **Mega 32X and Mega CD 32X** (`ares/md/m32x`): the 32X's library (Virtua Racing Deluxe,
-  Knuckles' Chaotix, Star Wars Arcade, Doom) and the handful of CD 32X games. Two SH-2s run beside
-  the Mega Drive's 68000 and Z80, so measure on the RP6 first. **Added 2026-09-29** (branch
-  `feature/sega-32x-2026-09`), with the SH-2 recompiler on and ares's bundled 32X BIOS unless the
-  Firmware screen sets another; not yet measured with a game.
-- **Super Game Boy** (`ares/sfc/coprocessor/icd` with the Game Boy core): Game Boy games with the
-  SGB's borders and palettes. Needs the Super Game Boy cartridge ROM as firmware, loaded with the
-  game the way ares loads a second cartridge.
-- **Arcade**: ares's N64-based Aleck64 boards (`ares/n64`) and Sega's SG-1000A (`ares/sg`), with
-  MAME-format sets read by `mia/medium/mame.cpp`. A small set of games; the runner still picks the
-  Aleck64 controls. Phobos listed Arcade until Task 35 removed it (2026-08-09; the reason wasn't
-  recorded), so bringing it back is the user's call.
-- **LaserActive** (Mega LD and PC Engine LD): niche, with very large disc images. **Added
-  2026-10-02** (branch `cursor/laseractive-2b67`, on top of PC Engine CD's): `.mmi` discs are read
-  where they are, both PAC BIOSes boot on the RP6, and Side in the pause menu turns the disc over;
-  not yet tried with a game.
-- **Pocket Challenge V2**: a WonderSwan variant for educational software; niche. **Added
-  2026-10-03** (branch `cursor/pocket-challenge-v2-2b67`): `.pc2` and `.pcv2` files with the
-  bundled boot ROM, upstream's button mapping and a touch layout; not yet tried with a game.
+- **Mega 32X and Mega CD 32X** (`ares/md/m32x`): **Shipped 2026-09-29** with the SH-2
+  recompiler on and ares's bundled 32X BIOS unless the Firmware screen sets another; Mega 32X
+  verified with six games on the RP6 (Knuckles' Chaotix, Virtua Racing Deluxe, Virtua Fighter,
+  Stellar Assault, Blackthorne and NBA Jam Tournament Edition, all at 59.9 FPS, saves written).
+  Mega CD 32X also needs a Mega CD BIOS, which ares doesn't ship (BIOS Required otherwise).
+- **Super Game Boy** (`ares/sfc/coprocessor/icd` with the Game Boy core): **Shipped** (its
+  scheduler stall — the Game Boy took the Super Famicom's scheduler over — fixed 2026-10-24).
+  Needs the Super Game Boy cartridge ROM as firmware.
+- **Arcade**: **Shipped** — ares's N64-based Aleck64 boards (`ares/n64`) and Sega's SG-1000A
+  (`ares/sg`), with MAME-format sets read by `mia/medium/mame.cpp`. A small set of games; the
+  runner still picks the Aleck64 controls. (This is not a general arcade core: the Neo Geo
+  cartridge core is separate, and the boards below are not in yet.)
+- **LaserActive** (Mega LD and PC Engine LD): **Shipped 2026-10-02**: `.mmi` discs are read
+  where they are, both PAC BIOSes boot on the RP6 at 60 FPS, and Side in the pause menu turns
+  the disc over; not yet tried with a game.
+- **Pocket Challenge V2**: **Shipped 2026-10-03**: `.pc2` and `.pcv2` files with the bundled
+  boot ROM, upstream's button mapping and a touch layout; a test cartridge runs at 75 FPS, no
+  game tried yet.
 
-Each needs an entry in the system table, its loader checked on Android, firmware entries, a
-touch layout, Library art and launch aliases, and afterwards Argosy's platform list.
+Each got its entry in the system table, its loader checked on Android, firmware entries, a
+touch layout, Library art and launch aliases; Argosy's platform list still awaits the
+maintainers' review.
 
-## PSP
+## PSP — shipped in v2.0.0 (2026-10-11), as Phobos's own core
 
-**Route: PPSSPP** (GPL-2.0-or-later), the most compatible and fastest PSP emulator. The user
-first asked for a PSP core to rival PPSSPP, then accepted adopting PPSSPP itself, or a version
-tuned for accuracy, if the licensing allows (2026-09-29). PPSSPP reimplements the PSP's operating
-system instead of running Sony's, so it needs no firmware; it recompiles the Allegrex CPU to
-ARM64 and draws the GE's output with Vulkan or OpenGL ES; its libretro port is in its main
-repository. For a high-level emulator, more accuracy means compatibility fixes (sent upstream) and
-preferring its more exact settings by default: native resolution with upscaling as an option,
-buffered rendering, no frame skipping, the default CPU clock, fast memory off.
+**Shipped**, but not by the route below: the user chose a PSP core written for Phobos itself
+(2026-10-03) — a high-level emulation of the OS (the kernel's threads, memory, files and timers,
+the system's dialogs and saves, sound, music and movies are Phobos's own), the Allegrex CPU
+through a recompiler with an interpreter behind it, an exact software renderer plus two Vulkan
+renderers, and clean-room code from the PSP's documentation, tests and measurements taken on a
+real PSP. No firmware is needed. The PPSSPP route below was dropped when the user decided Phobos
+keeps the firmware ares ships (which can't go under the GPL), so no GPL core comes in for now.
+`docs/psp-core.md` records the work part by part; README.md and `docs/psp-compatibility.md`
+carry its status (experimental; 197 of 266 retail games reach a menu or gameplay in the headless
+library run).
 
-Phobos's side: the libretro host, a PSP touch layout (d-pad, analog nub, four face buttons, L and
-R, Start and Select), a PSP folder for the memory stick (PPSSPP keeps saves as a memory stick
-directory tree), and loading the image formats PPSSPP accepts (ISO, CSO, PBP and others); the
-keys ship with PPSSPP (see Keys). First milestone: the core builds into both flavors, boots homebrew and then
-a game from the user's library, and matches the standalone PPSSPP app's frame rate on the RP6.
+The original route, kept for the record: **PPSSPP** (GPL-2.0-or-later), the most compatible and
+fastest PSP emulator. The user first asked for a PSP core to rival PPSSPP, then accepted adopting
+PPSSPP itself, or a version tuned for accuracy, if the licensing allows (2026-09-29). PPSSPP
+reimplements the PSP's operating system instead of running Sony's, so it needs no firmware; it
+recompiles the Allegrex CPU to ARM64 and draws the GE's output with Vulkan or OpenGL ES; its
+libretro port is in its main repository. For a high-level emulator, more accuracy means
+compatibility fixes (sent upstream) and preferring its more exact settings by default: native
+resolution with upscaling as an option, buffered rendering, no frame skipping, the default CPU
+clock, fast memory off.
+
+Phobos's side had been: the libretro host, a PSP touch layout (d-pad, analog nub, four face
+buttons, L and R, Start and Select), a PSP folder for the memory stick, and loading the image
+formats PPSSPP accepts (ISO, CSO, PBP and others); the keys ship with PPSSPP (see Keys). The
+shipped core has all of it except the libretro host: the PSP touch layout, the memory stick as a
+folder, and ISO/CSO/ZSO/DAX/JSO/CHD/PBP images.
 
 ## Dreamcast, NAOMI and Atomiswave
 
@@ -178,7 +194,8 @@ microphone input, and optional firmware (melonDS has free replacements; DSi mode
 ## Arcade beyond Neo Geo
 
 Capcom's CPS-1 and CPS-2, Sega's System 16 and 18, and CPS-3 are among the most played arcade
-boards on handhelds.
+boards on handhelds. Phobos's Arcade system today runs only the Aleck64 and SG-1000A boards (see
+above); these are not in yet.
 **Recommended route: native boards in the ares style**, reusing ares's CPUs (68000, Z80, the SH-2
 for CPS-3, the V30 for Irem's boards) with new sound chips (YM2151, OKI MSM6295, QSound, UPD7759),
 ported from MAME's drivers, which are mostly BSD-3-Clause (see Licensing). CPS-1 and CPS-2 first.
@@ -208,7 +225,8 @@ One task each, roughly in order of demand:
 - **Sega Pico**: native on ares's Mega Drive core, with the storyware pages and the pen as touch
   input, and a UPD7759 (shared with Sega's System 16).
 - **Atari 5200** (and the Atari 8-bit computers): Atari800 (GPL-2.0-or-later) or native (the 6502
-  with ANTIC, GTIA and the 7800's POKEY).
+  with ANTIC, GTIA and the 7800's POKEY). The Atari 5200 core has been in the ares tree since the
+  2026-09-30 upstream merge; Phobos doesn't expose it yet.
 - **3DO**: Opera (libretro; license to check; needs a BIOS) or a large native core (the ARM60 CPU,
   close to ares's ARM7TDMI, with MADAM and CLIO).
 - **Atari Jaguar**: large. The 68000 is ares's; the Tom and Jerry RISC processors, the blitter and
@@ -230,15 +248,18 @@ Lower priority on a handheld, and they need an on-screen keyboard and physical k
 - **Atari ST**: Hatari (GPL-2.0-or-later), or native with ares's 68000 and YM2149 plus the MFP,
   shifter and floppy controller.
 - **DOS**: DOSBox Pure or DOSBox-X (GPL-2.0-or-later).
-- **MSX2+ and turbo R**: extending ares's MSX core.
+- **MSX2+ and turbo R**: extending ares's MSX core, which Phobos ships as MSX and MSX2 (the
+  MSX2's 80-column mode is still unimplemented in ares); MSX2+ and turbo R need the extension.
 
 ## Suggested order
 
-A suggestion; the user sets the order.
+A suggestion; the user sets the order. Updated 2026-12-24:
 
-1. The systems ares already has (native, no license question), starting with the 32X and the Super
-   Game Boy.
-2. The libretro host with the PSP (PPSSPP), then the Dreamcast (Flycast), then the Saturn
-   (Mednafen); the licensing and keys questions were settled on 2026-09-29.
+1. ~~The systems ares already has~~ — **done**: the 32X pair, Super Game Boy, Arcade
+   (Aleck64, SG-1000A), LaserActive and Pocket Challenge V2 are all in (see above).
+2. ~~The libretro host with the PSP~~ — the PSP **shipped without the libretro host**, as
+   Phobos's own core (v2.0.0). The host remains proposed for the Dreamcast (Flycast) and the
+   Saturn (Mednafen); the licensing and keys questions were settled on 2026-09-29, but the
+   firmware decision (Phobos ships only what ares ships) parks every GPL core until then.
 3. The DS (melonDS), if wanted.
 4. Arcade boards (CPS-1, CPS-2), then the smaller systems by demand.

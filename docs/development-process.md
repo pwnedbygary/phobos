@@ -1,10 +1,33 @@
 # Phobos development process
 
 Applies to every agent-authored code, test, documentation, diagnostics, fix,
-amendment and release commit in Phobos. Adapted from the supplied
-DEVELOPMENT_PROCESS and COORDINATOR_PROMPT guides. This is a workflow agreement,
-not an installed hook. Platform-generated checkpoints and unrelated repositories
-are excluded; copying the portable template elsewhere requires explicit adoption.
+amendment and release commit in Phobos. Root `AGENTS.md` is the authoritative summary for
+every AI agent working in this repository (documentation hygiene, the review gate, the
+device rules); this file is the per-change workflow agreement, not an installed hook.
+Platform-generated checkpoints and unrelated repositories are excluded; copying the
+portable template elsewhere requires explicit adoption.
+
+## Documentation maintenance & hygiene
+
+Mandated by root `AGENTS.md` and binding on every change here:
+
+1. **Keep docs current on every change:** whenever code changes land, a bug is fixed, or a
+   task finishes/changes direction, update the relevant entry in `docs/implementation-plan.md`,
+   `docs/performance-audit.md` and `docs/handoff.md` in the same change.
+2. **Replace/prune — do not endlessly append:** remove obsolete plans, superseded draft
+   statuses ("not yet tested on device") and ancient logs rather than growing multi-megabyte
+   append-only journals. Keep `docs/handoff.md` focused on current active state and recent
+   milestones; git history is the archive.
+3. **No temporary/duplicate docs or private paths:** never commit duplicate handoffs (e.g.
+   an uppercase `docs/HANDOFF.md`), one-off scratch notes, or host-specific paths
+   (`/home/...`, `/tmp/...`, `.gemini/...`, worktree paths).
+4. **Keep links and CI references intact:** before deleting or renaming any doc, grep
+   `README.md`, `.github/`, `tools/` and `docs/` to verify nothing references it, and update
+   any stale cross-links found.
+
+After a documentation change, verify zero broken relative Markdown links, a clean
+`git diff --check`, and `python3 tools/progress/render.py --check` when progress generation
+was touched.
 
 ## Per-change gate
 
@@ -20,9 +43,10 @@ are excluded; copying the portable template elsewhere requires explicit adoption
    Compile affected translation units with the actual Android configuration.
    Record exact commands, toolchains, outcomes, failures and unavailable checks.
    Host tests/builds never substitute for device validation.
-4. Update `docs/handoff.md` and `docs/implementation-plan.md` before review with
-   scope, source/APK identity, observations, hypotheses, actual checks, limitations
-   and next eligible experiment. Do not claim an edit landed without inspecting it.
+4. Update `docs/handoff.md`, `docs/implementation-plan.md` and `docs/performance-audit.md` in
+   the same change (root `AGENTS.md`, "Documentation maintenance & hygiene") with scope,
+   source/APK identity, observations, hypotheses, actual checks, limitations and next eligible
+   experiment. Do not claim an edit landed without inspecting it.
 5. Freeze the snapshot: base HEAD, explicit intended paths, full binary-capable
    tracked diff, deletions/modes, and SHA-256 of every intended existing/new file.
    Include untracked and ignored-new intended files explicitly: plain `git diff`
@@ -52,9 +76,13 @@ are excluded; copying the portable template elsewhere requires explicit adoption
 
 - Documentation-only changes: whitespace/diff checks, link/path checks and
   independent citation/claim review; an APK rebuild provides no extra doc evidence.
-- Delegated shell workers follow [coordinator prompt](coordinator-prompt.md#bounded-waits-for-delegated-workers):
-  bounded waits, prerequisite checks, an explicit failure exit, deliverable-only
-  final reports, and coordinator-side verification of hangs.
+- Delegated shell workers follow bounded waits: every device/process wait is bounded, the
+  prerequisite process is confirmed to exist before waiting, a repeated failure exits with the
+  verbatim error, final reports carry deliverables only, and the coordinator verifies hangs
+  from the host side (`ps`, `adb devices`, `file`, `losetup`) and cleans up leftover
+  PIDs/loop devices before a retry. (The former `docs/coordinator-prompt.md` carried the
+  detailed patterns; it is superseded by this file and root `AGENTS.md`, and its text is in
+  git history.)
 - Android builds: `bash scripts/build-replit.sh assembleLegacyDebug` (or the exact
   requested flavor). The wrapper currently pins Gradle 9.6.0, AGP 9.3.2, JDK 17,
   CMake 3.22.1; SDK setup requests NDK 28.2.13676358. Verify actual versions each run.
@@ -96,6 +124,5 @@ are excluded; copying the portable template elsewhere requires explicit adoption
   and ARK's versions; no game content), so the GE timing's 15% check runs from the repository.
   Do not uninstall or clear app data to run a comparison.
 
-See [coordinator prompt](coordinator-prompt.md),
-[portable guide](reviewed-change-template.md) and
+See root `AGENTS.md` and the
 [performance baseline](performance-audit.md).
