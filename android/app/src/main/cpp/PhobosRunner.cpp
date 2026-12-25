@@ -1818,7 +1818,7 @@ namespace ares {
         std::chrono::steady_clock::now() - start).count();
   }
 
-  static auto ps1RunAheadRestoreState(u64 emitsBefore, u64 resetsBefore) -> u64 {
+  static auto ps1RunAheadRestoreState(bool& restoredOk) -> u64 {
     auto start = std::chrono::steady_clock::now();
     ps1RunAheadReader.setReadingFrom(ps1RunAheadWriter.data(), ps1RunAheadWriter.size());
     struct PreserveFlag {
@@ -1828,16 +1828,10 @@ namespace ares {
     bool ok = false;
     {
       PreserveFlag flag;
-      ok = root ? root->unserialize(ps1RunAheadReader) : false;
+      restoredOk = root ? root->unserialize(ps1RunAheadReader) : false;
+      ok = restoredOk;
     }
     if (!ok) LOGE("PS1 Run-Ahead: state restore failed");
-    // The cache is kept across the restore for speed, but any block look-ahead emitted came
-    // from look-ahead RAM/instruction cache: drop the cache if that changed so a later frame
-    // can never execute code the restored base state no longer holds.
-    if (::ares::PlayStation::cpu.recompiler.totalEmits != emitsBefore
-    || ::ares::PlayStation::cpu.recompiler.totalResets != resetsBefore) {
-      ::ares::PlayStation::cpu.recompiler.reset();
-    }
     return (u64)std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::steady_clock::now() - start).count();
   }
@@ -2116,18 +2110,26 @@ namespace ares {
                   // Snapshot the post-real-frame base state, then simulate N look-ahead frames:
                   // frames 1..N-1 suppress video, frame N presents with inputs N frames ahead;
                   // every look-ahead frame suppresses audio so the streams' resampler state stays
-                  // exactly at the base snapshot.
+                  // exactly at the base snapshot. The RAII guard spans the whole look-ahead loop
+                  // and restore so endLookAhead() always runs even if a frame or restore fails.
                   const u64 serializeUs = ps1RunAheadSerializeState();
-                  const u64 emitsBefore = ::ares::PlayStation::cpu.recompiler.totalEmits;
-                  const u64 resetsBefore = ::ares::PlayStation::cpu.recompiler.totalResets;
-                  for (s32 frame = 1; frame <= ps1RunAheadFrames; frame++) {
-                    ::ares::setRunAheadAudio(true);
-                    ::ares::setRunAhead(frame < ps1RunAheadFrames);
-                    localRoot->run();
+                  u64 unserializeUs = 0;
+                  {
+                    struct LookAheadGuard {
+                      bool restoredOk = false;
+                      ~LookAheadGuard() { ::ares::PlayStation::cpu.recompiler.endLookAhead(restoredOk); }
+                    };
+                    ::ares::PlayStation::cpu.recompiler.beginLookAhead();
+                    LookAheadGuard lookAheadGuard;
+                    for (s32 frame = 1; frame <= ps1RunAheadFrames; frame++) {
+                      ::ares::setRunAheadAudio(true);
+                      ::ares::setRunAhead(frame < ps1RunAheadFrames);
+                      localRoot->run();
+                    }
+                    ::ares::setRunAhead(false);
+                    ::ares::setRunAheadAudio(false);
+                    unserializeUs = ps1RunAheadRestoreState(lookAheadGuard.restoredOk);
                   }
-                  ::ares::setRunAhead(false);
-                  ::ares::setRunAheadAudio(false);
-                  const u64 unserializeUs = ps1RunAheadRestoreState(emitsBefore, resetsBefore);
                   if (ps1StatsEnabled.load(std::memory_order_relaxed)) {
                     statPs1SerializeUs += serializeUs;
                     statPs1UnserializeUs += unserializeUs;

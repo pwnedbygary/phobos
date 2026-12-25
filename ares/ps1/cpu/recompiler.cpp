@@ -270,7 +270,71 @@ auto CPU::Recompiler::resetStats() -> void {
   icacheClears = 0;
 }
 
+auto CPU::Recompiler::resetLifetimeState() -> void {
+  inCompiledCode = false;
+  codePoolPinned = false;
+  recyclePending = false;
+  recycleCapacityPending = false;
+  writePagesRebuildPending = false;
+  lookAheadActive = false;
+  lookAheadSnapshotInCompiledCode = false;
+  lookAheadBaseFastBooted = false;
+  lookAheadBaseIcachePoisoned = false;
+  lookAheadBaseWriteQueueStalled = false;
+  lookAheadForceDropEmitted = false;
+  lookAheadBaseRamLimit = 0;
+  lookAheadEmits.clear();
+}
+
+auto CPU::Recompiler::initSectionTables() -> void {
+  //sectionTableData/writePagesData are embedded in compiled code (tail-chain and inline-store
+  //helpers), so once sized their backing storage must stay at the same address even when
+  //re-initialized out of a suspended frame. clearSections() empties the entries, not the storage.
+  sections.resize(SectionCount);
+  if(sectionTable.size() != SectionCount) {
+    sectionTable.assign(SectionCount, nullptr);
+    sectionTableData = sectionTable.data();
+  } else {
+    std::fill(sectionTable.begin(), sectionTable.end(), nullptr);
+  }
+  if(writePages.size() != RamPages) {
+    writePages.resize(RamPages);
+    writePagesData = writePages.data();
+  }
+  //Never expose an inline-store destination while a compiled frame is live (or a Run-Ahead
+  //snapshot may restore one): its section may have been cleared out from under it. Keep every
+  //entry null and rebuild the table once the code pool is unpinned and the frame has returned.
+  bool pinned = inCompiledCode || codePoolPinned;
+  for(u32 i = 0; i < RamPages; i++) {
+    writePages[i] = (!pinned && self.ram.data) ? (self.ram.data + i * SectionSize) : nullptr;
+  }
+  writePagesRebuildPending = pinned;
+}
+
+auto CPU::Recompiler::rebuildWritePages() -> void {
+  if(inCompiledCode || codePoolPinned) {
+    writePagesRebuildPending = true;
+    return;
+  }
+  writePagesRebuildPending = false;
+  if(writePages.size() != RamPages) {
+    initSectionTables();
+    if(writePages.size() != RamPages) return;
+  }
+  for(u32 page = 0; page < RamPages; page++) updateWritePage(page);
+}
+
 auto CPU::Recompiler::recycleCache() -> void {
+  //A JIT frame's return address or the Run-Ahead snapshot's saved libco stack may still point into
+  //the current code pool. Drop section references immediately (clearSections), but defer the
+  //allocator release until no compiled frame is live and look-ahead is not pinned.
+  if(inCompiledCode || codePoolPinned) {
+    clearSections();
+    recyclePending = true;
+    return;
+  }
+  recyclePending = false;
+  recycleCapacityPending = false;
   clearSections();
   if(!enabled) return;
   if(!allocator) allocator.resize(CodeMemory, bump_allocator::executable);
@@ -279,14 +343,7 @@ auto CPU::Recompiler::recycleCache() -> void {
     return;
   }
   allocator.release();
-  sections.resize(SectionCount);
-  sectionTable.assign(SectionCount, nullptr);
-  sectionTableData = sectionTable.data();
-  writePages.resize(RamPages);
-  writePagesData = writePages.data();
-  for(u32 i = 0; i < RamPages; i++) {
-    writePages[i] = self.ram.data ? (self.ram.data + i * SectionSize) : nullptr;
-  }
+  initSectionTables();
 }
 
 auto CPU::Recompiler::reset() -> void {
@@ -298,10 +355,73 @@ auto CPU::Recompiler::clearSections() -> void {
   sections.clear();
   if(!sectionTable.empty()) std::fill(sectionTable.begin(), sectionTable.end(), nullptr);
   if(!writePages.empty()) std::fill(writePages.begin(), writePages.end(), nullptr);
+  if(inCompiledCode || codePoolPinned) writePagesRebuildPending = true;
+}
+
+auto CPU::Recompiler::beginLookAhead() -> void {
+  lookAheadActive = true;
+  codePoolPinned = true;
+  lookAheadSnapshotInCompiledCode = inCompiledCode;
+  lookAheadBaseFastBooted = (bool)self.fastBooted;
+  lookAheadBaseIcachePoisoned = icachePoisoned;
+  lookAheadBaseWriteQueueStalled = self.writeQueue.stalled;
+  lookAheadBaseRamLimit = memory.ramLimit;
+  lookAheadForceDropEmitted = false;
+  lookAheadEmits.clear();
+}
+
+auto CPU::Recompiler::endLookAhead(bool restoredOk) -> void {
+  inCompiledCode = lookAheadSnapshotInCompiledCode;
+  self.ioPoll = {};
+  lookAheadActive = false;
+  codePoolPinned = false;
+  if(!restoredOk) {
+    //reset() still defers the allocator release through recycleCache() if a compiled frame was
+    //live when look-ahead started.
+    if(!(self.writeQueue.count | self.writeQueue.remaining)) self.writeQueue.stalled = false;
+    icachePoisoned = false;
+    lookAheadEmits.clear();
+    reset();
+    return;
+  }
+  icachePoisoned = lookAheadBaseIcachePoisoned;
+  self.writeQueue.stalled = (self.writeQueue.count | self.writeQueue.remaining)
+                          ? lookAheadBaseWriteQueueStalled
+                          : false;
+  auto dropSection = [&](u32 index) -> void {
+    if(index >= sections.size()) return;
+    sections[index].reset();
+    if(index < sectionTable.size()) sectionTable[index] = nullptr;
+    if(index < BiosSectionBase) updateWritePage(index & (RamPages - 1));
+  };
+  if(lookAheadForceDropEmitted) {
+    for(const auto& emit : lookAheadEmits) dropSection(emit.sectionIndex);
+  } else {
+    for(const auto& emit : lookAheadEmits) {
+      if(emit.sectionIndex >= sections.size() || !sections[emit.sectionIndex]) continue;
+      bool matches = sections[emit.sectionIndex]->virtualBase == emit.virtualBase;
+      if(matches) {
+        for(size_t i = 0; i < emit.words.size(); i++) {
+          if(compileRead(emit.address + (u32)i * 4) != emit.words[i]) {
+            matches = false;
+            break;
+          }
+        }
+      }
+      if(!matches) dropSection(emit.sectionIndex);
+    }
+  }
+  lookAheadEmits.clear();
+  if(unlikely(writePagesRebuildPending && !inCompiledCode && !codePoolPinned)) rebuildWritePages();
 }
 
 auto CPU::Recompiler::updateWritePage(u32 ramPage) -> void {
   if(ramPage >= writePages.size() || !self.ram.data) return;
+  if(inCompiledCode || codePoolPinned) {
+    writePages[ramPage] = nullptr;
+    writePagesRebuildPending = true;
+    return;
+  }
   bool occupied = false;
   for(u32 s = 0; s < SegmentSlots; s++) {
     u32 idx = s * RamPages + ramPage;
@@ -427,6 +547,12 @@ auto CPU::Recompiler::run() -> u32 {
   executed = 0;
   left = false;
 
+  if(unlikely(recyclePending && !inCompiledCode && !codePoolPinned)) {
+    recycleCache();
+  } else if(unlikely(writePagesRebuildPending && !inCompiledCode && !codePoolPinned)) {
+    rebuildWritePages();
+  }
+
   if(ipu.pd != ipu.pc + 4 || (ipu.pc & 3)
   || self.delay.loadPending || self.delay.branchPending
   || self.exception.triggered || self.breakpoint.active || self.scc.status.cache.isolate
@@ -444,7 +570,16 @@ auto CPU::Recompiler::run() -> u32 {
     return executed;
   }
 
-  if(sections.empty()) reset();
+  if(sections.empty()) {
+    if(inCompiledCode || codePoolPinned) {
+      //Keep the sectionTable/writePages storage identities stable for suspended JIT frames while
+      //marking the allocator for release once the code pool is unpinned.
+      initSectionTables();
+      recyclePending = true;
+    } else {
+      recycleCache();
+    }
+  }
   if(!enabled || !self.ram.data) {
     left = self.stepOnce();
     if(!left) executed = 1;
@@ -499,6 +634,11 @@ auto CPU::Recompiler::run() -> u32 {
   }
 
   auto code = block(ipu.pc);
+  if(!code) {
+    left = self.stepOnce();
+    if(!left) executed = 1;
+    return executed;
+  }
   if(self.gte.latch.active) {
     u32 idx = sectionIndex(ipu.pc);
     u32 w = wordIndex(ipu.pc);
@@ -508,7 +648,13 @@ auto CPU::Recompiler::run() -> u32 {
       return executed;
     }
   }
+  inCompiledCode = true;
   ((void (*)(CPU*))code)(&self);
+  inCompiledCode = false;
+  if(unlikely((recyclePending || writePagesRebuildPending) && !codePoolPinned)) {
+    if(recyclePending) recycleCache();
+    else rebuildWritePages();
+  }
   if(!left && !executed) {
     left = self.stepOnce();
     if(!left) executed = 1;
@@ -518,11 +664,22 @@ auto CPU::Recompiler::run() -> u32 {
 
 auto CPU::Recompiler::block(u32 address) -> u8* {
   if(allocator.available() < 1_MiB) {
+    if(inCompiledCode || codePoolPinned) {
+      //Never recycle the code pool while a compiled frame or the Run-Ahead stack snapshot is live;
+      //fall back to stepOnce() and release the pool once unpinned.
+      if(!recycleCapacityPending) {
+        ++totalResets;
+        recycleCapacityPending = true;
+      }
+      recyclePending = true;
+      return nullptr;
+    }
     ++totalResets;
     recycleCache();
   }
 
   u32 index = sectionIndex(address);
+  if(index >= sections.size()) return nullptr;
   u32 virtualBase = address & 0xffff'f000;
   auto& section = sections[index];
   if(section && section->virtualBase != virtualBase) {
@@ -531,15 +688,27 @@ auto CPU::Recompiler::block(u32 address) -> u8* {
     sectionTable[index] = nullptr;
     if(index < BiosSectionBase) updateWritePage(index & (RamPages - 1));
   }
+  bool freshSection = false;
   if(!section) {
     section = std::make_unique<Section>();
     section->virtualBase = virtualBase;
     sectionTable[index] = section.get();
     if(index < BiosSectionBase) writePages[index & (RamPages - 1)] = nullptr;
+    freshSection = true;
   }
   u32 word = wordIndex(address);
-  auto& code = section->blocks[word];
-  if(!code) code = emit(address, section->bodies[word], section->codeLines, section->hasGte[word]);
+  u8* code = section->blocks[word];
+  if(!code) {
+    code = emit(address, section->bodies[word], section->codeLines, section->hasGte[word]);
+    if(code) section->blocks[word] = code;
+  }
+  if(!code && freshSection) {
+    //A refused emission (yield/sync budget or deferred recycle) must not leave a half-initialized
+    //section or a writePages entry that blocks inline stores for an empty section.
+    section.reset();
+    sectionTable[index] = nullptr;
+    if(index < BiosSectionBase) updateWritePage(index & (RamPages - 1));
+  }
   return code;
 }
 
@@ -549,7 +718,6 @@ auto CPU::Recompiler::emit(u32 address, u8*& body, u64& codeLines, u8& hasGteSlo
   static_assert(sizeof(InstructionCache::Line) == 24);
   static_assert(std::is_standard_layout_v<Section>);
   //S0=CPU*, S1=totalExecuted, S2=yieldLimit, S3=ram.data, S4=writePagesData; R0..R4 scratch.
-  beginFunction(1, 5, 5);
   body = nullptr;
 
   //===== scan the block =====
@@ -641,14 +809,11 @@ auto CPU::Recompiler::emit(u32 address, u8*& body, u64& codeLines, u8& hasGteSlo
   u32 blockK = (u32)instrs.size();
   //run() filters out empty blocks before calling block()/emit().
   assert(blockK >= 1);
-  for(u32 i = 0; i < blockK; i++) {
-    codeLines |= 1ull << ((instrs[i].address & (SectionSize - 1)) >> 6);
-  }
-  ++totalEmits;
+  assert(blockK <= MaxBlock + 1);
 
   bool blockHasGte = false;
   bool blockHasMulDiv = false;
-  u32 cyclesAt[MaxBlock + 1] = {};
+  u32 cyclesAt[MaxBlock + 2] = {};
   for(u32 i = 0; i < blockK; i++) {
     u32 w = instrs[i].word;
     u32 op = w >> 26, fn = w & 0x3f;
@@ -657,6 +822,19 @@ auto CPU::Recompiler::emit(u32 address, u8*& body, u64& codeLines, u8& hasGteSlo
     cyclesAt[i + 1] = cyclesAt[i] + 1 + ((isLoad(w) || isStore(w) || isLWC2(w) || isSWC2(w)) ? 1 : 0);
   }
   u32 blockCycles = cyclesAt[blockK];
+
+  //Refuse emission that cannot enter now (yield budget or forced-sync window too small) before
+  //allocating SLJIT state or counting an emit, so run() falls back to stepOnce() without leaving
+  //overlapping per-offset blocks that would immediately bail out through entryFallback.
+  u32 yieldBudget = self.instructionsSinceYield < 512 ? (512 - self.instructionsSinceYield) : 0;
+  if(yieldBudget < blockK || self.cyclesUntilForcedSync <= (s32)blockCycles) return nullptr;
+
+  beginFunction(1, 5, 5);
+  for(u32 i = 0; i < blockK; i++) {
+    codeLines |= 1ull << ((instrs[i].address & (SectionSize - 1)) >> 6);
+  }
+  ++totalEmits;
+
   u32 fallthrough = address + blockK * 4;
   hasGteSlot = blockHasGte ? 1 : 0;
 
@@ -1740,5 +1918,18 @@ auto CPU::Recompiler::emit(u32 address, u8*& body, u64& codeLines, u8& hasGteSlo
   allocator.reserve(sljit_get_generated_code_size(compiler));
   resetCompiler();
   memory::jitprotect(true);
+  if(lookAheadActive) {
+    if((bool)self.fastBooted != lookAheadBaseFastBooted || memory.ramLimit != lookAheadBaseRamLimit) {
+      lookAheadForceDropEmitted = true;
+    }
+    LookAheadEmit entry;
+    entry.sectionIndex = sectionIndex(address);
+    entry.wordIndex = wordIndex(address);
+    entry.address = address;
+    entry.virtualBase = address & 0xffff'f000;
+    entry.words.reserve(instrs.size());
+    for(const auto& instr : instrs) entry.words.push_back(instr.word);
+    lookAheadEmits.push_back(std::move(entry));
+  }
   return code;
 }

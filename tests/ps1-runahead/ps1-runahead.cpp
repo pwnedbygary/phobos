@@ -96,6 +96,9 @@ auto OR(u32 rd, u32 rs, u32 rt)   -> u32 { return rtype(0x25, rs, rt, rd, 0); }
 auto MULT(u32 rs, u32 rt)         -> u32 { return rtype(0x18, rs, rt, 0, 0); }
 auto MFLO(u32 rd)                 -> u32 { return rtype(0x12, 0, 0, rd, 0); }
 auto J(u32 target)                -> u32 { return (0x02u << 26) | ((target >> 2) & 0x03ffffff); }
+auto JR(u32 rs)                   -> u32 { return rtype(0x08, rs, 0, 0, 0); }
+auto MFC2(u32 rt, u32 rd)         -> u32 { return (0x12u << 26) | (rd << 11) | (rt << 16); }
+auto COP2Command(u32 command)     -> u32 { return (0x12u << 26) | (1u << 25) | command; }
 auto NOP()                        -> u32 { return 0; }
 
 //A small deterministic program in the synthetic BIOS: evolves RAM, scratchpad, an SPU voice and
@@ -319,9 +322,9 @@ auto runCase(const char* label, bool recompiler, s32 lookahead) -> void {
     serializeUs += (u64)std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::steady_clock::now() - serStart).count();
     serializeCalls++;
+    CHECK(writer.size() == 4421658, "%s: full snapshot size %u != 4421658 bytes", label, writer.size());
 
-    const u64 emitsBefore = ares::PlayStation::cpu.recompiler.totalEmits;
-    const u64 resetsBefore = ares::PlayStation::cpu.recompiler.totalResets;
+    ::ares::PlayStation::cpu.recompiler.beginLookAhead();
     for(s32 look = 1; look <= lookahead; look++) {
       ::ares::setRunAheadAudio(true);
       ::ares::setRunAhead(look < lookahead);
@@ -337,16 +340,22 @@ auto runCase(const char* label, bool recompiler, s32 lookahead) -> void {
     reader.setReadingFrom(writer.data(), writer.size());
     ares::PlayStation::system.preserveRecompilerCacheOnUnserialize = true;
     auto unserStart = std::chrono::steady_clock::now();
-    bool restored = root->unserialize(reader);
+    bool restored = false;
+    {
+      struct LookAheadGuard {
+        bool restoredOk = false;
+        ~LookAheadGuard() { ::ares::PlayStation::cpu.recompiler.endLookAhead(restoredOk); }
+      } guard;
+      guard.restoredOk = root->unserialize(reader);
+      restored = guard.restoredOk;
+    }
     unserializeUs += (u64)std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::steady_clock::now() - unserStart).count();
     ares::PlayStation::system.preserveRecompilerCacheOnUnserialize = false;
     CHECK(restored, "%s: unserialize failed on frame %u", label, frame);
-    if(ares::PlayStation::cpu.recompiler.totalEmits != emitsBefore
-    || ares::PlayStation::cpu.recompiler.totalResets != resetsBefore) {
-      ares::PlayStation::cpu.recompiler.reset();
-    }
   }
+  CHECK(reference.serialized.size() == 4421117, "%s: captured state size %zu != 4421117 bytes",
+        label, reference.serialized.size());
   State ranAhead = captureState();
   CHECK(ranAhead.videoCalls == MeasureFrames, "%s: run-ahead presented %llu of %u frames",
         label, (unsigned long long)ranAhead.videoCalls, MeasureFrames);
@@ -377,6 +386,647 @@ auto runCase(const char* label, bool recompiler, s32 lookahead) -> void {
       serializeCalls ? (double)unserializeUs / serializeCalls : 0.0, serializeCalls);
 }
 
+
+namespace PS = ares::PlayStation;
+
+constexpr u32 TestVector       = 0x8000'0080;
+constexpr u32 TestProgramBase  = 0x8000'1000;
+constexpr u32 TestTarget       = 0x8000'2000;
+constexpr u32 TestMutator      = 0x8000'3000;
+constexpr u32 TestBlocked      = 0x8000'4000;
+
+auto loadJitCore() -> bool {
+  if(root) {
+    root->unload();
+    root.reset();
+  }
+  ares::scheduler.reset();
+  ares::testPlatform.biosROM.assign(512_KiB, 0x00);
+  PS::option("Recompiler", "true");
+  return PS::load(root, "[Sony] PlayStation (NTSC-J)");
+}
+
+auto powerJitComponents() -> void {
+  PS::expansion.power(true);
+  PS::memory.power(true);
+  PS::cpu.power(true);
+  PS::disc.power(true);
+  PS::interrupt.power(true);
+  PS::peripheral.power(true);
+  PS::timer.power(true);
+  ares::scheduler.power(PS::cpu);
+}
+
+auto resetJitCpu(bool recompiler = true) -> void {
+  powerJitComponents();
+  PS::cpu.ram.fill(0);
+  PS::cpu.scratchpad.fill(0);
+  PS::cpu.recompiler.enabled = recompiler;
+  PS::cpu.recompiler.reset();
+  PS::cpu.recompiler.resetStats();
+  PS::cpu.ipu.pc = 0;
+  PS::cpu.ipu.pd = 4;
+}
+
+auto writeWords(u32 base, const std::vector<u32>& words) -> void {
+  for(u32 i = 0; i < words.size(); i++) PS::cpu.ram.write<Word>(base + i * 4, words[i]);
+}
+
+auto withStop(const std::vector<u32>& words) -> std::vector<u32> {
+  std::vector<u32> result = words;
+  result.push_back(LUI(31, 0xc000));
+  result.push_back(JR(31));
+  result.push_back(NOP());
+  return result;
+}
+
+auto runCpuToStop(u32 maxCalls = 200000) -> bool {
+  for(u32 n = 0; n < maxCalls; n++) {
+    PS::cpu.main();
+    if(PS::cpu.ipu.pc == TestVector) return true;
+  }
+  return false;
+}
+
+auto snapshotCpuState() -> std::vector<u8> {
+  serializer s;
+  s.setWriting();
+  ares::scheduler.setSynchronize(true);
+  PS::cpu.serialize(s);
+  ares::scheduler.setSynchronize(false);
+  return std::vector<u8>(s.data(), s.data() + s.size());
+}
+
+auto restoreCpuState(const std::vector<u8>& state) -> void {
+  serializer s;
+  s.setReadingFrom(state.data(), (u32)state.size());
+  ares::scheduler.setSynchronize(true);
+  PS::system.preserveRecompilerCacheOnUnserialize = true;
+  PS::cpu.serialize(s);
+  PS::system.preserveRecompilerCacheOnUnserialize = false;
+  ares::scheduler.setSynchronize(false);
+}
+
+auto captureArchState() -> std::vector<u8> {
+  serializer s;
+  s.setWriting();
+  auto& cpu = PS::cpu;
+  s(cpu.ipu.r);
+  s(cpu.ipu.lo); s(cpu.ipu.hi); s(cpu.ipu.pb); s(cpu.ipu.pc); s(cpu.ipu.pd);
+  s(cpu.fastBooted);
+  s(cpu.scc.cause.exceptionCode);
+  s(cpu.scc.cause.interruptPending);
+  s(cpu.scc.cause.coprocessorError);
+  s(cpu.scc.cause.branchTaken);
+  s(cpu.scc.cause.branchDelay);
+  s(cpu.scc.status.interruptMask);
+  for(auto& frame : cpu.scc.status.frame) {
+    s(frame.interruptEnable);
+    s(frame.userMode);
+  }
+  s(cpu.scc.epc);
+  s(cpu.scc.targetAddress);
+  s(cpu.scc.badVirtualAddress);
+  s(cpu.breakpoint.active);
+  s(cpu.breakpoint.lastPC);
+  for(u32 n = 0; n < 2; n++) {
+    u32 index = cpu.delay.load[n].target ? (u32)(cpu.delay.load[n].target - cpu.ipu.r) : ~0u;
+    s(index);
+    s(cpu.delay.load[n].source);
+    s(cpu.delay.branch[n].slot);
+    s(cpu.delay.branch[n].take);
+    s(cpu.delay.branch[n].address);
+  }
+  s(cpu.delay.loadPending);
+  s(cpu.delay.branchPending);
+  s(cpu.mulDivRemaining);
+  s(cpu.mulOperand);
+  s(cpu.instructionsSinceYield);
+  s(cpu.gte.remaining);
+  s(cpu.gte.latch.active);
+  s(cpu.gte.lzcrDelay);
+  s(cpu.gtePending.count);
+  s(std::span<u8>{cpu.ram.data, cpu.ram.size});
+  s(std::span<u8>{cpu.scratchpad.data, cpu.scratchpad.size});
+  return std::vector<u8>(s.data(), s.data() + s.size());
+}
+
+auto checkStatesEqual(const char* label, const std::vector<u8>& a, const std::vector<u8>& b) -> void {
+  CHECK(a.size() == b.size(), "%s: state sizes differ (%zu / %zu)", label, a.size(), b.size());
+  size_t diff = firstDifference(a, b);
+  CHECK(diff == (size_t)-1, "%s: architectural states differ at byte %zu", label, diff);
+}
+
+//(1) Unmodified RAM and BIOS blocks compiled during look-ahead are retained across endLookAhead().
+auto testLookAheadRetainsUnmodifiedBlocks() -> void {
+  std::printf("PS1 run-ahead regression: unmodified RAM/BIOS block retention\n");
+  resetJitCpu();
+  auto& cpu = PS::cpu;
+  auto& rc = cpu.recompiler;
+
+  writeWords(TestProgramBase, withStop({ADDIU(1, 0, 1), ADDIU(2, 1, 2)}));
+  rc.beginLookAhead();
+  u8* ramCode = rc.block(TestProgramBase);
+  u32 ramIdx = rc.sectionIndex(TestProgramBase);
+  bool ramBuilt = rc.holds(ramIdx) && rc.sectionTable[ramIdx] != nullptr;
+  rc.endLookAhead(true);
+  CHECK(ramCode != nullptr, "look-ahead RAM block was not emitted");
+  CHECK(ramBuilt, "look-ahead RAM section was not built");
+  CHECK(rc.holds(ramIdx), "unmodified RAM section was dropped on endLookAhead");
+  CHECK(rc.sectionTable[ramIdx] != nullptr, "unmodified RAM sectionTable entry was dropped");
+
+  const u32 biosAddr = 0xbfc0'1000;
+  std::vector<u32> biosProg = withStop({ADDIU(3, 0, 7)});
+  for(u32 i = 0; i < biosProg.size(); i++) {
+    std::memcpy(PS::bios.data + 0x1000 + i * 4, &biosProg[i], sizeof(u32));
+  }
+  rc.beginLookAhead();
+  u8* biosCode = rc.block(biosAddr);
+  u32 biosIdx = rc.sectionIndex(biosAddr);
+  bool biosBuilt = rc.holds(biosIdx) && rc.sectionTable[biosIdx] != nullptr;
+  rc.endLookAhead(true);
+  CHECK(biosCode != nullptr, "look-ahead BIOS block was not emitted");
+  CHECK(biosBuilt, "look-ahead BIOS section was not built");
+  CHECK(rc.holds(biosIdx), "unmodified BIOS section was dropped on endLookAhead");
+  CHECK(rc.sectionTable[biosIdx] != nullptr, "unmodified BIOS sectionTable entry was dropped");
+
+  //fastBooted changing during look-ahead forces every look-ahead-emitted section to drop.
+  cpu.fastBooted = 0;
+  rc.beginLookAhead();
+  cpu.fastBooted = 1;
+  u8* forcedCode = rc.block(TestTarget);
+  u32 targetIdx = rc.sectionIndex(TestTarget);
+  bool forcedBuilt = rc.holds(targetIdx);
+  bool forceDrop = rc.lookAheadForceDropEmitted;
+  cpu.fastBooted = 0;
+  rc.endLookAhead(true);
+  CHECK(forcedCode != nullptr && forcedBuilt, "forced-drop look-ahead block was not emitted");
+  CHECK(forceDrop, "look-ahead fastBooted mutation did not set lookAheadForceDropEmitted");
+  CHECK(!rc.holds(targetIdx), "lookAheadForceDropEmitted did not drop the emitted section");
+  CHECK(rc.sectionTable[targetIdx] == nullptr, "forced-drop sectionTable entry was not cleared");
+}
+
+//(2) Look-ahead modifying RAM (inline store to a non-code page and SMC store to a code page) and
+//compiling from the modified RAM drops the mismatched section once the base state is restored.
+auto testLookAheadModifiedRamDropsSections() -> void {
+  for(bool codePage : {false, true}) {
+    const char* label = codePage ? "code-page SMC" : "non-code-page inline store";
+    std::printf("PS1 run-ahead regression: modified RAM drop (%s)\n", label);
+    resetJitCpu();
+    auto& cpu = PS::cpu;
+    auto& rc = cpu.recompiler;
+
+    const std::vector<u32> mainWords = {LUI(1, 0x8000), ORI(1, 1, 0x2000), JR(1), NOP()};
+    const std::vector<u32> targetWords = withStop({ADDIU(5, 0, 0x111)});
+    const std::vector<u32> mutatorWords = {
+      LUI(1, 0x8000), ORI(1, 1, 0x2000),
+      LUI(2, 0x2405), ORI(2, 2, 0x0222),  //ADDIU r5, r0, 0x222
+      SW(2, 1, 0),
+      LUI(3, 0x8000), ORI(3, 3, 0x2000), JR(3), NOP(),
+    };
+    writeWords(TestProgramBase, mainWords);
+    writeWords(TestTarget, targetWords);
+    writeWords(TestMutator, mutatorWords);
+
+    u32 targetIdx = rc.sectionIndex(TestTarget);
+    if(codePage) {
+      CHECK(rc.block(TestTarget) != nullptr, "%s: base target block did not compile", label);
+      CHECK(rc.holds(targetIdx), "%s: base target section missing", label);
+    }
+    cpu.ipu.pc = TestProgramBase;
+    cpu.ipu.pd = TestProgramBase + 4;
+    std::vector<u8> baseState = snapshotCpuState();
+    rc.resetStats();
+    rc.beginLookAhead();
+
+    cpu.ipu.pc = TestMutator;
+    cpu.ipu.pd = TestMutator + 4;
+    CHECK(runCpuToStop(), "%s: look-ahead mutator did not reach the stop vector", label);
+    CHECK(cpu.ram.read<Word>(TestTarget) == ADDIU(5, 0, 0x222),
+          "%s: look-ahead store did not modify target instruction", label);
+    CHECK(rc.holds(targetIdx), "%s: look-ahead did not compile the modified target block", label);
+    if(codePage) {
+      CHECK(rc.smcInvalidations > 0, "%s: SMC store did not invalidate the code-page section", label);
+    } else {
+      CHECK(rc.inlineStores > 0, "%s: non-code-page store did not use the inline store path", label);
+    }
+
+    restoreCpuState(baseState);
+    rc.endLookAhead(true);
+    CHECK(!rc.holds(targetIdx), "%s: mismatched section survived endLookAhead", label);
+    CHECK(rc.sectionTable[targetIdx] == nullptr, "%s: mismatched sectionTable entry survived", label);
+
+    CHECK(cpu.ipu.pc == TestProgramBase, "%s: restore did not restore the base PC", label);
+    CHECK(runCpuToStop(), "%s: base program did not reach the stop vector after restore", label);
+    if(cpu.ipu.r[5] != 0x111) {
+      CHECK(false, "%s: restored execution ran look-ahead-modified code (r5=%08x)", label, cpu.ipu.r[5]);
+    }
+    std::vector<u8> jitState = captureArchState();
+
+    resetJitCpu(false);
+    writeWords(TestProgramBase, mainWords);
+    writeWords(TestTarget, targetWords);
+    writeWords(TestMutator, mutatorWords);
+    cpu.ipu.pc = TestProgramBase;
+    cpu.ipu.pd = TestProgramBase + 4;
+    CHECK(runCpuToStop(), "%s: interpreter reference did not reach the stop vector", label);
+    std::vector<u8> interpState = captureArchState();
+    checkStatesEqual(label, jitState, interpState);
+  }
+}
+
+//(3) A compiled frame suspended at an Event::Frame boundary (inCompiledCode) with look-ahead
+//icache clear, new emits and a near-full allocator defers allocator.release() until both
+//!inCompiledCode and !codePoolPinned, then resumes bit-exact.
+auto testLookAheadDeferredRecycle() -> void {
+  std::printf("PS1 run-ahead regression: deferred code-pool recycle across Event::Frame\n");
+  resetJitCpu();
+  auto& cpu = PS::cpu;
+  auto& rc = cpu.recompiler;
+
+  const std::vector<u32> baseProgram = withStop({ADDIU(1, 0, 5), ADDIU(2, 1, 9)});
+  writeWords(TestProgramBase, baseProgram);
+  writeWords(TestTarget, withStop({ADDIU(2, 0, 7)}));
+  writeWords(TestBlocked, withStop({ADDIU(3, 0, 9)}));
+  cpu.ipu.pc = TestProgramBase;
+  cpu.ipu.pd = TestProgramBase + 4;
+  std::vector<u8> baseState = snapshotCpuState();
+  rc.resetStats();
+
+  u8* oldCode = rc.block(TestProgramBase);
+  u32 oldIdx = rc.sectionIndex(TestProgramBase);
+  CHECK(oldCode != nullptr && rc.holds(oldIdx), "base compiled block missing");
+  u8 oldBytes[32] = {};
+  if(oldCode) std::memcpy(oldBytes, oldCode, sizeof(oldBytes));
+
+  //Event::Frame returned while CPU is suspended inside a compiled block.
+  rc.inCompiledCode = true;
+  rc.beginLookAhead();
+  rc.clearSections();
+  CHECK(rc.sections.empty(), "clearSections did not empty sections (test expects empty at look-ahead clear)");
+
+  //run()'s empty-sections path while pinned/in compiled code must rebuild tables in place and defer.
+  rc.enabled = false;
+  u32 executed = rc.run();
+  rc.enabled = true;
+  CHECK(executed == 1, "run() did not fall back to stepOnce() while disabled");
+  CHECK(!rc.sections.empty(), "run() did not initialize section tables while a compiled frame was live");
+  CHECK(rc.recyclePending, "run() did not mark the deferred code-pool recycle");
+
+  u8* newCode = rc.block(TestTarget);
+  u32 newIdx = rc.sectionIndex(TestTarget);
+  CHECK(newCode != nullptr && rc.holds(newIdx), "look-ahead new emit failed while pinned");
+  CHECK(rc.lookAheadEmits.size() >= 1, "look-ahead new emit was not recorded");
+
+  //Force near-full allocator; the next emit must refuse to recycle while live.
+  u32 available = rc.allocator.available();
+  const u32 leave = 512_KiB + 256;
+  if(available > leave) rc.allocator.reserve(available - leave);
+  CHECK(rc.allocator.available() < 1_MiB, "allocator was not forced near-full");
+  u32 availableBefore = rc.allocator.available();
+  u8* blocked = rc.block(TestBlocked);
+  CHECK(blocked == nullptr, "near-full allocator emitted a block while the code pool was pinned");
+  CHECK(rc.recyclePending, "near-full allocator did not keep recyclePending set");
+  CHECK(rc.totalResets == 1, "deferred capacity recycle counted %llu resets (expected 1)",
+        (unsigned long long)rc.totalResets);
+  CHECK(rc.allocator.available() == availableBefore, "allocator.release() ran while a compiled frame was live");
+  CHECK(std::memcmp(oldBytes, oldCode, sizeof(oldBytes)) == 0,
+        "live compiled code was corrupted while it was still needed");
+
+  restoreCpuState(baseState);
+  rc.endLookAhead(true);
+  CHECK(rc.inCompiledCode, "endLookAhead did not restore the snapshot inCompiledCode state");
+  CHECK(!rc.codePoolPinned, "endLookAhead left the code pool pinned");
+  CHECK(rc.recyclePending, "endLookAhead cleared a pending code-pool recycle");
+  CHECK(rc.allocator.available() == availableBefore,
+        "allocator.release() ran during endLookAhead while the compiled frame was live");
+  CHECK(std::memcmp(oldBytes, oldCode, sizeof(oldBytes)) == 0,
+        "live compiled code was corrupted during endLookAhead");
+
+  rc.inCompiledCode = false;  //the suspended compiled block returns
+  CHECK(runCpuToStop(), "base program did not run after the deferred recycle");
+  CHECK(rc.totalResets == 1, "deferred capacity recycle reset count changed (%llu)",
+        (unsigned long long)rc.totalResets);
+  CHECK(rc.allocator.available() > 60_MiB, "deferred allocator.release() did not restore the pool");
+  CHECK(cpu.ipu.r[2] == 14, "base program result differs after deferred recycle (r2=%u)", cpu.ipu.r[2]);
+  std::vector<u8> jitState = captureArchState();
+
+  resetJitCpu(false);
+  writeWords(TestProgramBase, baseProgram);
+  writeWords(TestTarget, withStop({ADDIU(2, 0, 7)}));
+  writeWords(TestBlocked, withStop({ADDIU(3, 0, 9)}));
+  cpu.ipu.pc = TestProgramBase;
+  cpu.ipu.pd = TestProgramBase + 4;
+  CHECK(runCpuToStop(), "interpreter reference did not reach the stop vector");
+  std::vector<u8> interpState = captureArchState();
+  checkStatesEqual("deferred recycle", jitState, interpState);
+}
+
+//(4) A 256-word NOP slide with a small yield budget or forced-sync window must not emit an
+//overlapping block at every instruction offset, and must remain bit-exact with the interpreter.
+auto testLookAheadNoOverlappingEmitSpiral() -> void {
+  std::printf("PS1 run-ahead regression: pre-emit budget guard (256-word NOP slide)\n");
+  std::vector<u32> slide(256, NOP());
+  slide.push_back(LUI(31, 0xc000));
+  slide.push_back(JR(31));
+  slide.push_back(NOP());
+
+  auto runOnce = [&](bool recompiler, bool smallCycles, std::vector<u8>& state, u64& emits) -> bool {
+    resetJitCpu(recompiler);
+    auto& cpu = PS::cpu;
+    auto& rc = cpu.recompiler;
+    writeWords(TestProgramBase, slide);
+    cpu.ipu.pc = TestProgramBase;
+    cpu.ipu.pd = TestProgramBase + 4;
+    if(smallCycles) {
+      cpu.cyclesUntilForcedSync = 2;
+    } else {
+      cpu.instructionsSinceYield = 400;  //yieldBudget 112 < 256-word block
+    }
+    rc.resetStats();
+    bool ok = runCpuToStop();
+    emits = rc.totalEmits;
+    state = captureArchState();
+    return ok;
+  };
+
+  for(bool smallCycles : {false, true}) {
+    const char* label = smallCycles ? "small cyclesUntilForcedSync" : "small yield budget";
+    std::vector<u8> jitState, interpState;
+    u64 jitEmits = 0, interpEmits = 0;
+    CHECK(runOnce(true, smallCycles, jitState, jitEmits), "%s: JIT did not reach the stop vector", label);
+    CHECK(runOnce(false, smallCycles, interpState, interpEmits), "%s: interpreter did not reach the stop vector", label);
+    CHECK(jitEmits >= 1 && jitEmits <= 3, "%s: emitted %llu overlapping blocks for the NOP slide",
+          label, (unsigned long long)jitEmits);
+    CHECK(interpEmits == 0, "%s: interpreter emitted %llu blocks", label, (unsigned long long)interpEmits);
+    checkStatesEqual(label, jitState, interpState);
+  }
+}
+
+//Real scheduler Event::Frame while CPU is suspended inside a compiled block.
+auto testActualEventFrameInCompiledCode() -> void {
+  std::printf("PS1 run-ahead regression: Event::Frame suspended in compiled JIT block\n");
+  CHECK(loadSystem(true), "Event::Frame test: system failed to load");
+  auto& cpu = PS::cpu;
+  auto& rc = cpu.recompiler;
+  writeWords(TestProgramBase, {J(TestProgramBase), NOP()});
+  cpu.ipu.pc = TestProgramBase;
+  cpu.ipu.pd = TestProgramBase + 4;
+  cpu.scc.status.frame[0].interruptEnable = 1;
+  bool sawInCompiled = false;
+  for(u32 frame = 0; frame < 4 && !sawInCompiled; frame++) {
+    root->run();
+    if(rc.inCompiledCode) sawInCompiled = true;
+  }
+  CHECK(sawInCompiled, "Event::Frame did not return while CPU was inside compiled code (inCompiledCode=%d)",
+        (int)rc.inCompiledCode);
+  if(rc.inCompiledCode) {
+    u32 suspendedIdx = rc.sectionIndex(TestProgramBase);
+    u8* suspendedCode = nullptr;
+    if(rc.holds(suspendedIdx)) suspendedCode = rc.sections[suspendedIdx]->blocks[rc.wordIndex(TestProgramBase)];
+    CHECK(suspendedCode != nullptr, "Event::Frame: suspended block code pointer missing");
+    u8 suspendedBytes[32] = {};
+    if(suspendedCode) std::memcpy(suspendedBytes, suspendedCode, sizeof(suspendedBytes));
+    //Take the normal run-ahead boundary here: snapshot, begin look-ahead, clear cache and emit,
+    //restore, then end look-ahead; the suspended compiled block's saved JIT return address must
+    //stay valid across the whole sequence.
+    serializer writer;
+    writer.setWriting();
+    PS::system.serializeInto(writer, false);
+    CHECK(writer.size() == 4421658, "Event::Frame snapshot size %u != 4421658", writer.size());
+    rc.beginLookAhead();
+    u8* targetCode = rc.block(TestTarget);
+    CHECK(targetCode != nullptr, "Event::Frame look-ahead emit failed");
+    u32 targetIdx = rc.sectionIndex(TestTarget);
+    CHECK(rc.holds(targetIdx), "Event::Frame look-ahead section missing");
+    rc.clearSections();
+    CHECK(rc.sections.empty(), "Event::Frame look-ahead clearSections failed");
+    //Force the allocator near full so the next emit must defer recycling while pinned.
+    u32 available = rc.allocator.available();
+    if(available > 512_KiB + 256) rc.allocator.reserve(available - (512_KiB + 256));
+    u32 availableBefore = rc.allocator.available();
+    u8* blocked = rc.block(TestBlocked);
+    CHECK(blocked == nullptr, "Event::Frame look-ahead emitted despite near-full allocator while pinned");
+    CHECK(rc.recyclePending, "Event::Frame look-ahead did not defer recycle");
+    CHECK(rc.allocator.available() == availableBefore, "Event::Frame look-ahead released the code pool while pinned");
+    if(suspendedCode) {
+      CHECK(std::memcmp(suspendedBytes, suspendedCode, sizeof(suspendedBytes)) == 0,
+            "Event::Frame look-ahead overwrote live compiled code");
+    }
+    serializer reader;
+    reader.setReadingFrom(writer.data(), writer.size());
+    PS::system.preserveRecompilerCacheOnUnserialize = true;
+    bool restored = false;
+    {
+      struct Guard {
+        bool ok = false;
+        ~Guard() { PS::cpu.recompiler.endLookAhead(ok); }
+      } guard;
+      guard.ok = root->unserialize(reader);
+      restored = guard.ok;
+    }
+    PS::system.preserveRecompilerCacheOnUnserialize = false;
+    CHECK(restored, "Event::Frame restore failed");
+    CHECK(rc.inCompiledCode, "Event::Frame endLookAhead did not restore inCompiledCode");
+    CHECK(rc.allocator.available() == availableBefore, "Event::Frame endLookAhead released a pinned code pool");
+    if(suspendedCode) {
+      CHECK(std::memcmp(suspendedBytes, suspendedCode, sizeof(suspendedBytes)) == 0,
+            "Event::Frame restore overwrote live compiled code");
+    }
+    //Resume the suspended compiled block for one more real frame; it must return cleanly rather
+    //than jump into a released/reused code pool.
+    ::ares::setRunAhead(false);
+    ::ares::setRunAheadAudio(false);
+    root->run();
+    CHECK(cpu.ipu.pc >= 0x8000'0000, "Event::Frame resumed into invalid PC %08x", cpu.ipu.pc);
+  }
+}
+
+//(5) Look-ahead restore must not leave writeQueue.stalled stuck true when no write work remains.
+auto testLookAheadWriteQueueStallCleared() -> void {
+  std::printf("PS1 run-ahead regression: writeQueue.stalled cleared across restore\n");
+  resetJitCpu();
+  auto& cpu = PS::cpu;
+  auto& rc = cpu.recompiler;
+  cpu.writeQueue.stalled = false;
+  cpu.writeQueue.count = 0;
+  cpu.writeQueue.remaining = 0;
+  std::vector<u8> baseState = snapshotCpuState();
+
+  rc.beginLookAhead();
+  cpu.writeQueue.stalled = true;
+  cpu.ioPoll.address = 0x1f80'1100;
+  cpu.ioPoll.pc = TestProgramBase;
+  cpu.ioPoll.count = 3;
+  rc.endLookAhead(true);
+  CHECK(!cpu.writeQueue.stalled, "endLookAhead left writeQueue.stalled stuck true");
+  CHECK(cpu.ioPoll.address == 0 && cpu.ioPoll.pc == 0 && cpu.ioPoll.count == 0,
+        "endLookAhead did not clear ioPoll");
+
+  cpu.writeQueue.stalled = true;
+  cpu.ioPoll.address = 0x1f80'1100;
+  cpu.ioPoll.pc = TestProgramBase;
+  cpu.ioPoll.count = 3;
+  restoreCpuState(baseState);
+  CHECK(!cpu.writeQueue.stalled, "snapshot restore left writeQueue.stalled stuck true");
+  CHECK(cpu.ioPoll.address == 0 && cpu.ioPoll.pc == 0 && cpu.ioPoll.count == 0,
+        "snapshot restore did not clear ioPoll");
+
+  //The baseState itself may carry stalled=true with count=remaining=0; unserialize clears it and
+  //endLookAhead(true) must not overwrite it back from lookAheadBaseWriteQueueStalled.
+  cpu.writeQueue.count = 0;
+  cpu.writeQueue.remaining = 0;
+  cpu.writeQueue.stalled = true;
+  std::vector<u8> stalledBase = snapshotCpuState();
+  rc.beginLookAhead();
+  restoreCpuState(stalledBase);
+  CHECK(!cpu.writeQueue.stalled, "restore of a stuck baseState left writeQueue.stalled true");
+  rc.endLookAhead(true);
+  CHECK(!cpu.writeQueue.stalled, "endLookAhead(true) restored a stuck baseState stalled flag");
+}
+
+//(6) Major regression: base snapshot suspended mid compiled block on page P; look-ahead clears
+//sections and runs a frame (initSectionTables), restore/endLookAhead must keep writePages[P]
+//null while the code pool is pinned. A same-page SW after resume must take recompilerStoreSlow,
+//invalidate compiled code on P, exit the suspended block and execute the new instruction; clean
+//pages recover once the suspended block has exited.
+auto testLookAheadSuspendedStorePageTable() -> void {
+  std::printf("PS1 run-ahead regression: suspended block same-page SW page table\n");
+  constexpr u32 PageP           = 0x8000'1000;  //page P: suspended block, target and look-ahead emit
+  constexpr u32 HarmlessData    = 0x8000'3000;  //clean data page used before the snapshot
+  constexpr u32 SuspendedBlock  = 0x8000'1fe0;  //GTE command, MFC2 wait helper, SW, JR r12 loop
+  constexpr u32 SuspendedTarget = 0x8000'1000;  //same-page target word
+  constexpr u32 SuspendedNext   = 0x8000'2000;  //page Q jump-back target after resume
+  constexpr u32 r7Initial       = 25;
+  constexpr u32 oldDelta        = 5;
+  constexpr u32 newDelta        = 17;
+
+  CHECK(loadSystem(true), "suspended store test: system failed to load");
+  auto& cpu = PS::cpu;
+  auto& rc = cpu.recompiler;
+  cpu.ram.fill(0);
+  writeWords(TestVector, {J(TestVector), NOP()});
+
+  writeWords(PageP, withStop({ADDIU(7, 7, oldDelta)}));
+  writeWords(SuspendedNext, {J(SuspendedTarget), NOP()});
+  writeWords(SuspendedBlock, {
+    COP2Command(0x16),  //NCDT latency 44: leaves GTE remaining for the next helper's wait
+    MFC2(10, 0),        //helper wait: step(~42) crosses cyclesUntilForcedSync -> synchronize
+    JR(12),             //loop on page P before the snapshot, jump to page Q after restore
+    SW(9, 11, 0),       //delay-slot store: harmless clean RAM before the snapshot, page P after restore
+  });
+  cpu.ipu.r[7] = r7Initial;
+  cpu.ipu.r[9] = 0;
+  cpu.ipu.r[10] = 0;
+  cpu.ipu.r[11] = HarmlessData;
+  cpu.ipu.r[12] = SuspendedBlock;
+  cpu.ipu.pc = SuspendedBlock;
+  cpu.ipu.pd = SuspendedBlock + 4;
+  cpu.scc.status.enable.coprocessor0 = true;
+  cpu.scc.status.enable.coprocessor2 = true;
+  cpu.prefetched[0] = cpu.prefetched[1] = {};
+  cpu.recompilerPopulateIcacheRange(SuspendedBlock, SuspendedBlock + 0xc, SuspendedNext);
+  cpu.cyclesUntilForcedSync = 20;  //> blockCycles (5), < GTE wait step (~42)
+  rc.resetStats();
+
+  bool suspended = false;
+  for(u32 frame = 0; frame < 8 && !suspended; frame++) {
+    root->run();
+    if(rc.inCompiledCode) suspended = true;
+  }
+  CHECK(suspended, "Event::Frame did not suspend inside the compiled loop on page P");
+  CHECK(rc.holds(rc.sectionIndex(SuspendedBlock)), "suspended block section missing after Event::Frame");
+  CHECK(cpu.ram.read<Word>(SuspendedTarget) == ADDIU(7, 7, oldDelta),
+        "harmless pre-snapshot SW touched the target word on page P");
+  CHECK(cpu.ipu.r[7] == r7Initial && cpu.ipu.r[11] == HarmlessData && cpu.ipu.r[12] == SuspendedBlock,
+        "suspended loop lost its pre-snapshot register state");
+
+  serializer writer;
+  writer.setWriting();
+  PS::system.serializeInto(writer, false);
+  CHECK(writer.size() == 4421658, "suspended-store snapshot size %u != 4421658", writer.size());
+
+  rc.beginLookAhead();
+  rc.clearSections();
+  CHECK(rc.sections.empty(), "look-ahead clearSections did not empty sections");
+  //Make the look-ahead delay-slot store replace the page P target with a self-looping J and
+  //exit through page Q, so the look-ahead-emitted block on page P is mismatched by the base
+  //restore and dropped (only page Q's unmodified J block is retained).
+  cpu.ipu.r[9] = J(SuspendedTarget);
+  cpu.ipu.r[11] = SuspendedTarget;
+  cpu.ipu.r[12] = SuspendedNext;
+  root->run();
+  CHECK(rc.recyclePending, "look-ahead root->run() did not defer recycle after initSectionTables");
+  CHECK(rc.writePagesRebuildPending, "initSectionTables did not defer writePages rebuild while pinned");
+
+  serializer reader;
+  reader.setReadingFrom(writer.data(), writer.size());
+  PS::system.preserveRecompilerCacheOnUnserialize = true;
+  bool restored = false;
+  {
+    struct Guard {
+      bool ok = false;
+      ~Guard() { PS::cpu.recompiler.endLookAhead(ok); }
+    } guard;
+    guard.ok = root->unserialize(reader);
+    restored = guard.ok;
+  }
+  PS::system.preserveRecompilerCacheOnUnserialize = false;
+  CHECK(restored, "suspended-store base restore failed");
+  CHECK(rc.inCompiledCode, "endLookAhead did not restore the suspended compiled frame");
+  CHECK(!rc.codePoolPinned, "endLookAhead left the code pool pinned");
+  const u32 pageP = (PageP & 0x1f'ffff) >> 12;
+  const u32 cleanPage = 5;
+  CHECK(rc.writePages.size() == 512, "writePages size %zu != 512", rc.writePages.size());
+  CHECK(rc.writePages[pageP] == nullptr,
+        "writePages[P] was rebuilt non-null while the suspended compiled block on page P was live");
+  CHECK(rc.writePages[cleanPage] == nullptr,
+        "pinned look-ahead exposed a clean-page inline store before the suspended block exited");
+
+  const u32 targetIdx = rc.sectionIndex(SuspendedTarget);
+  CHECK(!rc.holds(targetIdx), "look-ahead-emitted page P section survived restore");
+  u8* oldTargetCode = rc.block(SuspendedTarget);
+  CHECK(oldTargetCode != nullptr && rc.holds(targetIdx),
+        "restored old target block on page P did not compile");
+  CHECK(rc.writePages[pageP] == nullptr, "compiling page P section exposed inline stores while suspended");
+
+  //Resume the suspended MFC2 helper. The next SW uses the new same-page address/value, so it must
+  //exit through recompilerStoreSlow and invalidate the compiled old target before JR r12 jumps out.
+  cpu.ipu.r[9] = ADDIU(7, 7, newDelta);
+  cpu.ipu.r[11] = PageP;
+  cpu.ipu.r[12] = SuspendedNext;
+  const u64 coldBefore = rc.coldMemCalls;
+  const u64 inlineBefore = rc.inlineStores;
+  const u64 smcBefore = rc.smcInvalidations;
+  ::ares::setRunAhead(false);
+  ::ares::setRunAheadAudio(false);
+  root->run();
+  const u32 jitR7 = cpu.ipu.r[7];
+  CHECK(jitR7 == r7Initial + newDelta,
+        "resumed suspended block executed stale target (r7=%u, expected %u)", jitR7, r7Initial + newDelta);
+  CHECK(rc.coldMemCalls == coldBefore + 1,
+        "same-page SW did not take recompilerStoreSlow (cold %llu -> %llu)",
+        (unsigned long long)coldBefore, (unsigned long long)rc.coldMemCalls);
+  CHECK(rc.inlineStores == inlineBefore,
+        "same-page SW used the inline store while the compiled frame was suspended (%llu -> %llu)",
+        (unsigned long long)inlineBefore, (unsigned long long)rc.inlineStores);
+  CHECK(rc.smcInvalidations == smcBefore + 1,
+        "same-page SW did not invalidate the compiled target on page P (%llu -> %llu)",
+        (unsigned long long)smcBefore, (unsigned long long)rc.smcInvalidations);
+  CHECK(rc.writePages.size() == 512, "writePages shrunk after suspended block exit");
+  CHECK(rc.writePages[cleanPage] == cpu.ram.data + cleanPage * 4096,
+        "writePages did not recover for clean page %u after the suspended block exited", cleanPage);
+  CHECK(!rc.writePagesRebuildPending, "writePages rebuild still pending after the suspended block exited");
+
+  resetJitCpu(false);
+  writeWords(SuspendedTarget, withStop({ADDIU(7, 7, newDelta)}));
+  cpu.ipu.r[7] = r7Initial;
+  cpu.ipu.pc = SuspendedTarget;
+  cpu.ipu.pd = SuspendedTarget + 4;
+  CHECK(runCpuToStop(), "interpreter target reference did not reach the stop vector");
+  CHECK(cpu.ipu.r[7] == jitR7,
+        "JIT target result r7=%u differs from interpreter r7=%u", jitR7, cpu.ipu.r[7]);
+}
 }
 
 int main() {
@@ -385,6 +1035,17 @@ int main() {
   runCase("JIT 2-frame", true, 2);
   runCase("interpreter 1-frame", false, 1);
   runCase("interpreter 2-frame", false, 2);
+  if(loadJitCore()) {
+    testLookAheadRetainsUnmodifiedBlocks();
+    testLookAheadModifiedRamDropsSections();
+    testLookAheadDeferredRecycle();
+    testLookAheadNoOverlappingEmitSpiral();
+    testLookAheadWriteQueueStallCleared();
+  } else {
+    CHECK(false, "regression core failed to load");
+  }
+  testActualEventFrameInCompiledCode();
+  testLookAheadSuspendedStorePageTable();
   ::ares::setRunAhead(false);
   ::ares::setRunAheadAudio(false);
   if(root) root->unload();

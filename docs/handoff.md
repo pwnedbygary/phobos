@@ -90,7 +90,7 @@ also carrying reset-recompiler, async memory cards, frame delay and the PS1 GPU/
   visuals.
 - All `debug.phobos.*` properties cleared afterwards, Carousel restored, saves preserved.
 
-## Serializer bulk-copy fast path (2026-12-25, branch `perf/serializer-bulk-copy`, uncommitted)
+## Serializer bulk-copy fast path and Run-Ahead JIT retention (2026-12-25, committed `adaca5699`; branch `fix/ps1-runahead-jit-retention`)
 
 Follow-up to Track A (`6023be73f`, `versionCode 216403`).
 
@@ -98,9 +98,22 @@ Follow-up to Track A (`6023be73f`, `versionCode 216403`).
   - **AAudio low-latency fast path LIVE:** `AudioTrack: createTrack_l: AUDIO_OUTPUT_FLAG_FAST successful; frameCount 0 -> 1536`, `AAudio: sampleRate=48000 framesPerBurst=192 bufferSize=384 bufferCapacity=1536 performanceMode=12 sharingMode=1 setBuffer=384` (**8.0 ms** device buffer, down from ~128 ms!). `AudioDiag` `ring avg=25–28%` (~16–18 ms), total audio lag ~160 ms → ~24–26 ms, `xruns=0`, `cbUnderruns=0` in steady play.
   - **`sync_video=1` vs `0`:** `sync_video=1` (default ON for PS1) ran `59.9–60.0 FPS`, `Over20ms=0`, `avgFrameDelayUs=7,417–8,287 us`, `marginUs=1,583–1,594 us`, `cbUnderruns=0`; `sync_video=0` showed slightly higher ring jitter (`avg=27–36%`, `cbUnderruns+1..3`).
   - **Run-Ahead bottleneck found:** `ra1_sync1` / `ra2_sync1` dropped to `31–37 FPS` / `23–29 FPS` because `nall::serializer` looped byte-by-byte over ~4.4 MB (`avgSerializeUs=14,200 us`, `avgUnserializeUs=9,048 us` = **23.2 ms** per frame on RP6!).
-- **Fix (`nall/nall/serializer.hpp`):** added `is_bulk_integral_v<T>` + `rawBytes()` using `memory::copy` for contiguous non-const, non-volatile little-endian integral arrays/spans (excluding `bool` and types with custom `serialize()`, with `<= ~u32(0)` byte-count fallback), preserving identical wire format and `integer()`'s whole-element zero-fill on mid-element `_source` truncation.
-  - Host `ps1-runahead` (88/88 checks, state size unchanged at `4,421,117` bytes): `serialize` **`3,060 → 269–278 us` (~11.3×)**, `unserialize` **`3,111 → 114–126 us` (~27.4×)** — total **`6.17 ms → 0.39 ms`**.
-  - RP6 validation pending after review, commit, and `versionCode 216404` APK build.
+- **Serializer bulk-copy (`adaca5699`, `nall/nall/serializer.hpp`):** added `is_bulk_integral_v<T>` + `rawBytes()` using `memory::copy` for contiguous non-const, non-volatile little-endian integral arrays/spans (excluding `bool` and types with custom `serialize()`, with `<= ~u32(0)` byte-count fallback), preserving identical wire format and `integer()`'s whole-element zero-fill on mid-element `_source` truncation.
+  - **RP6 validation (`versionCode 216404`, APK SHA-256 `21ad8615323a13df7b8ea9dd32973d2e1bb9ef86acf84638a33688a49db1b760`, Build ID `c8caf3b4ef48c9bd3da5c93d2359464640f92df`):** `avgSerializeUs 14,200 -> 266–388 us`, `avgUnserializeUs 9,050 -> 274–456 us`, combined `23.2 ms -> ~0.58 ms` (~40× faster).
+  - Host `ps1-runahead` (state size unchanged at `4,421,117` bytes): `serialize` `3,060 -> 269–278 us` (~11.3×), `unserialize` `3,111 -> 114–126 us` (~27.4×), total `6.17 ms -> 0.39 ms`.
+- **Four Run-Ahead JIT bugs exposed on RP6 `versionCode 216404` (`adaca5699`):**
+  - `ra0_sync1` (Run-Ahead Off) steady `59.8–60.0 FPS`, `cbUnderruns+0`, `emits=2–550/s`.
+  - `ra1_sync1` dipped to `54.7 FPS` (`emits=8,489–43,550/s`, `cbUnderruns+22/+20`): a full 64 MiB JIT-cache wipe whenever look-ahead emitted even one cold block.
+  - `ra2_sync1` held `60.0 FPS`, then collapsed to `5.2 FPS` (`AvgFrameTime=149.05 ms`, `avgRunUs=194,042 us`, `emits=58,579/s > blocks=35,033`, `icacheClears=11`, RAM `609 MB`): libco stack return-address use-after-free (allocator released while the saved Run-Ahead stack held a raw JIT return address), plus a pre-emit budget death spiral (overlapping 256-word blocks emitted at every 4-byte offset before checking the 512-instruction yield / forced-sync budget) and a stuck `writeQueue.stalled` across restore.
+
+- **Fix on branch `fix/ps1-runahead-jit-retention` (host-verified, RP6 `versionCode 216405` validation pending; uncommitted for independent cross-family review):**
+  - Deferred code-pool recycle (`inCompiledCode` / `codePoolPinned`): `allocator.release()` never runs while a compiled JIT frame or the Run-Ahead libco stack snapshot is live; `initSectionTables()` keeps `sectionTableData`/`writePagesData` storage stable for suspended frames. `initSectionTables()` and `updateWritePage()` keep every `writePages` entry null while `inCompiledCode || codePoolPinned` and mark `writePagesRebuildPending`; `rebuildWritePages()` restores clean-page inline stores once the pinned compiled frame exits. `resetLifetimeState()` de-duplicates the CPU `unload()`/`power()` lifetime-field resets.
+  - Exact per-block look-ahead retention (`beginLookAhead()`/`endLookAhead()`): retains unmodified RAM/BIOS blocks, drops only blocks whose restored RAM/ICache words differ (or all look-ahead emits when `fastBooted`/`ramLimit` changed); `serialization.cpp` clears `ioPoll` and non-busy `writeQueue.stalled` on restore. `endLookAhead(true)` derives `writeQueue.stalled` from the restored queue (a base state stuck `stalled=true` with empty `count|remaining` stays cleared); `endLookAhead(false)` clears non-busy stalled and `icachePoisoned`. The `PhobosRunner.cpp` `LookAheadGuard` now spans the look-ahead `for` loop and restore.
+  - Pre-emit budget guard in `Recompiler::emit()` refuses blocks that cannot enter the yield/forced-sync window before `beginFunction()`/`totalEmits`, and `block()` cleans up an empty fresh section.
+  - UBSan bounds fix: `cyclesAt[MaxBlock + 2]` covers `blockK <= MaxBlock + 1` and cold-exit `ce.index + 1`.
+  - Host tests: `ps1-runahead` 238/238 checks (existing 88 parity checks + exact `4,421,117` B state size + 8 regression groups: unmodified retention, inline-store/SMC modified-RAM drops, deferred recycle across Event::Frame, 256-word NOP-slide budget guard, stuck `writeQueue.stalled` including a stuck base-state restore, real Event::Frame suspended JIT block, and the real Event::Frame suspended same-page SW page-table regression covering `writePages[P] == nullptr`, slow-path invalidation/new instruction and clean-page recovery); `ps1-recompiler` 162/162 checks; desktop `ctest` 11 passed + `sgb-owner-files` skipped (12 total).
+  - Clang 23.1.7 ASan+UBSan (`-O1 -g -fsanitize=address,undefined -fno-sanitize=function -fno-sanitize-recover=undefined -fno-omit-frame-pointer -mllvm -asan-stack=0`; `ASAN_OPTIONS=detect_stack_use_after_return=0`): `ps1-runahead` 238/238 and `ps1-recompiler` 162/162, zero ASan/UBSan findings; LSan clean with only the pre-existing 12×128 KiB `MemoryCard` `Memory::Writable` buffer leak suppressed (`leak:ares::PlayStation::MemoryCard::MemoryCard`; `Writable` has no destructor and this branch does not touch it). Reverting the `writePages` guard makes the new regression fail (3 checks), confirming the test detects the bug.
+  - Android checks on this uncommitted tree at `adaca5699`: `:app:testModernDebugUnitTest` 838 tests / 0 failures / 0 errors / 0 skipped across 106 suites; `:app:assembleModernRelease` `app-modern-release.apk` 41,415,501 bytes, SHA-256 `dbc68913b090fd9fbb7e407fa32507c85d54a7ee619ab0f2c1ec763007c9fd94`, versionCode `216404`, versionName `2.4.0-693-gadaca5699`, embedded `lib/arm64-v8a/libphobos_android.so` Build ID `7248dbc8017e0dfd3954b680e1c79592343a0613` (NDK 28.2.13676358 / r28c). A post-commit build gets `versionCode 216405`.
 
 ## PS1 input/audio latency: AAudio callback, sync present, adaptive frame delay, Run-Ahead (2026-12-25, branch `perf/ps1-input-audio-latency`, committed `6023be73f`)
 
@@ -439,7 +452,7 @@ translucent once both pixels had alpha `0xff`.
 | Date | Milestone |
 |---|---|
 | 2026-12-25 | RP6 validation of `0fc4c4e57` (`versionCode 216402`): MGS CHD cold boot 0 stalls (was 13.04 s), Konami ~6 s (was ~19 s), 0 audio xruns, 473–499 MB RAM (was 1,158 MB); Ape Escape 0 stalls, 437.6 FPS peak, 462–471 MB |
-| 2026-12-25 | Serializer bulk-copy fast path (`perf/serializer-bulk-copy`, uncommitted): `nall/nall/serializer.hpp` bulk `memory::copy` cuts `ps1-runahead` host snapshot `6.17 ms -> 0.39 ms` (11.3×/27.4×); RP6 Run-Ahead retest pending |
+| 2026-12-25 | Serializer bulk-copy fast path (`adaca5699`, RP6 `versionCode 216404`): `avgSerializeUs 14,200 -> 266–388 us`, `avgUnserializeUs 9,050 -> 274–456 us` (23.2 ms -> ~0.58 ms, ~40×); exposed four Run-Ahead JIT bugs (full cache wipes, libco JIT stack UAF, pre-emit budget spiral, sticky `writeQueue.stalled`); R2 fix on `fix/ps1-runahead-jit-retention` host-verified (`ps1-runahead` 238, `ps1-recompiler` 162, Clang ASan+UBSan clean, Android 838 tests, APK 41,415,501 bytes SHA-256 `dbc68913b090fd9fbb7e407fa32507c85d54a7ee619ab0f2c1ec763007c9fd94`, Build ID `7248dbc8017e0dfd3954b680e1c79592343a0613`), RP6 `versionCode 216405` validation pending |
 | 2026-12-25 | PS1 input/audio latency (`6023be73f`, `versionCode 216403`, RP6-validated): AAudio low-latency callback live (`AUDIO_OUTPUT_FLAG_FAST`, `bufferSize=384` / 8.0 ms, `ring avg=25–28%`, `xruns=0`), `sync_video=1` `avgFrameDelayUs=7.4–8.3 ms` `Over20ms=0`; Run-Ahead bottleneck (23.2 ms byte-by-byte snapshot) identified |
 | 2026-12-25 | PS1 Reset System now applies CPU Recompiler (override-safe), PS1 memory-card writes moved to a background writer with sync pause/unload flush, PS1-only pre-run frame delay, AudioDiag race/avg fix, gated >250 ms stall log; desktop build/tests green |
 | 2026-12-24 | PSP Vulkan: fast-mode `Transform` field guard, kept `fog`/`depthRange`, projective `q <= 0` held coordinates; `tests/psp` 686 groups |
@@ -471,12 +484,22 @@ open items:
   (bit-exact software rasterizer and NEON scanout) landed 2026-12-24 and ran on the RP6 in build
   `0fc4c4e57` (see the live validation above); GPU-specific profiling, precision cadence changes
   and Vulkan GPU offload remain open.
-- **PS1 input/audio latency and Run-Ahead (`6023be73f` RP6-validated; `perf/serializer-bulk-copy` uncommitted):**
+- **PS1 input/audio latency and Run-Ahead (`6023be73f` RP6-validated; serializer `adaca5699` RP6-validated `versionCode 216404`; JIT retention fix host-verified, RP6 `versionCode 216405` validation pending):**
   AAudio low-latency callback (`bufferSize=384` / 8.0 ms, `ring avg=25–28%`, `xruns=0`), PS1 sync
   present and adaptive frame delay (`Over20ms=0`, `avgFrameDelayUs=7.4–8.3 ms`) are validated on
-  RP6 (`versionCode 216403`). Run-Ahead hit the 23.2 ms byte-by-byte `nall::serializer` loop;
-  bulk `memory::copy` cuts host snapshot cost `6.17 ms -> 0.39 ms` (RP6 Run-Ahead retest pending;
-  `emits=16,015/s` JIT-cache reset during lookahead is the next follow-up if needed).
+  RP6 (`versionCode 216403`). Serializer bulk-copy cut snapshot cost `23.2 ms -> ~0.58 ms` on RP6
+  (`216404`); that build exposed four Run-Ahead JIT bugs (full cache wipes, libco JIT
+  return-address UAF, pre-emit budget spiral, sticky `writeQueue.stalled`). The branch
+  `fix/ps1-runahead-jit-retention` defers code-pool release while a compiled frame/Run-Ahead stack
+  is live, keeps `writePages` null and pends a rebuild until unpinned, retains only verifiably
+  unmodified look-ahead blocks, derives post-restore `writeQueue.stalled` from the queue, and
+  refuses over-budget emits; host `ps1-runahead` 238/238 (state size `4,421,117` B) and
+  `ps1-recompiler` 162/162 pass with Clang 23.1.7 ASan+UBSan (pre-existing `MemoryCard`
+  `Writable` leak suppressed); Android JVM 838/838 tests across 106 suites and
+  `app-modern-release.apk` 41,415,501 bytes, SHA-256
+  `dbc68913b090fd9fbb7e407fa32507c85d54a7ee619ab0f2c1ec763007c9fd94`, Build ID
+  `7248dbc8017e0dfd3954b680e1c79592343a0613` on the uncommitted tree (`versionCode 216404`).
+  Next: independent review/commit and RP6 `versionCode 216405` Run-Ahead 0/1/2 retest.
 - **N64 ROM-hack bugs, open since 2026-10-03** (found by the boot pass of every game on the
   RP6): *Super Mario 64 B3313 v1.0.2 Hotfix 3* stops at boot — it boots into RAM, then loops at
   PC `0x80246DD8` taking ~210,000 exceptions a second, which reads as an interrupt the game's
