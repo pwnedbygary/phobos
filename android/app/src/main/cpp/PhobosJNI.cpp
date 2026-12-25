@@ -603,6 +603,11 @@ Java_com_phobos_emulator_PhobosCore_getRumbleState(JNIEnv* env, jobject) {
     return ares::getRumbleState() ? JNI_TRUE : JNI_FALSE;
 }
 
+extern "C" JNIEXPORT jint JNICALL
+Java_com_phobos_emulator_PhobosCore_getRumbleMotors(JNIEnv* env, jobject) {
+    return (jint)ares::getRumbleMotors();
+}
+
 extern "C" JNIEXPORT void JNICALL
 Java_com_phobos_emulator_PhobosCore_setRomFd(JNIEnv* env, jobject, jint fd) {
     ares::setRomFd((s32)fd);

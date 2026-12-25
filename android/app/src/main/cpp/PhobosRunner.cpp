@@ -1627,8 +1627,9 @@ namespace ares {
   // Pak's save.pak (created on demand in pak() when a Controller Pak attaches).
   static string n64Pak = "None";
   static std::mutex n64PakMutex;
-  static std::atomic<bool> rumbleState{false};
-  static std::chrono::steady_clock::time_point lastRumbleOnTime{};
+  // Packed rumble motor intensities: strong (large motor) in the high 16 bits,
+  // weak (small motor) in the low 16 bits. Zero means both motors are stopped.
+  static std::atomic<u32> rumbleMotors{0};
   static std::shared_ptr<vfs::directory> player1PakDir;
 
   // PS1 memory cards. ares leaves a card's storage to the frontend, as desktop ares keeps a card file
@@ -3100,18 +3101,14 @@ namespace ares {
               axis->setValue(value);
           }
       } else if (auto rumble = input->cast<Node::Input::Rumble>()) {
-          // N64 Rumble Pak + PS1 DualShock: binary motor state. Stored in an
-          // atomic for the Kotlin side to poll — no JNI attach needed on the
-          // emulation thread.
-          //
-          // Trust the game's bit exactly: the N64 controller is polled every
-          // frame, so a 0-hold means rumbleState mirrors the game's write each
-          // poll. This lets the Kotlin side see every hit's rising edge (the
-          // game writes 1 on a racket hit, 0 between) so the decaying-hit
-          // envelope re-triggers on EVERY hit, not just the first. If the game
-          // writes 1 continuously with no 0 gaps (no edge), this can't help —
-          // but MT's per-hit rumble implies it writes 0 between hits.
-          rumbleState.store(rumble->enable());
+          // N64 Rumble Pak (binary: both motors at full when on) and PS1 DualShock
+          // (independent small/weak and large/strong intensities). Stored packed
+          // in one atomic for the Kotlin side to poll — no JNI attach needed on
+          // the emulation thread. The Kotlin rumble controller drives sustained
+          // vibration while any motor is nonzero and cancels on zero/pause.
+          const u32 strong = rumble->strongValue();
+          const u32 weak = rumble->weakValue();
+          rumbleMotors.store((strong << 16) | weak, std::memory_order_relaxed);
       }
     }
 
@@ -4026,8 +4023,7 @@ namespace ares {
       msxGameTapePosition = 0;
       ::ares::MSX::tapeDeck.recordArmed = false;
       player1PakDir.reset();
-      rumbleState.store(false);
-      lastRumbleOnTime = {};
+      rumbleMotors.store(0, std::memory_order_relaxed);
       {
         std::lock_guard<std::mutex> lock(audioStreamsMutex);
         audioStreams.clear();
@@ -4123,8 +4119,7 @@ namespace ares {
         // Gamepad::save() (Controller Pak RAM) into player1PakDir.
         exportControllerPak();
         player1PakDir.reset();
-        rumbleState.store(false);
-        lastRumbleOnTime = {};
+        rumbleMotors.store(0, std::memory_order_relaxed);
     }
     // Join the PS1 card writer after flushSavesToDisk() wrote the live cards synchronously.
     ps1CardWriter().stopAndJoin();
@@ -5510,6 +5505,9 @@ else if (port->type() == "Keyboard") {
 
   auto setPause(bool paused) -> void {
     isPausedAtomic = paused;
+    // Stop any active rumble at once (the Kotlin poll also cancels on pause;
+    // clearing the packed motor word keeps a stale value from resurfacing).
+    if (paused) rumbleMotors.store(0, std::memory_order_relaxed);
     pausedFramesToDraw = 0;
     steppedSincePause = false;
     // Flush saves when PAUSING (leaving gameplay): the user may back out or
@@ -5558,6 +5556,7 @@ else if (port->type() == "Keyboard") {
   auto setZxTapeAuto(bool enabled) -> void { zxTapeAuto = enabled; LOGI("ZX Spectrum tape: automatic control %s", enabled ? "on" : "off"); }
   auto setN64DebugLogging(bool enabled) -> void { n64DebugLoggingAtomic = enabled; LOGI("N64 debug logging %s", enabled ? "enabled" : "disabled"); }
   auto resetSystem() -> void {
+    rumbleMotors.store(0, std::memory_order_relaxed);
     resetRequestedAtomic.store(true);
     #if defined(CORE_N64)
     // Soft reset: keep the Vulkan device alive. Destroying the device and
@@ -5914,7 +5913,10 @@ else if (port->type() == "Keyboard") {
   }
 
   auto getRumbleState() -> bool {
-    return rumbleState.load();
+    return rumbleMotors.load(std::memory_order_relaxed) != 0;
+  }
+  auto getRumbleMotors() -> u32 {
+    return rumbleMotors.load(std::memory_order_relaxed);
   }
   auto setPs1AnalogMode(bool enabled) -> void {
     if (ps1AnalogMode == enabled) return;

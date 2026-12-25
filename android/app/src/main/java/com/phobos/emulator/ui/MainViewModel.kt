@@ -7,8 +7,6 @@ import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Environment
 import android.os.ParcelFileDescriptor
-import android.os.VibrationEffect
-import android.os.Vibrator
 import android.provider.DocumentsContract
 import android.util.Log
 import android.widget.Toast
@@ -22,6 +20,7 @@ import com.phobos.emulator.PerformanceStats
 import com.phobos.emulator.PhobosCore
 import com.phobos.emulator.PspDiscInfo
 import com.phobos.emulator.input.ActiveControls
+import com.phobos.emulator.input.AndroidRumbleController
 import com.phobos.emulator.input.ControlCapture
 import com.phobos.emulator.input.ControlLevel
 import com.phobos.emulator.input.Controls
@@ -2409,51 +2408,28 @@ class MainViewModel(
                 }
             }
 
-            // Rumble (N64 Rumble Pak + PS1 DualShock): poll the native motor state
-            // at ~30 Hz and drive the device vibrator. Binary motor — a continuous
-            // waveform while on, cancelled on the falling edge. Also cancelled
-            // whenever the rumble source isn't active (pause, quit, pak change).
+            // Rumble (N64 Rumble Pak + PS1 DualShock): poll the packed native motor
+            // strengths at ~60 Hz while a rumble-capable game runs. Sustained
+            // vibration continues while either motor is nonzero and is cancelled
+            // immediately on pause, quit, unload, or zero motors. PS1 rumble is not
+            // gated on analog mode: DualShock hardware supports it in both modes
+            // once configured (matching DuckStation).
             launch(Dispatchers.Default) {
-                val vibrator = context.getSystemService(Vibrator::class.java)
-                var rumbleActive = false
-                while (true) {
-                    // Which systems can rumble:
-                    //  - Nintendo 64: only when a Rumble Pak is attached (n64Pak setting)
-                    //  - PlayStation: whenever a DualShock is connected (analog mode on;
-                    //    the ares core exposes its Rumble node and the native side already
-                    //    feeds it into rumbleState)
-                    val rumbleSupported = when (currentSystemName) {
-                        "Nintendo 64" -> settings.value.n64Pak == "Rumble Pak"
-                        "PlayStation" -> settings.value.ps1AnalogMode
-                        else -> false
+                val rumble = AndroidRumbleController(context)
+                try {
+                    while (true) {
+                        val rumbleSupported = when (currentSystemName) {
+                            "Nintendo 64" -> settings.value.n64Pak == "Rumble Pak"
+                            "PlayStation" -> true
+                            else -> false
+                        }
+                        val active = _isLoaded.value && !_isPaused.value && rumbleSupported
+                        val packed = if (active) PhobosCore.getRumbleMotors() else 0
+                        rumble.update(packed, active)
+                        delay(if (active) 16 else 100)
                     }
-                    val rumbleOn = _isLoaded.value && !_isPaused.value &&
-                        rumbleSupported &&
-                        PhobosCore.getRumbleState()
-                    if (rumbleOn && !rumbleActive) {
-                        rumbleActive = true
-                        try {
-                            // Decaying hit envelope: a strong initial pulse that
-                            // ramps quickly to zero. Games like Mario Tennis write
-                            // the rumble bit continuously during a rally (correct
-                            // emulation), but a sustained buzz is unpleasant. This
-                            // makes each rally period feel like a single "hit" —
-                            // strong impact, quick decay — instead of an endless
-                            // buzz. Waveform timesteps (ms) with per-step amplitude
-                            // (0-255): 100ms full, then decaying steps to 0.
-                            val timings = longArrayOf(
-                                0, 100, 80, 80, 80, 80, 80, 100, 100
-                            )
-                            val amps = intArrayOf(
-                                0, 255, 200, 150, 100, 60, 30, 10, 0
-                            )
-                            vibrator?.vibrate(VibrationEffect.createWaveform(timings, amps, -1))
-                        } catch (_: Exception) {}
-                    } else if (!rumbleOn && rumbleActive) {
-                        rumbleActive = false
-                        try { vibrator?.cancel() } catch (_: Exception) {}
-                    }
-                    delay(33)
+                } finally {
+                    rumble.stop()
                 }
             }
         }

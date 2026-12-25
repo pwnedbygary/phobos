@@ -589,6 +589,73 @@ input→present median 15.6/10.6 ms RA0/1, PS1-only pause menu verified).
   pause menu showed 133%/0%/analog-in-digital, non-PS1 pause menu full scroll zero PS1 token
   leakage; 0 crashes/ANRs, 15/15 PS1 + 5/5 GB states hash-identical, properties cleared.
 
+### 2026-12-25 Track 4a: Android unbuffered input, off-path touch haptics, dual-motor rumble and analog fallback
+
+Branch `feat/ps1-gpu-vulkan` (base `14a1a82f6ef0d8979c316398360cefd591f3d8b0`; uncommitted for
+independent review). Host build/test and APK-build evidence only; the RP6 was not touched (secure
+lockscreen), so on-device latency/feel/rumble routing is still unverified.
+
+- **Unbuffered input dispatch:** the emulator screen now requests unbuffered dispatch on API 30+
+  with only `@InputSourceClass` bits (`SOURCE_CLASS_JOYSTICK | SOURCE_CLASS_POINTER |
+  SOURCE_CLASS_BUTTON` = `0x13`, never full `SOURCE_GAMEPAD` `0x401`) while visible, resumed and
+  focused, and clears with `SOURCE_CLASS_NONE` on leave/background/destroy. API 26–29 requests
+  per `ACTION_DOWN`/`ACTION_MOVE` touch events through `MainActivity.dispatchTouchEvent` only
+  while emulation is active. Pure helpers (`UnbufferedInputDispatch.Controller`,
+  `isTouchSource`) are JVM-tested, including the exact mask and touch-only guard. On RP6 this
+  removes Android's up-to-8.3–16.7 ms VSync batching on sticks/touch; device latency measurement
+  is pending unlock.
+- **Off-path touch haptics:** `TouchControlsOverlay` keeps `sink.publish(engine)` →
+  `GameInputState` → JNI synchronous and first in the pointer loop. `TouchHaptics.press/hold`
+  now coalesce triggers onto a dedicated `HandlerThread` (rate limit on the pointer thread,
+  vibrator binder IPC on the background thread), closing the thread with the overlay, so touch
+  input no longer stalls on synchronous binder IPC.
+- **Sustained dual-motor rumble:** `PhobosRunner.cpp` packs the ares `Node::Input::Rumble`
+  `strong`/`weak` values into one `std::atomic<u32>` (`strong << 16 | weak`, each 0..65535),
+  exposed as `PhobosCore.getRumbleMotors(): Int` while `getRumbleState()` remains `packed != 0`;
+  the word clears on pause/reset/unload. Kotlin (`RumbleController`, `AndroidRumbleController`)
+  polls at ~60 Hz while a rumble-capable game runs, computes a 75% strong / 25% weak combined
+  amplitude (clamped 1..255 when nonzero), drives a repeating `VibrationEffect.createWaveform
+  (..., repeat = 0)` (no decaying 0.7 s hit envelope), restarts only on significant amplitude
+  changes, and cancels immediately when both motors are zero or on pause/exit. API 31+ routes to
+  a connected gamepad `VibratorManager` when it reports motors (two: strong/weak separately; one:
+  combined), falling back to the handheld/device vibrator. PS1 rumble is no longer gated on
+  `ps1AnalogMode` (DualShock supports rumble in digital mode once configured); N64 remains gated
+  on the Rumble Pak. This tree has no separate `rumbleEnabled` preference.
+- **Analog trigger and right-stick fallback, zero hot-path allocations:** when L2/R2 has no
+  explicit `a:` axis binding, `max(AXIS_LTRIGGER, AXIS_BRAKE)` / `max(AXIS_RTRIGGER,
+  AXIS_GAS)` drive L2/R2 with 0.35 press / 0.25 release hysteresis and OR safely with physical
+  L2/R2 key bits (`keyButtons` tracking; dual-reporting controllers don't chatter and
+  `releaseAllButtons()` clears both). Right-stick `AXIS_Z`/`AXIS_RZ` bindings fall back to
+  `AXIS_RX`/`AXIS_RY` when the device has no Z/RZ motion ranges, including axis-bound digital
+  buttons (N64 C-buttons). The per-motion-event path keeps zero heap allocations; the
+  pre-existing vararg `maxOf` `FloatArray` was removed and the JVM test measures the quiet
+  ThreadMXBean windows.
+- **R2 review fixes:** analog L2/R2 fallback now checks `consumedHotkeyKeys` per trigger keycode
+  (clears a held fallback bit when consumed as a hotkey modifier and re-presses cleanly on
+  release); axis-bindings loop resolves Z/RZ→RX/RY; API 26–29 per-event requests guard
+  `view.isAttachedToWindow` and `MainActivity` tracks its own resumed flag; `DualVibratorRumbleOutput`
+  tracks each motor's last amplitude so only a changed motor restarts; gamepad `VibratorManager`
+  discovery sits inside the try/catch guard and the refresh countdown resets when disabled for
+  immediate hotplug pickup on resume; `TouchHaptics` guards `hold` with a closed flag and clears
+  pending state on close; unused `lastRumbleOnTime` removed and `EventAxes` caches cleared on reset.
+- **Verification:** full desktop build `cmake --build build/linux-x64 -j4` (13 R2 steps, all
+  binaries relinked after latest C++ edit); `ctest --test-dir build/linux-x64 --output-on-failure`
+  13 tests (12 passed + `sgb-owner-files` skipped); `phobos-desktop-tests` 220 checks;
+  `ps1-controller` 95/95; `ps1-runahead` 238/238 Software and Vulkan; `ps1-recompiler` 162/162;
+  `ps1-gpu` 5,310/5,310 Software and 6,695/6,695 Vulkan, 0 failed. Android JVM
+  (`:app:testLegacyDebugUnitTest` and `:app:testModernDebugUnitTest`): 114 suites / 882 tests /
+  0 failures / 0 errors / 0 skipped each, including new `UnbufferedInputDispatchTest`,
+  `RumbleControllerTest` and extended `GameInputStateTest` (including consumed-hotkey fallback
+  and N64 RX/RY digital-axis cases). `:app:assembleModernRelease` (NDK 28.2.13676358):
+  `app-modern-release.apk` 41,533,481 bytes, SHA-256
+  `a1258d5f44cd6abb4d4eb9723b86a36cde7709a88ebd5f613cee8d9f3efaa7d5`, versionCode `216408`,
+  versionName `2.4.0-697-g14a1a82f6`, embedded `lib/arm64-v8a/libphobos_android.so` 21,659,360
+  bytes, SHA-256 `92e7326ff3826468be40fd0fc1d71a24e226a90071af7b05329764ff0cc2b058`, GNU Build ID
+  `5ed07d7e4b7c0c66b653b84f1ffba3c19a95e4c0`; no Gradle/Kotlin daemon left.
+- **Limits:** no RP6 measurement yet for unbuffered-dispatch latency, sustained rumble feel,
+  gamepad vs handheld motor routing, or analog-trigger/right-stick behavior; host tests and APK
+  build are not device evidence.
+
 ### 2026-12-25 Task 64 Tier 2 Phase 2b: 2x–4x dual-resolution Vulkan PS1 GPU and PS1-only UI
 
 Branch `feat/ps1-gpu-vulkan` (base `37bab9bb04404e0606858deeb914abb73e21a947`; uncommitted for

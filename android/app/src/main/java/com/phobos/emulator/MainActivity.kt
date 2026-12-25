@@ -42,6 +42,7 @@ import com.phobos.emulator.data.SettingsStore
 import com.phobos.emulator.data.UiEffects
 import com.phobos.emulator.data.XmbBackdropScene
 import com.phobos.emulator.data.XmbToneMotion
+import com.phobos.emulator.input.AndroidUnbufferedDispatch
 import com.phobos.emulator.input.FallbackKeys
 import com.phobos.emulator.input.GameInputState
 import com.phobos.emulator.input.HotkeyAction
@@ -97,6 +98,8 @@ class MainActivity : ComponentActivity() {
 
     private lateinit var settingsStore: SettingsStore
     private lateinit var viewModel: MainViewModel
+    private var unbufferedDispatch: AndroidUnbufferedDispatch? = null
+    private var isActivityResumed = false
 
     // Debug/test harness scope for the adb-driven ROM loader (intent extras).
     private val debugScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
@@ -180,6 +183,8 @@ class MainActivity : ComponentActivity() {
         })[MainViewModel::class.java]
 
         lifecycle.addObserver(viewModel)
+        unbufferedDispatch = AndroidUnbufferedDispatch(window.decorView)
+        lifecycleScope.launch { viewModel.emulatorScreenVisible.collect { refreshUnbufferedDispatch() } }
 
         setContent {
             // viewModel.settings starts from defaults if the startup read timed out; waiting for the
@@ -333,14 +338,42 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        unbufferedDispatch?.setEnabled(false)
         getSystemService(InputManager::class.java).unregisterInputDeviceListener(inputDeviceListener)
         debugScope.cancel()
         super.onDestroy()
     }
 
+    override fun onResume() {
+        super.onResume()
+        isActivityResumed = true
+        refreshUnbufferedDispatch()
+    }
+
+    override fun onPause() {
+        isActivityResumed = false
+        unbufferedDispatch?.setEnabled(false)
+        super.onPause()
+    }
+
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         InputLog.note { "window focus $hasFocus" }
+        refreshUnbufferedDispatch()
+    }
+
+    /** Requests unbuffered input dispatch only while the emulator screen is active and focused. */
+    private fun refreshUnbufferedDispatch() {
+        val active = viewModel.emulatorScreenVisible.value &&
+            isActivityResumed &&
+            window.decorView.hasWindowFocus()
+        unbufferedDispatch?.setEnabled(active)
+    }
+
+    /** API 26–29 touch dispatch: request unbuffered dispatch for emulation touch events. */
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        unbufferedDispatch?.onTouchEvent(event)
+        return super.dispatchTouchEvent(event)
     }
 
     private fun isDebugLoad(intent: android.content.Intent?): Boolean = intent?.getStringExtra("load_uri") != null

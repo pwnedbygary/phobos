@@ -120,6 +120,8 @@ namespace ares {
   auto setPixelAccuracy(bool enabled) -> void;
   auto setN64Pak(const char* pakName) -> void;
   auto getRumbleState() -> bool;
+  // Packed motor intensities: strong in the high 16 bits, weak in the low 16 bits.
+  auto getRumbleMotors() -> u32;
   auto setPs1AnalogMode(bool enabled) -> void;
   auto togglePs1AnalogMode() -> bool;
   // DualShock controller feel (percent values clamped 100..150 / 0..30), applied live at the next poll.

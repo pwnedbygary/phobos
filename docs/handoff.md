@@ -76,6 +76,69 @@ Standing notes:
   RSP NEON and GE-profile workflows. A nightly pre-release publishes on every push to `master`;
   tagged releases carry the desktop packages; the app updates itself from GitHub (Settings → About).
 
+## Track 4a: Android unbuffered input, off-path touch haptics, dual-motor rumble and analog fallback (2026-12-25, branch `feat/ps1-gpu-vulkan`)
+
+Base `14a1a82f6ef0d8979c316398360cefd591f3d8b0`; uncommitted for independent review. The RP6
+was not touched (secure lockscreen); all evidence below is host build/test and APK build
+evidence.
+
+- **Unbuffered input dispatch (`input/UnbufferedInputDispatch.kt`, `MainActivity.kt`):** API 30+
+  requests `View.requestUnbufferedDispatch(InputDevice.SOURCE_CLASS_JOYSTICK or
+  SOURCE_CLASS_POINTER or SOURCE_CLASS_BUTTON)` (`0x13`, class bits only; never full constants
+  such as `SOURCE_GAMEPAD` `0x401`) while the emulator screen is visible, resumed and focused;
+  it clears with `SOURCE_CLASS_NONE` when the screen leaves, the activity pauses or is
+  destroyed. API 26–29 requests unbuffered dispatch per `ACTION_DOWN`/`ACTION_MOVE` touch event
+  (touch-source pointer events only) through `MainActivity.dispatchTouchEvent`. Pure
+  `Controller` and `isTouchSource` helpers are JVM-tested.
+- **Off-path touch haptics (`TouchControlsOverlay.kt`):** `sink.publish(engine)` →
+  `GameInputState` → JNI stays synchronous and first in the pointer loop; press/hold haptic
+  triggers now coalesce onto a dedicated `HandlerThread` (rate-limited on the pointer thread,
+  vibrator binder IPC on the background thread) and shut down with the overlay, removing
+  synchronous binder IPC from touch input latency.
+- **Dual-motor sustained rumble (`PhobosRunner.cpp`, `PhobosJNI.cpp`, `PhobosCore.kt`,
+  `input/RumbleController.kt`, `input/RumbleOutput.kt`, `MainViewModel.kt`):** native packs
+  DualShock/Rumble Pak motors into one atomic `u32` (`strong << 16 | weak`, each 0..65535)
+  exposed by `getRumbleMotors()`; `getRumbleState()` remains compatible (`packed != 0`), and the
+  word clears on pause/reset/unload. Kotlin polls at ~60 Hz while a rumble-capable game runs,
+  computes 75% strong / 25% weak single-motor amplitude (clamped 1..255 when nonzero), and drives
+  a sustained `createWaveform(..., repeat = 0)` effect (no 0.7 s decaying cut-off) with
+  significant-change restarts and immediate cancel on zero/pause/exit. API 31+ routes to a
+  connected gamepad's `VibratorManager` motors when present (two motors: strong/weak; one:
+  combined), otherwise falling back to the handheld/device vibrator. PS1 rumble is no longer
+  gated on `ps1AnalogMode` (DualShock hardware supports rumble in digital mode once configured);
+  N64 still gates on Rumble Pak. (This tree has no separate `rumbleEnabled` preference; the
+  existing touch-haptics setting is unchanged.)
+- **Analog trigger and right-stick fallback (`GameInputState.kt`):** when L2/R2 has no explicit
+  `a:` axis binding, `max(AXIS_LTRIGGER, AXIS_BRAKE)` / `max(AXIS_RTRIGGER, AXIS_GAS)` drive
+  L2/R2 with 0.35 press / 0.25 release hysteresis, OR'd safely with physical key L2/R2 bits
+  (dual-reporting pads don't chatter; `setButton` preserves fallback-held bits and
+  `releaseAllButtons` clears both). Right-stick Z/RZ bindings fall back to RX/RY when the device
+  reports no Z/RZ motion range. Removed the pre-existing per-event vararg `maxOf` `FloatArray`
+  allocation; `GameInputStateTest` checks the quiet ThreadMXBean allocation window.
+- **R2 review fixes:** analog L2/R2 fallback respects `consumedHotkeyKeys` (clears a held
+  fallback bit when its keycode is consumed as a hotkey modifier and re-presses cleanly when
+  released); axis-bound digital buttons resolve Z/RZ→RX/RY too (N64 C-buttons on RX/RY pads);
+  API 26–29 requests guard `view.isAttachedToWindow` and `MainActivity` tracks an explicit
+  resumed flag; dual-motor output restarts only the motor whose amplitude changed;
+  `VibratorManager` discovery is inside the try/catch guard and the refresh countdown resets on
+  disable for immediate hotplug pickup on resume; `TouchHaptics` has a closed guard for
+  `hold`/`close`; unused `lastRumbleOnTime` removed and `EventAxes` device cache cleared on reset.
+- **Verification:** full desktop build `cmake --build build/linux-x64 -j4` (13 R2 steps, all
+  binaries relinked after latest C++ edit); `ctest --test-dir build/linux-x64 --output-on-failure`
+  13 tests (12 passed + `sgb-owner-files` skipped); `phobos-desktop-tests` 220/220;
+  `ps1-controller` 95/95; `ps1-runahead` 238/238 Software and Vulkan; `ps1-recompiler` 162/162;
+  `ps1-gpu` 5,310/5,310 Software and 6,695/6,695 Vulkan, 0 failed. Android JVM (both flavors):
+  114 suites / 882 tests / 0 failures / 0 errors / 0 skipped each (`UnbufferedInputDispatchTest`,
+  `RumbleControllerTest`, extended `GameInputStateTest`). `:app:assembleModernRelease`:
+  `app-modern-release.apk` 41,533,481 bytes, SHA-256
+  `a1258d5f44cd6abb4d4eb9723b86a36cde7709a88ebd5f613cee8d9f3efaa7d5`, versionCode `216408`,
+  versionName `2.4.0-697-g14a1a82f6`, embedded `lib/arm64-v8a/libphobos_android.so` 21,659,360
+  bytes, SHA-256 `92e7326ff3826468be40fd0fc1d71a24e226a90071af7b05329764ff0cc2b058`, GNU Build ID
+  `5ed07d7e4b7c0c66b653b84f1ffba3c19a95e4c0`; no Gradle/Kotlin daemon left.
+- **Limits:** RP6 on-device latency, sustained rumble perception and trigger/right-stick behavior
+  verification is pending device unlock; host tests cannot prove vibrator motor routing or
+  end-to-end frame latency on the RP6.
+
 ## Task 64 Tier 2 Phase 2b — 2x–4x dual-resolution Vulkan PS1 GPU and PS1-only renderer/resolution UI (2026-12-25, branch `feat/ps1-gpu-vulkan`)
 
 Base `37bab9bb04404e0606858deeb914abb73e21a947` (Phase 2a); uncommitted for independent review.
@@ -800,6 +863,7 @@ translucent once both pixels had alpha `0xff`.
 
 | Date | Milestone |
 |---|---|
+| 2026-12-25 | Track 4a Android input/rumble (`feat/ps1-gpu-vulkan`, uncommitted on `14a1a82f6`, R2 review fixes): API 30+ unbuffered dispatch with `0x13` class-only mask + clean clear, API 26–29 touch-only per-event dispatch with attached-window guard; touch haptics on coalesced background HandlerThread with synchronous JNI push first; packed strong/weak rumble at 60 Hz sustained `repeat=0` waveform with API 31+ gamepad `VibratorManager` dual/single routing (per-motor restarts), handheld fallback and immediate cancel; analog-only L2/R2 fallback (0.35/0.25 hysteresis, OR-safe with keys, respects consumed hotkey modifier) and RX/RY right-stick/axis-binding fallback, zero per-event allocations; desktop build + ctest 13, desktop tests 220, `ps1-controller` 95/95, `ps1-runahead` 238/238 both modes, `ps1-recompiler` 162/162, `ps1-gpu` 5,310 Software / 6,695 Vulkan 0 failed; Android JVM 114 suites / 882 tests each flavor, APK 41,533,481 bytes SHA-256 `a1258d5f44cd6abb4d4eb9723b86a36cde7709a88ebd5f613cee8d9f3efaa7d5` Build ID `5ed07d7e4b7c0c66b653b84f1ffba3c19a95e4c0`; RP6 validation pending unlock |
 | 2026-12-25 | RP6 validation of `0fc4c4e57` (`versionCode 216402`): MGS CHD cold boot 0 stalls (was 13.04 s), Konami ~6 s (was ~19 s), 0 audio xruns, 473–499 MB RAM (was 1,158 MB); Ape Escape 0 stalls, 437.6 FPS peak, 462–471 MB |
 | 2026-12-25 | Track 3 PS1 Vulkan Phase 2b (`feat/ps1-gpu-vulkan`, uncommitted on `37bab9bb0`): 2×–4× dual-resolution N× storage-image target with 64×32 tile ownership, prepare/invalidation for uploads/fills/copies, true N× 16.16 fixed-point rasterization (`hires`/`prepare` shaders), N× 15bpp scanout compositing + canonical 24bpp, dynamic scan extent/shot at N×, live scale and Software↔Vulkan switching with Android window handoff, PS1-only Renderer/Internal Resolution settings (`Software`/`Vulkan`, 1×–4×) and ADB overrides; 63/63 goldens byte-exact at 1×, `ps1-gpu` 6,695/6,695 Vulkan (5,310 Software), 0 Vulkan validation errors, `ps1-runahead` 238/238 both modes and at 2×/4× with exact `4,421,117` B state, Clang ASan+UBSan clean (known LSan only), Android JVM 864/864 each flavor, APK 41,522,097 bytes SHA-256 `1c58b3ddac67cc2cc23fe63bde85d8013ae3a81760c681c931928ca8eba1428f` Build ID `60b2b251931fcf7e01fc375d3d1df318e7e6a51f`; RP6 Adreno validation awaits user unlock | 2026-12-25 |
 | 2026-12-25 | Track 3 PS1 Vulkan Phase 2a R2 (`feat/ps1-gpu-vulkan`, uncommitted on `0df5e2214`): opt-in 1× byte-exact Vulkan PS1 GPU + GPU scanout + direct Android swapchain; validation-clean global SSBO self-dependency/barriers, flush-awaiting synchronize, transactional tryExecute rollback, retained-window lifetime and rotated acquire semaphores; 63/63 goldens match both modes, `ps1-gpu` 5,485/5,485 Vulkan (5,310 Software), Vulkan validation 0 errors, `ps1-runahead` 238/238 both modes, Clang ASan+UBSan clean (RADV LSan allocations only); Android JVM 858/858 each flavor, APK 41,491,661 bytes SHA-256 `5b4b856d2ba67ef683f569a243c14bf3d33f714482411018e1d9ff50344cf2f0` Build ID `1e3d7b59ff085d64c695d5157568a43fba4a6041`; default Software pending RP6 Adreno validation + Phase 2b |
@@ -863,6 +927,17 @@ open items:
   resets/icache clears, zero xruns, `cbUnderruns 14/0/0`) and measured the old 120 → 60 Hz
   `DisplayRefresh` downshift (SurfaceFlinger present mean 16.714 ms). Next: independent
   cross-family review of Track 2.
+- **Track 4a — Android input dispatch, touch haptics, sustained dual-motor rumble and
+  analog/right-stick fallback (`feat/ps1-gpu-vulkan`, uncommitted on `14a1a82f6`):** API 30+
+  unbuffered dispatch (`0x13` source-class mask, cleared on leave/background) and API 26–29
+  touch-only per-event dispatch; touch haptics moved to a coalesced background HandlerThread
+  after the synchronous JNI push; native packed strong/weak rumble polled at ~60 Hz with
+  sustained `repeat=0` waveform, API 31+ gamepad `VibratorManager` routing and handheld
+  fallback; L2/R2 analog-axis fallback (0.35/0.25 hysteresis, OR-safe with keycodes) and
+  RX/RY right-stick fallback when Z/RZ motion ranges are absent; desktop build + ctest 13,
+  host tests all green, Android JVM 882/882 each flavor, APK `app-modern-release.apk`
+  41,533,481 bytes SHA-256 `a1258d5f44cd6abb4d4eb9723b86a36cde7709a88ebd5f613cee8d9f3efaa7d5`
+  Build ID `5ed07d7e4b7c0c66b653b84f1ffba3c19a95e4c0`; RP6 device validation pending unlock.
 - **Track 2 — PS1 end-to-end input latency and controller feel (`feat/ps1-input-latency-feel`,
   committed `0df5e2214`; RP6-validated at `versionCode 216406`):** DualShock sensitivity default
   133% / deadzone default 0% / analog-in-digital on (PlayStation-only menu, applied live),
