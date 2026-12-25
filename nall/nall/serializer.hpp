@@ -1,5 +1,6 @@
 #pragma once
 
+#include <bit>
 #include <span>
 
 //serializer: a class designed to save and restore the state of classes.
@@ -108,11 +109,17 @@ struct serializer {
   }
 
   template<typename T, s32 N> auto operator()(T (&array)[N]) -> serializer& {
+    if constexpr(is_bulk_integral_v<T>) {
+      if((u64)N * sizeof(T) <= ~u32(0)) return rawBytes(array, (u64)N * sizeof(T), sizeof(T));
+    }
     for(auto& value : array) operator()(value);
     return *this;
   }
 
   template<typename T> auto operator()(std::span<T> array) -> serializer& {
+    if constexpr(is_bulk_integral_v<T>) {
+      if((u64)array.size() * sizeof(T) <= ~u32(0)) return rawBytes(array.data(), (u64)array.size() * sizeof(T), sizeof(T));
+    }
     for(auto& value : array) operator()(value);
     return *this;
   }
@@ -170,6 +177,42 @@ struct serializer {
   }
 
 private:
+  template<typename T>
+  static constexpr bool is_bulk_integral_v =
+    std::endian::native == std::endian::little
+    && std::is_integral_v<T>
+    && !std::is_const_v<T>
+    && !std::is_volatile_v<T>
+    && !std::is_same_v<T, bool>
+    && !has_serialize_v<T>;
+
+  auto rawBytes(void* values, u64 byteCount, u32 elemSize) -> serializer& {
+    if(byteCount == 0) return *this;
+    u32 size = (u32)byteCount;
+    if(writing()) {
+      reserve(_size + size);
+      memory::copy(_data + _size, values, size);
+      _size += size;
+    } else if(reading()) {
+      if(_source) {
+        if((u64)_size + size <= _sourceSize) {
+          memory::copy(values, _source + _size, size);
+        } else {
+          // Match integer()'s per-element truncation contract: any element straddling or past
+          // _sourceSize is zeroed in full rather than keeping a partial low-byte prefix.
+          u32 avail = _size < _sourceSize ? _sourceSize - _size : 0;
+          u32 wholeBytes = (avail / elemSize) * elemSize;
+          if(wholeBytes) memory::copy(values, _source + _size, wholeBytes);
+          memory::fill<u8>((u8*)values + wholeBytes, size - wholeBytes, 0);
+        }
+      } else {
+        memory::copy(values, _data + _size, size);
+      }
+      _size += size;
+    }
+    return *this;
+  }
+
   template<typename T> auto integer(T& value) -> serializer& {
     enum : u32 { size = std::is_same<bool, T>::value ? 1 : sizeof(T) };
     if(writing()) {

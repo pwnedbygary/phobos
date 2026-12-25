@@ -454,10 +454,23 @@ the follow-up build is the new PS1 boot baseline.
 
 ### 2026-12-25 PS1 input/audio latency, sync present and Run-Ahead (branch `perf/ps1-input-audio-latency`)
 
-Work on top of `0fc4c4e57`; all changes uncommitted for independent review and RP6 validation.
-No device latency claim yet: the observations below are host tests and the design target is
-Android AAudio callback latency ~20–35 ms (old path ~160 ms: 128 ms 32-burst buffer + ~31 ms ring
-cushion) and PS1 Run-Ahead input latency reduced by 1–2 frames; RP6 A/B pending.
+Committed `6023be73f` (R1+R2 review PASS) and RP6-validated at `versionCode 216403` (*Ape Escape*,
+JIT, 60 Hz):
+
+- **RP6 live results (`6023be73f`, `versionCode 216403`):**
+  - **AAudio low-latency callback live:** `AudioTrack: createTrack_l: AUDIO_OUTPUT_FLAG_FAST successful; frameCount 0 -> 1536`, `AAudio: sampleRate=48000 framesPerBurst=192 bufferSize=384 bufferCapacity=1536 performanceMode=12 sharingMode=1 setBuffer=384` (**8.0 ms** device buffer vs ~128 ms). `AudioDiag`: `ring avg=25–28%` (~16–18 ms), total audio lag ~160 ms → ~24–26 ms, `xruns=0`, `cbUnderruns=0` in steady play.
+  - **`sync_video=1` vs `0`:** `sync_video=1` (default ON for PS1) ran `59.9–60.0 FPS`, `Over20ms=0`, `avgFrameDelayUs=7,417–8,287 us`, `marginUs=1,583–1,594 us`, `cbUnderruns=0`; `sync_video=0` had higher ring jitter (`avg=27–36%`, `cbUnderruns+1..3`).
+  - **Run-Ahead bottleneck caught:** `ra1_sync1` / `ra2_sync1` ran `31–37 FPS` / `23–29 FPS` because `nall::serializer` looped byte-by-byte (`avgSerializeUs=14,200 us`, `avgUnserializeUs=9,048 us` = **23.2 ms** per frame on RP6) and lookahead triggered `emits=16,015/s` JIT cache resets.
+
+### 2026-12-25 Serializer bulk-copy fast path (branch `perf/serializer-bulk-copy`, uncommitted)
+
+- `nall/nall/serializer.hpp` adds `is_bulk_integral_v<T>` + `rawBytes()` (`memory::copy`) for contiguous non-const, non-volatile little-endian integral arrays/spans (excluding `bool` and custom `serialize()`, with `<= ~u32(0)` fallback and whole-element zero-fill on mid-element `_source` truncation).
+- Host `ps1-runahead` (88/88 checks, state size unchanged at `4,421,117` bytes):
+  - Before (`6023be73f`): `serialize=2,925–3,061 us`, `unserialize=3,043–3,140 us` (~6.17 ms total).
+  - After (`perf/serializer-bulk-copy`): `serialize=269–278 us` (**~11.3×**), `unserialize=114–126 us` (**~27.4×**), **~0.39 ms** total.
+- Desktop `ctest`: 11 passed + `sgb-owner-files` skipped (12 total; `ps1-runahead` 0.33 s). RP6 Run-Ahead 1/2 retest pending (`versionCode 216404`).
+
+### 2026-12-25 PS1 input/audio latency implementation notes (`6023be73f`)
 
 - **AAudio callback + lock-free ring:** `PhobosHostAndroid.cpp` opens a `SHARED`,
   `PERFORMANCE_MODE_LOW_LATENCY` stream with real-time data/error callbacks (fixes the observed

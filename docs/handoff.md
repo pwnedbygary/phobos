@@ -90,10 +90,21 @@ also carrying reset-recompiler, async memory cards, frame delay and the PS1 GPU/
   visuals.
 - All `debug.phobos.*` properties cleared afterwards, Carousel restored, saves preserved.
 
-## PS1 input/audio latency: AAudio callback, sync present, adaptive frame delay, Run-Ahead (2026-12-25, branch `perf/ps1-input-audio-latency`, uncommitted)
+## Serializer bulk-copy fast path (2026-12-25, branch `perf/serializer-bulk-copy`, uncommitted)
 
-Work on top of `0fc4c4e57`; all files left uncommitted for independent clean-context review
-before commit and RP6 validation.
+Follow-up to Track A (`6023be73f`, `versionCode 216403`).
+
+- **RP6 hardware proof for `6023be73f` (`versionCode 216403`, Ape Escape, JIT, 60 Hz):**
+  - **AAudio low-latency fast path LIVE:** `AudioTrack: createTrack_l: AUDIO_OUTPUT_FLAG_FAST successful; frameCount 0 -> 1536`, `AAudio: sampleRate=48000 framesPerBurst=192 bufferSize=384 bufferCapacity=1536 performanceMode=12 sharingMode=1 setBuffer=384` (**8.0 ms** device buffer, down from ~128 ms!). `AudioDiag` `ring avg=25–28%` (~16–18 ms), total audio lag ~160 ms → ~24–26 ms, `xruns=0`, `cbUnderruns=0` in steady play.
+  - **`sync_video=1` vs `0`:** `sync_video=1` (default ON for PS1) ran `59.9–60.0 FPS`, `Over20ms=0`, `avgFrameDelayUs=7,417–8,287 us`, `marginUs=1,583–1,594 us`, `cbUnderruns=0`; `sync_video=0` showed slightly higher ring jitter (`avg=27–36%`, `cbUnderruns+1..3`).
+  - **Run-Ahead bottleneck found:** `ra1_sync1` / `ra2_sync1` dropped to `31–37 FPS` / `23–29 FPS` because `nall::serializer` looped byte-by-byte over ~4.4 MB (`avgSerializeUs=14,200 us`, `avgUnserializeUs=9,048 us` = **23.2 ms** per frame on RP6!).
+- **Fix (`nall/nall/serializer.hpp`):** added `is_bulk_integral_v<T>` + `rawBytes()` using `memory::copy` for contiguous non-const, non-volatile little-endian integral arrays/spans (excluding `bool` and types with custom `serialize()`, with `<= ~u32(0)` byte-count fallback), preserving identical wire format and `integer()`'s whole-element zero-fill on mid-element `_source` truncation.
+  - Host `ps1-runahead` (88/88 checks, state size unchanged at `4,421,117` bytes): `serialize` **`3,060 → 269–278 us` (~11.3×)**, `unserialize` **`3,111 → 114–126 us` (~27.4×)** — total **`6.17 ms → 0.39 ms`**.
+  - RP6 validation pending after review, commit, and `versionCode 216404` APK build.
+
+## PS1 input/audio latency: AAudio callback, sync present, adaptive frame delay, Run-Ahead (2026-12-25, branch `perf/ps1-input-audio-latency`, committed `6023be73f`)
+
+Reviewed PASS (`bac57ad7-591c-417e-a177-a15e1a3e91b7`, R1+R2) and validated on RP6 (`versionCode 216403`, results above).
 
 - **Android AAudio low-latency callback (`PhobosHostAndroid.cpp`, `PhobosHost.hpp`, desktop host):**
   the stream now uses `AAUDIO_SHARING_MODE_SHARED` + `AAUDIO_PERFORMANCE_MODE_LOW_LATENCY` with a
@@ -428,7 +439,8 @@ translucent once both pixels had alpha `0xff`.
 | Date | Milestone |
 |---|---|
 | 2026-12-25 | RP6 validation of `0fc4c4e57` (`versionCode 216402`): MGS CHD cold boot 0 stalls (was 13.04 s), Konami ~6 s (was ~19 s), 0 audio xruns, 473–499 MB RAM (was 1,158 MB); Ape Escape 0 stalls, 437.6 FPS peak, 462–471 MB |
-| 2026-12-25 | PS1 input/audio latency (uncommitted): AAudio low-latency callback + lock-free 64 ms ring (~21 ms target), per-Screen sync present for PS1, adaptive frame-delay margin, PS1-only Run-Ahead 0/1/2 with reusable snapshot + JIT-cache-safe restore; `ps1-runahead` 88 checks, Android JVM 838/838 |
+| 2026-12-25 | Serializer bulk-copy fast path (`perf/serializer-bulk-copy`, uncommitted): `nall/nall/serializer.hpp` bulk `memory::copy` cuts `ps1-runahead` host snapshot `6.17 ms -> 0.39 ms` (11.3×/27.4×); RP6 Run-Ahead retest pending |
+| 2026-12-25 | PS1 input/audio latency (`6023be73f`, `versionCode 216403`, RP6-validated): AAudio low-latency callback live (`AUDIO_OUTPUT_FLAG_FAST`, `bufferSize=384` / 8.0 ms, `ring avg=25–28%`, `xruns=0`), `sync_video=1` `avgFrameDelayUs=7.4–8.3 ms` `Over20ms=0`; Run-Ahead bottleneck (23.2 ms byte-by-byte snapshot) identified |
 | 2026-12-25 | PS1 Reset System now applies CPU Recompiler (override-safe), PS1 memory-card writes moved to a background writer with sync pause/unload flush, PS1-only pre-run frame delay, AudioDiag race/avg fix, gated >250 ms stall log; desktop build/tests green |
 | 2026-12-24 | PSP Vulkan: fast-mode `Transform` field guard, kept `fog`/`depthRange`, projective `q <= 0` held coordinates; `tests/psp` 686 groups |
 | 2026-12-24 | PS1 GPU Tier 1a/1b: golden parity harness (63 baseline goldens intact), gated `debug.phobos.ps1.gpustats`, specialized rasterizer and NEON scanout; `ps1-gpu` 5,310 checks, host 1.7–6.4× |
@@ -459,10 +471,12 @@ open items:
   (bit-exact software rasterizer and NEON scanout) landed 2026-12-24 and ran on the RP6 in build
   `0fc4c4e57` (see the live validation above); GPU-specific profiling, precision cadence changes
   and Vulkan GPU offload remain open.
-- **PS1 input/audio latency and Run-Ahead (branch `perf/ps1-input-audio-latency`, uncommitted):**
-  AAudio callback, lock-free ring/tighter cushion, PS1 sync present, adaptive frame delay and
-  opt-in 1/2-frame Run-Ahead implemented; host/JVM checks green, RP6 validation pending (A/B
-  properties `debug.phobos.ps1.sync_video=0`, `debug.phobos.ps1.runahead=0|1|2`).
+- **PS1 input/audio latency and Run-Ahead (`6023be73f` RP6-validated; `perf/serializer-bulk-copy` uncommitted):**
+  AAudio low-latency callback (`bufferSize=384` / 8.0 ms, `ring avg=25–28%`, `xruns=0`), PS1 sync
+  present and adaptive frame delay (`Over20ms=0`, `avgFrameDelayUs=7.4–8.3 ms`) are validated on
+  RP6 (`versionCode 216403`). Run-Ahead hit the 23.2 ms byte-by-byte `nall::serializer` loop;
+  bulk `memory::copy` cuts host snapshot cost `6.17 ms -> 0.39 ms` (RP6 Run-Ahead retest pending;
+  `emits=16,015/s` JIT-cache reset during lookahead is the next follow-up if needed).
 - **N64 ROM-hack bugs, open since 2026-10-03** (found by the boot pass of every game on the
   RP6): *Super Mario 64 B3313 v1.0.2 Hotfix 3* stops at boot — it boots into RAM, then loops at
   PC `0x80246DD8` taking ~210,000 exceptions a second, which reads as an interrupt the game's
