@@ -1271,3 +1271,28 @@ software renderer.
    (so that Peace Walker's small skinned PRIMs could go to the GPU too, and every 3D PRIM take one path), less for
    Qualcomm's own driver's GPU to do (fast mode's waits there grow), and textures decoded on the GPU (palettes,
    swizzling, DXT: about 0.4 ms a frame of the CPU's in the race since part 52, so later).
+
+## Measuring: the statistics switches
+
+The renderers' benchmark counters (the former `docs/psp-gpu-stats.md`, folded in here) change
+nothing about what is drawn; every mode is off unless the environment names it.
+
+- **`PHOBOS_GPU_STATS=1`** counts, per command kind (Draw, Upload, Readback, Copy, Present,
+  Shot, Mesh, Move, Depth, Alpha) and per target, in the runner's report; **`=time`** adds each
+  kind's GPU time from timestamps (about 3% of a 5x frame on llvmpipe, so only shares are quoted
+  from it); **`=draws`** adds one CSV line a draw beside the report (`<report>.draws.csv`: ms,
+  triangles, target, scale, pass, pipeline fingerprint, depth write, shown, copied; about 2.5%
+  overhead, so its absolute times are inflated). The runner's `--frame-times FILE` writes each
+  frame's host time in milliseconds as the frame ends. Full field descriptions:
+  `tools/psp-runner/README.md`.
+- **On a device**, the app reads `debug.phobos.psp.renderer`, `.resolution`, `.gethreads`,
+  `.geoverlap`, `.gpustats`, `.slowlog` and `.failcheck` (adb `setprop`, as a game starts);
+  `docs/psp-core.md` records them and what each measures.
+- What the counters do not measure: the fragment coverage of Draw and Mesh (their `area` is
+  `null`; `writes_depth` is a precondition for paying hidden fragments, not proof any fragment is
+  hidden), the hidden-fragment share itself (the occlusion-query design is written but unbuilt),
+  and the device — host figures above say nothing about an RP6-class phone's tile-based GPU,
+  which prices fill, passes and bandwidth differently. The heavy-window findings they produced
+  (draws dominate; two shown-and-copied 512x512 targets take 97.8% of draw time; the
+  depth-writing pipelines and the blended tail) are in the git history of the deleted note and in
+  `docs/psp-core.md`.
