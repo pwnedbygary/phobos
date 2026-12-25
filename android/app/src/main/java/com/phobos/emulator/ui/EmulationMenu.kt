@@ -245,7 +245,7 @@ fun EmulationMenu(
                         if (systemName == "PlayStation") {
                             item {
                                 MenuSection("PlayStation Settings") {
-                                    SettingsSwitchItem("CPU Recompiler", "Use the JIT recompiler instead of the interpreter. Takes effect the next time the game is loaded.", settings.ps1Recompiler) { viewModel.setPs1Recompiler(it) }
+                                    SettingsSwitchItem("CPU Recompiler", "Use the JIT recompiler instead of the interpreter. Takes effect after Reset System or reloading the game.", settings.ps1Recompiler) { viewModel.setPs1Recompiler(it) }
                                 }
                             }
                             item {

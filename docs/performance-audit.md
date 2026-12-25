@@ -374,6 +374,52 @@ toggle (`debug.phobos.ps1.recompiler=off|on` override).
     `simpleperf`: CHD LZMA streaming 21.5%, PS1 GPU ~17%, CPU JIT ~17%, SPU 8.4%. 3D intro
     cutscene screenshot clean (78 °C / 5.3 W vs 84 °C / 6.1 W).
 
+### 2026-12-25 PS1 reset, memcard and latency follow-up
+
+Branch `fix/ps1-reset-memcard-latency` (`PhobosRunner.cpp`, Kotlin UI; no `ares/ps1` change),
+uncommitted for independent review. Static/desktop evidence only; no RP6 run (device left to
+the user's active game), so no speedup, latency or xrun claim.
+
+- **Reset System and CPU Recompiler:** `resetRequestedAtomic` now applies
+  `ps1RecompilerSetting` (honoring `debug.phobos.ps1.recompiler` on Android) through
+  `PlayStation::option("Recompiler", ...)` before `power(true)`. UI/comment/toast wording matches
+  N64 ("Takes effect after Reset System or reloading the game").
+- **Async memory-card writer:** the emulation thread only compares the 128 KiB card and copies a
+  snapshot; `Ps1CardWriter` owns the atomic temp-file + `fflush` + `fsync` + `rename` write on
+  one thread. Latest-wins pending slot per port, failed writes leave `saved` untouched so they
+  retry, per-load session guard; pause/unload drop queued snapshots, wait for in-flight writes,
+  then flush synchronously, and `unloadSystem()` joins the writer on clean and abandon paths.
+  This removes the observed 22.2–28.3 ms `Over20ms=1` FUSE `fsync`/`rename` hitches from the
+  frame loop (previously measured on RP6, not re-measured yet).
+- **Input latency (auto frame delay):** PS1 only, steady normal-speed play: sleep
+  `nextDeadline - (runEstimate + 1.5 ms)` before `run()`; existing absolute deadline wait/snap
+  unchanged. Estimate rises immediately on spikes and resets to zero delay if a frame overran a
+  period; disabled for other cores, fast-forward, slow motion, load boost, pause, reset, and
+  the 3-frame warmup. This moves frame production to just before the deadline; desktop build
+  verified only.
+- **Audio:** `AudioDiag` now uses `audioRingFill` (fixing an unsynchronized read of
+  `audioRingSize`) and prints `avg` from `audioSmoothedFill`. `ring=6420/12000 (54%)` is the
+  post-write phase high point of the drain/write sawtooth; `trim=-0.022%` corresponds to the
+  controller's smoothed fill ≈26% around its 25% target (≈31.25 ms of a 125 ms ring). No
+  target/ring reduction: 31.25 ms covers a 16.67 ms late frame with ~14.5 ms margin, and a
+  smaller cushion is not clearly safe without RP6 xrun data.
+- **Video:** `ares::Video::Threaded` left unchanged: the Screen thread handoff is non-blocking;
+  disabling it would make the emulation thread wait on `ANativeWindow` for all cores.
+- **~6.9 s boot freeze audit:** synchronous card FUSE writes (now backgrounded) and
+  `nall::vfs::cdrom::wait(offset)` (emulation thread blocks until the CHD preload thread's
+  `_loadOffset` passes a requested sector; an early high-LBA seek waits for preceding LZMA
+  decoding) are the concrete wall-clock blockers found; renderer `synchronize`/`fifo.write`,
+  DualShock watchdog, Timer/VBlank and `Event::Frame` are not unbounded or wall-clock driven.
+  `debug.phobos.ps1.stats=1` now adds gated `PS1 Stall: run=...ms checkCards=...ms ...` logs
+  for >250 ms spikes (zero overhead off).
+- **Checks:** desktop `cmake --build build/linux-x64`, `ctest` 9/9 passing (`sgb-owner-files`
+  skipped by design); Android `:app:testModernDebugUnitTest` 833/833 (105 suites,
+  `Ps1RecompilerSettingsTest` 4/4); `:app:assembleModernRelease` APK 41,389,421 bytes, SHA-256
+  `b17daa775b8ec23ec2d7d56136992add136aafb0cefe9287c4cb043ed64b1bf0`, versionCode `216400`,
+  versionName `2.4.0-689-gd8c174634`, `libphobos_android.so` BuildID
+  `8d328967ac9d8a9df5fe5dd018a25a17fd91fbb1`. Device/RP6 latency and xrun validation remain
+  owed.
+
 ### 2026-12-24 Task 64: PS1 GPU Tier 1a and Tier 1b
 
 Host-only optimization of the PS1 software GPU (`ares/ps1/gpu`, `ares/ps1/dma/dma.cpp`); no device

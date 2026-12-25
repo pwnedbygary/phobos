@@ -2212,7 +2212,7 @@ class MainViewModel(
         settingsStore.setPs1Recompiler(enabled)
         PhobosCore.setPs1Recompiler(enabled)
         if (_isLoaded.value && currentSystemName == "PlayStation") {
-            noticeSettingDeferred(N64_APPLIES_ON_RELOAD)
+            noticeSettingDeferred(APPLIES_ON_RESET)
         }
     }
 

@@ -133,7 +133,8 @@ are merged.
   `AndroidManifest.xml`.
 - **UI and overrides:** PS1-only in-game `PlayStation Settings → CPU Recompiler` toggle
   (default ON, `ps1Recompiler` setting; zero leakage to N64/PSP or the global emulation
-  settings screen); load-time sync + `PhobosCore.setPs1Recompiler`; per-load Android override
+  settings screen); load-time sync + `PhobosCore.setPs1Recompiler`; Reset System re-applies it
+  (2026-12-25, see below); per-load Android override
   `debug.phobos.ps1.recompiler` (`off`/`false` forces interpreter, `1`/`on`/`true` forces JIT,
   unset/""/"0" defers to the setting); `debug.phobos.ps1.stats=1` gates a per-second
   `PS1 JIT Stats:` log. New `Ps1RecompilerSettingsTest` (4 tests).
@@ -144,6 +145,65 @@ are merged.
   → ~18.5%), *Metal Gear Solid* disc 1 165.5 → 304.7 FPS (+84.1%). Raising `CodeMemory`
   16→64 MiB stopped code-cache reset thrash on *Metal Gear Solid* (277.9 FPS median) and
   *Ape Escape* (215.0–226.7 FPS median). JIT↔interpreter save-state cross-load clean.
+
+## PS1 reset recompiler, async memory cards, latency and boot-stall audit (2026-12-25)
+
+Follow-up on the PS1 Reset System, memory-card and latency report (`PhobosRunner.cpp`, Kotlin UI;
+no `ares/ps1` change):
+
+- **CPU Recompiler on Reset System:** the reset path now applies `ps1RecompilerSetting` (with
+  the Android `debug.phobos.ps1.recompiler` override still authoritative) through
+  `::ares::PlayStation::option("Recompiler", ...)` before `localRoot->power(true)` and logs
+  `PlayStation: CPU recompiler on reset: JIT|interpreter`. `EmulationMenu.kt`, `PhobosCore.kt`
+  and the `MainViewModel` deferred toast now say "Takes effect after Reset System or reloading
+  the game", matching N64; the PS1 toggle stays inside `if (systemName == "PlayStation")`.
+- **PS1 memory-card writes off the emulation thread:** `checkPs1MemoryCards()` still compares
+  and copies the 128 KiB card on the emulation thread, but `Ps1CardWriter` performs the atomic
+  temp-file + `fflush` + `fsync` + `rename` (and Windows `_commit`/`std::filesystem::rename`)
+  on one background thread. Latest pending write per port wins; a failed write leaves
+  `card.saved` unchanged so it retries; a per-load session counter stops a stale write from
+  marking a new game's card saved. Pause/unload drop queued snapshots, wait out an in-flight
+  write, then write the live card synchronously; `unloadSystem()` joins the writer on both the
+  clean and abandon paths.
+- **PS1 input latency (auto frame delay):** only on PlayStation during steady non-fast-forward,
+  non-slow-motion play (warm after 3 frames; off during pause/reset/fast-forward/load boost and
+  every other core), the loop sleeps before `run()` at
+  `nextDeadline - (estimated run cost + 1.5 ms margin)`, keeping the existing absolute
+  `frameDeadline` advance/wait/snap unchanged. The cost estimate rises immediately on a spike
+  and resets to zero delay when a frame overruns a period. This shifts frame production from
+  the start of the period to just before its deadline so inputs arriving during the sleep land
+  in that frame; desktop build only verified, no RP6 latency measurement yet.
+- **Audio diagnostics and buffer headroom:** `AudioDiag` no longer reads non-atomic
+  `audioRingSize` outside `audioMutex`; it logs the atomic snapshot at the post-write phase plus
+  the rate control's `avg` smoothed fill (`audioSmoothedFill`). The observed
+  `ring=6420/12000 (54%) trim=-0.022%` is not a control-loop bug: the 125 ms ring sawtooths from
+  the audio thread's 1024-frame drain/write phase, the snapshot is the post-write high point,
+  while `trim=-0.022%` corresponds to the controller's smoothed fill ≈26% (target 25%). The
+  25% target is a 31.25 ms cushion vs a 16.67 ms 48 kHz frame (one late 60 Hz frame), so the
+  ring/target were left unchanged pending RP6 xrun measurements; no buffer shrink is claimed
+  safe from host evidence alone.
+- **Video thread:** `ares::Video::Threaded` adds a non-blocking `Screen` handoff thread
+  (`Screen::frame()` swaps buffers and notifies; `Screen::main()` converts and calls
+  `platform->video()`); switching it off would block the emulation thread on `ANativeWindow`
+  presentation for every core, so it was left unchanged (no cross-core risk without device
+  evidence).
+- **~6.9 s post-BIOS freeze audit:** the static audit found the emulation thread's synchronous
+  memory-card `fsync`/`rename`/`directory::create` on scoped storage (now moved to the writer)
+  and the disc image's `nall::vfs::cdrom::wait(offset)` path: `loadChd()` preloads the whole
+  disc on a helper thread and `wait()` blocks the emulation thread until `_loadOffset` passes
+  a requested sector, so an early high-LBA seek can wait for LZMA decoding of preceding disc
+  data. GPU renderer synchronization (`Renderer::synchronize`, `fifo.write` retry), DualShock
+  watchdog, Timer/VBlank and `Event::Frame` were also audited; none is wall-clock based or
+  unbounded except the renderer waiting on its own worker. Under `debug.phobos.ps1.stats=1`
+  the loop now logs `PS1 Stall: run=...ms checkCards=...ms frames=... ff=...` for any >250 ms
+  `run()` or card-check spike (zero overhead off) to pinpoint the blocker in one RP6 pass.
+- **Checks:** desktop build + `ctest` 9/9 passing (`sgb-owner-files` skipped by design);
+  `ps1-recompiler` 162 checks and `ps1-gpu` pass; Android `:app:testModernDebugUnitTest`
+  833/833 across 105 suites (`Ps1RecompilerSettingsTest` 4/4); modern release APK
+  `app-modern-release.apk` 41,389,421 bytes, SHA-256
+  `b17daa775b8ec23ec2d7d56136992add136aafb0cefe9287c4cb043ed64b1bf0`, versionCode `216400`,
+  versionName `2.4.0-689-gd8c174634`, `libphobos_android.so` BuildID
+  `8d328967ac9d8a9df5fe5dd018a25a17fd91fbb1`. No RP6/device validation (user playing).
 
 ## Non-N64 headroom sweep and Pixel Accuracy default ON — 2026-12-23
 
@@ -212,6 +272,7 @@ translucent once both pixels had alpha `0xff`.
 
 | Date | Milestone |
 |---|---|
+| 2026-12-25 | PS1 Reset System now applies CPU Recompiler (override-safe), PS1 memory-card writes moved to a background writer with sync pause/unload flush, PS1-only pre-run frame delay, AudioDiag race/avg fix, gated >250 ms stall log; desktop build/tests green |
 | 2026-12-24 | PSP Vulkan: fast-mode `Transform` field guard, kept `fog`/`depthRange`, projective `q <= 0` held coordinates; `tests/psp` 686 groups |
 | 2026-12-24 | PS1 GPU Tier 1a/1b: golden parity harness (63 baseline goldens intact), gated `debug.phobos.ps1.gpustats`, specialized rasterizer and NEON scanout; `ps1-gpu` 5,310 checks, host 1.7–6.4× |
 | 2026-12-24 | PS1 R3000A SLJIT recompiler: default-ON PS1-only CPU Recompiler toggle, 162/162 parity checks, `CodeMemory` 64 MiB; RP6 A/B +37.3% (*Ape Escape*) / +84.1% (*Metal Gear Solid*) median |
