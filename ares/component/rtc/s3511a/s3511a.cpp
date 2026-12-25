@@ -6,6 +6,59 @@ namespace ares {
 
 #include "serialization.cpp"
 
+namespace {
+
+// [Phobos] Days in `month` (1..12) of BCD `year`. The S-3511A's auto calendar is exact through
+// 2099 (datasheet: the year data "links together with the auto calender feature till 2,099"),
+// and the only century year in the BCD year range 00..99 is 2000, itself a leap year (divisible
+// by 400), so "decoded year divisible by 4" is exactly the leap-year rule for every year this
+// chip can hold. The old tickSecond() tested `year() && !(year() & 3)` on the BCD byte itself:
+// it excluded 0x00 (2000, a leap year), counted 0x10 (2010), 0x18 (2018) and 0x30 (2030) as
+// leap years, and missed 0x12 (2012) and 0x22 (2022).
+auto daysInMonth(n8 year, n8 month) -> u8 {
+  static const u8 days[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+  u8 daysOfMonth = days[month - 1];
+  if(month == 2 && (BCD::decode(year) % 4) == 0) daysOfMonth = 29;
+  return daysOfMonth;
+}
+
+// [Phobos] True when every date/time register holds a value the S-3511A itself could have
+// produced: valid BCD nibbles in year/month/day/minute/second, an hour valid for the clock
+// mode (bit 7 of the hour register is the 12-hour AM/PM flag -- datasheet: 0 = AM, 1 = PM --
+// and carries no meaning in 24-hour mode), month 1..12, day within that month's length, and
+// weekday 0..6 (a septenary counter, binary not BCD). Existing time.rtc files can hold
+// anything -- the off-by-one month bug in tickSecond() counted Pokemon Unbound's clock up to
+// October 81, 2026 on the RP6 -- so load() re-seeds an invalid clock to the host time instead
+// of ticking a date that cannot be trusted.
+auto isValidDateTime(S3511A& rtc) -> bool {
+  if(!BCD::valid(rtc.year())) return false;
+
+  u8 monthNumber = BCD::decode(rtc.month());
+  if(!BCD::valid(rtc.month()) || monthNumber < 1 || monthNumber > 12) return false;
+
+  u8 dayNumber = BCD::decode(rtc.day());
+  if(!BCD::valid(rtc.day()) || dayNumber < 1 || dayNumber > daysInMonth(rtc.year(), monthNumber)) return false;
+
+  if(rtc.weekday() > 6) return false;
+
+  //bit 7: the AM/PM flag in 12-hour mode, no meaning in 24-hour mode
+  u8 hourByte = rtc.hour() & 0x7F;
+  if(!BCD::valid(hourByte)) return false;
+  u8 hourNumber = BCD::decode(hourByte);
+  if(rtc.status() & 0x40) {
+    if(hourNumber > 23) return false;  //24-hour: 00..23
+  } else {
+    if(hourNumber > 11) return false;  //12-hour: 00..11 (00 is 12 o'clock)
+  }
+
+  if(!BCD::valid(rtc.minute()) || BCD::decode(rtc.minute()) > 59) return false;
+  if(!BCD::valid(rtc.second()) || BCD::decode(rtc.second()) > 59) return false;
+
+  return true;
+}
+
+}
+
 //calculate time between last play of game and current time;
 //increment RTC by said amount of seconds
 auto S3511A::load() -> void {
@@ -19,9 +72,25 @@ auto S3511A::load() -> void {
     return;
   }
 
+  // [Phobos] Self-heal a corrupted clock before ticking it: saves written by the old
+  // off-by-one month bug in tickSecond() (or by a damaged file) can hold fields no real clock
+  // could produce -- Pokemon Unbound's time.rtc on the RP6 counted up to October 81, 2026.
+  // Re-seed those to the host time (save.flash is untouched; only the RTC registers and the
+  // stored timestamp change).
+  if(!isValidDateTime(*this)) return seedCurrentTime();
+
   time_t now = time(0);
   time_t saved = (time_t)timestamp;
   if(now > saved) {
+    // [Phobos] Bound the catch-up: the 8 timestamp bytes are raw save data, so a damaged save
+    // can claim centuries of elapsed time -- or, its top bit set, a negative "saved" time whose
+    // elapsed count would spin ~2^64 ticks (tickSecond() measures ~2 ns, so even 50 years of
+    // ticks is seconds; 9e18 seconds is not). No legitimate GBA save is more than ~26 years old
+    // (the system launched in 2001); one claiming more is re-seeded to the host time instead of
+    // ticked second by second -- a consistent save inside the bound ticks to exactly the host
+    // time either way, and the re-seed check below replaces any clock left behind the host year.
+    static constexpr time_t maxCatchup = time_t(60) * 60 * 24 * 365 * 27;
+    if(saved < now - maxCatchup) return seedCurrentTime();
     timestamp = now - saved;
     while(timestamp--) tickSecond();
   }
@@ -118,21 +187,36 @@ auto S3511A::tickSecond() -> void {
     if((bcdIncrement(hour()) & 0x7F) < 0x12) return;
     hour().bit(0,5) = 0;
     hour().bit(7) ^= 1;
+    // [Phobos] The hour counter wraps at both the noon and the midnight 12-hour boundary, but
+    // the calendar advances only at midnight (PM -> AM, bit 7 clearing to 0): noon (AM -> PM)
+    // must not advance the day. The old code aged the date at both, running a 12-hour clock
+    // twice as fast through the calendar.
+    if(hour().bit(7)) return;
   }
 
   weekday() += 1;
   weekday() %= 7;
 
-  u32 bcdDaysInMonth[12] = {0x31, 0x28, 0x31, 0x30, 0x31, 0x30, 0x31, 0x31, 0x30, 0x31, 0x30, 0x31};
-  if(year() && !(year() & 3)) bcdDaysInMonth[1]++;
+  // [Phobos] month() is BCD 0x01..0x12 -- one-based, not a zero-based index: decode it before
+  // indexing the days-in-month table. The old code indexed bcdDaysInMonth[month()] directly,
+  // which was off by one for January..September (January cut to February's 28 days, February
+  // run to March's 31, ...) and read past the end of the 12-element array for October
+  // (month() == 0x10 == 16), November (0x11) and December (0x12) -- Pokemon Unbound's time.rtc
+  // on the RP6 counted up to October 81, 2026. A month outside 0x01..0x12 (a corrupted save)
+  // falls back to 31 days; its next rollover resets it to January. daysInMonth() is decimal,
+  // so the incremented BCD day is decoded for the comparison.
+  u8 monthNumber = BCD::decode(month());
+  u8 daysOfMonth = (monthNumber >= 1 && monthNumber <= 12) ? daysInMonth(year(), monthNumber) : 31;
 
-  if(bcdIncrement(day()) <= bcdDaysInMonth[month()]) return;
+  if(BCD::decode(bcdIncrement(day())) <= daysOfMonth) return;
   day() = 1;
 
   if(bcdIncrement(month()) <= 0x12) return;
   month() = 1;
 
-  bcdIncrement(year());
+  // [Phobos] Wrap the BCD year past 0x99 (the chip's calendar runs 2000..2099, as the uPD4990A's
+  // does); the old code left 0xA0, an invalid BCD byte.
+  if(bcdIncrement(year()) > 0x99) year() = 0;
 }
 
 auto S3511A::checkAlarm() -> void {

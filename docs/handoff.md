@@ -102,10 +102,33 @@ GBA/Mega CD 2.13×; PS1 *Metal Gear Solid* ≈3× steady). Full methodology and 
   S3511A RTC October-rollover out-of-bounds read and PSP *007: From Russia with Love*
   texture flickering/warping.
 
+## GBA S-3511A RTC rollover fix — 2026-12-23
+
+The GBA's S-3511A RTC (`ares/component/rtc/s3511a/s3511a.cpp`) and the WonderSwan core's copy
+(`ares/ws/cartridge/rtc.cpp`) had a month-index bug confirmed in *Pokémon Unbound*: a
+12-element days-in-month table was indexed by the one-based BCD `month()`, shifting
+January–September by one month and reading out of bounds for October–December (dates reached
+"October 81, 2026").
+
+- **Fixes:** decode the BCD month before indexing (corrupted month falls back to 31 days and
+  resets to January at rollover); leap years from `BCD::decode(year()) % 4 == 0` (exact through
+  2099, fixing 2000/2010/2012/2018/2022/2030); BCD year wraps `0x99 -> 0x00`; 12-hour mode
+  advances the calendar at midnight only. 64DD and uPD4990A RTCs were audited and already
+  decode before indexing.
+- **Self-heal and bounded catch-up:** `S3511A::load()` validates all fields
+  (`isValidDateTime()`) and re-seeds a corrupted clock to host time without touching
+  `save.flash`; saves claiming more than 27 years (WonderSwan: 31) are re-seeded instead of
+  spinning ~2^64 ticks.
+- **Tests:** new `tests/s3511a-rtc` host suite (ASan+UBSan, wired under
+  `PHOBOS_DESKTOP_TESTS` as `s3511a-rtc`): full-year month boundaries, leap-year traps,
+  `0x99 -> 0x00` rollover, 12-hour advance, the corrupted 18-byte save, invalid fields,
+  69-day catch-up, bounded absurd timestamps and the WonderSwan copy.
+
 ## Recent milestones (newest first)
 
 | Date | Milestone |
 |---|---|
+| 2026-12-23 | GBA S-3511A RTC month-rollover, BCD leap-year, year-wrap and corrupted-save self-heal fixes (WonderSwan copy too); host `s3511a-rtc` suite |
 | 2026-12-23 | Non-N64 headroom sweep; Pixel Accuracy default ON for SNES/GBA/WonderSwan behind a Settings → Video toggle |
 | 2026-12-23 | N64: 16-bit TMEM index restored, dynamic shader fallback, 4x perf fixes (#381); HUD horizontal wrap (#380); audio crackle with speed hacks/resume fixed, overclocking aligned with Mupen |
 | 2026-12-22 | Live upscaling merged (#379); the sync subsystem reverted (`39344900c`) to restore accurate 4x rendering; GCC 11 desktop builds fixed |
@@ -138,8 +161,9 @@ open items:
 - **Accuracy-vs-speed defaults:** measured and decided 2026-12-23 — Pixel Accuracy defaults
   ON (Settings → Video toggle) and the `PROFILE_PERFORMANCE` choices stay opt-in; see the
   [audit](performance-audit.md#where-phobos-trades-accuracy-for-speed-today).
-- **GBA S3511A RTC October rollover:** `bcdDaysInMonth[month()]` indexes with the BCD month
-  (out of bounds from October); found in the sweep, fix pending.
+- **GBA S3511A RTC October rollover:** fixed 2026-12-23 (BCD month decode, BCD leap-year,
+  year wrap, 12-hour advance, corrupted-save self-heal and bounded catch-up; WonderSwan copy
+  too; `s3511a-rtc` host suite).
 - **PSP *007: From Russia with Love* texture flickering/warping:** observed in the sweep;
   rendering defect, not performance.
 - **Deferred tasks:** 13c (several controllers at once), 14/15/18/19 (responsive UI,
