@@ -26,6 +26,24 @@ auto enumerate() -> std::vector<string>;
   // deadzone 0..30% (0% default), and the left stick acting as the D-pad while the pad is in
   // Digital mode (on by default). Axis mapping is per-axis with no circular clamp, so square-gate
   // corners stay reachable; neutral is always exactly 128.
+  // Opt-in 1x byte-exact Vulkan GPU renderer (Task 64 Tier 2 Phase 2a): "Software" (default) or "Vulkan".
+  // Applied when the GPU powers on (the core API and runner set it before load()/power()).
+  auto option(string name, string value) -> bool;
+  auto setRunAhead(u32 frames) -> void;
+  // The host's vkGetInstanceProcAddr (a custom libadrenotools driver on Android included); none for the
+  // system loader. Set before power.
+  auto vulkanLoader(void* getInstanceProcAddr) -> void;
+  // Direct Android presentation: the host's ANativeWindow (the core holds its own reference while it has it;
+  // nullptr to take it back). presenting(): the core's Vulkan renderer is showing frames on it, so the host
+  // must not lock/copy the window. settle() drains the GPU for a paused screenshot; shot() returns the last
+  // presented frame as 0xAABBGGRR pixels (RGBA byte order: R in the low byte, PNG-ready) at the screen's view
+  // size. Any thread.
+  auto window(void* window) -> void;
+  auto presenting() -> bool;
+  auto settle() -> void;
+  auto shot(std::vector<u32>& pixels, u32& width, u32& height) -> bool;
+  auto rendererActive() -> bool;
+  auto rendererNotice() -> string;
   auto configureDualShock(s32 sensitivityPercent, s32 deadzonePercent, bool analogInDigitalMode) -> void;
   auto dualShockSensitivity() -> s32;
   auto dualShockDeadzone() -> s32;

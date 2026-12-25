@@ -87,7 +87,7 @@ auto GPU::writeGP1(u32 value) -> void {
     io.copy.pendingHalf = false;
     io.readTransferFifoLength = 0;
     io.mode = Mode::Normal;
-    if(fill.active) { fill.active = false; io.pcounter = 0; }
+    if(fill.active) { fill.active = false; io.pcounter = 0; if(gpu.vulkan) vulkanFillFinished(); }
     io.pcounter = max(0, (s32)io.pcounter);
 
     //GP1(02)
@@ -155,7 +155,7 @@ auto GPU::writeGP1(u32 value) -> void {
     io.copy.pendingHalf = false;
     io.readTransferFifoLength = 0;
     io.mode = Mode::Normal;
-    if(fill.active) { fill.active = false; io.pcounter = 0; }
+    if(fill.active) { fill.active = false; io.pcounter = 0; if(gpu.vulkan) vulkanFillFinished(); }
     io.pcounter = max(0, (s32)io.pcounter);
     return;
   }

@@ -5,6 +5,7 @@ auto GPU::readGP0() -> u32 {
   if(io.mode == Mode::CopyFromVRAM) {
     renderer.synchronize();
     vram.mutex.lock();
+    if(gpu.vulkan) vramSyncToHostLocked();
 
     auto isOdd = (io.copy.width * io.copy.height) & 1;
     auto lastLine = io.copy.py == io.copy.height - 1;
@@ -102,6 +103,7 @@ auto GPU::finishPendingRender() -> void {
   std::chrono::steady_clock::time_point started;
   if(unlikely(stats.enabled)) started = std::chrono::steady_clock::now();
   renderer.synchronize(pendingTextureSequence);
+  if(gpu.vulkan) renderer.textureBlendPixels += vulkanCollectBlend(pendingTextureSequence);
   if(unlikely(stats.enabled)) {
     auto finished = std::chrono::steady_clock::now();
     stats.finishWaitCount.fetch_add(1, std::memory_order_relaxed);
@@ -317,6 +319,7 @@ auto GPU::executeGP0(u32 value, bool isThread) -> void {
     u32 cost = drawCycles(render);
     if(render.command == 0x02 && render.size.w && render.size.h) {
       renderer.synchronize();
+      if(gpu.vulkan) vulkanPrepareFillStart();
       fill = {};
       fill.active = true;
       fill.restricted = render.interlacedRendering;
@@ -652,6 +655,7 @@ auto GPU::executeGP0(u32 value, bool isThread) -> void {
   if(command >= 0x80 && command <= 0x9f) {
     if(queue.write(value) < 4) return;
     renderer.synchronize();
+    if(gpu.vulkan) vramHostPrepareWrite();
     invalidateTextureCache();
     u16 sourceX = queue.data[1].bit( 0,15);
     u16 sourceY = queue.data[1].bit(16,31);
@@ -679,6 +683,7 @@ auto GPU::executeGP0(u32 value, bool isThread) -> void {
         }
       }
     }
+    if(gpu.vulkan) vramHostModified();
     return queue.reset();
   }
 
@@ -686,6 +691,7 @@ auto GPU::executeGP0(u32 value, bool isThread) -> void {
   if(command >= 0xa0 && command <= 0xbf) {
     if(queue.write(value) < 3) return;
     renderer.synchronize();
+    if(gpu.vulkan) vramHostPrepareWrite();
     invalidateTextureCache();
     io.copy.x      = (queue.data[1].bit( 0,15) & 1023);
     io.copy.y      = (queue.data[1].bit(16,31) &  511);
@@ -704,6 +710,7 @@ auto GPU::executeGP0(u32 value, bool isThread) -> void {
   if(command >= 0xc0 && command <= 0xdf) {
     if(queue.write(value) < 3) return;
     renderer.synchronize();
+    if(gpu.vulkan) vramSyncToHost();
     invalidateTextureCache();
     io.copy.x      = (queue.data[1].bit( 0,15) & 1023);
     io.copy.y      = (queue.data[1].bit(16,31) &  511);
@@ -808,6 +815,7 @@ auto GPU::flushUploadRow(u32 count) -> void {
     if(!(vram2D[y][x] >> 15 & io.checkMaskBit))
       vram2D[y][x] = io.copy.row[column] | io.forceMaskBit << 15;
   }
+  if(gpu.vulkan) vramHostModified();
   vram.mutex.unlock();
 }
 
@@ -851,5 +859,8 @@ auto GPU::stepFill(u32 clocks) -> void {
   }
 
   vram.mutex.unlock();
-  if(fill.elapsed == fill.clocks) fill.active = false;
+  if(fill.elapsed == fill.clocks) {
+    fill.active = false;
+    if(gpu.vulkan) vulkanFillFinished();
+  }
 }

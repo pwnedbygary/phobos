@@ -1,4 +1,7 @@
 #include <algorithm>
+#if defined(__ANDROID__)
+  #include <android/native_window.h>
+#endif
 
 namespace ares::PlayStation {
 
@@ -11,6 +14,69 @@ auto enumerate() -> std::vector<string> {
   };
 }
 
+auto setRunAhead(u32 frames) -> void {
+  frames = std::min<u32>(frames, 2);
+  system.runAheadFrames = frames;
+  gpu.vulkanRunAhead(frames);
+}
+
+auto vulkanLoader(void* getInstanceProcAddr) -> void {
+  system.vulkanLoader = getInstanceProcAddr;
+}
+
+auto System::hold(void* window, bool held) -> void {
+  if(!window) return;
+  #if defined(__ANDROID__)
+  if(held) ANativeWindow_acquire((ANativeWindow*)window);
+  else ANativeWindow_release((ANativeWindow*)window);
+  #endif
+}
+
+auto System::syncHostWindow() -> void {
+  std::lock_guard lock(windowMutex);
+  gpu.vulkanSetWindow(hostWindow);
+}
+
+System::~System() {
+  if(hostWindow) hold(hostWindow, false);
+  hostWindow = nullptr;
+}
+
+auto window(void* window) -> void {
+  //Keep the host's ANativeWindow alive under windowMutex while the backend switches to it, so a UI-thread
+  //setSurface(nullptr) can never free a window the emulation thread is handing to initializeVulkan().
+  std::lock_guard lock(system.windowMutex);
+  if(window != system.hostWindow) {
+    System::hold(window, true);
+    void* previous = system.hostWindow;
+    system.hostWindow = window;
+    gpu.vulkanSetWindow(window);
+    System::hold(previous, false);
+  } else {
+    gpu.vulkanSetWindow(window);
+  }
+}
+
+auto presenting() -> bool {
+  return gpu.rendererVulkanPresenting();
+}
+
+auto settle() -> void {
+  gpu.vulkanSettle();
+}
+
+auto shot(std::vector<u32>& pixels, u32& width, u32& height) -> bool {
+  return gpu.vulkanShot(pixels, width, height);
+}
+
+auto rendererActive() -> bool {
+  return gpu.rendererVulkanActive();
+}
+
+auto rendererNotice() -> string {
+  return gpu.rendererVulkanNotice();
+}
+
 auto load(Node::System& node, string name) -> bool {
   auto list = enumerate();
   if(std::find(list.begin(), list.end(), name) == list.end()) return false;
@@ -20,6 +86,14 @@ auto load(Node::System& node, string name) -> bool {
 auto option(string name, string value) -> bool {
   if(name == "Homebrew Mode") system.homebrewMode = value.boolean();
   if(name == "Pixel Accuracy") gpu.pixelAccuracy = value.boolean();
+  if(name == "Renderer") {
+    system.rendererVulkan = value == "Vulkan" || value == "vulkan";
+    gpu.rendererRequestVulkan = system.rendererVulkan;
+    if(system.rendererVulkan) gpu.vulkanResumeForRenderer();
+    else gpu.vulkanSuspendForSoftware();
+  }
+  if(name == "Renderer Check") system.rendererCheckFail = value == "Fail" || value == "fail";
+  if(name == "Run-Ahead") setRunAhead(value.natural());
   if(name == "Recompiler") {
     if constexpr(Accuracy::CPU::Recompiler) {
       //off until asked for; turning it on (or off) drops whatever was compiled, as a power-on does
@@ -117,6 +191,7 @@ auto System::load(Node::System& root, string name) -> bool {
 
 auto System::unload() -> void {
   if(!node) return;
+  window(nullptr);
   preserveRecompilerCacheOnUnserialize = false;
   save();
   if(gpu.screen) gpu.screen->quit(); //stop video thread

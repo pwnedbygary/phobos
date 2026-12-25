@@ -94,6 +94,23 @@ ares_add_sources(
     gpu/io.cpp
     gpu/renderer.cpp
     gpu/serialization.cpp
+    gpu/vulkan.cpp
+)
+
+ares_add_sources(
+  CORE #
+    ps1
+  INCLUDED #
+    gpu/shaders/compile.sh
+    gpu/shaders/shaders.hpp
+    gpu/shaders/draw.vert
+    gpu/shaders/draw.frag
+    gpu/shaders/cache.vert
+    gpu/shaders/cache.frag
+    gpu/shaders/scan.vert
+    gpu/shaders/scan.frag
+    gpu/shaders/present.vert
+    gpu/shaders/present.frag
 )
 
 ares_add_sources(

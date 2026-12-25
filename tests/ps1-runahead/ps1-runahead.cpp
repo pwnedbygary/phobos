@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <string>
@@ -191,6 +192,12 @@ auto loadSystem(bool recompiler) -> bool {
   ares::scheduler.reset();
   ares::testPlatform.biosROM = buildBios();
   ares::PlayStation::option("Recompiler", recompiler ? "true" : "false");
+  if(const char* renderer = std::getenv("PHOBOS_PS1_GPU_RENDERER")) {
+    if(!std::strcmp(renderer, "vulkan") || !std::strcmp(renderer, "Vulkan"))
+      ares::PlayStation::option("Renderer", "Vulkan");
+    else
+      ares::PlayStation::option("Renderer", "Software");
+  }
   if(!ares::PlayStation::load(root, "[Sony] PlayStation (NTSC-J)")) return false;
   for(auto& screen : root->find<ares::Node::Video::Screen>()) screen->setSyncPresent(true);
   for(auto& port : root->find<ares::Node::Port>()) {

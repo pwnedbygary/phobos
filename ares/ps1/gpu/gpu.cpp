@@ -7,10 +7,36 @@
 #if defined(__aarch64__)
   #include <arm_neon.h>
 #endif
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <dlfcn.h>
+#include <mutex>
+#include <string>
+#include <vector>
+#if !defined(VK_NO_PROTOTYPES)
+  #define VK_NO_PROTOTYPES
+#endif
+#include <vulkan/vulkan.h>
+#if defined(__ANDROID__)
+  #include <vulkan/vulkan_android.h>
+  #include <android/native_window.h>
+#endif
+#include "shaders/shaders.hpp"
 
 namespace ares::PlayStation {
 
 GPU gpu;
+
+GPU::~GPU() {
+  shutdownVulkan();
+}
 
 auto GPU::Stats::reset() -> void {
   finishWaitCount.store(0, std::memory_order_relaxed);
@@ -60,6 +86,7 @@ auto GPU::Stats::report(const char* reason) -> void {
 #include "gp0.cpp"
 #include "gp1.cpp"
 #include "renderer.cpp"
+#include "vulkan.cpp"
 #include "scanout.cpp"
 #include "debugger.cpp"
 #include "serialization.cpp"
@@ -93,12 +120,19 @@ auto GPU::load(Node::Object parent) -> void {
 
   debugger.load(node);
 
+  rendererRequestVulkan = system.rendererVulkan;
+  rendererInitTried = false;
+
   generateTables();
 }
 
 auto GPU::unload() -> void {
   if(stats.enabled) stats.report("final");
   renderer.kill();
+  vulkanSetWindow(nullptr);
+  shutdownVulkan();
+  rendererRequestVulkan = false;
+  rendererInitTried = false;
   debugger = {};
   vram.reset();
   node->remove(screen);
@@ -390,8 +424,11 @@ auto GPU::power(bool reset) -> void {
 
   frame();
   renderer.power(true);
+  if(vulkan) vulkanCaptureCachesBeforeReset();
   invalidateCache();
   scanout.power();
+  if(!vulkan && rendererRequestVulkan && !rendererInitTried) initializeVulkan();
+  if(vulkan) vulkan->resetFromCpu();
 }
 
 auto GPU::advanceDivider() -> void {

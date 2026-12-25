@@ -1,5 +1,7 @@
 //Graphics Processing Unit
 
+struct GPUVulkan;
+
 struct GPU : Thread, Memory::Interface {
   Node::Object node;
   Node::Video::Screen screen;
@@ -45,6 +47,53 @@ struct GPU : Thread, Memory::Interface {
   //gpu.cpp
   auto load(Node::Object) -> void;
   auto unload() -> void;
+  ~GPU();
+
+  //vulkan.cpp
+  GPUVulkan* vulkan = nullptr;
+  bool vulkanCapturing = false;
+  bool rendererRequestVulkan = false;
+  bool rendererInitTried = false;
+  string rendererLastNotice;
+  auto initializeVulkan() -> bool;
+  auto shutdownVulkan() -> void;
+  auto rendererVulkanActive() const -> bool;
+  auto rendererVulkanPresenting() const -> bool;
+  auto rendererVulkanLost() const -> bool;
+  auto rendererVulkanNotice() -> string;
+  auto vulkanBeginCapture() -> void;
+  auto vulkanBeginGroup() -> void;
+  auto vulkanCaptureSpan(u32 flags, s32 x, s32 y, s32 width, s32 drx, s32 dgx, s32 dbx,
+                         s32 dux, s32 dvx, s32 rPoint, s32 gPoint, s32 bPoint, s32 uPoint, s32 vPoint) -> void;
+  auto vulkanCaptureFail() -> void;
+  auto vulkanRunAhead(u32 frames) -> void;
+  auto vulkanFlushWorker() -> void;
+  auto vramSyncToHostIfDirty() -> void;
+  auto vulkanCaptureCachesBeforeReset() -> void;
+  auto vulkanBeforeSerialize() -> void;
+  auto vulkanAfterRestore() -> void;
+  auto vulkanPrepareFillStart() -> void;
+  auto vulkanFillFinished() -> void;
+  auto vulkanCollectBlend(u32 sequence) -> u32;
+  auto vulkanSimulateDeviceLost() -> void;
+  auto vulkanSimulateRecordFailure() -> void;
+  auto vulkanTestRecordFailureCount() const -> u32;
+  auto vulkanCanPresent() const -> bool;
+  auto vulkanPresentScanoutFrame() -> bool;
+  auto vulkanRenderScanoutOffscreen() -> bool;
+  auto vulkanClearScanout(u32 rawColor) -> bool;
+  auto vulkanReadScanoutPixels(std::vector<u32>& pixels) -> bool;
+  auto vulkanSuspendForSoftware() -> void;
+  auto vulkanResumeForRenderer() -> void;
+  auto vulkanSetWindow(void* window) -> void;
+  auto vulkanSettle() -> void;
+  auto vulkanShot(std::vector<u32>& pixels, u32& width, u32& height) -> bool;
+  auto vramSyncToHost() -> void;
+  auto vramSyncToHostLocked() -> void;
+  auto vramHostPrepareWrite() -> void;
+  auto vramHostModified() -> void;
+  auto vulkanMaterialiseCachesLocked() -> void;
+  auto vulkanNoteHostStateDirty() -> void;
 
   auto main() -> void;
   auto nextHtotal() -> u32;
@@ -463,6 +512,7 @@ struct GPU : Thread, Memory::Interface {
   };
 
   auto drawCycles(const Render& render) const -> u32;
+  auto executeRender(Render& render) -> void;
   auto drawBusy() const -> bool { return io.pcounter > 0 || pendingTextureTiming; }
   auto finishPendingRender() -> void;
 
@@ -510,6 +560,7 @@ struct GPU : Thread, Memory::Interface {
     queue_spsc<Render[4096]> fifo;
     std::atomic<u32> workSequence = 0;
     std::atomic<u32> completedSequence = 0;
+    std::atomic<u32> flushedSequence = 0;
     std::atomic<u32> waiters = 0;
     std::atomic<bool> sleeping = false;
     u32 textureCycles = 0;
@@ -575,6 +626,7 @@ struct GPU : Thread, Memory::Interface {
     bool  compactEligible = false;
     u32   compactDivider = 0;
     u32   compactMaxY = 0;
+    bool  directScanout = false;
 
   } scanout{*this};
 

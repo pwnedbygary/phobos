@@ -78,6 +78,12 @@ auto GPU::Scanout::queue() -> void {
   self.refreshed = true;
 
   self.renderer.synchronize();
+  const bool directPresent = self.vulkan && !self.pixelAccuracySetting->value() && self.vulkanCanPresent();
+  if(directPresent) {
+    compactEligible = false;
+    compactDivider = 0;
+    compactMaxY = 0;
+  }
 
   if(self.io.interlace)
     self.screen->refreshRateHint(system.gpuFrequency() * self.htotalDenominator() * 2, self.htotalNumerator(), self.io.videoMode ? 625 : 525);
@@ -119,15 +125,28 @@ auto GPU::Scanout::queue() -> void {
   self.screen->setSize(viewWidth, viewHeight);
   self.screen->setViewport(viewportX, viewportY, viewWidth, viewHeight);
   self.screen->setDirtyBounds(dirtyWidth, dirtyHeight);
+  bool presentedDirectly = false;
+  if(directPresent) presentedDirectly = self.vulkanPresentScanoutFrame();
+  //Only tell Screen the frame went straight to the swapchain when presentation actually succeeded; a failed
+  //present leaves passthrough false so this frame's CPU scanout is shown instead.
+  self.screen->setPassthrough(presentedDirectly);
   self.screen->frame();
 
-  compactEligible = !self.pixelAccuracySetting->value() && (!pal || !self.screen->overscan());
+  compactEligible = directPresent ? false : (!self.pixelAccuracySetting->value() && (!pal || !self.screen->overscan()));
   compactDivider = 0;
   compactMaxY = 0;
   scheduler.exit(Event::Frame);
 }
 
 auto GPU::Scanout::lineStart() -> void {
+  directScanout = self.vulkan && self.rendererVulkanPresenting() && !self.pixelAccuracySetting->value();
+  if(directScanout) {
+    compactEligible = false;
+    compactDivider = 0;
+    compactMaxY = 0;
+  } else if(self.vulkan) {
+    self.vramSyncToHostIfDirty();
+  }
   accurate = self.pixelAccuracySetting->value();
   if(accurate && compactEligible) {
     expandCompactToFull();
@@ -240,6 +259,7 @@ auto GPU::Scanout::expandCompactToFull() -> void {
   compactEligible = false;
   compactDivider = 0;
   compactMaxY = 0;
+  directScanout = false;
 }
 
 auto GPU::Scanout::renderLine() -> void {
@@ -463,6 +483,12 @@ alwaysinline auto GPU::Scanout::pixel(u32 hclock) -> void {
 
 auto GPU::Scanout::lineEnd() -> void {
   if(!lineVisible) return;
+  if(directScanout) {
+    hasPrevPixel = false;
+    displayOutputActive = false;
+    displayPixelsRemaining = 0;
+    return;
+  }
   if(accurate) flushPixel(pal ? 3300 : 3288);
   else renderLine();
 

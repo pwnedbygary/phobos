@@ -76,6 +76,155 @@ Standing notes:
   RSP NEON and GE-profile workflows. A nightly pre-release publishes on every push to `master`;
   tagged releases carry the desktop packages; the app updates itself from GitHub (Settings → About).
 
+## Task 64 Tier 2 Phase 2a — opt-in 1x byte-exact Vulkan PS1 GPU and direct Android presentation (2026-12-25, branch `feat/ps1-gpu-vulkan`)
+
+Base `0df5e2214` (`feat/ps1-input-latency-feel`); uncommitted for independent review (R2 fixes);
+**default renderer stays Software** until Phase 2b UI and RP6 Adreno validation (RP6 is currently
+on its secure lockscreen and was not touched). Implementation:
+- **Isolated Vulkan backend (`ares/ps1/gpu/vulkan.cpp`, namespace `ares::PlayStation::GPUVulkan`):**
+  its own `VK_NO_PROTOTYPES` dynamic loader (`libvulkan.so.1`/`libvulkan.so`, host-provided
+  `vkGetInstanceProcAddr` path), instance/device/queue/command pools, 1024×512 VRAM as a
+  device-local `u32` storage buffer (one 32-bit word per 16-bit pixel; core Vulkan 1.0 storage
+  buffers only — no `shaderInt16`/16-bit storage extensions, no collisions with PSP Vulkan or
+  N64 parallel-RDP). Requires and enables `fragmentStoresAndAtomics` on the chosen device and
+  enables `VK_KHR_swapchain` only when the Android surface extensions are available. Graceful
+  Software fallback on loader/device/pipeline/self-check failure (`debug.phobos.ps1.failcheck`),
+  `VK_ERROR_DEVICE_LOST` (and a test hook), and automatic Software routing whenever Run-Ahead > 0
+  (re-enabled cleanly at 0).
+- **Exact 1x rasterization at CPU span setup + GPU fragment shader:** `ares/ps1/gpu/shaders/`
+  (`draw.vert/frag`, `cache.vert/frag`, `scan.vert/frag`, `present.vert/frag`) compile with
+  `compile.sh` (glslang 16.7.0, Vulkan 1.0 target) into `shaders.hpp`; `.github/scripts/check-ps1-shaders.sh`
+  checks the source SHA-256, byte-for-byte recompilation and `spirv-val` on all 8 SPIR-V modules
+  (8/8 valid). `renderer.cpp` feeds the existing exact 20-bit edge/span setup into GPU batches
+  with per-span fixed-point starts/increments; `draw.frag` does integer Gouraud/modulate/dither
+  (4×4 table)/4-8-15bpp CLUT fetch/texture window/error mask/raw/mask-bit/all four semi-transparency
+  formulas. The software texture cache and CLUT cache are mirrored in GPU shadow buffers
+  (tags-only invalidation preserves data words; misses/loads refresh from VRAM) so stale-cache
+  semantics match byte-for-byte; self-overlapping render-to-texture draws and any draw accessing
+  a stale cache index are routed to the exact Software path after materialising GPU state.
+  **R2 synchronization:** the draw render pass carries a global (non-`BY_REGION`) subpass
+  self-dependency with `src/dstStage = ALL_COMMANDS` and `SHADER_WRITE -> SHADER_READ|SHADER_WRITE`;
+  `emitBarrier()` uses the identical stage/access/flags (ALL_COMMANDS is the validation-clean
+  superset for a global cross-pixel SSBO barrier, since VUID-srcSubpass-02243 rejects an explicit
+  fragment self-dependency without `BY_REGION`). `presentScan()`/`renderScanOffscreen()` always
+  issue a fragment shader write→read visibility barrier before the scan pass even when no CPU
+  VRAM rows were uploaded.
+- **Transactional GPU recording and synchronization:** `tryExecute()` snapshots timing, cache/CLUT
+  tags, staleness, dirty rows and active batch state, and commits CPU `textureCycles`/cache tags
+  only after every fallible GPU recording/flush call succeeds; failures roll back partial spans,
+  ops, pending blend entries and flags before routing the draw to exact Software. `Renderer::synchronize()`
+  now always waits for `flushedSequence` after the completion fast path, so scanout/present and
+  readbacks never observe VRAM before the worker submits its active batch. New regression tests
+  cover the fast-path flush wait and injected recording-failure rollback (no double-counted
+  `textureCycles`, corrupted cache tags or lost pending blend state).
+- **Lazy VRAM/cache sync and save states:** dirty row bitsets upload CPU writes before GPU use
+  and read back GPU-written rows for CPU reads, copies, fills (which stay exact on CPU),
+  scanout fallback, and serialization; `gpu.serialize` materialises the software cache shadow
+  (including stale invalid-entry data into CPU arrays) and carries **zero Vulkan state**, so
+  the serialized wire is byte-identical to Software and both Software→Vulkan and
+  Vulkan→Software restores continue identically. `tests/ps1-runahead` in Vulkan mode confirms
+  the exact full sizes `4,421,117` B and `4,421,658` B.
+- **Direct Android Vulkan swapchain, GPU scanout and lifetime safety:** `scan.frag` reproduces
+  the exact non-compact 2812×576 Screen canvas (15/24bpp, all dotclock dividers, display disable,
+  interlace fields, persistent untouched pixels) into an `R32_UINT` image; `present.frag`
+  nearest-scales the view rectangle into the swapchain with aspect fit and the frontend's
+  colour conversion. `PhobosRunner` wires `debug.phobos.ps1.renderer=vulkan|software` (default
+  Software), `Renderer Check`, `vulkanLoader(window)`, bypasses `ANativeWindow_lock`/
+  `unlockAndPost` while `PlayStation::presenting()`, keeps the present-completion latency hook,
+  and uses `PlayStation::settle()/shot()` for pause/UI screenshots under `runMutex` (no frame can
+  present between settle and shot). Switch use MAILBOX preferred (FIFO fallback, non-sRGB format
+  preferred), one frame in flight, recreate on OUT_OF_DATE/SUBOPTIMAL/resize, surface
+  drop/recreate on lifecycle changes, and automatic Software fallback on device loss. `System`
+  now protects its retained `ANativeWindow` reference under `windowMutex` (acquired on
+  replacement, released after backend switch and on system unload/destruction); the backend
+  destroys `VkSurfaceKHR`/swapchain and waits for GPU idle before releasing the old window, and
+  `destroy()` releases its window after surface destruction with null-checked partial-init
+  device calls. `presentingActive`, `failed`, `surfaceFailed`, `nativeWindow`, `scanUnsupported`
+  and `lastShotValid` are atomic; `presentingActive` is set only after a successful present and
+  `Scanout::queue()` enables passthrough only after `vulkanPresentScanoutFrame()` succeeds, so a
+  failed frame stays on CPU scanout. Persistent `makeSurface()`/`makeSwapchain()` failures set
+  `surfaceFailed` (reset on a new window); aborted post-acquire present paths rotate the acquire
+  semaphore into a retired list instead of reusing a signaled semaphore and reset the command
+  buffer/dirty upload flags. The Track 2 release/acquire ordering in `PhobosRunner.cpp`'s analog
+  override publication is fixed too. The screenshot format comment now documents RGBA byte order
+  (R in the low byte, `0xAABBGGRR`).
+- **Verification:** `ps1-gpu` **5,485 checks / 0 failed in Vulkan mode** (all 63 baseline goldens
+  unchanged and matching byte-for-byte in both modes; 5,310 checks / 0 failed in Software mode)
+  including the new synchronize-flush and record-failure regression tests, dedicated Vulkan
+  feature parity, GPU scanout parity across 10 15/24bpp/divider/disable/interlace cases,
+  save-state wire and bidirectional cross-load parity, Run-Ahead 1/2 Software fallback/re-enable,
+  and simulated device-loss/forced-check-failure fallbacks. **Khronos Vulkan validation layer
+  (host Android SDK emulator layer supplied via `VK_LAYER_PATH`, `VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation`):
+  0 validation errors** across the full `ps1-gpu --vulkan` run; output contains only two RADV
+  non-conformant warnings and `ps1-gpu: 5485 checks, 0 failed`. `ps1-runahead` 238/238 in both
+  modes; `ps1-recompiler` 162/162; `ps1-controller` 95/95; desktop `ctest` 13 tests (12 passed,
+  `sgb-owner-files` skipped). Host benchmark (software → Vulkan, 200 × ~198.5k-pixel draws):
+  textured triangle<12> 4/8/15bpp 191.42/190.92/177.17 ms → 110.47/110.84/112.74 ms
+  (**1.57–1.73×**), triangle<6> 4bpp 188.08 → 109.39 ms (**1.72×**), shaded triangle<8>
+  52.22 → 2.03 ms (**26×**), dither 68.77 → 2.25 ms (**31×**); textured speedup is bounded by
+  the CPU cache-miss/cycle simulation required for exact `textureCycles` goldens.
+  **Clang 23.1.7 ASan+UBSan** (`-O1 -g -fsanitize=address,undefined -fno-sanitize=function
+  -fno-sanitize-recover=undefined -fno-omit-frame-pointer -mllvm -asan-stack=0`;
+  `ASAN_OPTIONS=detect_stack_use_after_return=0`): `ps1-gpu` Software 5,310/5,310,
+  `ps1-controller` 95/95 and `ps1-runahead` 238/238 (Software and Vulkan) have zero
+  ASan/UBSan findings; LSan is clean apart from the pre-existing 12×128 KiB `MemoryCard`
+  `Writable` leak (`leak:ares::PlayStation::MemoryCard::MemoryCard`) and, in the Vulkan-mode
+  runs only, RADV driver allocations of 2×128 B (`ps1-gpu`) / 6×128 B (`ps1-runahead`) in an
+  unknown module from `realloc` with no Phobos frame (no Phobos leak). The ASan build directory
+  was removed immediately after the runs. **Android:** both JVM suites
+  (`:app:testLegacyDebugUnitTest` and `:app:testModernDebugUnitTest`) 110 suites / 858 tests /
+  0 failures / 0 errors / 0 skipped each; `:app:assembleModernRelease` (NDK 28.2.13676358 /
+  r28c) `app-modern-release.apk` **41,491,661 bytes**, SHA-256
+  `5b4b856d2ba67ef683f569a243c14bf3d33f714482411018e1d9ff50344cf2f0`, versionCode `216406`,
+  versionName `2.4.0-695-g0df5e2214`, embedded `lib/arm64-v8a/libphobos_android.so`
+  21,576,624 bytes, SHA-256 `5f3ffa14516e47e8c0dc59eb9266bfdb44e7f3c697d527159d4fc129549797f2`,
+  GNU Build ID `1e3d7b59ff085d64c695d5157568a43fba4a6041` (no Gradle daemon left).
+  `.github/scripts/check-ps1-shaders.sh` passes (glslang 16.7.0; 8/8 SPIR-V modules valid
+  for Vulkan 1.0). **Limits:** GPU rasterization at 1x is opt-in only; accurate per-dot scanout
+  (`Pixel Accuracy`) stays CPU; RP6 Adreno driver/performance validation is pending user unlock,
+  and Phase 2b (1x–4x upscaling, PS1-only renderer/resolution UI, controller-feel settings UI
+  polish) is next.
+
+## RP6 validation of `0df5e2214` — Track 2 input latency, controller feel and 120 Hz display (2026-12-25, `versionCode 216406`)
+
+Post-commit RP6 validation of branch `feat/ps1-input-latency-feel` at `0df5e2214`
+(`versionName 2.4.0-695-g0df5e2214`, APK 41,427,741 bytes, SHA-256
+`1a800d467007e435be5b2e6ba931178a24ec8d3d73e39dc6af6383966b09bb3f`, embedded
+`lib/arm64-v8a/libphobos_android.so` 21,430,656 bytes, SHA-256
+`52d65e76f8e8ba3af80765a7deb452333625ffe0f22d5b5e8ee4a22c3b113b22`, GNU Build ID
+`d99195368d666607cab7707e0278329d0dd11fba`; installed with `adb install -r`, data kept):
+- **120 Hz default vs 60 Hz override A/B (MGS dock, sync_video=1, recompiler=1, RA0):**
+  Pass A stayed on 120 Hz from the first sample to the end (20/20 timeline samples, zero
+  mid-boot downshift; `mActiveModeId=2`, SF refresh period 8,333,333 ns), **59.89 FPS**,
+  `AvgFrameTime 4.767 ms`, `Over20ms=0`, `avgFrameDelayUs 5,703`, `avgRunUs 4,718`,
+  `marginUs 1,799`, 0 xruns (3 callback underruns); Pass B (60 Hz baseline) **59.824 FPS**,
+  `AvgFrameTime 15.547 ms`, `Over20ms=15`, `avgFrameDelayUs 229.5`, `avgRunUs 15,443.5`,
+  `marginUs 1,508.9`, 0 xruns (6 callback underruns), SF period 16,666,666 ns and 126/126
+  intervals in the 16.67 ms bucket. (120 Hz present cadence splits across 8.35/16.70/25.05 ms
+  buckets — documented honestly, not claimed jitter-free.)
+- **Hybrid wait A/B at 120 Hz (MGS, RA1):** 0 µs: 59.874 FPS, `AvgFrameTime 12.223 ms`,
+  `Over20ms=0`, 0 xruns/0 underruns, `avgFrameDelayUs 1,545.5`, `avgRunUs 12,538.1`,
+  serialize/unserialize 321.1/290.6 µs. 500 µs: 59.889 FPS, `AvgFrameTime 12.566 ms`,
+  `Over20ms=0`, 0 xruns/0 underruns, `avgFrameDelayUs 1,365.2`, `avgRunUs 12,841.7`,
+  serialize/unserialize 321.2/281.4 µs. No measured FPS/pacing/audio benefit → **hybrid wait
+  stays opt-in, default 0**.
+- **End-to-end input latency probe (MGS, 120 Hz, `input_latency_log=1`):** RA0 button-press
+  edges median `input->poll_us 6.911 ms`, `input->present_us 15.576 ms` (means 7.58/16.08 ms);
+  RA1 button-press median `3.936 / 10.621 ms` (all-edge medians 3.0 ms better poll and
+  7.381/15.611 → 4.332/13.961 ms present). Both probes: 0 dropped edges, 0 crashes, device
+  stayed on 120 Hz; RA1 reduces median present latency vs RA0 by ~2.5 ms button-press
+  (~1.7 ms all-edge) in this probe.
+- **PS1 pause menu:** MGS shows `Analog Sensitivity=133%`, `Analog Deadzone=0%`,
+  `Analog in Digital Mode` checked with descriptions. Full scroll of a non-PS1 (Game Boy)
+  pause menu (40 unique UI texts across Save/Load, Boot, Controller, Touch, Display) has
+  **zero** PS1-only tokens (`Analog Sensitivity`, `Analog Deadzone`, `Analog in Digital Mode`,
+  `DualShock`, `PlayStation Settings`) — zero leakage.
+- **Hygiene/lifecycle:** all passes 0 crashes/ANRs/tombstones, all `debug.phobos.*` properties
+  cleared, 15/15 PS1 save-state files and 5/5 Game Boy state files hash-identical to pre-test,
+  no user slot written, no Gradle daemon left, repo clean. The device screen was later put to
+  sleep during cleanup and RP6 now shows its secure pattern keyguard; the user must enter the
+  existing pattern on next wake. All logs/screenshots are outside the repo.
+
 ## RP6 validation of `0fc4c4e57` — CHD on-demand boot and PS1 fixes (2026-12-25)
 
 Live RP6 validation of branch `fix/cdrom-chd-on-demand` at `0fc4c4e57` (build `versionCode 216402`,
@@ -151,10 +300,10 @@ intact HUD; touched properties cleared and save states restored afterwards.
   and median `16.714 ms` (min 16.709, max 16.720, 125/125 intervals within 15.5–17.8 ms). This
   confirms the old 120 → 60 Hz downshift was active, doubling latch quantization/scanout period.
 
-## PS1 end-to-end input latency and controller feel (Track 2, 2026-12-25, branch `feat/ps1-input-latency-feel`)
+## PS1 end-to-end input latency and controller feel (Track 2, 2026-12-25, branch `feat/ps1-input-latency-feel`, committed `0df5e2214`)
 
-Track 2 work on branch `feat/ps1-input-latency-feel` (base `0f60321b1`; uncommitted for
-independent cross-family review; **RP6 validation of the new APK pending post-commit install**):
+Track 2 work on branch `feat/ps1-input-latency-feel` (base `0f60321b1`; committed `0df5e2214`;
+RP6-validated at `versionCode 216406` — results above):
 
 - **PS1 DualShock controller feel (DuckStation parity, PlayStation-only):**
   `ares/ps1/peripheral/dualshock` maps each stick axis independently with an optional smooth
@@ -214,9 +363,9 @@ independent cross-family review; **RP6 validation of the new APK pending post-co
   `app-modern-release.apk` 41,427,737 bytes, SHA-256
   `8b011c8735a3bcee3019734acefde5551f509ce3d38ad4a8a42f35be4c8ef729`, versionCode `216405`,
   versionName `2.4.0-694-g0f60321b1`, embedded `lib/arm64-v8a/libphobos_android.so` GNU Build ID
-  `d99195368d666607cab7707e0278329d0dd11fba`. **RP6 validation pending post-commit APK install:
-  controller feel on-device, paired 60 vs 120 Hz display refresh A/B, hybrid wait, and the
-  end-to-end latency log.**
+  `d99195368d666607cab7707e0278329d0dd11fba`. RP6 validation of the post-commit APK
+  (`versionCode 216406`, `0df5e2214`) is recorded above: 120 Hz locked 20/20 samples, controller
+  feel/pause menu, hybrid wait (kept off, 0), and input latency probe.
 
 ## PS1 input/audio latency: AAudio callback, sync present, adaptive frame delay, Run-Ahead (2026-12-25, branch `perf/ps1-input-audio-latency`, committed `6023be73f`)
 
@@ -289,11 +438,13 @@ Reviewed PASS (`bac57ad7-591c-417e-a177-a15e1a3e91b7`, R1+R2) and validated on R
   versionName `2.4.0-691-g0fc4c4e57`, `libphobos_android.so` BuildID
   `cca526024dc7f6d2bee6bb2354ffbf7356f671f3`. This tree was superseded by the serializer and
   JIT-retention commits and RP6 `versionCode 216403` / `216404` / `216405` validations above.
-- **Limits:** no device end-to-end input-to-present measurement had been made here (Track 2 adds
-  the opt-in latency log); A/B properties are `debug.phobos.ps1.sync_video=0`,
-  `debug.phobos.ps1.runahead=0|1|2` (and Track 2's feel/display properties above); Run-Ahead's extra emulated frames plus snapshot cost may
-  not fit the frame budget in the interpreter at 2 frames (description recommends CPU Recompiler).
-  Desktop SDL audio behavior is unchanged apart from the shared lock-free ring/atomic underruns.
+- **Limits:** this 2026-12-25 implementation entry originally had no device end-to-end
+  input-to-present measurement; the RP6 Track 2 validation above now records it (`input->present`
+  median 15.6 ms button-press RA0 / 10.6 ms RA1). A/B properties are
+  `debug.phobos.ps1.sync_video=0`, `debug.phobos.ps1.runahead=0|1|2` (and Track 2's feel/display
+  properties); Run-Ahead's extra emulated frames plus snapshot cost may not fit the frame budget
+  in the interpreter at 2 frames (description recommends CPU Recompiler). Desktop SDL audio
+  behavior is unchanged apart from the shared lock-free ring/atomic underruns.
 
 ## PSP Vulkan transform/fog cache and projective `q <= 0` fix (2026-12-24)
 
@@ -556,7 +707,8 @@ translucent once both pixels had alpha `0xff`.
 | Date | Milestone |
 |---|---|
 | 2026-12-25 | RP6 validation of `0fc4c4e57` (`versionCode 216402`): MGS CHD cold boot 0 stalls (was 13.04 s), Konami ~6 s (was ~19 s), 0 audio xruns, 473–499 MB RAM (was 1,158 MB); Ape Escape 0 stalls, 437.6 FPS peak, 462–471 MB |
-| 2026-12-25 | Track 2 PS1 input latency/controller feel (`feat/ps1-input-latency-feel`, uncommitted on `0f60321b1`): DualShock 133%/0%/analog-in-digital defaults live, allocation-free input path + JNI dedupe, PS1 high-refresh integer-multiple display selection, opt-in hybrid wait/latency log; host `ps1-controller` 95/95, `ps1-runahead` 238/238, `ps1-recompiler` 162/162, ctest 12 passed + 1 skipped, Clang ASan+UBSan clean; Android JVM 858/858 both flavors; APK 41,427,737 bytes SHA-256 `8b011c8735a3bcee3019734acefde5551f509ce3d38ad4a8a42f35be4c8ef729`, Build ID `d99195368d666607cab7707e0278329d0dd11fba`; RP6 post-commit validation pending |
+| 2026-12-25 | Track 3 PS1 Vulkan Phase 2a R2 (`feat/ps1-gpu-vulkan`, uncommitted on `0df5e2214`): opt-in 1× byte-exact Vulkan PS1 GPU + GPU scanout + direct Android swapchain; validation-clean global SSBO self-dependency/barriers, flush-awaiting synchronize, transactional tryExecute rollback, retained-window lifetime and rotated acquire semaphores; 63/63 goldens match both modes, `ps1-gpu` 5,485/5,485 Vulkan (5,310 Software), Vulkan validation 0 errors, `ps1-runahead` 238/238 both modes, Clang ASan+UBSan clean (RADV LSan allocations only); Android JVM 858/858 each flavor, APK 41,491,661 bytes SHA-256 `5b4b856d2ba67ef683f569a243c14bf3d33f714482411018e1d9ff50344cf2f0` Build ID `1e3d7b59ff085d64c695d5157568a43fba4a6041`; default Software pending RP6 Adreno validation + Phase 2b |
+| 2026-12-25 | Track 2 PS1 input latency/controller feel (`0df5e2214`, RP6 `versionCode 216406`): DualShock 133%/0%/analog-in-digital defaults live, allocation-free input path + JNI dedupe, PS1 high-refresh integer-multiple display selection (120 Hz locked 20/20, `AvgFrameTime 4.767` vs 15.547 ms), opt-in hybrid wait kept default 0, input→present median 15.6/10.6 ms RA0/1, PS1-only pause menu verified; host `ps1-controller` 95/95, `ps1-runahead` 238/238, `ps1-recompiler` 162/162, ctest 13; APK 41,427,741 bytes SHA-256 `1a800d467007e435be5b2e6ba931178a24ec8d3d73e39dc6af6383966b09bb3f`, Build ID `d99195368d666607cab7707e0278329d0dd11fba` |
 | 2026-12-25 | Serializer bulk-copy fast path (`adaca5699`, RP6 `versionCode 216404`): `avgSerializeUs 14,200 -> 266–388 us`, `avgUnserializeUs 9,050 -> 274–456 us` (23.2 ms -> ~0.58 ms, ~40×); exposed four Run-Ahead JIT bugs (full cache wipes, libco JIT stack UAF, pre-emit budget spiral, sticky `writeQueue.stalled`); R2 fix on `fix/ps1-runahead-jit-retention` RP6-validated at `0f60321b1` (`versionCode 216405`): Ape Escape 59.90/55.25/37.38 FPS RA0/1/2 (software-GPU compute-bound, JIT resets=0/icacheClears=0), MGS 59.88/59.90/59.90 FPS RA0/1/2 (zero resets/xruns), old 120 → 60 Hz mode downshift measured (SF present 16.714 ms) |
 | 2026-12-25 | PS1 input/audio latency (`6023be73f`, `versionCode 216403`, RP6-validated): AAudio low-latency callback live (`AUDIO_OUTPUT_FLAG_FAST`, `bufferSize=384` / 8.0 ms, `ring avg=25–28%`, `xruns=0`), `sync_video=1` `avgFrameDelayUs=7.4–8.3 ms` `Over20ms=0`; Run-Ahead bottleneck (23.2 ms byte-by-byte snapshot) identified |
 | 2026-12-25 | PS1 Reset System now applies CPU Recompiler (override-safe), PS1 memory-card writes moved to a background writer with sync pause/unload flush, PS1-only pre-run frame delay, AudioDiag race/avg fix, gated >250 ms stall log; desktop build/tests green |
@@ -586,9 +738,15 @@ open items:
 - **Task 63 — PS1 R3000 recompiler.** Shipped 2026-12-24 (default ON, PS1-only toggle,
   interpreter fallback, 162/162 parity checks; see the section above).
 - **Task 64 — PS1 GPU off-CPU / Vulkan.** Milestone 0 + Tier 1a (fill/DMA/timing) and Tier 1b
-  (bit-exact software rasterizer and NEON scanout) landed 2026-12-24 and ran on the RP6 in build
-  `0fc4c4e57` (see the live validation above); GPU-specific profiling, precision cadence changes
-  and Vulkan GPU offload remain open.
+  (bit-exact software rasterizer and NEON scanout) landed 2026-12-24. **Tier 2 Phase 2a**
+  (2026-12-25, branch `feat/ps1-gpu-vulkan`) adds the opt-in 1× byte-exact Vulkan PS1 backend
+  + direct Android swapchain: all 63 native goldens match byte-for-byte in both modes,
+  `ps1-gpu` 5,485/5,485 checks in Vulkan mode (0 Vulkan validation errors), `ps1-runahead`
+  238/238 in both modes with exact `4,421,117`/`4,421,658` B save states; default remains
+  Software. **Next:** RP6 Adreno 740
+  validation (pending device unlock) and Phase 2b (1x–4x scaling, PS1-only UI/settings),
+  plus any host/device profiling before changing `Thread::synchronize` cadence or exposing
+  Vulkan as default.
 - **PS1 input/audio latency and Run-Ahead (`6023be73f` RP6-validated; serializer `adaca5699` RP6-validated `versionCode 216404`; JIT retention fix RP6-validated at `0f60321b1` `versionCode 216405`):**
   AAudio low-latency callback (`bufferSize=384` / 8.0 ms, `ring avg=25–28%`, `xruns=0`), PS1 sync
   present and adaptive frame delay (`Over20ms=0`, `avgFrameDelayUs=7.4–8.3 ms`) are validated on
@@ -610,16 +768,15 @@ open items:
   `DisplayRefresh` downshift (SurfaceFlinger present mean 16.714 ms). Next: independent
   cross-family review of Track 2.
 - **Track 2 — PS1 end-to-end input latency and controller feel (`feat/ps1-input-latency-feel`,
-  uncommitted on `0f60321b1`):** DualShock sensitivity default 133% / deadzone default 0% /
-  analog-in-digital on (PlayStation-only menu, applied live), allocation-free per-event input
-  path with JNI state dedupe, PS1-by-default high-refresh integer-multiple `DisplayRefresh`
-  selection with `debug.phobos.display.prefer_high_refresh=0|1`, and opt-in
-  `debug.phobos.ps1.hybrid_wait_us` / `.input_latency_log` probes. Host: `ps1-controller` 95,
-  `ps1-runahead` 238, `ps1-recompiler` 162, ctest 12 passed + 1 skipped, Clang ASan+UBSan clean;
-  Android JVM 858/858 across 110 suites both flavors; modern release APK 41,427,737 bytes,
-  SHA-256 `8b011c8735a3bcee3019734acefde5551f509ce3d38ad4a8a42f35be4c8ef729`, Build ID
-  `d99195368d666607cab7707e0278329d0dd11fba`. **RP6 post-commit validation pending:**
-  controller feel, paired 60 vs 120 Hz display refresh, hybrid wait and latency log.
+  committed `0df5e2214`; RP6-validated at `versionCode 216406`):** DualShock sensitivity default
+  133% / deadzone default 0% / analog-in-digital on (PlayStation-only menu, applied live),
+  allocation-free per-event input path with JNI state dedupe, PS1-by-default high-refresh
+  integer-multiple `DisplayRefresh` selection with `debug.phobos.display.prefer_high_refresh=0|1`,
+  and opt-in `debug.phobos.ps1.hybrid_wait_us` / `.input_latency_log` probes. RP6: 120 Hz locked
+  all 20 samples (`AvgFrameTime 4.767 ms` vs 15.547 ms at 60 Hz; SF period 8.333 ms vs
+  16.667 ms), 0 xruns/0 Over20ms at 120 Hz, hybrid wait 0 vs 500 µs measured no benefit (kept
+  default 0), input→present median 15.6 ms button-press RA0 / 10.6 ms RA1, PS1-only pause menu
+  verified with zero non-PS1 leakage. The follow-up Track 3 work above is based on it.
 - **N64 ROM-hack bugs, open since 2026-10-03** (found by the boot pass of every game on the
   RP6): *Super Mario 64 B3313 v1.0.2 Hotfix 3* stops at boot — it boots into RAM, then loops at
   PC `0x80246DD8` taking ~210,000 exceptions a second, which reads as an interrupt the game's
@@ -683,8 +840,10 @@ open items:
   `debug.phobos.ps1.sync_video` (`0`/off disables PS1 synchronous presentation; default on),
   `debug.phobos.ps1.runahead` (`0|1|2` look-ahead frames),
   `debug.phobos.ps1.analog_sensitivity` (`100..150`), `.analog_deadzone` (`0..30`),
-  `.analog_in_digital` (`0|1`), `.hybrid_wait_us` (`0..2000`) and `.input_latency_log` (`0|1`),
-  plus `debug.phobos.display.prefer_high_refresh` (`0|1`, PS1 default on). The PSP's fast file I/O is a live
+  `.analog_in_digital` (`0|1`), `.hybrid_wait_us` (`0..2000`), `.input_latency_log` (`0|1`),
+  `.renderer` (`vulkan|software`; default software, 1× byte-exact opt-in) and `.failcheck`
+  (`1`: force the Vulkan start-up check to fail for fallback tests), plus
+  `debug.phobos.display.prefer_high_refresh` (`0|1`, PS1 default on). The PSP's fast file I/O is a live
   setting (Settings and the pause menu, through JNI), not a property; master reads no
   `debug.phobos.n64.*` properties. The runner's `PHOBOS_GPU_STATS` and `--frame-times` are
   documented in `tools/psp-runner/README.md`.

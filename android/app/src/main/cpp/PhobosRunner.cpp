@@ -1100,6 +1100,7 @@ namespace ares {
   // and is changed live at the next frame boundary by setPs1RunAhead().
   static std::atomic<s32> ps1RunAheadSetting{0};
   static std::atomic<s32> ps1RunAheadAtomic{0};
+  static s32 ps1RunAheadCoreApplied{-1};
   // PS1 DualShock controller feel settings synced from Kotlin, applied live to the core.
   static std::atomic<s32> ps1AnalogSensitivitySetting{133};
   static std::atomic<s32> ps1AnalogDeadzoneSetting{0};
@@ -2253,6 +2254,10 @@ namespace ares {
         emuThreadCore.store((s32)sched_getcpu(), std::memory_order_relaxed);
         #endif
         s32 ps1RunAheadFrames = ps1Session ? ps1RunAheadAtomic.load(std::memory_order_relaxed) : 0;
+        if(ps1Session && ps1RunAheadCoreApplied != ps1RunAheadFrames) {
+          ps1RunAheadCoreApplied = ps1RunAheadFrames;
+          ::ares::PlayStation::setRunAhead((u32)ps1RunAheadFrames);
+        }
         bool ps1UseRunAhead = ps1Session && ps1RunAheadFrames > 0 && !resetRequestedThisFrame &&
                               !fastForwardAtomic.load(std::memory_order_relaxed) && slowSpeed == 1.0 &&
                               !isPausedAtomic.load(std::memory_order_relaxed) && loadBoostFrames == 0;
@@ -3129,6 +3134,13 @@ namespace ares {
       // the window mustn't be locked, which would take it from the swapchain.
       if (psp && ::ares::PlayStationPortable::presenting()) {
           windowChanged = false, bufferWidth = 0;
+          return;
+      }
+      // A PS1 game whose Vulkan renderer presents directly on its own swapchain: nothing to draw or lock here;
+      // the present-completion hook still feeds the input-latency probe.
+      if (root && root->name() == "PlayStation" && ::ares::PlayStation::presenting()) {
+          windowChanged = false, bufferWidth = 0;
+          if (ps1InputLatencyLog.load(std::memory_order_acquire)) onPs1FramePresented();
           return;
       }
 
@@ -4023,8 +4035,10 @@ namespace ares {
             LOGI("Saves: exported bios.rom (64KB) for %s", (const char*)root->name());
           }
         }
+        ::ares::PlayStation::window(nullptr);
         root->unload();
         root.reset();
+        ps1RunAheadCoreApplied = -1;
         // Its threads leave the scheduler with it, not at the next load: at exit a core's threads take themselves out
         // of the scheduler's list as they're destroyed, and the scheduler (android_globals.cpp) may be destroyed
         // first, as the order of globals across files allows: with libstdc++ its list is freed without being emptied.
@@ -4874,6 +4888,23 @@ else if (port->type() == "Keyboard") {
     } else if (identifiedSystem == "PlayStation") {
       ::ares::PlayStation::option("Recompiler", ps1Recompiler ? "true" : "false");
       LOGI("PlayStation: CPU recompiler %s", ps1Recompiler ? "enabled" : "disabled");
+      bool ps1RendererVulkan = false;
+      bool ps1RendererFailCheck = false;
+      #if defined(__ANDROID__)
+      char ps1RendererProp[PROP_VALUE_MAX] = {};
+      if(__system_property_get("debug.phobos.ps1.renderer", ps1RendererProp) > 0) {
+        ps1RendererVulkan = !strcmp(ps1RendererProp, "vulkan") || !strcmp(ps1RendererProp, "Vulkan") || !strcmp(ps1RendererProp, "1");
+      }
+      ps1RendererFailCheck = propertyOn("debug.phobos.ps1.failcheck");
+      #endif
+      LOGI("PlayStation: renderer %s%s", ps1RendererVulkan ? "Vulkan (1x byte-exact, opt-in)" : "Software (exact)",
+           ps1RendererVulkan ? " (debug.phobos.ps1.renderer)" : "");
+      ::ares::PlayStation::option("Renderer", ps1RendererVulkan ? "Vulkan" : "Software");
+      if(ps1RendererFailCheck) LOGI("PlayStation: the Vulkan renderer's start-up check made to fail (debug.phobos.ps1.failcheck)");
+      ::ares::PlayStation::option("Renderer Check", ps1RendererFailCheck ? "Fail" : "Pass");
+      ::ares::PlayStation::option("Run-Ahead", string{ps1RunAhead});
+      ::ares::PlayStation::vulkanLoader(ps1RendererVulkan ? phobos::host::vulkanLoader() : nullptr);
+      ps1RunAheadCoreApplied = ps1RunAhead;
       ps1StatsEnabled.store(ps1Stats, std::memory_order_relaxed);
       resetPs1StatsPrev();
       #if defined(__ANDROID__)
@@ -5160,12 +5191,12 @@ else if (port->type() == "Keyboard") {
         // the default asynchronous screen thread. The A/B property is read once per load.
         for (auto& screen : root->find<Node::Video::Screen>()) screen->setSyncPresent(ps1SyncVideo);
         ps1RunAheadAtomic.store(ps1RunAhead, std::memory_order_relaxed);
-        ps1AnalogSensitivityOverridden.store(ps1AnalogSensitivityByProperty, std::memory_order_release);
         ps1AnalogSensitivityOverrideValue.store(ps1AnalogSensitivity, std::memory_order_relaxed);
-        ps1AnalogDeadzoneOverridden.store(ps1AnalogDeadzoneByProperty, std::memory_order_release);
+        ps1AnalogSensitivityOverridden.store(ps1AnalogSensitivityByProperty, std::memory_order_release);
         ps1AnalogDeadzoneOverrideValue.store(ps1AnalogDeadzone, std::memory_order_relaxed);
-        ps1AnalogInDigitalOverridden.store(ps1AnalogInDigitalByProperty, std::memory_order_release);
+        ps1AnalogDeadzoneOverridden.store(ps1AnalogDeadzoneByProperty, std::memory_order_release);
         ps1AnalogInDigitalOverrideValue.store(ps1AnalogInDigital, std::memory_order_relaxed);
+        ps1AnalogInDigitalOverridden.store(ps1AnalogInDigitalByProperty, std::memory_order_release);
         ::ares::PlayStation::configureDualShock(ps1AnalogSensitivity, ps1AnalogDeadzone, ps1AnalogInDigital);
         ps1HybridWaitUs.store(ps1HybridWait, std::memory_order_relaxed);
         resetPs1InputLatencyState();
@@ -5228,6 +5259,12 @@ else if (port->type() == "Keyboard") {
       }
 
       root->power();
+
+      if (root && root->name() == "PlayStation") {
+        LOGI("PlayStation: GPU renderer %s", ::ares::PlayStation::rendererActive() ? "Vulkan active" : "Software");
+        string ps1Notice = ::ares::PlayStation::rendererNotice();
+        if (ps1Notice.size() > 0) LOGI("PlayStation: %s", (const char*)ps1Notice);
+      }
 
       if (skipBootRom) {
           if (identifiedSystem == "Game Boy" || identifiedSystem == "Game Boy Color"
@@ -5788,13 +5825,13 @@ else if (port->type() == "Keyboard") {
     }
   }
   static auto applyPs1ControllerFeel() -> void {
-    const s32 sensitivity = ps1AnalogSensitivityOverridden.load(std::memory_order_relaxed)
+    const s32 sensitivity = ps1AnalogSensitivityOverridden.load(std::memory_order_acquire)
       ? ps1AnalogSensitivityOverrideValue.load(std::memory_order_relaxed)
       : ps1AnalogSensitivitySetting.load(std::memory_order_relaxed);
-    const s32 deadzone = ps1AnalogDeadzoneOverridden.load(std::memory_order_relaxed)
+    const s32 deadzone = ps1AnalogDeadzoneOverridden.load(std::memory_order_acquire)
       ? ps1AnalogDeadzoneOverrideValue.load(std::memory_order_relaxed)
       : ps1AnalogDeadzoneSetting.load(std::memory_order_relaxed);
-    const bool analogInDigital = ps1AnalogInDigitalOverridden.load(std::memory_order_relaxed)
+    const bool analogInDigital = ps1AnalogInDigitalOverridden.load(std::memory_order_acquire)
       ? ps1AnalogInDigitalOverrideValue.load(std::memory_order_relaxed)
       : ps1AnalogInDigitalSetting.load(std::memory_order_relaxed);
     ::ares::PlayStation::configureDualShock(sensitivity, deadzone, analogInDigital);
@@ -6523,8 +6560,9 @@ else if (port->type() == "Keyboard") {
     ANativeWindow* window = surface ? ANativeWindow_fromSurface(env, surface) : nullptr;
     LOGI("PhobosSurface: setSurface called. New=%p", window);
     phobos::host::setWindow(window);
-    // (and to the PSP's core, whose Vulkan renderer presents on it itself: it keeps a reference of its own)
+    // (and to the PSP's and PS1's cores, whose Vulkan renderers present on it themselves: each keeps its own reference)
     ::ares::PlayStationPortable::window(window);
+    ::ares::PlayStation::window(window);
     windowChanged = true;
   }
 #endif
@@ -6593,6 +6631,22 @@ else if (port->type() == "Keyboard") {
       if (!::ares::PlayStationPortable::shot(picture.pixels, picture.width, picture.height)) return false;
       for (auto& p : picture.pixels) p = 0xFF000000 | ((p >> 16) & 0x000000FF) | (p & 0x0000FF00) | ((p << 16) & 0x00FF0000);
       return true;
+    }
+    // A PS1 game presented by its Vulkan renderer: read the scanout canvas at the view size (PNG RGBA bytes).
+    // Hold runMutex across presenting()/settle()/shot() so the emulation thread cannot present a newer frame
+    // between the GPU settle and the shot copy.
+    if (root && root->name() == "PlayStation") {
+      bool attempted = false;
+      bool captured = false;
+      {
+        lock_guard<recursive_mutex> frame(*runMutex);
+        if (::ares::PlayStation::presenting()) {
+          attempted = true;
+          ::ares::PlayStation::settle();
+          captured = ::ares::PlayStation::shot(picture.pixels, picture.width, picture.height);
+        }
+      }
+      if (attempted) return captured;
     }
     // The last frame is copied under windowMutex, which video() takes for every frame, and converted after it's let
     // go, so a screenshot never holds up the picture.

@@ -736,6 +736,7 @@ static auto drawTexturedRectangleSpan(GPU::Render& render, const TriangleSpanSta
 
 template<u32 Flags>
 auto GPU::Render::line() -> void {
+  if(gpu.vulkanCapturing) gpu.vulkanBeginGroup();
   if(v0.x > v1.x || (v0.x == v1.x && v0.y != v1.y)) swap(v0, v1);
 
   Point d = {v1.x - v0.x, v1.y - v0.y};
@@ -746,6 +747,13 @@ auto GPU::Render::line() -> void {
     Point point{i11(v0.x + drawingAreaOffsetX), i11(v0.y + drawingAreaOffsetY)};
     if(point.x >= drawingAreaOriginX1 && point.x <= drawingAreaOriginX2
     && point.y >= drawingAreaOriginY1 && point.y <= drawingAreaOriginY2) {
+      if(gpu.vulkanCapturing) {
+        if(!(interlacedRendering && (point.y & 1) == activeLineLSB)) {
+          gpu.vulkanCaptureSpan(0, point.x, point.y, 1, 0, 0, 0, 0, 0,
+                                (s32)v0.r << 12, (s32)v0.g << 12, (s32)v0.b << 12, 0, 0);
+        }
+        return;
+      }
       return pixel<Flags | Dither>(point, v0);
     }
     return;
@@ -794,7 +802,13 @@ auto GPU::Render::line() -> void {
     Point point{s32(x >> VertexBits), s32(y >> VertexBits)};
     if(point.x >= drawingAreaOriginX1 && point.x <= drawingAreaOriginX2
     && point.y >= drawingAreaOriginY1 && point.y <= drawingAreaOriginY2) {
-      pixel<Flags | Dither>(point, Color::fromRGB(r >> 12, g >> 12, b >> 12));
+      if(gpu.vulkanCapturing) {
+        if(!(interlacedRendering && (point.y & 1) == activeLineLSB)) {
+          gpu.vulkanCaptureSpan(0, point.x, point.y, 1, 0, 0, 0, 0, 0, r, g, b, 0, 0);
+        }
+      } else {
+        pixel<Flags | Dither>(point, Color::fromRGB(r >> 12, g >> 12, b >> 12));
+      }
     }
     x += dx, y += dy;
     if constexpr(Flags & Shade) r += dr, g += dg, b += db;
@@ -806,6 +820,7 @@ auto GPU::Render::line() -> void {
 
 template<u32 Flags>
 auto GPU::Render::triangle() -> void {
+  if(gpu.vulkanCapturing) gpu.vulkanBeginGroup();
   static constexpr u32 Dithering = ((
     ((Flags & Shade) && !((Flags & Texture) && (Flags & Raw)))
     || ((Flags & Texture) && !(Flags & Raw))
@@ -814,7 +829,7 @@ auto GPU::Render::triangle() -> void {
   static constexpr s32 EdgeBits = 20;
   static constexpr s64 EdgeFraction = (1ll << EdgeBits) - 1;
 
-  if constexpr(Flags & Texture) loadCLUTCache();
+  if constexpr(Flags & Texture) if(!gpu.vulkanCapturing) loadCLUTCache();
 
   auto g0 = v0;
   auto g1 = v1;
@@ -917,6 +932,17 @@ auto GPU::Render::triangle() -> void {
     }
     if(interlacedRendering && (screenY & 1) == activeLineLSB) return 0;
 
+    if(gpu.vulkanCapturing) {
+      auto fitsS32 = [](s64 value) -> bool {
+        return value >= (s64)(-2147483648ll) && value <= (s64)2147483647ll;
+      };
+      if(!fitsS32(rPoint) || !fitsS32(gPoint) || !fitsS32(bPoint) ||
+         !fitsS32(uPoint) || !fitsS32(vPoint)) gpu.vulkanCaptureFail();
+      gpu.vulkanCaptureSpan(0, screenX, screenY, width, dr.x, dg.x, db.x, du.x, dv.x,
+                           (s32)rPoint, (s32)gPoint, (s32)bPoint, (s32)uPoint, (s32)vPoint);
+      return (u32)width;
+    }
+
     TriangleSpanState span;
     span.drx = dr.x;
     span.dgx = dg.x;
@@ -998,7 +1024,8 @@ auto GPU::Render::quadrilateral() -> void {
 
 template<u32 Flags>
 auto GPU::Render::rectangle() -> void {
-  if constexpr(Flags & Texture) loadCLUTCache();
+  if(gpu.vulkanCapturing) gpu.vulkanBeginGroup();
+  if constexpr(Flags & Texture) if(!gpu.vulkanCapturing) loadCLUTCache();
 
   s32 x0 = i11(v0.x + drawingAreaOffsetX);
   s32 y0 = i11(v0.y + drawingAreaOffsetY);
@@ -1036,6 +1063,15 @@ auto GPU::Render::rectangle() -> void {
   const Color flatColor = Color::fromRGB(v0.r, v0.g, v0.b);
   for(s32 y : range(yStart, yEnd)) {
     if(interlacedRendering && (y & 1) == activeLineLSB) {
+      if constexpr(Flags & Texture) v += vinc;
+      continue;
+    }
+    if(gpu.vulkanCapturing) {
+      s32 dux = (Flags & Texture) ? (uinc << 12) : 0;
+      s32 uPoint = (Flags & Texture) ? s32(s64(u8(u)) << 12) : 0;
+      s32 vPoint = (Flags & Texture) ? s32(s64(u8(v)) << 12) : 0;
+      gpu.vulkanCaptureSpan(0, xStart, y, xEnd - xStart, 0, 0, 0, dux, 0,
+                            0, 0, 0, uPoint, vPoint);
       if constexpr(Flags & Texture) v += vinc;
       continue;
     }
@@ -1307,23 +1343,40 @@ auto GPU::Renderer::synchronize(u32 target) -> void {
         std::memory_order_relaxed);
     };
 
+    bool complete = false;
     for(u32 spins = 0; spins < SpinLimit; spins++) {
       if(completedAtLeast(completedSequence.load(std::memory_order_acquire), target)) {
         recordStats(spins);
-        return;
+        complete = true;
+        break;
       }
       spinloop();
     }
-
-    waiters.fetch_add(1, std::memory_order_seq_cst);
-    while(true) {
-      u32 current = completedSequence.load(std::memory_order_seq_cst);
-      if(completedAtLeast(current, target)) break;
-      if(unlikely(statsEnabled)) self.stats.syncSleeps.fetch_add(1, std::memory_order_relaxed);
-      completedSequence.wait(current, std::memory_order_seq_cst);
+    if(!complete) {
+      waiters.fetch_add(1, std::memory_order_seq_cst);
+      while(true) {
+        u32 current = completedSequence.load(std::memory_order_seq_cst);
+        if(completedAtLeast(current, target)) break;
+        if(unlikely(statsEnabled)) self.stats.syncSleeps.fetch_add(1, std::memory_order_relaxed);
+        completedSequence.wait(current, std::memory_order_seq_cst);
+      }
+      waiters.fetch_sub(1, std::memory_order_release);
+      recordStats(SpinLimit);
     }
-    waiters.fetch_sub(1, std::memory_order_release);
-    recordStats(SpinLimit);
+  }
+  //Even when the completion fast path was taken, wait for the worker's active batch flush to finish so callers
+  //(scanout/presentation, readback, save states) never read VRAM before pending GPU ops were submitted.
+  if(self.vulkan && self.rendererVulkanActive()) {
+    u32 spins = 0;
+    for(; spins < 128; spins++) {
+      if(completedAtLeast(flushedSequence.load(std::memory_order_acquire), target)) return;
+      std::this_thread::yield();
+    }
+    while(true) {
+      u32 current = flushedSequence.load(std::memory_order_acquire);
+      if(completedAtLeast(current, target)) break;
+      flushedSequence.wait(current, std::memory_order_acquire);
+    }
   }
 }
 
@@ -1357,13 +1410,18 @@ auto GPU::Renderer::main(uintptr_t) -> void {
         if(waiters.load(std::memory_order_relaxed) != 0) completedSequence.notify_all();
         break;
       }
-      render.execute();
+      self.executeRender(render);
       processed++;
       completedSequence.fetch_add(1, std::memory_order_release);
       std::atomic_thread_fence(std::memory_order_seq_cst);
       if(waiters.load(std::memory_order_relaxed) != 0) completedSequence.notify_all();
     } while(processed < 64 && !fifo.empty());
+    //Recorded GPU work is submitted while the VRAM lock is still held (uploads read the host mirror).
+    self.vulkanFlushWorker();
+    u32 flushed = completedSequence.load(std::memory_order_acquire);
     self.vram.mutex.unlock();
+    flushedSequence.store(flushed, std::memory_order_release);
+    flushedSequence.notify_all();
     if(terminate) return;
   }
 }
@@ -1388,6 +1446,7 @@ auto GPU::Renderer::power(bool resetStats) -> void {
     fifo.flush();
     workSequence = 0;
     completedSequence = 0;
+    flushedSequence = 0;
     waiters = 0;
     sleeping = false;
     handle = thread::create(std::bind_front(&GPU::Renderer::main, &self.renderer));
