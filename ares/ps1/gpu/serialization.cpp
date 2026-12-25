@@ -1,8 +1,21 @@
 auto GPU::serialize(serializer& s) -> void {
-  if(s.writing()) finishPendingRender();
+  // A full save-state serializes and restores synchronously and recreates the draw worker below.
+  // Run-ahead uses the non-synchronizing snapshot: the frame boundary has already synchronized the
+  // renderer (Scanout::queue), but synchronize explicitly so no queued draw can be missing from the
+  // snapshot or write VRAM while it is being restored, and keep the worker thread running.
+  const bool fullState = scheduler.getSynchronize();
+  if(s.writing()) {
+    finishPendingRender();
+    renderer.synchronize();
+  } else {
+    renderer.synchronize();
+  }
   Thread::serialize(s);
 
-  s(vram);
+  {
+    std::lock_guard<std::mutex> lock(vram.mutex);
+    s(vram);
+  }
 
   s(display.dotclock);
   s(display.width);
@@ -152,5 +165,5 @@ auto GPU::serialize(serializer& s) -> void {
   s(clutCacheTag4);
   s(clutCacheTag8);
 
-  renderer.power();
+  if(fullState) renderer.power();
 }

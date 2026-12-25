@@ -2216,6 +2216,12 @@ class MainViewModel(
         }
     }
 
+    fun setPs1RunAhead(frames: Int) = viewModelScope.launch(Dispatchers.IO) {
+        val clamped = frames.coerceIn(0, 2)
+        settingsStore.setPs1RunAhead(clamped)
+        PhobosCore.setPs1RunAhead(clamped)
+    }
+
     fun setSkipBootRom(enabled: Boolean) = viewModelScope.launch {
         settingsStore.setSkipBootRom(enabled)
         PhobosCore.setSkipBootRom(enabled)
@@ -3335,12 +3341,13 @@ class MainViewModel(
                 }
                 if (copied) Log.i("Phobos", "aleck64.zip ready in mia_temp")
             }
-            Log.d("Phobos", "Syncing settings to native: Driver='${currentSettings.customDriverPath}', Recompiler=${currentSettings.n64Recompiler}, Ps1Recompiler=${currentSettings.ps1Recompiler}")
+            Log.d("Phobos", "Syncing settings to native: Driver='${currentSettings.customDriverPath}', Recompiler=${currentSettings.n64Recompiler}, Ps1Recompiler=${currentSettings.ps1Recompiler}, Ps1RunAhead=${currentSettings.ps1RunAhead}")
             
             PhobosCore.setFastBoot(currentSettings.fastBoot)
             PhobosCore.setSkipBootRom(currentSettings.skipBootRom)
             PhobosCore.setN64Recompiler(currentSettings.n64Recompiler)
             PhobosCore.setPs1Recompiler(currentSettings.ps1Recompiler)
+            PhobosCore.setPs1RunAhead(currentSettings.ps1RunAhead)
             PhobosCore.setN64Upscale(currentSettings.n64Upscale)
             PhobosCore.setRegion(currentSettings.regionPreference.ordinal)
             PhobosCore.setFastForwardSpeed(currentSettings.fastForwardSpeed)

@@ -42,6 +42,8 @@ object PhobosCore {
     external fun setN64Recompiler(enabled: Boolean)
     /** PlayStation R3000A JIT recompiler. Takes effect after Reset System or reloading the game. */
     external fun setPs1Recompiler(enabled: Boolean)
+    /** PlayStation Run-Ahead: 0 off, 1 or 2 look-ahead frames. Applies at the next frame. */
+    external fun setPs1RunAhead(frames: Int)
     external fun setCustomDriverPath(path: String)
     external fun setPs1AnalogMode(enabled: Boolean)
     external fun togglePs1AnalogMode(): Boolean

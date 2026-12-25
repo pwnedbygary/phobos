@@ -246,6 +246,14 @@ fun EmulationMenu(
                             item {
                                 MenuSection("PlayStation Settings") {
                                     SettingsSwitchItem("CPU Recompiler", "Use the JIT recompiler instead of the interpreter. Takes effect after Reset System or reloading the game.", settings.ps1Recompiler) { viewModel.setPs1Recompiler(it) }
+                                    SettingsDropdownItem(
+                                        title = "Run-Ahead",
+                                        description = "Reduces input lag by simulating ahead; best with CPU Recompiler on.",
+                                        current = settings.ps1RunAhead.coerceIn(0, 2),
+                                        options = listOf(0, 1, 2),
+                                        label = { when (it) { 0 -> "Off"; 1 -> "1 Frame"; else -> "2 Frames" } },
+                                        onSelect = { viewModel.setPs1RunAhead(it) },
+                                    )
                                 }
                             }
                             item {

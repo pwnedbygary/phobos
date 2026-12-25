@@ -48,6 +48,7 @@ auto System::run() -> void {
 
 auto System::load(Node::System& root, string name) -> bool {
   if(node) unload();
+  preserveRecompilerCacheOnUnserialize = false;
 
   information = {};
   if(name.find("PlayStation")) {
@@ -116,6 +117,7 @@ auto System::load(Node::System& root, string name) -> bool {
 
 auto System::unload() -> void {
   if(!node) return;
+  preserveRecompilerCacheOnUnserialize = false;
   save();
   if(gpu.screen) gpu.screen->quit(); //stop video thread
   expansion.unload();

@@ -38,6 +38,16 @@ auto pauseAudio(bool paused) -> void;
 auto closeAudio() -> void;
 auto audioUnderruns() -> std::int64_t;
 
+// Android's AAudio stream runs a real-time data callback: the runner installs a pull function that the
+// callback calls to fill each buffer (it must be lock-free and allocation-free). Desktop keeps the
+// blocking writeAudio() path and ignores the pull function.
+using AudioPull = int (*)(float* samples, int frames);
+auto setAudioPull(AudioPull pull) -> void;
+auto audioCallbackDriven() -> bool;
+// Called from the emulation thread each frame: reopens the device if AAudio reported a disconnect/error.
+auto audioPoll() -> void;
+auto audioCallbackUnderruns() -> std::int64_t;
+
 // Points parallel-RDP's loader at the Vulkan driver for the next N64 session.
 auto loadVulkan(const char* customDriverPath, const char* nativeLibraryDir, const char* tempPath) -> bool;
 // The vkGetInstanceProcAddr the last loadVulkan() loaded (the custom driver's, or the system loader's), for the

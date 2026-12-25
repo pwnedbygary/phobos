@@ -285,6 +285,15 @@ auto Screen::setPassthrough(bool passthrough) -> void {
   _passthrough = passthrough;
 }
 
+auto Screen::setSyncPresent(bool syncPresent) -> void {
+  if(syncPresent) {
+    // Drop any frame a previously asynchronous handoff left pending before frames go synchronous.
+    lock_guard<mutex> frameLock(_frameMutex);
+    _frame = false;
+  }
+  _syncPresent.store(syncPresent, std::memory_order_relaxed);
+}
+
 auto Screen::attach(Node::Video::Sprite sprite) -> void {
   lock_guard<recursive_mutex> lock(_mutex);
   if(std::ranges::find(_sprites, sprite) != _sprites.end()) return;
@@ -309,6 +318,18 @@ auto Screen::colors(u32 colors, std::function<n64 (n32)> color) -> void {
 
 auto Screen::frame() -> void {
   if(runAhead()) return;
+  if(_syncPresent.load(std::memory_order_relaxed)) {
+    {
+      lock_guard<recursive_mutex> lock(_mutex);
+      _inputA.swap(_inputB);
+      _frame = false;
+    }
+    // refresh() takes _mutex itself and releases it before platform->video(), so the window
+    // lock (windowMutex in the runner) is acquired without holding _mutex and no lock order
+    // cycle is introduced.
+    refresh();
+    return;
+  }
   lock_guard<recursive_mutex> lock(_mutex);
   _inputA.swap(_inputB);
   if constexpr(!ares::Video::Threaded) {

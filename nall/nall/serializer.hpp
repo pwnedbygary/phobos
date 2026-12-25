@@ -48,11 +48,24 @@ struct serializer {
   auto setReading() -> void {
     _mode = 0;
     _size = 0;
+    _source = nullptr;
+    _sourceSize = 0;
+  }
+
+  // Zero-copy reading from another serializer's buffer (the run-ahead state snapshot): the buffer stays
+  // owned by the writer serializer and must outlive the reads.
+  auto setReadingFrom(const u8* data, u32 size) -> void {
+    _mode = 0;
+    _size = 0;
+    _source = data;
+    _sourceSize = size;
   }
 
   auto setWriting() -> void {
     _mode = 1;
     _size = 0;
+    _source = nullptr;
+    _sourceSize = 0;
   }
 
   auto data() const -> const u8* {
@@ -112,6 +125,8 @@ struct serializer {
     _data = new u8[s._capacity];
     _size = s._size;
     _capacity = s._capacity;
+    _source = nullptr;
+    _sourceSize = 0;
 
     memory::copy(_data, s._data, s._capacity);
     return *this;
@@ -125,6 +140,8 @@ struct serializer {
     _data = s._data;
     _size = s._size;
     _capacity = s._capacity;
+    _source = nullptr;
+    _sourceSize = 0;
 
     s._data = nullptr;
     return *this;
@@ -155,34 +172,53 @@ struct serializer {
 private:
   template<typename T> auto integer(T& value) -> serializer& {
     enum : u32 { size = std::is_same<bool, T>::value ? 1 : sizeof(T) };
-    reserve(_size + size);
     if(writing()) {
+      reserve(_size + size);
       for(u32 n : range(size)) _data[_size++] = value >> (n << 3);
     } else if(reading()) {
       value = 0;
-      for(u32 n : range(size)) value |= (T)_data[_size++] << (n << 3);
+      if(_source) {
+        if(_size + size <= _sourceSize) {
+          for(u32 n : range(size)) value |= (T)_source[_size++] << (n << 3);
+        } else {
+          _size += size;  //truncated input: leave the field zeroed
+        }
+      } else {
+        for(u32 n : range(size)) value |= (T)_data[_size++] << (n << 3);
+      }
     }
     return *this;
   }
 
   template<typename T> auto real(T& value) -> serializer& {
     enum : u32 { size = sizeof(T) };
-    reserve(_size + size);
     //this is rather dangerous, and not cross-platform safe;
     //but there is no standardized way to export floating point values
     auto p = (u8*)&value;
     if(writing()) {
+      reserve(_size + size);
       for(u32 n : range(size)) _data[_size++] = p[n];
     } else if(reading()) {
-      for(u32 n : range(size)) p[n] = _data[_size++];
+      if(_source) {
+        if(_size + size <= _sourceSize) {
+          for(u32 n : range(size)) p[n] = _source[_size++];
+        } else {
+          _size += size;  //truncated input: leave the field zeroed
+          for(u32 n : range(size)) p[n] = 0;
+        }
+      } else {
+        for(u32 n : range(size)) p[n] = _data[_size++];
+      }
     }
     return *this;
   }
 
   bool _mode = 0;
   u8* _data = nullptr;
+  const u8* _source = nullptr;
   u32 _size = 0;
   u32 _capacity = 0;
+  u32 _sourceSize = 0;
 };
 
 }

@@ -7,8 +7,11 @@
 #include <dlfcn.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstring>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -30,7 +33,14 @@ static std::uint32_t geometryHeight = 0;
 static bool held = false;
 static bool locked = false;
 
+static std::mutex audioDeviceMutex;
 static AAudioStream* audioStream = nullptr;
+static std::atomic<bool> audioStreamOpenFlag{false};
+static std::atomic<AudioPull> audioPullFn{nullptr};
+static std::atomic<int> audioCallbackActive{0};
+static std::atomic<std::int64_t> audioCallbackUnderrunsCount{0};
+static std::atomic<std::int32_t> audioPrimeSilenceFrames{0};
+static std::atomic<bool> audioReconnectRequested{false};
 static std::int64_t lastUnderruns = 0;
 
 auto setWindow(ANativeWindow* next) -> void {
@@ -122,96 +132,172 @@ auto hintFrameRate(double rate) -> void {
   __android_log_print(ANDROID_LOG_INFO, LOG_TAG, "Window frame rate %.3f Hz requested as %.3f (%d)", rate, request, result);
 }
 
-// Prime the stopped/just-opened AAudio stream with silence before starting it.
-// Without this, resuming from pause restarts an empty stream and AAudio
-// underruns until the emulation thread catches up, which is audible as a pop.
-static auto primeAndStartAudio() -> void {
-  if (!audioStream) return;
-  // 32 bursts (~6144 frames at 48k = ~128ms): holds several frames
-  // of output and rides out short stalls without underrunning.
-  int32_t burst = AAudioStream_getFramesPerBurst(audioStream);
-  int32_t bufferFrames = burst > 0 ? burst * 32 : 6144;
-  AAudioStream_setBufferSizeInFrames(audioStream, bufferFrames);
-  std::vector<float> silence((size_t)bufferFrames * 2, 0.0f);
-  int64_t written = 0;
-  while (written < bufferFrames) {
-    int32_t n = AAudioStream_write(audioStream, silence.data() + written * 2,
-        (int32_t)(bufferFrames - written), 0);
-    if (n <= 0) break;
-    written += n;
-  }
-  AAudioStream_requestStart(audioStream);
-  // Resuming a STOPPED stream rejects pre-start writes (INVALID_STATE), leaving
-  // written == 0. Prime ~8 bursts (~32ms) right after requestStart so the first
-  // emulated frames don't underrun on unpause.
-  if (written == 0) {
-    int32_t primeFrames = burst > 0 ? burst * 8 : 1536;
-    if (primeFrames > bufferFrames) primeFrames = bufferFrames;
-    int64_t postWritten = 0;
-    while (postWritten < primeFrames) {
-      int32_t n = AAudioStream_write(audioStream, silence.data() + postWritten * 2,
-          (int32_t)(primeFrames - postWritten), 10'000'000);
-      if (n <= 0) break;
-      postWritten += n;
+// Real-time AAudio data callback: strictly lock-free and allocation-free. The runner's pull function
+// reads its single-producer/single-consumer ring buffer; a shortfall is filled with silence.
+static aaudio_data_callback_result_t audioDataCallback(AAudioStream* stream, void* userData, void* audioData, int32_t numFrames) {
+  (void)stream;
+  (void)userData;
+  audioCallbackActive.fetch_add(1, std::memory_order_acq_rel);
+  float* out = static_cast<float*>(audioData);
+  int pulled = 0;
+  if (auto pull = audioPullFn.load(std::memory_order_acquire)) pulled = pull(out, numFrames);
+  if (pulled < 0) pulled = 0;
+  if (pulled > numFrames) pulled = numFrames;
+  if (pulled < numFrames) {
+    std::memset(out + (size_t)pulled * 2, 0, (size_t)(numFrames - pulled) * 2 * sizeof(float));
+    int32_t prime = audioPrimeSilenceFrames.load(std::memory_order_relaxed);
+    if (prime > 0) {
+      audioPrimeSilenceFrames.store(prime > numFrames ? prime - numFrames : 0, std::memory_order_relaxed);
+    } else {
+      audioCallbackUnderrunsCount.fetch_add(1, std::memory_order_relaxed);
+    }
+  } else {
+    int32_t prime = audioPrimeSilenceFrames.load(std::memory_order_relaxed);
+    if (prime > 0) {
+      audioPrimeSilenceFrames.store(prime > numFrames ? prime - numFrames : 0, std::memory_order_relaxed);
     }
   }
+  audioCallbackActive.fetch_sub(1, std::memory_order_release);
+  return AAUDIO_CALLBACK_RESULT_CONTINUE;
 }
 
-auto openAudio() -> bool {
+static void audioErrorCallback(AAudioStream* stream, void* userData, aaudio_result_t error) {
+  (void)stream;
+  (void)userData;
+  __android_log_print(ANDROID_LOG_WARN, LOG_TAG, "AAudio: stream error %d; reopening", (int)error);
+  audioReconnectRequested.store(true, std::memory_order_release);
+}
+
+// Opens the low-latency shared stream with a data callback (the fast path AAudio refuses to grant
+// a blocking-write stream on the RP6). Buffer size is 2 bursts instead of the old 32.
+static auto openAudioLocked() -> bool {
   if (audioStream) return true;
-  AAudioStreamBuilder* builder;
-  AAudio_createStreamBuilder(&builder);
+  AAudioStreamBuilder* builder = nullptr;
+  if (AAudio_createStreamBuilder(&builder) != AAUDIO_OK || !builder) return false;
   AAudioStreamBuilder_setSampleRate(builder, 48000);
   AAudioStreamBuilder_setChannelCount(builder, 2);
   AAudioStreamBuilder_setFormat(builder, AAUDIO_FORMAT_PCM_FLOAT);
   AAudioStreamBuilder_setPerformanceMode(builder, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
-  AAudioStreamBuilder_openStream(builder, &audioStream);
+  AAudioStreamBuilder_setSharingMode(builder, AAUDIO_SHARING_MODE_SHARED);
+  AAudioStreamBuilder_setDataCallback(builder, audioDataCallback, nullptr);
+  AAudioStreamBuilder_setErrorCallback(builder, audioErrorCallback, nullptr);
+  AAudioStream* stream = nullptr;
+  aaudio_result_t result = AAudioStreamBuilder_openStream(builder, &stream);
   AAudioStreamBuilder_delete(builder);
-  if (!audioStream) return false;
-  primeAndStartAudio();
+  if (result != AAUDIO_OK || !stream) {
+    __android_log_print(ANDROID_LOG_WARN, LOG_TAG, "AAudio: openStream failed (%d)", (int)result);
+    return false;
+  }
+  int32_t burst = AAudioStream_getFramesPerBurst(stream);
+  int32_t capacity = AAudioStream_getBufferCapacityInFrames(stream);
+  int32_t requested = burst > 0 ? burst * 2 : 480;
+  if (capacity > 0 && requested > capacity) requested = capacity;
+  aaudio_result_t setResult = AAudioStream_setBufferSizeInFrames(stream, requested);
+  audioStream = stream;
+  audioReconnectRequested.store(false, std::memory_order_release);
+  audioStreamOpenFlag.store(true, std::memory_order_release);
+  int32_t bufferSize = AAudioStream_getBufferSizeInFrames(stream);
+  int32_t bufferCapacity = AAudioStream_getBufferCapacityInFrames(stream);
+  __android_log_print(ANDROID_LOG_INFO, LOG_TAG,
+      "AAudio: sampleRate=%d framesPerBurst=%d bufferSize=%d bufferCapacity=%d performanceMode=%d sharingMode=%d setBuffer=%d",
+      AAudioStream_getSampleRate(stream), AAudioStream_getFramesPerBurst(stream),
+      bufferSize, bufferCapacity, (int)AAudioStream_getPerformanceMode(stream),
+      (int)AAudioStream_getSharingMode(stream), (int)setResult);
+  audioPrimeSilenceFrames.store(bufferSize > 0 ? bufferSize * 2 : 1024, std::memory_order_relaxed);
+  AAudioStream_requestStart(stream);
   return true;
 }
 
-auto audioOpen() -> bool { return audioStream != nullptr; }
-
-auto writeAudio(const float* samples, int frames) -> int {
-  if (!audioStream) return -1;
-  return AAudioStream_write(audioStream, samples, frames, 20'000'000);
-}
-
-// Only requestStart if not already starting/started — calling it on an
-// already-starting stream returns -895 and can desync the clock.
-auto pauseAudio(bool paused) -> void {
+// Stops the stream and waits (bounded) for AAudio to reach a stopped state with no callback in
+// flight, so the runner can safely clear its ring buffer and closeAudio can close cleanly.
+static auto stopAudioLocked(int timeoutMs = 300) -> void {
   if (!audioStream) return;
-  if (paused) {
+  aaudio_stream_state_t state = AAudioStream_getState(audioStream);
+  if (state == AAUDIO_STREAM_STATE_STARTING || state == AAUDIO_STREAM_STATE_STARTED) {
     AAudioStream_requestStop(audioStream);
-  } else {
-    aaudio_stream_state_t state = AAudioStream_getState(audioStream);
-    if (state != AAUDIO_STREAM_STATE_STARTING && state != AAUDIO_STREAM_STATE_STARTED) {
-      primeAndStartAudio();
-    }
   }
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+  while (std::chrono::steady_clock::now() < deadline) {
+    state = AAudioStream_getState(audioStream);
+    bool terminal = state == AAUDIO_STREAM_STATE_STOPPED
+        || state == AAUDIO_STREAM_STATE_DISCONNECTED
+        || state == AAUDIO_STREAM_STATE_CLOSED
+        || state == AAUDIO_STREAM_STATE_UNINITIALIZED;
+    if (terminal && audioCallbackActive.load(std::memory_order_acquire) == 0) return;
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  __android_log_print(ANDROID_LOG_WARN, LOG_TAG, "AAudio: stop timed out (state=%d active=%d)",
+      (int)state, audioCallbackActive.load(std::memory_order_acquire));
 }
 
-// After close(), AAudio's internal DefaultDispatch thread is still winding
-// down asynchronously; wait for its state to reach a terminal state so
-// the next load's open() can't race a live dispatch thread (the SIGSEGV
-// 0x80 on a fresh load after a quit).
-auto closeAudio() -> void {
+// Starting a stopped/just-opened callback stream needs no pre-start writes (which a STOPPED stream
+// would reject): AAudio invokes the data callback and the callback emits silence until samples arrive.
+static auto startAudioLocked() -> void {
+  if (!audioStream) return;
+  aaudio_stream_state_t state = AAudioStream_getState(audioStream);
+  if (state == AAUDIO_STREAM_STATE_STARTING || state == AAUDIO_STREAM_STATE_STARTED) return;
+  int32_t bufferSize = AAudioStream_getBufferSizeInFrames(audioStream);
+  audioPrimeSilenceFrames.store(bufferSize > 0 ? bufferSize * 2 : 1024, std::memory_order_relaxed);
+  AAudioStream_requestStart(audioStream);
+}
+
+static auto closeAudioLocked() -> void {
   if (!audioStream) return;
   AAudioStream* oldStream = audioStream;
-  AAudioStream_requestStop(oldStream);
+  stopAudioLocked(600);
   AAudioStream_close(oldStream);
   audioStream = nullptr;
-  constexpr int kMaxWaitMs = 300;
-  for (int i = 0; i < kMaxWaitMs; i += 10) {
-    aaudio_stream_state_t st = AAudioStream_getState(oldStream);
-    if (st == AAUDIO_STREAM_STATE_UNINITIALIZED || st == AAUDIO_STREAM_STATE_CLOSED) break;
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  audioStreamOpenFlag.store(false, std::memory_order_release);
+  audioReconnectRequested.store(false, std::memory_order_relaxed);
+  // After close(), wait briefly for AAudio's internal dispatch thread to wind down without
+  // dereferencing the freed stream pointer.
+  std::this_thread::sleep_for(std::chrono::milliseconds(30));
+}
+
+auto openAudio() -> bool {
+  std::lock_guard<std::mutex> lock(audioDeviceMutex);
+  return openAudioLocked();
+}
+
+auto audioOpen() -> bool { return audioStreamOpenFlag.load(std::memory_order_acquire); }
+
+auto setAudioPull(AudioPull pull) -> void { audioPullFn.store(pull, std::memory_order_release); }
+auto audioCallbackDriven() -> bool { return true; }
+auto audioCallbackUnderruns() -> std::int64_t {
+  return audioCallbackUnderrunsCount.load(std::memory_order_relaxed);
+}
+
+auto audioPoll() -> void {
+  if (!audioReconnectRequested.exchange(false, std::memory_order_acq_rel)) return;
+  std::lock_guard<std::mutex> lock(audioDeviceMutex);
+  __android_log_print(ANDROID_LOG_INFO, LOG_TAG, "AAudio: reopening after stream error");
+  closeAudioLocked();
+  if (!openAudioLocked()) {
+    __android_log_print(ANDROID_LOG_WARN, LOG_TAG, "AAudio: reopen failed");
   }
+}
+
+auto writeAudio(const float* samples, int frames) -> int {
+  // Callback-driven on Android; the runner never calls writeAudio here.
+  (void)samples;
+  (void)frames;
+  return -1;
+}
+
+auto pauseAudio(bool paused) -> void {
+  std::lock_guard<std::mutex> lock(audioDeviceMutex);
+  if (!audioStream) return;
+  if (paused) stopAudioLocked();
+  else startAudioLocked();
+}
+
+auto closeAudio() -> void {
+  std::lock_guard<std::mutex> lock(audioDeviceMutex);
+  closeAudioLocked();
 }
 
 auto audioUnderruns() -> std::int64_t {
+  std::lock_guard<std::mutex> lock(audioDeviceMutex);
   if (audioStream) {
     int64_t count = AAudioStream_getXRunCount(audioStream);
     if (count >= 0) lastUnderruns = count;

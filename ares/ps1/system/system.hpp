@@ -23,7 +23,14 @@ struct System {
 
   //serialization.cpp
   auto serialize(bool synchronize = true) -> serializer;
+  // Writes the same state as serialize() into an existing serializer, so run-ahead can reuse one
+  // buffer without a per-frame allocation. The caller puts [s] in writing mode first
+  // (serializer::setWriting()).
+  auto serializeInto(serializer& s, bool synchronize = true) -> void;
   auto unserialize(serializer&) -> bool;
+  // Run-ahead restores its own mid-run snapshot every frame and keeps the compiled-code cache
+  // instead of dropping it on every restore; full save-state loads still reset the recompiler.
+  bool preserveRecompilerCacheOnUnserialize = false;
 
 private:
   struct Information {

@@ -5,6 +5,7 @@
 
 #include "context.hpp"
 
+#include <atomic>
 #include <cstdlib>
 #include <mutex>
 #include <string>
@@ -23,7 +24,7 @@ static std::uint32_t presentedHeight = 0;
 static std::uint64_t presentedSerial = 0;
 
 static SDL_AudioStream* audioStream = nullptr;
-static std::int64_t underruns = 0;
+static std::atomic<std::int64_t> underruns{0};
 // Like Android's AAudio buffer, writeAudio() waits while the device holds this much (64 ms).
 static constexpr int audioQueueLimit = 3072 * 2 * (int)sizeof(float);
 
@@ -88,7 +89,7 @@ auto writeAudio(const float* samples, int frames) -> int {
     SDL_Delay(1);
     queued = SDL_GetAudioStreamQueued(audioStream);
   }
-  if (queued == 0) underruns++;
+  if (queued == 0) underruns.fetch_add(1, std::memory_order_relaxed);
   if (!SDL_PutAudioStreamData(audioStream, samples, frames * 2 * (int)sizeof(float))) return -1;
   return frames;
 }
@@ -112,7 +113,12 @@ auto closeAudio() -> void {
   audioStream = nullptr;
 }
 
-auto audioUnderruns() -> std::int64_t { return underruns; }
+auto audioUnderruns() -> std::int64_t { return underruns.load(std::memory_order_relaxed); }
+
+auto setAudioPull(AudioPull) -> void {}
+auto audioCallbackDriven() -> bool { return false; }
+auto audioPoll() -> void {}
+auto audioCallbackUnderruns() -> std::int64_t { return 0; }
 
 #if defined(__APPLE__)
 // macOS has no Vulkan loader: Phobos.app carries MoltenVK in Contents/Frameworks.

@@ -249,6 +249,8 @@ data class EmulatorSettings(
     val n64Upscale: Int = 1,
     val n64Recompiler: Boolean = true,
     val ps1Recompiler: Boolean = true,
+    /** PlayStation Run-Ahead: 0 off, 1 or 2 look-ahead frames. Default off. */
+    val ps1RunAhead: Int = 0,
     val skipBootRom: Boolean = false,
     val customDriverPath: String = "",
     val driverUpdateNotifications: Boolean = true,
@@ -439,6 +441,7 @@ class SettingsStore(private val dataStore: DataStore<Preferences>) {
         val N64_UPSCALE = intPreferencesKey("n64_upscale")
         val N64_RECOMPILER = booleanPreferencesKey("n64_recompiler")
         val PS1_RECOMPILER = booleanPreferencesKey("ps1_recompiler")
+        val PS1_RUN_AHEAD = intPreferencesKey("ps1_run_ahead")
         val SKIP_BOOT_ROM = booleanPreferencesKey("skip_boot_rom")
         val CUSTOM_DRIVER_PATH = stringPreferencesKey("custom_driver_path")
         val DRIVER_UPDATE_NOTIFICATIONS = booleanPreferencesKey("driver_update_notifications")
@@ -686,6 +689,7 @@ class SettingsStore(private val dataStore: DataStore<Preferences>) {
             n64Upscale = safeGet(N64_UPSCALE, 1),
             n64Recompiler = safeGet(N64_RECOMPILER, true),
             ps1Recompiler = safeGet(PS1_RECOMPILER, true),
+            ps1RunAhead = safeGet(PS1_RUN_AHEAD, 0).coerceIn(0, 2),
             skipBootRom = safeGet(SKIP_BOOT_ROM, false),
             customDriverPath = safeGetString(CUSTOM_DRIVER_PATH, ""),
             driverUpdateNotifications = safeGet(DRIVER_UPDATE_NOTIFICATIONS, true),
@@ -955,6 +959,7 @@ class SettingsStore(private val dataStore: DataStore<Preferences>) {
     suspend fun setN64Upscale(factor: Int) = dataStore.edit { it[N64_UPSCALE] = factor }
     suspend fun setN64Recompiler(enabled: Boolean) = dataStore.edit { it[N64_RECOMPILER] = enabled }
     suspend fun setPs1Recompiler(enabled: Boolean) = dataStore.edit { it[PS1_RECOMPILER] = enabled }
+    suspend fun setPs1RunAhead(frames: Int) = dataStore.edit { it[PS1_RUN_AHEAD] = frames.coerceIn(0, 2) }
     suspend fun setSkipBootRom(enabled: Boolean) = dataStore.edit { it[SKIP_BOOT_ROM] = enabled }
     suspend fun setCustomDriverPath(path: String) = dataStore.edit { it[CUSTOM_DRIVER_PATH] = path }
     suspend fun setDriverUpdateNotifications(enabled: Boolean) = dataStore.edit { it[DRIVER_UPDATE_NOTIFICATIONS] = enabled }

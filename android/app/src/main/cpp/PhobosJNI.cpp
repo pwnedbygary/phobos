@@ -359,6 +359,11 @@ Java_com_phobos_emulator_PhobosCore_setPs1Recompiler(JNIEnv* env, jobject, jbool
 }
 
 extern "C" JNIEXPORT void JNICALL
+Java_com_phobos_emulator_PhobosCore_setPs1RunAhead(JNIEnv* env, jobject, jint frames) {
+    ares::setPs1RunAhead((s32)frames);
+}
+
+extern "C" JNIEXPORT void JNICALL
 Java_com_phobos_emulator_PhobosCore_setLogLevel(JNIEnv* env, jobject, jint level) {
     ares::setLogLevel((s32)level);
 }

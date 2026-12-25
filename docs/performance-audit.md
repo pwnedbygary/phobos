@@ -202,6 +202,7 @@ accuracy-first goal (found 2026-09-29; the owner's decision):
 | SNES coprocessors | The SA-1, SuperFX, DSPs and the other cartridge chips synchronize with the S-CPU once per scanline and on bus access, not after every CPU step | `PROFILE_PERFORMANCE` in the root `CMakeLists.txt`; `ares/sfc/cpu/timing.cpp` |
 | PC Engine audio | The PSG's output is taken every 64 clocks (about 56 kHz) instead of every clock; its internal state still advances exactly | `PROFILE_PERFORMANCE`; `ares/pce/psg/psg.cpp` |
 | GBA video, WonderSwan video and audio | ares's Pixel Accuracy option is left off, so they render by scanline | `ares/gba/system/system.cpp`, `ares/ws/system/system.cpp`; Phobos never sets the option |
+| PS1 input latency | Opt-in Run-Ahead (0/1/2 look-ahead frames, **default Off**) simulates ahead and presents the future frame while audio stays real-time; best with CPU Recompiler on | PlayStation Settings → Run-Ahead; `PhobosRunner.cpp` |
 
 The Mega Drive and PC Engine keep ares's accurate VDPs (the Mega Drive's performance VDP is
 compiled out; the PC Engine sets `vdp.setAccurate(true)`). All four gaps were measured on the
@@ -270,11 +271,11 @@ PSP items in [PSP: current performance state](#psp-current-performance-state).
   (about 2.7 MB at 640×480), but they are filled only at power-on: memory, not time.
 - The multi-stream mixer counts each frame twice, halving its per-call cap to 4,096 frames;
   harmless, to fix when the code is next touched.
-- Already efficient: the audio ring and thread, the stream registry cache, the bind-once pad
-  cache, deadline pacing, NEON pixel conversion, the threaded `Screen`, the PS1 GPU's render
-  thread and lookup tables, the PS1 CPU's 1,024-cycle sync batching and GTE divide table, the
-  Mega Drive's sprite cache and slot schedule, the GBA's linear background latch, and the SNES
-  DSP's schedule.
+- Already efficient: the lock-free audio ring (Android callback / desktop audio thread), the
+  stream registry cache, the bind-once pad cache, deadline pacing, NEON pixel conversion, the
+  threaded `Screen` (PS1 optionally synchronous), the PS1 GPU's render thread and lookup tables,
+  the PS1 CPU's 1,024-cycle sync batching and GTE divide table, the Mega Drive's sprite cache and
+  slot schedule, the GBA's linear background latch, and the SNES DSP's schedule.
 
 ## Out of bounds
 
@@ -378,11 +379,11 @@ toggle (`debug.phobos.ps1.recompiler=off|on` override).
 
 Branch `fix/ps1-reset-memcard-latency` (`PhobosRunner.cpp`, Kotlin UI; no `ares/ps1` change) was
 RP6-checked on build `76d89978f` (`versionCode 216401`). The follow-up branch
-`fix/cdrom-chd-on-demand` (`nall/nall/vfs/cdrom.hpp`, `nall/nall/decode/chd.hpp`, tests,
-uncommitted) fixes the CHD preload stall those logs pinned; no new-build performance claim until
-RP6 validation.
+`fix/cdrom-chd-on-demand` (`nall/nall/vfs/cdrom.hpp`, `nall/nall/decode/chd.hpp`, tests) was then
+**RP6-validated at `0fc4c4e57` (`versionCode 216402`)**: the CHD preload stall below is gone and
+the follow-up build is the new PS1 boot baseline.
 
-- **Live RP6 proof (MGS CHD cold boot):** with `debug.phobos.ps1.stats=1`,
+- **Live RP6 proof (old build, MGS CHD cold boot):** with `debug.phobos.ps1.stats=1`,
   `ps1Recompiler=off`, `bench.ff=1`, *Metal Gear Solid [Disc 1].chd* on microSD:
   `00:18:38.560` `MIA: Successfully loaded medium .../Metal Gear Solid [Disc 1].chd`;
   `00:18:44.321` `Saves: wrote PS1 memory card 1` (thread 19381);
@@ -394,6 +395,13 @@ RP6 validation.
   confirms the async memcard writer was off the emulation thread, and the 19.0 s cold boot
   matches `loadChd()` sequentially decompressing the whole 387 MB CHD on its helper thread while
   `wait(offset)` blocked the emulation thread on the requested early high-LBA sector.
+- **RP6 validation of `0fc4c4e57` (`versionCode 216402`, MGS Disc 1 cold boot, 387 MB `.chd` on
+  microSD, Interpreter FF):** **0 `PS1 Stall:` lines** (was 4.32 + 8.72 = 13.04 s), **0 audio
+  xruns** (was 2), Konami logo at **~6 s** (was ~19 s), **473–499 MB RAM** (was 1,158 MB,
+  −685 MB), **181–194 FPS** (interp) / **215–392 FPS** (JIT; `Konami` at `t=6s` at `291.1 FPS`,
+  `Alaska - Bering Sea` at `t=11s` at `250.5 FPS`). **Ape Escape** (CHD, JIT FF): 0 stalls,
+  **437.6 FPS peak**, **462–471 MB RAM**, crisp visuals. All `debug.phobos.*` properties were
+  cleared afterwards, Carousel restored, saves preserved.
 - **Reset System and CPU Recompiler:** `resetRequestedAtomic` applies `ps1RecompilerSetting`
   (honoring `debug.phobos.ps1.recompiler` on Android) through
   `PlayStation::option("Recompiler", ...)` before `power(true)`; RP6 Reset System `OFF→ON→OFF`
@@ -412,15 +420,18 @@ RP6 validation.
   period; disabled for other cores, fast-forward, slow motion, load boost, pause, reset, and
   the 3-frame warmup. On RP6 *Ape Escape* (60 Hz, `ps1FrameDelayMarginUs=1500`) JIT logged
   `Over20ms=0` (16.8–19.8 ms) while interpreter logged `Over20ms=2..9` (`LongestFrame=23.7–24.5
-  ms`, `xruns+0`, `avg=25%`); `PhobosRunner.cpp` left untouched pending clearer evidence.
+  ms`, `xruns+0`, `avg=25%`); the follow-up branch below makes the margin adaptive
+  (`[1500, 4500] us`) and fixes the first-delayed-frame metric artifact.
 - **Audio:** `AudioDiag` uses `audioRingFill` (fixing an unsynchronized read of `audioRingSize`)
   and prints `avg` from `audioSmoothedFill`. RP6 reported `avg=25%` with zero play xruns.
   `ring=6420/12000 (54%)` is the post-write phase high point of the drain/write sawtooth;
   `trim=-0.022%` corresponds to the controller's smoothed fill ≈26% around its 25% target
-  (≈31.25 ms of a 125 ms ring). No target/ring reduction: 31.25 ms covers a 16.67 ms late frame
-  with ~14.5 ms margin.
-- **Video:** `ares::Video::Threaded` left unchanged: the Screen thread handoff is non-blocking;
-  disabling it would make the emulation thread wait on `ANativeWindow` for all cores.
+  (≈31.25 ms of a 125 ms ring). The follow-up branch below replaces the AAudio write path and
+  ring/target (lock-free 64 ms ring, 1/3 target ≈21 ms, AAudio callback 2 bursts); RP6 latency
+  measurement pending.
+- **Video:** `ares::Video::Threaded` stayed the default for all cores in this build; the follow-up
+  branch adds a per-Screen opt-in synchronous path for PlayStation only (`debug.phobos.ps1.sync_video`
+  A/B), RP6 validation pending.
 - **CD-ROM root cause and fix:** synchronous card FUSE writes are backgrounded;
   `nall::vfs::cdrom` now serializes `_cancelled`/`_loadOffset` under `_mutex` with a
   condition-variable predicate (eliminating the ARM64 lost wakeup in the old relaxed
@@ -438,8 +449,48 @@ RP6 validation.
   across 105 suites; `:app:assembleModernRelease` `app-modern-release.apk` 41,426,948 bytes,
   SHA-256 `c4120b97561dac40b2cbcaf2a572b548dd73b2f7e01358f9289d2b09b498ed31`, versionCode
   `216401`, versionName `2.4.0-690-g76d89978f`, `libphobos_android.so` BuildID
-  `eaf7e5507d89aefa0723584570aa8f68bc8a68ec`. RP6 validation of `fix/cdrom-chd-on-demand` and
-  exact re-measurements remain owed.
+  `eaf7e5507d89aefa0723584570aa8f68bc8a68ec`. This branch was subsequently RP6-validated at
+  `0fc4c4e57` (`versionCode 216402`), recorded above.
+
+### 2026-12-25 PS1 input/audio latency, sync present and Run-Ahead (branch `perf/ps1-input-audio-latency`)
+
+Work on top of `0fc4c4e57`; all changes uncommitted for independent review and RP6 validation.
+No device latency claim yet: the observations below are host tests and the design target is
+Android AAudio callback latency ~20–35 ms (old path ~160 ms: 128 ms 32-burst buffer + ~31 ms ring
+cushion) and PS1 Run-Ahead input latency reduced by 1–2 frames; RP6 A/B pending.
+
+- **AAudio callback + lock-free ring:** `PhobosHostAndroid.cpp` opens a `SHARED`,
+  `PERFORMANCE_MODE_LOW_LATENCY` stream with real-time data/error callbacks (fixes the observed
+  `AUDIO_OUTPUT_FLAG_FAST denied ... TRANSFER_SYNC` warning), 2-burst buffer instead of 32, logs
+  actual `sampleRate`/`framesPerBurst`/`bufferSize`/`bufferCapacity`/`performanceMode`/`sharingMode`,
+  and reopens on error via `audioPoll()`. `PhobosRunner.cpp` uses an atomic single-producer/
+  single-consumer ring (64 ms capacity, 1/3 target ≈21 ms, overwrite oldest on lap) that the
+  callback drains lock-free/allocation-free (silence on shortfall, callback underrun count,
+  priming window); `AudioDiag` logs `ring`, `avg`, `xruns`, `cbUnderruns`, `trim`. Pause/unload
+  stop and wait out the callback before clearing the ring; next load restarts lazily; desktop
+  SDL keeps its `writeAudio()` thread path.
+- **Sync present + adaptive delay:** per-Screen `setSyncPresent` (default false) lets PlayStation
+  present synchronously on the emulation thread (default ON, `debug.phobos.ps1.sync_video=0`
+  disables) without holding Screen `_mutex` across `platform->video()` or creating a
+  `windowMutex` lock cycle. PS1 frame-delay margin adapts `[1500, 4500] us` from sleep overshoot
+  and run-cost excess; the warmup-to-delay interval artifact is skipped; `PS1 Loop Stats` logs
+  avg `frameDelayUs`, avg `runUs`, `marginUs`, and run-ahead `serializeUs`/`unserializeUs`.
+- **Run-Ahead:** PS1-only 0/1/2 (default Off) with real frame audio once, N look-ahead frames
+  with audio suppressed at the stream level (`runAheadAudio`), last look-ahead frame presented,
+  reusable non-synchronizing snapshot restored through a zero-copy reader; JIT cache preserved
+  unless look-ahead emitted/recycled blocks; GPU serialize synchronizes the renderer and guards
+  VRAM with `vram.mutex` while keeping its worker thread; memory-card check runs after restore.
+  UI: PlayStation Settings `Run-Ahead` dropdown; live `setPs1RunAhead`; Android
+  `debug.phobos.ps1.runahead` override.
+- **Checks:** new `tests/ps1-runahead` 88 checks pass (JIT/interpreter × 1/2 frames: semantic
+  state, exact audio sequence and one presentation per real frame from a shared base snapshot);
+  host timing serialize ~2.8–3.1 ms and unserialize ~3.1–3.2 ms per snapshot (x86-64 host;
+  not device). Desktop `ctest`: 11 passed + `sgb-owner-files` skipped; Android JVM 838/838 across
+  106 suites (`Ps1RunAheadSettingsTest` 5/5). Modern release APK on this uncommitted tree over
+  `0fc4c4e57`: `app-modern-release.apk` 41,395,201 bytes, SHA-256
+  `97fafd13de4c2517327a62269baaa8d87118dd0185ff6f642ca20ff7421b76a8`, versionCode `216402`,
+  versionName `2.4.0-691-g0fc4c4e57`, `libphobos_android.so` BuildID
+  `cca526024dc7f6d2bee6bb2354ffbf7356f671f3`; RP6 validation pending.
 
 ### 2026-12-24 Task 64: PS1 GPU Tier 1a and Tier 1b
 
