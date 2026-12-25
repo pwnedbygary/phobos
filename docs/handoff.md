@@ -61,30 +61,44 @@ Standing notes:
   pages (Carousel/Grid/Shelf/Tower), the settings hub, style effects trimmed to None/Retrowave/
   Pixel art/XMB waves, 13 themes (Phobos the default), animated backdrops, screensaver, intro,
   box art from libretro's thumbnail server, game records, Continue Playing and Favorites rows.
-  The performance HUD reports the live renderer resolution and real metrics.
+  The stray Cartouche plinth-shadow dot above platform titles was removed (2026-12-23). The
+  performance HUD reports the live renderer resolution and real metrics.
 - **Input:** the full hotkey system (Android and desktop: combos, up to three bindings per
   action, per-console and per-game levels), the touch-controls overhaul (per-family layouts,
   multi-touch engine, layout editor), and frontend launch support (ES-DE, Daijisho, Argosy —
   [frontends.md](frontends.md)).
 - **Desktop:** a Linux AppImage, a universal macOS app and a Windows `Phobos.exe` running the
   same cores (SDL 3), packaged by CI for every pull request and on `master`.
-- **CI:** Android Build (both flavors' release APKs and both flavors' JVM unit tests), Desktop
-  Build (three platforms plus `ctest`), PSP Core Tests, PSP Shaders (glslang 16.6.0 pinned), and
-  the N64 rasterizer, NGCD, RSP NEON and GE-profile workflows. A nightly pre-release publishes on
-  every push to `master`; tagged releases carry the desktop packages; the app updates itself from
-  GitHub (Settings → About).
+- **CI:** Android Build (both flavors' release APKs and the modern flavor's JVM unit tests —
+  legacy and modern share Kotlin sources; GlassContrastTest is ~23× faster, with new
+  EmulationSettingsTest and GameUiLogicTest coverage), Desktop Build (three platforms plus
+  `ctest`), PSP Core Tests, PSP Shaders (glslang 16.6.0 pinned), and the N64 rasterizer, NGCD,
+  RSP NEON and GE-profile workflows. A nightly pre-release publishes on every push to `master`;
+  tagged releases carry the desktop packages; the app updates itself from GitHub (Settings → About).
+
+## PSP Vulkan transform/fog cache and projective `q <= 0` fix (2026-12-24)
+
+From the *007: From Russia with Love* GE/Vulkan audit (see [psp-gpu-renderers.md](psp-gpu-renderers.md)):
+
+- **Fixes:** fast mode's `GPU::transformed()` compares PRIM-owned `weights`, `textureWidth`,
+  `textureHeight` and `vertexColor` against the kept `Transform` (set after `transformKept()`
+  without bumping the serial, reusing stale `Transformed` blocks); `GPU::kept()` compares
+  `depthRange` and `fog`; `draw.frag`/`shaders.hpp` hold coordinates at `HeldCoordinate` for
+  projective `q <= 0`/NaN (3D sprites' separate GPU path unchanged, noted in
+  `psp-gpu-renderers.md`); boxed suspect textures re-watch full-source boxes.
+- **Checks:** five new `tests/psp/gpu.cpp` groups (transform field switches, `FOG_ENABLE` and
+  3D→2D `depthRange` toggles, `q = -1, 0` sampling) fail before and pass after; full
+  `tests/psp/run-tests.sh` 686/686; shader check clean (`glslang 16.6.0`, 18 modules valid).
 
 ## PS1 GPU Milestone 0, Tier 1a and Tier 1b (2026-12-24)
 
 The PS1 software GPU gained a golden parity harness, gated statistics and Tier 1 rasterizer/scanout
 optimizations (`ares/ps1/gpu`, `ares/ps1/dma/dma.cpp`, `tests/ps1-gpu`).
 
-- **Golden harness and stats:** deterministic CPU→VRAM uploads, VRAM↔VRAM/CPU copies, fills,
-  primitives, scanout, save-state round trips, DMA `canSkipWait` and threaded stress cases cover
-  the GPU; 63 baseline golden hashes captured from the unmodified GPU stay byte-identical.
-  `PHOBOS_PS1_GPU_STATS=1` (Android property `debug.phobos.ps1.gpustats`, which also redirects
-  core stderr into logcat; disabled loads clear the env) reports finish/sync wait and loop
-  counters, silent when off.
+- **Golden harness and stats:** deterministic uploads/copies/fills/primitives/scanout,
+  save-state round trips, DMA `canSkipWait` and threaded stress cover the GPU; 63 baseline goldens
+  stay byte-identical. `PHOBOS_PS1_GPU_STATS=1` (Android `debug.phobos.ps1.gpustats`, also
+  redirecting core stderr; disabled loads clear the env) reports wait/loop counters, silent off.
 - **Tier 1a:** hybrid bounded-spin + `std::atomic::wait` renderer synchronize, per-primitive draw
   completion, exact chunked `stepFill`, deferred render snapshots, hoisted invariants and
   single-channel DMA fast path; renderer queue 4096 with backpressure. Host microbenchmark: 200
@@ -145,19 +159,15 @@ GBA/Mega CD 2.13×; PS1 *Metal Gear Solid* ≈3× steady). Full methodology and 
   system keeps ≥1.81× headroom accurate. SNES save states made with the scanline PPU are
   rejected while Pixel Accuracy is ON (`ares/sfc/system/serialization.cpp` records
   `ppu.accurate`); turn the setting off, reload the game, then load the state.
-- **`PROFILE_PERFORMANCE` vs `PROFILE_ACCURACY`:** `PROFILE_PERFORMANCE` stays the default
-  compile profile; `-Pphobos.profileAccuracy=ON` is available for the PC Engine and SNES
-  coprocessor accurate paths. Measured compile-time cost: PC Engine −25.4% (271.9→202.7),
-  PC Engine CD −33.4% (146.0→97.3; 1.62× headroom, the sweep's tightest); SNES 0.0% on a
-  no-coprocessor game (coprocessor ROMs unmeasured). `PHOBOS_PROFILE_ACCURACY` is always one
-  of the two profiles (the PCE PSG deadlocks with neither).
+- **`PROFILE_PERFORMANCE` vs `PROFILE_ACCURACY`:** `PROFILE_PERFORMANCE` stays default;
+  `-Pphobos.profileAccuracy=ON` opts into the accurate PCE and SNES coprocessor paths. Cost:
+  PCE −25.4% (271.9→202.7), PCE CD −33.4% (146.0→97.3; 1.62× headroom), SNES 0.0% without
+  coprocessor (special-chip ROMs unmeasured). `PHOBOS_PROFILE_ACCURACY` is always defined.
 - **Benchmark overrides:** `debug.phobos.bench.ff` latches uncapped fast-forward per session;
   `debug.phobos.accuracy.{sfc_ppu,gba_px,ws_px}` override per load ("1"/"on"/"true" forces
   on, "off"/"false" forces off, unset/""/"0" defers to the setting).
-- **Limits and follow-ups:** one representative ROM per system (Arcade unsupported, ZX
-  Spectrum folder empty, SNES special-chip ROMs unmeasured); the sweep surfaced the GBA
-  S3511A RTC October-rollover out-of-bounds read and PSP *007: From Russia with Love*
-  texture flickering/warping.
+- **Limits:** one ROM per system (Arcade unsupported, ZX folder empty, SNES special-chip ROMs
+  unmeasured); the sweep surfaced the GBA RTC and PSP *007* bugs, both since fixed.
 
 ## GBA S-3511A RTC rollover fix — 2026-12-23
 
@@ -176,10 +186,9 @@ January–September by one month and reading out of bounds for October–Decembe
   (`isValidDateTime()`) and re-seeds a corrupted clock to host time without touching
   `save.flash`; saves claiming more than 27 years (WonderSwan: 31) are re-seeded instead of
   spinning ~2^64 ticks.
-- **Tests:** new `tests/s3511a-rtc` host suite (ASan+UBSan, wired under
-  `PHOBOS_DESKTOP_TESTS` as `s3511a-rtc`): full-year month boundaries, leap-year traps,
-  `0x99 -> 0x00` rollover, 12-hour advance, the corrupted 18-byte save, invalid fields,
-  69-day catch-up, bounded absurd timestamps and the WonderSwan copy.
+- **Tests:** new `tests/s3511a-rtc` host suite (ASan+UBSan, `PHOBOS_DESKTOP_TESTS` target
+  `s3511a-rtc`): month boundaries, leap-year traps, rollover, 12-hour advance, corrupted save,
+  invalid fields, 69-day catch-up, bounded timestamps and the WonderSwan copy.
 
 ## True two-frame interframe blending fix — 2026-12-23
 
@@ -203,6 +212,7 @@ translucent once both pixels had alpha `0xff`.
 
 | Date | Milestone |
 |---|---|
+| 2026-12-24 | PSP Vulkan: fast-mode `Transform` field guard, kept `fog`/`depthRange`, projective `q <= 0` held coordinates; `tests/psp` 686 groups |
 | 2026-12-24 | PS1 GPU Tier 1a/1b: golden parity harness (63 baseline goldens intact), gated `debug.phobos.ps1.gpustats`, specialized rasterizer and NEON scanout; `ps1-gpu` 5,310 checks, host 1.7–6.4× |
 | 2026-12-24 | PS1 R3000A SLJIT recompiler: default-ON PS1-only CPU Recompiler toggle, 162/162 parity checks, `CodeMemory` 64 MiB; RP6 A/B +37.3% (*Ape Escape*) / +84.1% (*Metal Gear Solid*) median |
 | 2026-12-23 | True two-frame interframe blending fix (previous-frame history, carry-free SWAR average, alpha preserved) plus `video-screen` host suite |
@@ -243,8 +253,9 @@ open items:
 - **GBA S3511A RTC October rollover:** fixed 2026-12-23 (BCD month decode, BCD leap-year,
   year wrap, 12-hour advance, corrupted-save self-heal and bounded catch-up; WonderSwan copy
   too; `s3511a-rtc` host suite).
-- **PSP *007: From Russia with Love* texture flickering/warping:** observed in the sweep;
-  rendering defect, not performance.
+- **PSP *007: From Russia with Love* texture flickering/warping:** fixed 2026-12-24 (fast-mode
+  transform field guard, `fog`/`depthRange` in kept pixel state, projective `q <= 0` held
+  coordinates, full-source boxed texture re-watch).
 - **Deferred tasks:** 13c (several controllers at once), 14/15/18/19 (responsive UI,
   polish/shader menu, video options, UI coloration), 51 (ZX multi-tape swap, multi-file ZIP
   picker), 59 (write-through dcache bypass, parked high-risk), 60 (per-game hash overrides), 61
@@ -266,16 +277,17 @@ open items:
 
 ## Build, test and device workflow notes
 
-- **Android:** `cd android && ./gradlew assembleDebug` (or `assembleRelease`); both flavors'
-  JVM unit tests: `./gradlew :app:testLegacyDebugUnitTest :app:testModernDebugUnitTest
-  --continue` — CI runs the same on every pull request, master push and tag. The Replit wrapper
+- **Android:** `cd android && ./gradlew assembleDebug` (or `assembleRelease`); JVM unit tests:
+  `./gradlew :app:testModernDebugUnitTest` — CI runs this on every pull request, master push and
+  tag (legacy and modern share Kotlin sources). The Replit wrapper
   `bash scripts/build-replit.sh <task>` sets that environment's SDK/JDK paths.
 - **Desktop:** `cmake --preset linux-x64 && cmake --build build/linux-x64 && ctest --test-dir
   build/linux-x64 --output-on-failure` (presets: `linux-x64`, `windows-x64`,
   `windows-x64-cross`, `macos-universal`).
 - **Host suites:** `tests/allegrex/run-tests.sh` and `tests/psp/run-tests.sh`, plus the `ctest`
   suites under `tests/` (Neo Geo CD, RSP VU/NEON, RSP recompiler, GBC boot ROM, SGB scheduler,
-  intro, desktop). A host suite is never device evidence.
+  intro, desktop; `PHOBOS_DESKTOP_TESTS` adds `s3511a-rtc`, `ps1-recompiler`, `ps1-gpu` and
+  `video-screen`). A host suite is never device evidence.
 - **FFmpeg** (the PSP's ATRAC3/MP3/H.264 decoders) is built by `thirdparty/ffmpeg/build.sh`;
   offline, put `ffmpeg-9.0.2.tar.xz` in `.cache/ffmpeg` or build with `-Pphobos.ffmpeg=OFF`
   (Android) / `-DPHOBOS_FFMPEG=OFF` (desktop), which drops the PSP's music and movies.

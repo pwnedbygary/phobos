@@ -1025,6 +1025,325 @@ static auto gpuKeptInputs() -> void {
   }
 }
 
+//A 64x48 8888 frame buffer seen through an orthographic camera: model x in [-2, 2] maps to pixels 0..64 and y in
+//[-2, 2] to rows 48..0 at z -2, with triangle edges on pixel boundaries (so fast mode's GPU coverage is the GE's).
+//A background sprite clears it black, and textures are unclamped, nearest, replace.
+static auto meshScene(System& s) -> void {
+  auto f24 = [](float value) { return bitsOf(value) >> 8; };
+  auto& c = s.ge.commands;
+  prepare(s, 0, 3);
+  c[GE::ClearMode] = 1 | 7 << 8;
+  sprite(s, {{{0, 0, 0, 0}, {0, 0, 64, 48}}, 0xff00'0000});
+  c[GE::ClearMode] = 0;
+  c[GE::TextureMappingEnable] = 0, c[GE::FogEnable] = 0, c[GE::LightingEnable] = 0, c[GE::LightMode] = 0;
+  c[GE::AlphaBlendEnable] = 0, c[GE::DitherEnable] = 0, c[GE::LogicOpEnable] = 0, c[GE::MaskColor] = 0;
+  c[GE::MaskAlpha] = 0, c[GE::DepthTestEnable] = 0, c[GE::DepthMask] = 0, c[GE::StencilTestEnable] = 0;
+  c[GE::CullFaceEnable] = 0, c[GE::ShadeMode] = 1, c[GE::MinZ] = 0, c[GE::MaxZ] = 0xffff;
+  for(u32 n = 0; n < 12; n++) s.ge.world[n] = s.ge.view[n] = f24(n % 4 == 0 ? 1 : 0);
+  for(u32 n = 0; n < 16; n++) s.ge.projection[n] = 0;
+  s.ge.projection[0] = s.ge.projection[5] = f24(1);
+  s.ge.projection[10] = f24(-11.0f / 9), s.ge.projection[11] = f24(-1), s.ge.projection[14] = f24(-20.0f / 9);
+  c[GE::ViewportXScale] = f24(32), c[GE::ViewportYScale] = f24(-24), c[GE::ViewportZScale] = f24(30000);
+  c[GE::ViewportXCenter] = f24(2048), c[GE::ViewportYCenter] = f24(2048), c[GE::ViewportZCenter] = f24(32768);
+  c[GE::OffsetX] = (2048 - 32) << 4, c[GE::OffsetY] = (2048 - 24) << 4;
+  c[GE::TextureScaleU] = c[GE::TextureScaleV] = f24(1);
+  c[GE::TextureOffsetU] = c[GE::TextureOffsetV] = 0;
+  c[GE::TextureWrap] = 0, c[GE::TextureFilter] = 0, c[GE::TextureFunction] = 3 | 1 << 8;
+  for(u32 n = 0; n < 96; n++) s.ge.bones[n] = 0;
+  for(u32 n : {0u, 4u, 8u}) s.ge.bones[n] = f24(1);
+}
+
+struct MeshVertex {
+  float u = 0, v = 0;
+  u32 color = 0xffff'ffff;
+  float x = 0, y = 0, z = -2;
+  float weights[8] = {};
+};
+
+//The vertices as the current VertexType lays them out (floats and 8888 color).
+static auto uploadMesh(System& s, const std::vector<MeshVertex>& vertices) -> void {
+  auto f = s.ge.vertexFormat();
+  u32 to = GPUVertices;
+  for(auto& v : vertices) {
+    std::array<u8, 64> bytes{};
+    auto put = [&](u32 offset, u32 word) { std::memcpy(bytes.data() + offset, &word, 4); };
+    if(f.weightFormat) {
+      for(u32 n = 0; n < f.weights && n < 8; n++) put(f.weightOffset + n * 4, bitsOf(v.weights[n]));
+    }
+    if(f.textureFormat) put(f.textureOffset, bitsOf(v.u)), put(f.textureOffset + 4, bitsOf(v.v));
+    if(f.colorFormat) put(f.colorOffset, v.color);
+    if(f.normalFormat) {
+      put(f.normalOffset, bitsOf(0.0f)), put(f.normalOffset + 4, bitsOf(0.0f)),
+        put(f.normalOffset + 8, bitsOf(1.0f));
+    }
+    if(f.positionFormat) {
+      put(f.positionOffset, bitsOf(v.x)), put(f.positionOffset + 4, bitsOf(v.y)),
+        put(f.positionOffset + 8, bitsOf(v.z));
+    }
+    for(u32 n = 0; n < f.size; n += 4) {
+      u32 word;
+      std::memcpy(&word, bytes.data() + n, 4);
+      s.memory.write(4, to + n, word);
+    }
+    to += f.size;
+  }
+  s.ge.vertexAddress = GPUVertices;
+}
+
+//A pixel-aligned rectangle in meshScene()'s camera space, as a 2x2 grid of quads: its corners on pixel boundaries
+//when its bounds are whole model units.
+static auto meshQuads(float x0, float x1, float y0, float y1, u32 color, float u = 0, float v = 0,
+                      std::array<float, 8> weights = {}) -> std::vector<MeshVertex> {
+  float xs[3] = {x0, (x0 + x1) / 2, x1}, ys[3] = {y0, (y0 + y1) / 2, y1};
+  std::vector<MeshVertex> vertices;
+  for(u32 row = 0; row < 2; row++) {
+    for(u32 column = 0; column < 2; column++) {
+      for(u32 corner : {0u, 1u, 3u, 0u, 3u, 2u}) {
+        MeshVertex vertex;
+        vertex.u = u, vertex.v = v, vertex.color = color;
+        vertex.x = xs[column + (corner & 1)], vertex.y = ys[row + (corner >> 1)], vertex.z = -2;
+        for(u32 n = 0; n < 8; n++) vertex.weights[n] = weights[n];
+        vertices.push_back(vertex);
+      }
+    }
+  }
+  return vertices;
+}
+
+static auto drawMesh(System& s, u32 vertexType, const std::vector<MeshVertex>& vertices) -> void {
+  s.ge.commands[GE::VertexType] = vertexType;
+  uploadMesh(s, vertices);
+  s.ge.primitive(GE::Triangles, vertices.size());
+}
+
+//A texture 8888 at address, its texels painted by colorAt(x, y).
+static auto paintTexture(System& s, u32 address, u32 width, u32 height, auto&& colorAt) -> void {
+  for(u32 y = 0; y < height; y++) {
+    for(u32 x = 0; x < width; x++) {
+      s.memory.write(4, address + (y * width + x) * 4, colorAt(x, y));
+    }
+  }
+  texture(s, address, width, height, width);
+}
+
+//Fast mode's GPU-transformed PRIMs whose own fields (texture size, weights, vertex color) change between two PRIMs
+//with identical matrices and commands: the Transformed block kept for the last transform serial must take the new
+//fields, not keep the previous PRIM's.
+static auto gpuFastTransformTextureSize() -> void {
+  GPU* gpu = renderer() ? fastRenderer() : nullptr;
+  if(!gpu) return;
+  if(!gpu->backend->transforms) return skip("vulkan-transforms", "the driver didn't take transform.vert");
+  struct Case { u32 w1, h1; bool across; };
+  for(Case one : {Case{32, 32, true}, Case{16, 32, false}}) {  //(width and height, then height alone)
+    auto before = stats(gpu);
+    System software, hardware;
+    hardware.ge.setRenderer(gpu);
+    for(System* s : {&software, &hardware}) {
+      meshScene(*s);
+      paintTexture(*s, GPUTexture, 16, 16, [](u32, u32) { return 0xff00'00ffu; });  //(red)
+      drawMesh(*s, 0x1ff, meshQuads(-2, 2, -2, 2, 0xffff'ffff, 0.25f, 0.25f));
+      //(the second texture's texels 4-8 apart, so the stale size's coordinate and the new one's fall in different
+      //bands: blue below 6, green from 6 on)
+      paintTexture(*s, GPUTexture + 0x4000, one.w1, one.h1, [&](u32 x, u32 y) {
+        return (one.across ? x : y) < 6 ? 0xffff'0000u : 0xff00'ff00u;
+      });
+      drawMesh(*s, 0x1ff, meshQuads(-2, 2, -2, 2, 0xffff'ffff, 0.25f, 0.25f));
+    }
+    u32 bytes = apart(software, hardware);
+    if(bytes) std::printf("  texture size %ux32%s: %u bytes apart\n", one.w1, one.across ? "" : " height", bytes);
+    CHECK(bytes, 0u);
+    CHECK(software.memory.read(4, Memory::VRAMBase + (24 * 64 + 32) * 4), 0xff00'ff00u);  //(the second texture drawn)
+    CHECK(stats(gpu).meshes - before.meshes, 2u);
+    hardware.ge.setRenderer(nullptr);
+  }
+}
+
+//Fast mode's 3D PRIMs switching between two-bone skinning and no skinning under one transform serial (the bone
+//matrices valid and unchanged), in both orders: the second PRIM's Transformed block must be its own.
+static auto gpuFastTransformWeights() -> void {
+  GPU* gpu = renderer() ? fastRenderer() : nullptr;
+  if(!gpu) return;
+  if(!gpu->backend->transforms) return skip("vulkan-transforms", "the driver didn't take transform.vert");
+  auto f24 = [](float value) { return bitsOf(value) >> 8; };
+  std::array<float, 8> skinnedWeights{};
+  skinnedWeights[0] = 1;
+  constexpr u32 Weighted = 0x47ff;  //(float texture, 8888 color, float normal and position, two float weights)
+  for(bool skinnedFirst : {true, false}) {
+    auto before = stats(gpu);
+    System software, hardware;
+    hardware.ge.setRenderer(gpu);
+    for(System* s : {&software, &hardware}) {
+      meshScene(*s);
+      //(the skinned PRIM's bone 0 translates it by half a model unit, 8 pixels; its unskinned positions and the
+      //other PRIM's cover different halves of the target)
+      s->ge.bones[9] = f24(skinnedFirst ? 0.5f : -0.5f);
+      s->ge.transformKept(true);  //(the bone matrices valid before both PRIMs: neither changes the serial)
+      if(skinnedFirst) {
+        drawMesh(*s, Weighted, meshQuads(-2, -1, -2, 2, 0xff00'ff00u, 0, 0, skinnedWeights));
+        drawMesh(*s, 0x1ff, meshQuads(0, 2, -2, 2, 0xff00'00ffu));  //(pixels 8-24 green, 32-64 red)
+      } else {
+        drawMesh(*s, 0x1ff, meshQuads(-2, 0, -2, 2, 0xff00'00ffu));
+        drawMesh(*s, Weighted, meshQuads(0.5f, 1.5f, -2, 2, 0xff00'ff00u, 0, 0, skinnedWeights));
+        //(pixels 0-32 red, then 32-48 green)
+      }
+    }
+    u32 bytes = apart(software, hardware);
+    if(bytes) std::printf("  weights %s: %u bytes apart\n", skinnedFirst ? "skinned then plain" : "plain then skinned",
+                          bytes);
+    CHECK(bytes, 0u);
+    if(skinnedFirst) {
+      CHECK(software.memory.read(4, Memory::VRAMBase + (24 * 64 + 16) * 4), 0xff00'ff00u);
+      CHECK(software.memory.read(4, Memory::VRAMBase + (24 * 64 + 48) * 4), 0xff00'00ffu);
+    } else {
+      CHECK(software.memory.read(4, Memory::VRAMBase + (24 * 64 + 16) * 4), 0xff00'00ffu);
+      CHECK(software.memory.read(4, Memory::VRAMBase + (24 * 64 + 40) * 4), 0xff00'ff00u);
+    }
+    CHECK(stats(gpu).meshes - before.meshes, 2u);
+    hardware.ge.setRenderer(nullptr);
+  }
+}
+
+//Fast mode's 3D PRIMs switching whether the vertex type has a color under one transform serial, lit by one
+//directional light with MATERIAL_COLOR naming the vertex's color: the colored PRIM is white, the uncolored one the
+//red material.
+static auto gpuFastTransformVertexColor() -> void {
+  GPU* gpu = renderer() ? fastRenderer() : nullptr;
+  if(!gpu) return;
+  if(!gpu->backend->transforms) return skip("vulkan-transforms", "the driver didn't take transform.vert");
+  constexpr u32 Colored = 0x1ff, Plain = 0x1e3;  //(8888 color against none; float texture, normal and position)
+  for(bool colorFirst : {true, false}) {
+    auto before = stats(gpu);
+    System software, hardware;
+    hardware.ge.setRenderer(gpu);
+    for(System* s : {&software, &hardware}) {
+      meshScene(*s);
+      auto& c = s->ge.commands;
+      //(one white directional light along +z, diffuse only; MATERIAL_COLOR bit 1: the vertex's color stands for the
+      //diffuse material, while an uncolored vertex takes AMBIENT_COLOR (black) as its color and MATERIAL_DIFFUSE
+      //(red) is used instead)
+      c[GE::LightingEnable] = 1, c[GE::LightMode] = 0;
+      c[GE::LightEnable0] = 1, c[GE::LightEnable0 + 1] = 0, c[GE::LightEnable0 + 2] = 0, c[GE::LightEnable0 + 3] = 0;
+      c[GE::LightType0] = 0;  //(directional, ambient and diffuse)
+      c[GE::Light0X] = 0, c[GE::Light0X + 1] = 0, c[GE::Light0X + 2] = bitsOf(1.0f) >> 8;
+      c[GE::Light0Ambient] = 0, c[GE::Light0Ambient + 1] = 0xff'ffff, c[GE::Light0Ambient + 2] = 0;
+      c[GE::MaterialColor] = 2, c[GE::MaterialEmissive] = 0;
+      c[GE::AmbientColor] = 0, c[GE::AmbientAlpha] = 0xff;
+      c[GE::MaterialDiffuse] = 0x0000ff;  //(red)
+      c[GE::AmbientLightColor] = 0, c[GE::AmbientLightAlpha] = 0xff;
+      if(colorFirst) {
+        drawMesh(*s, Colored, meshQuads(-2, 0, -2, 2, 0xffff'ffffu));
+        drawMesh(*s, Plain, meshQuads(0, 2, -2, 2, 0));  //(left white, right red)
+      } else {
+        drawMesh(*s, Plain, meshQuads(-2, 0, -2, 2, 0));
+        drawMesh(*s, Colored, meshQuads(0, 2, -2, 2, 0xffff'ffffu));
+      }
+    }
+    u32 bytes = apart(software, hardware);
+    if(bytes) std::printf("  vertex color %s: %u bytes apart\n", colorFirst ? "colored then plain" : "plain then colored",
+                          bytes);
+    CHECK(bytes, 0u);
+    if(colorFirst) {
+      CHECK(software.memory.read(4, Memory::VRAMBase + (24 * 64 + 16) * 4), 0xffff'ffffu);
+      CHECK(software.memory.read(4, Memory::VRAMBase + (24 * 64 + 48) * 4), 0xff00'00ffu);
+    } else {
+      CHECK(software.memory.read(4, Memory::VRAMBase + (24 * 64 + 16) * 4), 0xff00'00ffu);
+      CHECK(software.memory.read(4, Memory::VRAMBase + (24 * 64 + 48) * 4), 0xffff'ffffu);
+    }
+    CHECK(stats(gpu).meshes - before.meshes, 2u);
+    hardware.ge.setRenderer(nullptr);
+  }
+}
+
+//Consecutive PRIMs changing the two PixelState fields their vertex types own (FOG_ENABLE and a 3D -> 2D through
+//primitive's depth range) without changing the commands pixelKept() watches: both Vulkan modes must match the
+//software renderer's pixels, never keeping a pipeline with the other PRIM's fog or depth range.
+static auto gpuKeptFogDepthRange() -> void {
+  auto f24 = [](float value) { return bitsOf(value) >> 8; };
+  for(GPU* gpu : {renderer(), fastRenderer()}) {
+    if(!gpu) continue;
+    for(bool fogFirst : {false, true}) {  //(fog off then on, and on then off)
+      System software, hardware;
+      hardware.ge.setRenderer(gpu);
+      for(System* s : {&software, &hardware}) {
+        meshScene(*s);
+        auto& c = s->ge.commands;
+        c[GE::FogEnd] = f24(6), c[GE::FogSlope] = f24(0.125f), c[GE::FogColor] = 0xff00'00ff;  //(half red fog)
+        c[GE::FogEnable] = fogFirst ? 1 : 0;
+        drawMesh(*s, 0x1ff, meshQuads(-2, 0, -2, 2, 0xffff'ffffu));
+        c[GE::FogEnable] = fogFirst ? 0 : 1;
+        drawMesh(*s, 0x1ff, meshQuads(0, 2, -2, 2, 0xffff'ffffu));
+      }
+      u32 bytes = apart(software, hardware);
+      const char* mode = gpu->fast ? "fast" : "accurate";
+      if(bytes) std::printf("  %s fog %s: %u bytes apart\n", mode, fogFirst ? "off/on" : "on/off", bytes);
+      CHECK(bytes, 0u);
+      u32 left = software.memory.read(4, Memory::VRAMBase + (24 * 64 + 16) * 4);
+      u32 right = software.memory.read(4, Memory::VRAMBase + (24 * 64 + 48) * 4);
+      CHECK(left, fogFirst ? 0xff80'80ffu : 0xffff'ffffu);
+      CHECK(right, fogFirst ? 0xffff'ffffu : 0xff80'80ffu);
+      hardware.ge.setRenderer(nullptr);
+    }
+    for(bool throughFirst : {true, false}) {
+      auto before = stats(gpu);
+      System software, hardware;
+      hardware.ge.setRenderer(gpu);
+      for(System* s : {&software, &hardware}) {
+        meshScene(*s);
+        auto& c = s->ge.commands;
+        c[GE::MinZ] = 20000, c[GE::MaxZ] = 30000;  //(the 3D mesh's depth 36101 is outside; a 2D sprite's 40000 too)
+        auto through = [&] {
+          c[GE::VertexType] = 0x80'019f;
+          sprite(*s, {{{0, 0, 32, 0}, {0, 0, 64, 48}}, 0xffff'ffffu}, 40000);
+        };
+        auto mesh = [&] { drawMesh(*s, 0x1ff, meshQuads(-2, 0, -2, 2, 0xffff'ffffu)); };
+        if(throughFirst) through(), mesh();  //(only the 2D sprite is drawn)
+        else mesh(), through();
+      }
+      u32 bytes = apart(software, hardware);
+      const char* mode = gpu->fast ? "fast" : "accurate";
+      if(bytes) std::printf("  %s depth range %s: %u bytes apart\n", mode, throughFirst ? "2D then 3D" : "3D then 2D",
+                             bytes);
+      CHECK(bytes, 0u);
+      CHECK(software.memory.read(4, Memory::VRAMBase + (24 * 64 + 16) * 4), 0xff00'0000u);
+      CHECK(software.memory.read(4, Memory::VRAMBase + (24 * 64 + 48) * 4), 0xffff'ffffu);
+      if(gpu->fast && gpu->backend->transforms) CHECK(stats(gpu).meshes - before.meshes, 1u);
+      hardware.ge.setRenderer(nullptr);
+    }
+  }
+}
+
+//Texture projection with q 0 or below: the software renderer holds both coordinates at HeldCoordinate (the last
+//texel of a repeating texture), which the GPU shader must do too, in accurate and fast modes.
+static auto gpuHeldProjectiveCoordinates() -> void {
+  auto f24 = [](float value) { return bitsOf(value) >> 8; };
+  for(GPU* gpu : {renderer(), fastRenderer()}) {
+    if(!gpu) continue;
+    for(float q : {-1.0f, 0.0f}) {
+      auto before = stats(gpu);
+      System software, hardware;
+      hardware.ge.setRenderer(gpu);
+      for(System* s : {&software, &hardware}) {
+        meshScene(*s);
+        auto& c = s->ge.commands;
+        paintTexture(*s, GPUTexture, 16, 16, [](u32 x, u32 y) {
+          return x == 15 && y == 15 ? 0xff00'ff00u : 0xff00'0000u;  //(last texel green)
+        });
+        c[GE::TextureMapMode] = 1;  //(the texture matrix; source from the model)
+        for(u32 n = 0; n < 12; n++) s->ge.textureMatrix[n] = 0;
+        s->ge.textureMatrix[11] = f24(q);  //(q only; s and t zero)
+        drawMesh(*s, 0x1ff, meshQuads(-2, 2, -2, 2, 0xffff'ffffu));
+      }
+      u32 bytes = apart(software, hardware);
+      const char* mode = gpu->fast ? "fast" : "accurate";
+      if(bytes) std::printf("  %s q %.0f: %u bytes apart\n", mode, q, bytes);
+      CHECK(bytes, 0u);
+      CHECK(software.memory.read(4, Memory::VRAMBase + (24 * 64 + 32) * 4), 0xff00'ff00u);
+      if(gpu->fast && gpu->backend->transforms) CHECK(stats(gpu).meshes - before.meshes, 1u);
+      hardware.ge.setRenderer(nullptr);
+    }
+  }
+}
+
 //Fast mode's 3D whose pipeline the driver won't make (Backend::drawable(), its answer kept while a PRIM's settings
 //are: GPU::drawableKnown): a PRIM of three quads drawn as a mesh, then the same blended, whose pipeline a pretend
 //backend refuses. The GE transforms that one itself and its triangles are drawn apart, not as a mesh. No GPU needed.
@@ -6778,6 +7097,11 @@ auto gpuTests() -> Tests {
     {"gpu a texture the backend couldn't make: the next PRIM alike still draws with its own", gpuKeptAfterFailedTexture},
     {"gpu settings kept only while every input of them is the same: each changed alone, the next PRIM's its own",
       gpuKeptInputs},
+    {"gpu fast mode: a texture's size changing under the same transform serial", gpuFastTransformTextureSize},
+    {"gpu fast mode: skinning changing under the same transform serial", gpuFastTransformWeights},
+    {"gpu fast mode: vertex colors changing under the same transform serial", gpuFastTransformVertexColor},
+    {"gpu kept pixel state: FOG_ENABLE and depth range toggling between PRIMs", gpuKeptFogDepthRange},
+    {"gpu projective texture coordinates at q <= 0 held as the software renderer's", gpuHeldProjectiveCoordinates},
     {"gpu fast mode: a PRIM changing to a pipeline the driver won't make isn't a mesh", gpuMeshRefused},
     {"gpu depth buffer follows memory's changes", gpuDepth},
     {"gpu depth as the GE's whole numbers: a fraction of a step above meets the GE's comparisons", gpuDepthSteps},

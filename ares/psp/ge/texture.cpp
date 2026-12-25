@@ -587,7 +587,8 @@ auto GE::decodeTexels(const Sampler& t, const u8* palette, u32 low, u32 high, u3
 //boxOf: the texels a hardware renderer may take (texelBox()), where they're known, asked for only where a copy in the
 //cache doesn't serve the PRIM as it is. Of a texture laid out in rows (not swizzled, not DXT), it needs only those:
 //the bytes of the box's rows, first to last, waited for and looked at. A copy whose pages were written since is
-//taken where those bytes are as it was decoded from (it stays suspect, its other rows unseen); and where decoding it
+//taken where those bytes are as it was decoded from (it stays suspect where the box leaves some of its source unseen,
+//and is cleared and watched again where the box is all of it); and where decoding it
 //whole would wait for the GPU (some byte of it drawn there since the last finish: render to texture, as Backbone's
 //glow tiles, each taking 32x34 texels of a 512x512 picture whose last rows are the frame buffer they draw into), only
 //the box is decoded, as a part (Decoded::part).
@@ -666,7 +667,7 @@ auto GE::fillDecoded(Look& look, u32 rows, FunctionRef<TexelBox()> boxOf) -> voi
   };
   if(entry && entry->part && !(boxed && covers(*entry))) forget(entry.get()), entry.reset();
   if(entry && entry->suspect && boxed) {
-    bool same = false;
+    bool same = false, whole = false;
     if(covers(*entry)) {
       drawnFirst(boxLow, boxHigh - boxLow);  //(from VRAM primitives waiting to be drawn draw over: threads.cpp)
       Memory::KnownDrawn known;
@@ -675,8 +676,15 @@ auto GE::fillDecoded(Look& look, u32 rows, FunctionRef<TexelBox()> boxOf) -> voi
       u32 at = boxLow - t.address - (entry->part ? entry->top * pitch : 0);  //(where they are in its source)
       same = bytes && u64(at) + (boxHigh - boxLow) <= entry->source.size() &&
              !std::memcmp(bytes, entry->source.data() + at, boxHigh - boxLow);
+      //(the box's bytes are the whole source: cleared and watched again as the unboxed path does; a box of fewer
+      //rows leaves it suspect, its other decoded bytes unseen)
+      whole = same && at == 0 && boxHigh - boxLow == entry->source.size();
     }
     if(!same) forget(entry.get()), entry.reset();
+    else if(whole) {
+      entry->suspect = false;
+      memory.watch(boxLow, boxHigh - boxLow);
+    }
   }
   //One whose pages were written since (textureWritten()): kept if its bytes are still those it was decoded from (a
   //write beside it in the same 4 KiB, or the same bytes written again), watched again; else decoded afresh, as one

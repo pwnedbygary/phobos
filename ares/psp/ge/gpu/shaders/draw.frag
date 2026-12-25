@@ -364,7 +364,12 @@ void main() {
     return;
   }
   if(TEXTURED != 0u) {
-    vec2 at = vertexCoordinates.z == 1.0 ? vertexCoordinates.xy : vertexCoordinates.xy / vertexCoordinates.z;
+    //(q 1 is the common mapping, not divided; q 0 or below (or not a number) holds both coordinates at
+    //HeldCoordinate, the software renderer's 2^22 - 1 texels, as texelSpot() holds them)
+    float q = vertexCoordinates.z;
+    vec2 at = q == 1.0 ? vertexCoordinates.xy
+            : q > 0.0 ? vertexCoordinates.xy / q
+            : vec2(4194303.0);
     if((vertexFlags & 2u) != 0u) {
       //a 2D sprite's, stepped from its edge as the GE steps them (raster.cpp's spriteRows()): the pixel's middle
       //in sixteenths from the start (exact), times the step, plus the first, rounded once as the GE's doubles are.
