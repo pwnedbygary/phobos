@@ -598,6 +598,10 @@ class MainViewModel(
         settingsStore.setFastForwardSpeed(speed)
         PhobosCore.setFastForwardSpeed(speed)
     }
+    fun setPixelAccuracy(enabled: Boolean) = viewModelScope.launch {
+        settingsStore.setPixelAccuracy(enabled)
+        PhobosCore.setPixelAccuracy(enabled)
+    }
     fun setNgcdLoadSpeed(speed: Int) = viewModelScope.launch {
         settingsStore.setNgcdLoadSpeed(speed)
         PhobosCore.setNgcdLoadSpeed(speed)
@@ -2256,6 +2260,16 @@ class MainViewModel(
                         PhobosCore.setVideoSettings(overscan, colorEmulation, interframeBlending)
                     }
             }
+
+            // Settings > Video "Pixel Accuracy" applies on the next game load: push it whenever it
+            // changes, and again right before every load (see loadLocked), so native always matches
+            // the persisted setting at emulation start.
+            launch(Dispatchers.IO) {
+                settingsStore.settings
+                    .map { it.pixelAccuracy }
+                    .distinctUntilChanged()
+                    .collect { PhobosCore.setPixelAccuracy(it) }
+            }
             
             withContext(Dispatchers.IO) {
                 settingsStore.initializeDefaults()
@@ -3312,6 +3326,9 @@ class MainViewModel(
             PhobosCore.setPinFastestCore(currentSettings.pinFastestCore)
             PhobosCore.setBusyWaitPacing(currentSettings.busyWaitPacing)
             PhobosCore.setVideoSettings(currentSettings.overscan, currentSettings.colorEmulation, currentSettings.interframeBlending)
+            // Pixel Accuracy applies at the core's load, so push the persisted setting right before
+            // the load: the collector above may not have emitted for this session yet.
+            PhobosCore.setPixelAccuracy(currentSettings.pixelAccuracy)
             PhobosCore.setN64Pak(currentSettings.n64Pak)
             // Push the persisted N64 debug-logging toggle on EVERY load so native
             // matches DataStore at emulation start. The init block pushes the

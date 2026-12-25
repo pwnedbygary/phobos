@@ -74,10 +74,39 @@ Standing notes:
   every push to `master`; tagged releases carry the desktop packages; the app updates itself from
   GitHub (Settings → About).
 
+## Non-N64 headroom sweep and Pixel Accuracy default ON — 2026-12-23
+
+The RP6 headroom and accuracy-defaults sweep measured all 23 available non-N64 systems:
+every system runs at ≥1.9× its target with the fast defaults (closest: Mega 32X 1.92×,
+GBA/Mega CD 2.13×; PS1 *Metal Gear Solid* ≈3× steady). Full methodology and tables:
+[performance-audit.md](performance-audit.md#2026-12-23-rp6-non-n64-headroom-and-accuracy-defaults-sweep).
+
+- **Pixel Accuracy now defaults ON** for SNES (dot-based PPU), GBA and WonderSwan/WS
+  Color/Pocket Challenge V2, exposed as Settings → Video "Pixel Accuracy" (applies on the
+  next game load). Measured cost on the RP6 (uncapped FF, 2× interleaved A/B): SNES −50.4%
+  FPS (395.1→196.2), GBA −7.9% (117.7→108.3), WonderSwan Color −50.0% (637.9→318.7); every
+  system keeps ≥1.81× headroom accurate. SNES save states made with the scanline PPU are
+  rejected while Pixel Accuracy is ON (`ares/sfc/system/serialization.cpp` records
+  `ppu.accurate`); turn the setting off, reload the game, then load the state.
+- **`PROFILE_PERFORMANCE` vs `PROFILE_ACCURACY`:** `PROFILE_PERFORMANCE` stays the default
+  compile profile; `-Pphobos.profileAccuracy=ON` is available for the PC Engine and SNES
+  coprocessor accurate paths. Measured compile-time cost: PC Engine −25.4% (271.9→202.7),
+  PC Engine CD −33.4% (146.0→97.3; 1.62× headroom, the sweep's tightest); SNES 0.0% on a
+  no-coprocessor game (coprocessor ROMs unmeasured). `PHOBOS_PROFILE_ACCURACY` is always one
+  of the two profiles (the PCE PSG deadlocks with neither).
+- **Benchmark overrides:** `debug.phobos.bench.ff` latches uncapped fast-forward per session;
+  `debug.phobos.accuracy.{sfc_ppu,gba_px,ws_px}` override per load ("1"/"on"/"true" forces
+  on, "off"/"false" forces off, unset/""/"0" defers to the setting).
+- **Limits and follow-ups:** one representative ROM per system (Arcade unsupported, ZX
+  Spectrum folder empty, SNES special-chip ROMs unmeasured); the sweep surfaced the GBA
+  S3511A RTC October-rollover out-of-bounds read and PSP *007: From Russia with Love*
+  texture flickering/warping.
+
 ## Recent milestones (newest first)
 
 | Date | Milestone |
 |---|---|
+| 2026-12-23 | Non-N64 headroom sweep; Pixel Accuracy default ON for SNES/GBA/WonderSwan behind a Settings → Video toggle |
 | 2026-12-23 | N64: 16-bit TMEM index restored, dynamic shader fallback, 4x perf fixes (#381); HUD horizontal wrap (#380); audio crackle with speed hacks/resume fixed, overclocking aligned with Mupen |
 | 2026-12-22 | Live upscaling merged (#379); the sync subsystem reverted (`39344900c`) to restore accurate 4x rendering; GCC 11 desktop builds fixed |
 | 2026-12-21 | N64 4x 60 FPS litany work: triple-buffered scanout, GPU-side write-mask clearing, clean RDP state on load, completed RSP VU/NEON coverage, native 16x8 tile rasterizer and TMEM upload shaders |
@@ -106,10 +135,13 @@ open items:
   the first suspect; the hack's UAA2 build runs. *F-Zero ZX Overdrive v1.0.2* runs at 59.9 FPS
   with a black picture — the VI scans out a 320-pixel 16-bit framebuffer that never receives
   what the game draws; next, the same build in upstream ares and the buffers the RDP draws to.
-- **Accuracy-vs-speed defaults sweep (the owner's decision).** Phobos inherits upstream ares's
-  speed-leaning defaults in four places (SNES scanline PPU, SNES coprocessor and PCE PSG sync
-  cadence, GBA/WonderSwan pixel accuracy). The accurate variants' cost is not yet measured on
-  the RP6; measure headroom first. Details in the [audit](performance-audit.md#where-phobos-trades-accuracy-for-speed-today).
+- **Accuracy-vs-speed defaults:** measured and decided 2026-12-23 — Pixel Accuracy defaults
+  ON (Settings → Video toggle) and the `PROFILE_PERFORMANCE` choices stay opt-in; see the
+  [audit](performance-audit.md#where-phobos-trades-accuracy-for-speed-today).
+- **GBA S3511A RTC October rollover:** `bcdDaysInMonth[month()]` indexes with the BCD month
+  (out of bounds from October); found in the sweep, fix pending.
+- **PSP *007: From Russia with Love* texture flickering/warping:** observed in the sweep;
+  rendering defect, not performance.
 - **Deferred tasks:** 13c (several controllers at once), 14/15/18/19 (responsive UI,
   polish/shader menu, video options, UI coloration), 51 (ZX multi-tape swap, multi-file ZIP
   picker), 59 (write-through dcache bypass, parked high-risk), 60 (per-game hash overrides), 61

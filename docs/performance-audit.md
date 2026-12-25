@@ -204,9 +204,11 @@ accuracy-first goal (found 2026-09-29; the owner's decision):
 | GBA video, WonderSwan video and audio | ares's Pixel Accuracy option is left off, so they render by scanline | `ares/gba/system/system.cpp`, `ares/ws/system/system.cpp`; Phobos never sets the option |
 
 The Mega Drive and PC Engine keep ares's accurate VDPs (the Mega Drive's performance VDP is
-compiled out; the PC Engine sets `vdp.setAccurate(true)`). Each accurate variant costs CPU time
-by an amount not yet measured on the RP6: measure them with the headroom run, then choose
-defaults or per-system settings. Switching is the owner's decision.
+compiled out; the PC Engine sets `vdp.setAccurate(true)`). All four gaps were measured on the
+RP6 on 2026-12-23 (see [the sweep](#2026-12-23-rp6-non-n64-headroom-and-accuracy-defaults-sweep)):
+Pixel Accuracy now defaults ON for SNES, GBA and WonderSwan behind a Settings → Video toggle, and
+`PROFILE_PERFORMANCE` stays the default compile profile with `-Pphobos.profileAccuracy=ON` as the
+accurate opt-in.
 
 ## Open performance items
 
@@ -284,3 +286,50 @@ rewrites that don't match bit for bit). The PS1 CPU's hardware breakpoints
 hardware feature that cheat devices use. The Mega Drive's performance VDP
 ([Task 67](implementation-plan.md#deferred-and-parked-tasks), which the owner wants eventually)
 renders by scanline, so it belongs with the opt-in choices, not this list.
+
+### 2026-12-23 RP6 non-N64 headroom and accuracy-defaults sweep
+
+The headroom run ranked first above was executed on the RP6 (Android 13/SDK 33, AC power,
+battery 30–32 °C, no throttling) with `debug.phobos.bench.ff=1` uncapped fast-forward, a
+6-row warmup, and steady-state stats rows (10 baseline / 12 per A/B run, 2× interleaved per
+system); every run self-attests its configuration. 23 non-N64 systems loaded: **every system
+runs at ≥1.9× its target with the fast defaults** (tightest: Mega 32X 1.92×, GBA and Mega CD
+2.13×, PC Engine CD 2.44×; PS1 *Metal Gear Solid* ≈3× steady). Arcade `radikalb.zip` failed to
+load (MIA Result 3, unsupported board) and the ZX Spectrum folder was empty. Full per-system
+tables and per-run JSONs (scratch) were captured during the sweep; the summary numbers below
+are the decision record.
+
+**Runtime Pixel Accuracy A/B** (pooled means of 2× interleaved A/B; A = fast default, B =
+`debug.phobos.accuracy.*=1`):
+
+| System | A mean FPS / frame | B mean FPS / frame | Δ FPS | B headroom |
+|---|---|---:|---:|---:|
+| Super Famicom (Chrono Trigger) | 395.13 / 2.612 ms | 196.16 / 5.046 ms | −50.4% | 3.26× |
+| Game Boy Advance (Pokémon Unbound) | 117.65 / 8.625 ms | 108.32 / 9.190 ms | −7.9% | 1.81× |
+| WonderSwan Color (Blue Wing Blitz) | 637.88 / 1.602 ms | 318.71 / 3.150 ms | −50.0% | 4.22× |
+
+**Compile-time `PROFILE_ACCURACY` A/B** (`-Pphobos.profileAccuracy=ON`, runtime accuracy
+overrides off):
+
+| System | PERF mean FPS / frame | ACC mean FPS / frame | Δ FPS | ACC headroom |
+|---|---|---:|---:|---:|
+| Super Famicom (no coprocessor) | 388.10 / 2.658 ms | 388.08 / 2.666 ms | −0.01% | 6.46× |
+| PC Engine (Final Lap Twin) | 271.92 / 3.712 ms | 202.72 / 4.945 ms | −25.4% | 3.38× |
+| PC Engine CD (Rondo of Blood) | 145.99 / 6.872 ms | 97.26 / 10.296 ms | −33.4% | 1.62× |
+
+The SNES row isolates the `PROFILE_PERFORMANCE` coprocessor-sync axis; Chrono Trigger has no
+SA-1/SuperFX/DSP, so the cost stays unmeasured until special-chip ROMs (Yoshi's Island, Kirby
+Super Star, Star Fox 2) are added. The PC Engine rows measure the PSG axis (per-clock `frame<1>`
+vs decimated `frame<64>`); PC Engine CD keeps only 1.62× headroom accurate, the sweep's tightest.
+
+**Decision (owner, 2026-12-23).** Pixel Accuracy defaults **ON** for SNES (dot-based PPU), GBA
+and WonderSwan/WS Color/Pocket Challenge V2, exposed as Settings → Video "Pixel Accuracy"
+(applies on next game load). `debug.phobos.accuracy.{sfc_ppu,gba_px,ws_px}` remain per-load
+overrides ("1"/"on"/"true" forces on, "off"/"false" forces off, unset/""/"0" defers to the
+setting). `PROFILE_PERFORMANCE` stays the default compile profile, with
+`-Pphobos.profileAccuracy=ON` available for the accurate opt-in. SNES save states made with the
+scanline PPU are rejected while Pixel Accuracy is ON (`ares/sfc/system/serialization.cpp`
+records `ppu.accurate` and rejects a mismatch before reading the rest of the state); turn the
+setting off, reload the game, then load the state. Baseline methodology notes: the MSX2 re-run
+replaced an MSX misload, *Metal Gear Solid*'s steady rows hold ≈3× headroom with a 5.56 ms
+median frame, and the GBA baseline vs A/B runs are separate cold sessions (internally paired).

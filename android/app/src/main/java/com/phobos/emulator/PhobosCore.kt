@@ -61,6 +61,8 @@ object PhobosCore {
     external fun setBusyWaitPacing(enabled: Boolean)
     /** Settings > Video; applies to the loaded game immediately. */
     external fun setVideoSettings(overscan: Boolean, colorEmulation: Boolean, interframeBlending: Boolean)
+    /** Settings > Video "Pixel Accuracy"; SNES, GBA and WonderSwan render dot-accurate instead of by scanline. Applies on next game load. */
+    external fun setPixelAccuracy(enabled: Boolean)
     external fun setN64Pak(pakName: String)
     external fun getRumbleState(): Boolean
     external fun resetSystem()
