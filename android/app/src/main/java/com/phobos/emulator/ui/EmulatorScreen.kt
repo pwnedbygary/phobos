@@ -110,7 +110,30 @@ private const val MENU_REVEAL_MS = 3000L
 private const val FRAME_STEP_DELAY_MS = 300L
 private const val FRAME_STEP_MS = 100L
 /** Slow motion's speed while its hotkey is held. */
-private const val SLOW_MOTION_SPEED = 0.5f
+internal const val SLOW_MOTION_SPEED = 0.5f
+
+/** A numbered save/load state hotkey action ("save_slot_1" ...), or null for any other action. */
+internal data class SlotHotkey(val save: Boolean, val slot: Int)
+
+internal fun directSlotHotkey(action: String): SlotHotkey? {
+    if (action.startsWith(HotkeyAction.SAVE_SLOT_PREFIX)) {
+        val slot = action.removePrefix(HotkeyAction.SAVE_SLOT_PREFIX).toIntOrNull()
+        if (slot != null && slot in 1..9) return SlotHotkey(save = true, slot = slot)
+    } else if (action.startsWith(HotkeyAction.LOAD_SLOT_PREFIX)) {
+        val slot = action.removePrefix(HotkeyAction.LOAD_SLOT_PREFIX).toIntOrNull()
+        if (slot != null && slot in 1..9) return SlotHotkey(save = false, slot = slot)
+    }
+    return null
+}
+
+/** The N64 controller pak the hotkey cycles to after [current]. */
+internal fun nextN64Pak(current: String): String {
+    val paks = listOf("None", "Rumble Pak", "Controller Pak")
+    return paks[(paks.indexOf(current).coerceAtLeast(0) + 1) % paks.size]
+}
+
+/** The slow-motion speed while [held], or normal speed when released. */
+internal fun slowMotionSpeed(held: Boolean): Float = if (held) SLOW_MOTION_SPEED else 1f
 
 @Composable
 fun EmulatorScreen(viewModel: MainViewModel, systemName: String, romName: String, onBack: () -> Unit) {
@@ -217,8 +240,7 @@ fun EmulatorScreen(viewModel: MainViewModel, systemName: String, romName: String
             HotkeyAction.RESET -> viewModel.resetSystem()
             HotkeyAction.N64_PAK -> {
                 if (!systemName.contains("Nintendo 64", ignoreCase = true)) return false
-                val paks = listOf("None", "Rumble Pak", "Controller Pak")
-                val next = paks[(paks.indexOf(settings.n64Pak).coerceAtLeast(0) + 1) % paks.size]
+                val next = nextN64Pak(settings.n64Pak)
                 viewModel.setN64Pak(next)
                 Toast.makeText(view.context, "Controller Pak: $next", Toast.LENGTH_SHORT).show()
             }
@@ -232,13 +254,9 @@ fun EmulatorScreen(viewModel: MainViewModel, systemName: String, romName: String
             HotkeyAction.SHOW_SCREENSAVER -> return false
             HotkeyAction.PS1_ANALOG_TOGGLE -> if (systemName == "PlayStation") viewModel.togglePs1AnalogMode() else return false
             else -> {
-                val saveSlot = action.removePrefix(HotkeyAction.SAVE_SLOT_PREFIX).toIntOrNull()
-                val loadSlot = action.removePrefix(HotkeyAction.LOAD_SLOT_PREFIX).toIntOrNull()
-                when {
-                    action.startsWith(HotkeyAction.SAVE_SLOT_PREFIX) && saveSlot != null && saveSlot in 1..9 -> viewModel.saveState(systemName, romName, saveSlot)
-                    action.startsWith(HotkeyAction.LOAD_SLOT_PREFIX) && loadSlot != null && loadSlot in 1..9 -> viewModel.loadState(systemName, romName, loadSlot)
-                    else -> return false
-                }
+                val direct = directSlotHotkey(action) ?: return false
+                if (direct.save) viewModel.saveState(systemName, romName, direct.slot)
+                else viewModel.loadState(systemName, romName, direct.slot)
             }
         }
         return true
@@ -266,7 +284,7 @@ fun EmulatorScreen(viewModel: MainViewModel, systemName: String, romName: String
                 frameAdvancing = held
             }
             override fun slowMotionHeld(held: Boolean) {
-                PhobosCore.setSlowMotion(if (held) SLOW_MOTION_SPEED else 1f)
+                PhobosCore.setSlowMotion(slowMotionSpeed(held))
             }
             override fun later(delayMs: Long, run: () -> Unit) {
                 scope.launch {

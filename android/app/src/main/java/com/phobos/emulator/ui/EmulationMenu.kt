@@ -115,13 +115,8 @@ fun EmulationMenu(
     val slotPreview = rememberSlotPreview(viewModel, systemName, romName, currentSlot)
     // The 64DD takes disks, the PlayStation discs, and a LaserActive disc turns over; other systems have no
     // Disc button.
-    val laserActive = systemName == "Mega LD" || systemName == "PC Engine LD"
-    val discLabel = when {
-        systemName.contains("Nintendo 64") -> "Disk"
-        systemName == "PlayStation" -> "Disc"
-        laserActive -> "Side"
-        else -> null
-    }
+    val laserActive = isLaserActive(systemName)
+    val discLabel = discButtonLabel(systemName)
     var choosingSide by remember { mutableStateOf(false) }
     if (choosingSide) {
         val sides = remember { viewModel.laserdiscSides() }
@@ -286,9 +281,21 @@ fun EmulationMenu(
 }
 
 /** ares supports Fast Boot only on GB/GBC, NGP/NGPC and PS1. */
-private fun supportsFastBoot(systemName: String): Boolean =
+internal fun supportsFastBoot(systemName: String): Boolean =
     systemName == "Game Boy" || systemName == "Game Boy Color" ||
         systemName.contains("Neo Geo Pocket") || systemName == "PlayStation"
+
+/** The systems whose disc hotkey turns the disc over instead of choosing a disc or file. */
+internal fun isLaserActive(systemName: String): Boolean =
+    systemName == "Mega LD" || systemName == "PC Engine LD"
+
+/** The quick-action button's label for a system's disc control, or null when it has none. */
+internal fun discButtonLabel(systemName: String): String? = when {
+    systemName.contains("Nintendo 64") -> "Disk"
+    systemName == "PlayStation" -> "Disc"
+    isLaserActive(systemName) -> "Side"
+    else -> null
+}
 
 @Composable
 private fun QuickActions(
@@ -359,7 +366,7 @@ private fun SaveStateSection(
     currentSlot: Int, preview: StateSlotPreview?,
 ) {
     var confirmDelete by remember { mutableStateOf(false) }
-    val slotName = if (currentSlot < 0) "Slot Auto" else "Slot $currentSlot"
+    val slotName = stateSlotDisplayLabel(currentSlot)
     MenuSection("Save / Load States") {
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
             Row(verticalAlignment = Alignment.CenterVertically) {
