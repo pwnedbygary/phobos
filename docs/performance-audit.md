@@ -373,3 +373,23 @@ toggle (`debug.phobos.ps1.recompiler=off|on` override).
     **304.7 FPS** median (3.04 ms, mean 309.3, peak 344.7) = **+84.1% median (+98.1% mean)**.
     `simpleperf`: CHD LZMA streaming 21.5%, PS1 GPU ~17%, CPU JIT ~17%, SPU 8.4%. 3D intro
     cutscene screenshot clean (78 °C / 5.3 W vs 84 °C / 6.1 W).
+
+### 2026-12-24 Task 64: PS1 GPU Tier 1a and Tier 1b
+
+Host-only optimization of the PS1 software GPU (`ares/ps1/gpu`, `ares/ps1/dma/dma.cpp`); no device
+or FPS claim. Milestone 0/Tier 1a added a deterministic golden parity harness (`tests/ps1-gpu`;
+all 63 baseline goldens unchanged), gated statistics (`PHOBOS_PS1_GPU_STATS=1` / Android
+`debug.phobos.ps1.gpustats`, which also redirects core stderr), hybrid bounded-spin +
+`std::atomic::wait` renderer synchronize, per-draw completion, exact chunked `stepFill`, deferred
+render snapshots, invariant hoists and a single-channel DMA fast path: 200 full 1 MiB fills fell
+from 93–96 ms to 4.3–4.4 ms (~21×), 1M no-op GP0 words 4.4–5.0 → 2.5–2.6 ms (~1.8×). Tier 1b
+removed the 192 KiB `Color` table for inline bit-exact `Color::from16()` (exhaustively checked
+over 65,536 inputs), specialized rasterizer spans by texture depth/semi-transparency/dither/mask
+with hoisted state and packed modulation/clamp/to16, added a no-wrap `writeSpan` fast path with
+the exact 17-pixel lookahead, incremental 20-bit edge stepping, and ARM64 NEON/portable 8-pixel
+15/24bpp compact scanout with wrap splitting, divider expansion and `readRGB24`.
+`ps1-gpu`: 5,310 checks (3,331 differential rasterizer cases + 30 scanout checks), 10/10 runs,
+ASan+UBSan clean. Host microbenchmark (x86-64 release, same host, clean `d124d25ef` vs Tier 1b):
+`triangle<12>` 4/8/15bpp 1.85–1.96×, `triangle<6>` 1.72×, `triangle<8>` shade 6.42× / dither
+4.86×, compact scanout 15/24bpp 2.62×/2.41×. `Thread::synchronize`/`SyncQuantum` cadence is
+unchanged; RP6 measurement, cadence changes and Vulkan GPU offload remain open.

@@ -74,6 +74,33 @@ Standing notes:
   every push to `master`; tagged releases carry the desktop packages; the app updates itself from
   GitHub (Settings → About).
 
+## PS1 GPU Milestone 0, Tier 1a and Tier 1b (2026-12-24)
+
+The PS1 software GPU gained a golden parity harness, gated statistics and Tier 1 rasterizer/scanout
+optimizations (`ares/ps1/gpu`, `ares/ps1/dma/dma.cpp`, `tests/ps1-gpu`).
+
+- **Golden harness and stats:** deterministic CPU→VRAM uploads, VRAM↔VRAM/CPU copies, fills,
+  primitives, scanout, save-state round trips, DMA `canSkipWait` and threaded stress cases cover
+  the GPU; 63 baseline golden hashes captured from the unmodified GPU stay byte-identical.
+  `PHOBOS_PS1_GPU_STATS=1` (Android property `debug.phobos.ps1.gpustats`, which also redirects
+  core stderr into logcat; disabled loads clear the env) reports finish/sync wait and loop
+  counters, silent when off.
+- **Tier 1a:** hybrid bounded-spin + `std::atomic::wait` renderer synchronize, per-primitive draw
+  completion, exact chunked `stepFill`, deferred render snapshots, hoisted invariants and
+  single-channel DMA fast path; renderer queue 4096 with backpressure. Host microbenchmark: 200
+  full 1 MiB fills 93–96 ms → 4.3–4.4 ms (~21×); 1M no-op GP0 words ~1.8×.
+- **Tier 1b:** inline bit-exact `Color::from16()` (removed 192 KiB table), rasterizer spans
+  specialized by depth/semi/dither/mask with hoisted texture/CLUT/window/dither state and packed
+  modulation/clamp/to16, exact 17-pixel lookahead `writeSpan` fast path, incremental 20-bit edge
+  stepping, and ARM64 NEON/portable 8-pixel 15/24bpp compact scanout with wrap splitting,
+  divider expansion and `readRGB24`. All 63 goldens unchanged; `ps1-gpu` 5,310 checks (3,331
+  differential rasterizer cases + 30 scanout checks). Host microbenchmark: `triangle<12>` 4/8/15bpp
+  1.85–1.96×, `triangle<6>` 1.72×, `triangle<8>` shade 6.42× / dither 4.86×, compact scanout
+  15/24bpp 2.62×/2.41×. `Thread::synchronize`/`SyncQuantum` cadence unchanged.
+- **Limits:** host/desktop evidence only; no RP6 run, FPS or device timing claim. ARM64 NEON was
+  compiled and instruction-verified but not run on device. Precision timing/cadence changes,
+  Vulkan GPU offload and RP6 profiling remain open (Task 64).
+
 ## PS1 R3000A SLJIT recompiler — Task 63 (2026-12-24)
 
 The PS1 CPU now has a block-level R3000A SLJIT recompiler (`ares/ps1/cpu/recompiler.cpp`,
@@ -176,6 +203,7 @@ translucent once both pixels had alpha `0xff`.
 
 | Date | Milestone |
 |---|---|
+| 2026-12-24 | PS1 GPU Tier 1a/1b: golden parity harness (63 baseline goldens intact), gated `debug.phobos.ps1.gpustats`, specialized rasterizer and NEON scanout; `ps1-gpu` 5,310 checks, host 1.7–6.4× |
 | 2026-12-24 | PS1 R3000A SLJIT recompiler: default-ON PS1-only CPU Recompiler toggle, 162/162 parity checks, `CodeMemory` 64 MiB; RP6 A/B +37.3% (*Ape Escape*) / +84.1% (*Metal Gear Solid*) median |
 | 2026-12-23 | True two-frame interframe blending fix (previous-frame history, carry-free SWAR average, alpha preserved) plus `video-screen` host suite |
 | 2026-12-23 | GBA S-3511A RTC month-rollover, BCD leap-year, year-wrap and corrupted-save self-heal fixes (WonderSwan copy too); host `s3511a-rtc` suite |
@@ -199,8 +227,9 @@ open items:
 
 - **Task 63 — PS1 R3000 recompiler.** Shipped 2026-12-24 (default ON, PS1-only toggle,
   interpreter fallback, 162/162 parity checks; see the section above).
-- **Task 64 — PS1 GPU off-CPU / Vulkan.** Deferred, split into measured blitter versus
-  high-risk renderer work; wanted eventually (the owner, 2026-09-28).
+- **Task 64 — PS1 GPU off-CPU / Vulkan.** Milestone 0 + Tier 1a (fill/DMA/timing) and Tier 1b
+  (bit-exact software rasterizer and NEON scanout) landed 2026-12-24; no RP6 measurement yet.
+  Precision cadence changes, Vulkan GPU offload and RP6 profiling remain open.
 - **N64 ROM-hack bugs, open since 2026-10-03** (found by the boot pass of every game on the
   RP6): *Super Mario 64 B3313 v1.0.2 Hotfix 3* stops at boot — it boots into RAM, then loops at
   PC `0x80246DD8` taking ~210,000 exceptions a second, which reads as an interrupt the game's
@@ -258,7 +287,7 @@ open items:
 - **Device measurement properties** (adb `setprop`, read as a game starts; the complete list on
   master): `debug.phobos.psp.renderer`, `.resolution`, `.gethreads`, `.geoverlap`, `.gpustats`,
   `.slowlog`, `.failcheck`; `debug.phobos.bench.ff`; `debug.phobos.accuracy.{sfc_ppu,gba_px,
-  ws_px}`; `debug.phobos.ps1.recompiler`, `.ps1.stats`. The PSP's fast file I/O is a live
+  ws_px}`; `debug.phobos.ps1.recompiler`, `.ps1.stats`, `.ps1.gpustats`. The PSP's fast file I/O is a live
   setting (Settings and the pause menu, through JNI), not a property; master reads no
   `debug.phobos.n64.*` properties. The runner's `PHOBOS_GPU_STATS` and `--frame-times` are
   documented in `tools/psp-runner/README.md`.

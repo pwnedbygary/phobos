@@ -300,8 +300,6 @@ struct GPU : Thread, Memory::Interface {
   struct Texel { s32 u, v; };
 
   struct Color {
-    static Color table[65536];
-
     static auto fromRGB(s32 r, s32 g, s32 b) -> Color {
       return {
         u8(std::clamp(r, 0, 255)),
@@ -311,7 +309,16 @@ struct GPU : Thread, Memory::Interface {
     }
 
     static auto from16(u16 data) -> Color {
-      return table[data];
+      //exact inline equivalent of the bit-5-to-8 expansion the old 65,536-entry table held;
+      //the alpha bit (bit 15) is ignored.
+      u32 r = data >> 0 & 31;
+      u32 g = data >> 5 & 31;
+      u32 b = data >> 10 & 31;
+      return {
+        u8(r << 3 | r >> 2),
+        u8(g << 3 | g >> 2),
+        u8(b << 3 | b >> 2)
+      };
     }
 
     static auto to16(u32 data) -> u16 {
@@ -460,8 +467,31 @@ struct GPU : Thread, Memory::Interface {
   auto finishPendingRender() -> void;
 
   bool pendingTextureTiming = false;
+  u32 pendingTextureSequence = 0;
   u32 textureCyclesAtQueue = 0;
   u32 textureBlendPixelsAtQueue = 0;
+
+  struct Stats {
+    bool enabled = false;
+    std::atomic<u64> finishWaitCount{0};
+    std::atomic<u64> finishWaitNs{0};
+    std::atomic<u64> syncWaitCount{0};
+    std::atomic<u64> syncWaitNs{0};
+    std::atomic<u64> syncSpins{0};
+    std::atomic<u64> syncSleeps{0};
+    std::atomic<u64> rendererIdleSpins{0};
+    std::atomic<u64> rendererIdleSleeps{0};
+    std::atomic<u64> fillActiveClocks{0};
+    std::atomic<u64> stepFillCalls{0};
+    std::atomic<u64> mainInnerIterations{0};
+    std::atomic<u64> threadSyncRounds{0};
+    std::atomic<u64> dmaCanSkipWaitCalls{0};
+    std::atomic<u64> queueFullWaits{0};
+    std::atomic<u64> lastReportClock{0};
+
+    auto reset() -> void;
+    auto report(const char* reason = nullptr) -> void;
+  } stats;
 
 //unserialized:
   //renderer.cpp
@@ -469,16 +499,18 @@ struct GPU : Thread, Memory::Interface {
     GPU& self;
     Renderer(GPU& self) : self(self) {}
 
-    auto queue(Render& render) -> void;
+    auto queue(Render& render) -> u32;
     auto synchronize() -> void;
+    auto synchronize(u32 target) -> void;
     auto main(uintptr_t) -> void;
     auto kill() -> void;
-    auto power() -> void;
+    auto power(bool resetStats = false) -> void;
 
     nall::thread handle;
-    queue_spsc<Render[65536]> fifo;
+    queue_spsc<Render[4096]> fifo;
     std::atomic<u32> workSequence = 0;
     std::atomic<u32> completedSequence = 0;
+    std::atomic<u32> waiters = 0;
     std::atomic<bool> sleeping = false;
     u32 textureCycles = 0;
     u32 textureBlendPixels = 0;

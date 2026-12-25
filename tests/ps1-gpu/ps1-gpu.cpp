@@ -1,0 +1,3519 @@
+//The PlayStation GPU's golden parity harness: the core's own GPU objects (phobos_core's objects; CMakeLists.txt's
+//target ps1-gpu, which ctest runs), driven through their real paths with deterministic data. Each section folds the
+//state it produces - full 1 MiB VRAM FNV-1a hashes, GPUREAD words, GPUSTAT and io.pcounter checkpoints, full raw
+//frame-buffer hashes - into named golden hashes captured from the unmodified baseline. A --dump argument prints the
+//hashes instead of checking them, for capturing a new baseline. No private paths or host state are used.
+#include <ps1/ps1.hpp>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <initializer_list>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace ares {
+  //what the runner (android/app/src/main/cpp/PhobosRunner.cpp) gives the core, without the runner: a no-op platform
+  //that keeps no frames and hands out no files.
+  struct Ps1GpuTestPlatform : Platform {
+    auto pak(Node::Object) -> std::shared_ptr<vfs::directory> override { return {}; }
+  };
+  static Ps1GpuTestPlatform testPlatform;
+  Platform* platform = &testPlatform;
+}
+
+using namespace ares::PlayStation;
+
+namespace {
+
+u32 checks = 0;
+u32 failures = 0;
+bool dumpMode = false;
+
+#define CHECK(condition, ...) do { \
+  checks++; \
+  if(!(condition)) { \
+    failures++; \
+    std::printf("  FAIL %s:%d: ", __FILE__, __LINE__); \
+    std::printf(__VA_ARGS__); \
+    std::printf("\n"); \
+  } \
+} while(0)
+
+u64 fnvBytes(const void* data, size_t size, u64 hash = 1469598103934665603ull) {
+  auto bytes = (const u8*)data;
+  for(size_t index = 0; index < size; index++) {
+    hash ^= bytes[index];
+    hash *= 1099511628211ull;
+  }
+  return hash;
+}
+
+u64 fnvVram() {
+  return fnvBytes(gpu.vram.data, gpu.vram.size);
+}
+
+u64 fnvFrame(bool back = false) {
+  auto pixels = gpu.screen->pixels(back ? 1 : 0);
+  return fnvBytes(pixels.data(), pixels.size() * sizeof(u32));
+}
+
+struct Digest {
+  u64 value = 1469598103934665603ull;
+
+  auto addByte(u8 data) -> void {
+    value ^= data;
+    value *= 1099511628211ull;
+  }
+  auto addU64(u64 data) -> void {
+    for(u32 index = 0; index < 8; index++) addByte(u8(data >> (index * 8)));
+  }
+  auto addU32(u32 data) -> void { addU64(data); }
+  auto addBool(bool data) -> void { addByte(data ? 1 : 0); }
+  auto addVram() -> void { addU64(fnvVram()); }
+  auto addFrame(bool back = false) -> void { addU64(fnvFrame(back)); }
+};
+
+struct GoldenEntry {
+  const char* name;
+  u64 hash;
+};
+
+//Captured from the unmodified baseline (the first run of this harness on master, before the Tier 1a changes).
+const GoldenEntry goldenEntries[] = {
+    {"upload.normal.vram", 0xd10ad8e3711393ebull},
+    {"upload.odd.vram", 0xe523b85368888a96ull},
+    {"upload.partial.vram", 0x3266fef1e5ba38f1ull},
+    {"upload.partial2.vram", 0x441710596d794a1aull},
+    {"upload.mask.vram", 0x8b85e3bc71c8fdf3ull},
+    {"upload.trace", 0x1eb44ecfe6de7c45ull},
+    {"copy.normal.vram", 0x5d61bb37d2867fcbull},
+    {"copy.overlap.vram", 0xa13c122feaa2baa3ull},
+    {"copy.overlap2.vram", 0xc45a35f966d5879bull},
+    {"copy.mask.vram", 0xe978a1e8866c6043ull},
+    {"copy.trace", 0x2a941c251e0a81bfull},
+    {"read.normal.trace", 0x103be8fd8348594aull},
+    {"read.odd.trace", 0x50df096aeab0885eull},
+    {"read.latch.trace", 0x83ae650dfce13edeull},
+    {"read.fifo.trace", 0x0e38181948c17316ull},
+    {"fill.normal.vram", 0x114a977fda73fb83ull},
+    {"fill.wrap.vram", 0x10d871937cbfbc03ull},
+    {"fill.width1024.vram", 0x6930751a23260383ull},
+    {"fill.vertical.vram", 0xf8e7baec03350383ull},
+    {"fill.interlaced.vram", 0x722c2c58f0cc8b43ull},
+    {"fill.equivalence.normal", 0x393c5573f49d8836ull},
+    {"fill.equivalence.restricted", 0x540c482f8c7bf775ull},
+    {"fill.trace", 0x74c8253fb3808eb7ull},
+    {"primitives.matrix.trace", 0xf7ee17f0bd4bf733ull},
+    {"primitives.matrix.vram", 0x3018edd38320aac1ull},
+    {"primitives.lines.trace", 0x9abb8f080f3e7c3cull},
+    {"primitives.lines.vram", 0x458475e06ff23c61ull},
+    {"primitives.rects.trace", 0x678a9ea0d473163full},
+    {"primitives.rects.vram", 0x9367d0acd4e85768ull},
+    {"primitives.texture.trace", 0x88f4042b7e27dfd9ull},
+    {"primitives.texture.vram", 0x1afe9ef64367f2a3ull},
+    {"primitives.dither.trace", 0x5491bd84512e398full},
+    {"primitives.mask.trace", 0x9980b61712240a0bull},
+    {"primitives.mask.vram", 0x10a84d4720832dcdull},
+    {"primitives.clip.trace", 0x19fee351d6cbbf02ull},
+    {"primitives.clip.vram", 0xbc3e0bdbe888b6ceull},
+    {"primitives.degenerate.vram", 0x57faad67e45d0383ull},
+    {"primitives.winding.vram", 0x8a79fdfff108e24bull},
+    {"primitives.degenerate.trace", 0x7d61a34a16f2d373ull},
+    {"primitives.renderToTexture.trace", 0x6d04a2f609d46049ull},
+    {"primitives.renderToTexture.vram", 0xd6f21845ee17779dull},
+    {"scanout.compact.trace", 0x479068ab8428750full},
+    {"scanout.depth24.trace", 0xdbd2c28f50434b0cull},
+    {"scanout.disabled.trace", 0x919492b5a34aff11ull},
+    {"scanout.interlace.trace", 0x149a56db89a803bfull},
+    {"scanout.expandMixed.trace", 0xa77b12ed62be9513ull},
+    {"scanout.expandInterlace.trace", 0x9b55e5483d942c83ull},
+    {"scanout.accurate15.trace", 0xc47dc085614923a3ull},
+    {"scanout.accurate24.trace", 0xeccbd4f6db07d923ull},
+    {"scanout.accurate15.fill", 0xd1608bdd90edffabull},
+    {"scanout.accurate24.fill", 0x81177eb877681d8bull},
+    {"scanout.queue.trace", 0x6e7eceec82da648dull},
+    {"savestate.fill.frame", 0x098b814ff5cd6d73ull},
+    {"savestate.fill.vram", 0xe51aa92913efa794ull},
+    {"savestate.fill.scalars", 0x0c0b2bb4ef61ee96ull},
+    {"savestate.upload.frame", 0x098b814ff5cd6d73ull},
+    {"savestate.upload.vram", 0xf5c024241e64d930ull},
+    {"savestate.upload.scalars", 0x245671ebd1eb5e2eull},
+    {"savestate.trace", 0x928195c18346a8fdull},
+    {"stress.frameA", 0x137f284f832d90acull},
+    {"stress.frameB", 0x75c6e0e72e811834ull},
+    {"stress.vram", 0xbea5f36a610e70dbull},
+    {"stress.trace", 0xee1869bc69e961d2ull},
+};
+
+auto record(const char* name, u64 hash) -> void {
+  checks++;
+  if(dumpMode) {
+    std::printf("    {\"%s\", 0x%016llxull},\n", name, (unsigned long long)hash);
+    return;
+  }
+  for(auto& entry : goldenEntries) {
+    if(entry.name && !std::strcmp(entry.name, name)) {
+      if(entry.hash == hash) return;
+      failures++;
+      std::printf("  FAIL golden %s: actual=0x%016llx expected=0x%016llx\n",
+        name, (unsigned long long)hash, (unsigned long long)entry.hash);
+      return;
+    }
+  }
+  failures++;
+  std::printf("  FAIL golden %s: 0x%016llx missing from table\n", name, (unsigned long long)hash);
+}
+
+auto clearVram(u16 value = 0) -> void {
+  for(u32 y = 0; y < 512; y++) {
+    for(u32 x = 0; x < 1024; x++) gpu.vram2D[y][x] = value;
+  }
+}
+
+auto setVramPattern() -> void {
+  for(u32 y = 0; y < 512; y++) {
+    for(u32 x = 0; x < 1024; x++) {
+      u32 v = (x * 0x9e37u + y * 0x85ebu + ((x ^ y) * 0x1f3u)) & 0x7fffu;
+      if(((x * 3 + y * 5) % 11) == 0) v |= 0x8000;
+      gpu.vram2D[y][x] = u16(v);
+    }
+  }
+}
+
+auto clearScreen(u32 value = 0) -> void {
+  auto front = gpu.screen->pixels(0);
+  auto back = gpu.screen->pixels(1);
+  std::fill(front.begin(), front.end(), value);
+  std::fill(back.begin(), back.end(), value);
+}
+
+auto xyWord(s32 x, s32 y) -> u32 {
+  return (u32(u16(x)) & 0xffff) | (u32(u16(y)) << 16);
+}
+
+auto colorWord(u32 r, u32 g, u32 b) -> u32 {
+  return (r & 0xff) | ((g & 0xff) << 8) | ((b & 0xff) << 16);
+}
+
+auto texWord(u32 u, u32 v, u32 paletteX = 0, u32 paletteY = 0) -> u32 {
+  return (u & 0xff) | ((v & 0xff) << 8) | ((paletteX & 0x3f) << 16) | ((paletteY & 0x1ff) << 22);
+}
+
+auto pageBits(u32 pageX, u32 pageY, u32 semi, u32 depth) -> u32 {
+  return ((pageX & 15) << 16) | ((pageY & 1) << 20) | ((semi & 3) << 21) | ((depth & 3) << 23);
+}
+
+auto pageWord(u32 u, u32 v, u32 pageX, u32 pageY, u32 semi, u32 depth) -> u32 {
+  return (u & 0xff) | ((v & 0xff) << 8) | pageBits(pageX, pageY, semi, depth);
+}
+
+//A deterministic GPU power-on: the core's own power(), with the GPU's libco thread left on the scheduler's list cleared
+//(the harness steps GPU::step itself), safe hblank timing for those direct steps, and the renderer's un-serialized
+//timing counters reset so a section's goldens do not depend on sections before it.
+auto resetGpu(bool pixelAccuracy = false) -> void {
+  ares::PlayStation::random.entropy(ares::Random::Entropy::None);
+  gpu.pixelAccuracySetting->setValue(pixelAccuracy);
+  gpu.power(true);
+  ares::scheduler.reset();
+  ares::scheduler.setSynchronize(true);
+  gpu.renderer.textureCycles = 0;
+  gpu.renderer.textureBlendPixels = 0;
+  gpu.io.hcounter = 0;
+  gpu.io.hblankClock = ~0u;
+  gpu.io.hblankFired = true;
+  gpu.io.lineClocks = 3413;
+  gpu.io.pcounter = 0;
+  clearVram(0);
+  clearScreen(0);
+}
+
+//Drains all queued GP0 work and pending timing through the GPU's own GPU::step, returning the emulated GPU clocks
+//stepped. Avoids scanout lines: hblankClock is set high and hblankFired true by resetGpu().
+auto pumpIdle(u64* clocksStepped = nullptr) -> void {
+  u64 stepped = 0;
+  for(u32 guard = 0; guard < 4000000; guard++) {
+    if(gpu.io.mode != GPU::Mode::Normal) break;
+    if(gpu.io.pcounter > 0) {
+      u32 clocks = (u32)gpu.io.pcounter;
+      gpu.step(clocks);
+      stepped += clocks;
+      continue;
+    }
+    if(gpu.pendingTextureTiming) {
+      gpu.finishPendingRender();
+      if(gpu.io.pcounter > 0) continue;
+    }
+    if(gpu.fill.active && gpu.fill.elapsed < gpu.fill.clocks) {
+      u32 clocks = gpu.fill.clocks - gpu.fill.elapsed;
+      gpu.step(clocks);
+      stepped += clocks;
+      continue;
+    }
+    if(!gpu.drawBusy() && (gpu.latch.ready || !gpu.fifo.empty())) {
+      gpu.step(1);
+      stepped += 1;
+      continue;
+    }
+    if(gpu.ingress.length != 0 || gpu.latch.length != 0) break;
+    break;
+  }
+  gpu.renderer.synchronize();
+  if(clocksStepped) *clocksStepped = stepped;
+}
+
+struct CommandResult {
+  u32 immediatePcounter = 0;
+  u32 immediateGpustat = 0;
+  bool pendingTexture = false;
+  u32 finalPcounter = 0;
+  u32 finalGpustat = 0;
+  u32 textureCycles = 0;
+  u32 textureBlendPixels = 0;
+  u64 clocksStepped = 0;
+};
+
+auto submitWords(const std::vector<u32>& words) -> CommandResult {
+  pumpIdle();
+  for(u32 word : words) gpu.writeGP0(word);
+  CommandResult result;
+  result.immediatePcounter = (u32)gpu.io.pcounter;
+  result.immediateGpustat = gpu.readGP1();
+  result.pendingTexture = gpu.pendingTextureTiming;
+  pumpIdle(&result.clocksStepped);
+  result.finalPcounter = (u32)gpu.io.pcounter;
+  result.finalGpustat = gpu.readGP1();
+  result.textureCycles = gpu.renderer.textureCycles;
+  result.textureBlendPixels = gpu.renderer.textureBlendPixels;
+  return result;
+}
+
+auto submitInitializer(std::initializer_list<u32> words) -> CommandResult {
+  return submitWords(std::vector<u32>(words));
+}
+
+auto writeGP1(u32 value) -> void {
+  gpu.writeGP1(value);
+}
+
+auto setMaskBits(bool force, bool check) -> void {
+  gpu.writeGP0(0xe6000000u | (force ? 1u : 0u) | (check ? 2u : 0u));
+}
+
+auto setDrawMode(u32 semi, u32 depth, bool dither, bool drawToDisplay = false,
+                 bool flipX = false, bool flipY = false, u32 pageX = 0, u32 pageY = 0) -> void {
+  u32 value = 0xe1000000u
+    | (pageX & 15)
+    | ((pageY & 1) << 4)
+    | ((semi & 3) << 5)
+    | ((depth & 3) << 7)
+    | ((dither ? 1u : 0u) << 9)
+    | ((drawToDisplay ? 1u : 0u) << 10)
+    | ((flipX ? 1u : 0u) << 12)
+    | ((flipY ? 1u : 0u) << 13);
+  gpu.writeGP0(value);
+  pumpIdle();
+}
+
+auto setTextureWindow(u32 maskX, u32 maskY, u32 offsetX, u32 offsetY) -> void {
+  u32 value = 0xe2000000u
+    | ((maskX & 0x1f) << 0)
+    | ((maskY & 0x1f) << 5)
+    | ((offsetX & 0x1f) << 10)
+    | ((offsetY & 0x1f) << 15);
+  gpu.writeGP0(value);
+  pumpIdle();
+}
+
+auto setDrawArea(u32 x1, u32 y1, u32 x2, u32 y2) -> void {
+  gpu.writeGP0(0xe3000000u | ((x1 & 0x3ff) << 0) | ((y1 & 0x3ff) << 10));
+  gpu.writeGP0(0xe4000000u | ((x2 & 0x3ff) << 0) | ((y2 & 0x3ff) << 10));
+  pumpIdle();
+}
+
+auto setDrawOffset(s32 x, s32 y) -> void {
+  gpu.writeGP0(0xe5000000u | (u32(x) & 0x7ff) | ((u32(y) & 0x7ff) << 11));
+  pumpIdle();
+}
+
+auto setDisplayMode(u32 horizontalResolution, bool verticalResolution, bool videoMode,
+                    bool colorDepth, bool interlace, bool reverse = false) -> void {
+  u32 data = (horizontalResolution & 3)
+    | ((verticalResolution ? 1u : 0u) << 2)
+    | ((videoMode ? 1u : 0u) << 3)
+    | ((colorDepth ? 1u : 0u) << 4)
+    | ((interlace ? 1u : 0u) << 5)
+    | ((horizontalResolution & 4) ? (1u << 6) : 0u)
+    | ((reverse ? 1u : 0u) << 7);
+  writeGP1(0x08000000u | data);
+  while(gpu.io.dividerClocks) gpu.advanceDivider();
+}
+
+//CPU-to-VRAM upload through GP0(a0), flattening the pixel list row-major the way the command consumes 32-bit words.
+auto upload(u32 x, u32 y, u32 width, u32 height, const std::vector<u16>& pixels) -> void {
+  CHECK(gpu.io.mode == GPU::Mode::Normal, "upload starts in normal mode");
+  gpu.writeGP0(0xa0000000u);
+  gpu.writeGP0(u32(x) | (u32(y) << 16));
+  gpu.writeGP0((u32(width) & 0xffff) | ((u32(height) & 0xffff) << 16));
+  for(size_t index = 0; index < pixels.size(); index += 2) {
+    u32 low = pixels[index];
+    u32 high = index + 1 < pixels.size() ? pixels[index + 1] : 0;
+    gpu.writeGP0(low | (high << 16));
+  }
+  pumpIdle();
+  CHECK(gpu.io.mode == GPU::Mode::Normal, "upload returns to normal mode");
+}
+
+auto readVramPixel(u32 x, u32 y) -> u16 {
+  return gpu.vram2D[y & 511][x & 1023];
+}
+
+//---------------------------------------------------------------------------------------------------------------
+//CPU to VRAM (GP0(a0))
+
+auto testUpload() -> void {
+  resetGpu();
+  Digest trace;
+
+  //normal even-width upload
+  clearVram(0x1111);
+  setMaskBits(false, false);
+  std::vector<u16> normal;
+  for(u32 index = 0; index < 8 * 3; index++) normal.push_back(u16(0x2000 + index * 3));
+  upload(10, 5, 8, 3, normal);
+  for(u32 y = 0; y < 3; y++) {
+    for(u32 x = 0; x < 8; x++) {
+      CHECK(readVramPixel(10 + x, 5 + y) == normal[y * 8 + x], "upload normal pixel (%u,%u)", x, y);
+    }
+  }
+  CHECK(readVramPixel(9, 5) == 0x1111, "upload normal leaves left neighbor");
+  CHECK(readVramPixel(18, 5) == 0x1111, "upload normal leaves right neighbor");
+  record("upload.normal.vram", fnvVram());
+  trace.addVram();
+  trace.addU32((u32)gpu.io.pcounter);
+  trace.addU32(gpu.readGP1());
+
+  //odd width upload across rows, observing pendingHalf in progress
+  resetGpu();
+  clearVram(0x2222);
+  std::vector<u16> odd;
+  for(u32 index = 0; index < 5 * 2; index++) odd.push_back(u16(0x3000 + index));
+  gpu.writeGP0(0xa0000000u);
+  gpu.writeGP0(u32(4) | (u32(9) << 16));
+  gpu.writeGP0(u32(5) | (u32(2) << 16));
+  //first word: two pixels of row zero
+  gpu.writeGP0(odd[0] | (u32(odd[1]) << 16));
+  CHECK(gpu.io.copy.px == 2 && !gpu.io.copy.pendingHalf, "odd upload word 0 advances px to 2");
+  gpu.writeGP0(odd[2] | (u32(odd[3]) << 16));
+  CHECK(gpu.io.copy.px == 4 && !gpu.io.copy.pendingHalf, "odd upload word 1 advances px to 4");
+  //third word: low half finishes row zero, high half becomes pendingHalf of row one
+  gpu.writeGP0(odd[4] | (u32(odd[5]) << 16));
+  CHECK(gpu.io.copy.px == 1 && gpu.io.copy.pendingHalf, "odd upload word 2 leaves pendingHalf on row one");
+  CHECK(gpu.io.copy.py == 1, "odd upload word 2 finished row zero");
+  for(u32 x = 0; x < 5; x++) CHECK(readVramPixel(4 + x, 9) == odd[x], "odd upload row zero pixel %u", x);
+  CHECK(readVramPixel(4, 10) == 0x2222, "odd upload pendingHalf not flushed early");
+  //finish row one
+  gpu.writeGP0(odd[6] | (u32(odd[7]) << 16));
+  CHECK(gpu.io.copy.px == 3 && !gpu.io.copy.pendingHalf, "odd upload word 3 advances row one");
+  gpu.writeGP0(odd[8] | (u32(odd[9]) << 16));
+  CHECK(gpu.io.mode == GPU::Mode::Normal, "odd upload completes");
+  for(u32 y = 0; y < 2; y++) {
+    for(u32 x = 0; x < 5; x++) {
+      CHECK(readVramPixel(4 + x, 9 + y) == odd[y * 5 + x], "odd upload pixel (%u,%u)", x, y);
+    }
+  }
+  pumpIdle();
+  record("upload.odd.vram", fnvVram());
+  trace.addVram();
+
+  //GP1(01) partial row abort with pendingHalf: the partial next row's pending half must not be flushed
+  resetGpu();
+  clearVram(0x3333);
+  gpu.writeGP0(0xa0000000u);
+  gpu.writeGP0(u32(2) | (u32(6) << 16));
+  gpu.writeGP0(u32(5) | (u32(2) << 16));
+  for(u32 word = 0; word < 3; word++) {
+    u16 low = u16(0x4000 + word * 2), high = u16(0x4001 + word * 2);
+    gpu.writeGP0(low | (u32(high) << 16));
+  }
+  CHECK(gpu.io.copy.pendingHalf && gpu.io.copy.px == 1 && gpu.io.copy.py == 1, "partial upload pendingHalf state");
+  writeGP1(0x01000000u);
+  CHECK(gpu.io.mode == GPU::Mode::Normal, "GP1(01) cancels partial upload");
+  CHECK(gpu.io.copy.px == 0 && gpu.io.copy.py == 0 && !gpu.io.copy.pendingHalf, "GP1(01) resets copy cursor");
+  for(u32 x = 0; x < 5; x++) CHECK(readVramPixel(2 + x, 6) == u16(0x4000 + x), "partial abort row zero pixel %u", x);
+  CHECK(readVramPixel(2, 7) == 0x3333, "partial abort pendingHalf pixel not written");
+  record("upload.partial.vram", fnvVram());
+  trace.addVram();
+
+  //GP1(01) partial row abort without pendingHalf: the completed-but-unflushed pixels are flushed
+  resetGpu();
+  clearVram(0x3434);
+  gpu.writeGP0(0xa0000000u);
+  gpu.writeGP0(u32(7) | (u32(3) << 16));
+  gpu.writeGP0(u32(4) | (u32(2) << 16));
+  gpu.writeGP0(u32(0x5000) | (u32(0x5001) << 16));
+  CHECK(gpu.io.copy.px == 2 && !gpu.io.copy.pendingHalf, "partial upload without half state");
+  writeGP1(0x01000000u);
+  CHECK(readVramPixel(7, 3) == 0x5000 && readVramPixel(8, 3) == 0x5001, "partial abort flushes completed pixels");
+  CHECK(readVramPixel(9, 3) == 0x3434 && readVramPixel(10, 3) == 0x3434, "partial abort leaves rest of row");
+  CHECK(readVramPixel(7, 4) == 0x3434, "partial abort leaves next row");
+  record("upload.partial2.vram", fnvVram());
+
+  //force/check mask bits on upload
+  resetGpu();
+  clearVram(0x6666);
+  gpu.vram2D[21][11] = 0x8123; //check bit set: protected
+  gpu.vram2D[21][12] = 0x0456; //check bit clear: overwritten with force bit
+  gpu.vram2D[21][13] = 0x8678; //protected
+  gpu.vram2D[21][14] = 0x09ab; //overwritten
+  setMaskBits(true, true);
+  std::vector<u16> masked = {0x1001, 0x2002, 0x3003, 0x4004};
+  upload(11, 21, 4, 1, masked);
+  CHECK(readVramPixel(11, 21) == 0x8123, "upload check mask preserves bit-15 pixel");
+  CHECK(readVramPixel(12, 21) == (0xa002 | 0x8000), "upload force mask sets bit 15");
+  CHECK(readVramPixel(13, 21) == 0x8678, "upload check mask preserves second pixel");
+  CHECK(readVramPixel(14, 21) == (0xc004 | 0x8000), "upload force mask sets bit 15 second");
+  setMaskBits(false, false);
+  pumpIdle();
+  record("upload.mask.vram", fnvVram());
+  trace.addVram();
+  trace.addU32(gpu.readGP1());
+  trace.addU32((u32)gpu.io.pcounter);
+  record("upload.trace", trace.value);
+}
+
+//---------------------------------------------------------------------------------------------------------------
+//VRAM to VRAM copy (GP0(80))
+
+auto testVramCopy() -> void {
+  resetGpu();
+  Digest trace;
+  setMaskBits(false, false);
+
+  //non-overlapping copy, odd width
+  clearVram(0x7777);
+  setVramPattern();
+  //save source region
+  std::vector<u16> source;
+  for(u32 y = 0; y < 4; y++)
+    for(u32 x = 0; x < 13; x++) source.push_back(readVramPixel(5 + x, 5 + y));
+  auto result = submitInitializer({
+    0x80000000u,
+    xyWord(5, 5),
+    xyWord(40, 20),
+    u32(13) | (u32(4) << 16),
+  });
+  for(u32 y = 0; y < 4; y++) {
+    for(u32 x = 0; x < 13; x++) {
+      CHECK(readVramPixel(40 + x, 20 + y) == source[y * 13 + x], "copy pixel (%u,%u)", x, y);
+    }
+  }
+  CHECK(readVramPixel(39, 20) == u16((39 * 0x9e37u + 20 * 0x85ebu + ((39 ^ 20) * 0x1f3u)) & 0x7fffu),
+    "copy leaves left neighbor");
+  CHECK(result.immediatePcounter > 0 && result.finalPcounter == 0, "copy timing drains");
+  trace.addU32(result.immediatePcounter);
+  trace.addU32(result.immediateGpustat);
+  trace.addU32(result.finalGpustat);
+  trace.addVram();
+  record("copy.normal.vram", fnvVram());
+
+  //overlapping self-copy within one 128-pixel chunk
+  clearVram(0);
+  for(u32 y = 0; y < 8; y++)
+    for(u32 x = 0; x < 40; x++) gpu.vram2D[10 + y][10 + x] = u16(0x1000 + y * 64 + x);
+  std::vector<u16> snapshot;
+  for(u32 y = 0; y < 8; y++)
+    for(u32 x = 0; x < 32; x++) snapshot.push_back(readVramPixel(10 + x, 10 + y));
+  submitInitializer({
+    0x80000000u,
+    xyWord(10, 10),
+    xyWord(14, 10),
+    u32(32) | (u32(8) << 16),
+  });
+  for(u32 y = 0; y < 8; y++) {
+    for(u32 x = 0; x < 32; x++) {
+      CHECK(readVramPixel(14 + x, 10 + y) == snapshot[y * 32 + x], "overlap copy pixel (%u,%u)", x, y);
+    }
+  }
+  record("copy.overlap.vram", fnvVram());
+  trace.addVram();
+
+  //overlapping self-copy across the 128-pixel chunk boundary and down rows: captures the core's exact read/write order
+  clearVram(0);
+  setVramPattern();
+  submitInitializer({
+    0x80000000u,
+    xyWord(20, 10),
+    xyWord(24, 12),
+    u32(130) | (u32(6) << 16),
+  });
+  record("copy.overlap2.vram", fnvVram());
+  trace.addVram();
+
+  //force/check mask bits on copy
+  resetGpu();
+  clearVram(0);
+  for(u32 x = 0; x < 8; x++) gpu.vram2D[1][x] = u16(0x2000 + x);
+  for(u32 x = 0; x < 8; x++) gpu.vram2D[3][x] = (x & 1) ? u16(0x8000 | x) : u16(0x0300 + x);
+  setMaskBits(true, true);
+  submitInitializer({
+    0x80000000u,
+    xyWord(0, 1),
+    xyWord(0, 3),
+    u32(8) | (u32(1) << 16),
+  });
+  for(u32 x = 0; x < 8; x++) {
+    if(x & 1) CHECK(readVramPixel(x, 3) == u16(0x8000 | x), "copy check mask keeps destination %u", x);
+    else CHECK(readVramPixel(x, 3) == u16((0x2000 + x) | 0x8000), "copy force mask writes %u", x);
+  }
+  setMaskBits(false, true);
+  for(u32 x = 0; x < 8; x += 2) gpu.vram2D[3][x] = u16(0x0300 + x); //clear bit 15 on unmasked destinations
+  submitInitializer({
+    0x80000000u,
+    xyWord(0, 1),
+    xyWord(0, 3),
+    u32(8) | (u32(1) << 16),
+  });
+  for(u32 x = 0; x < 8; x++) {
+    if(x & 1) CHECK(readVramPixel(x, 3) == u16(0x8000 | x), "copy check only keeps masked %u", x);
+    else CHECK(readVramPixel(x, 3) == u16(0x2000 + x), "copy check only clears force bit %u", x);
+  }
+  setMaskBits(false, false);
+  record("copy.mask.vram", fnvVram());
+  trace.addVram();
+  trace.addU32(gpu.readGP1());
+  record("copy.trace", trace.value);
+}
+
+//---------------------------------------------------------------------------------------------------------------
+//VRAM to CPU read (GP0(c0))
+
+auto testVramRead() -> void {
+  resetGpu();
+  Digest trace;
+  clearScreen(0);
+
+  //normal read, latch behavior and GPUSTAT bits
+  clearVram(0x1357);
+  for(u32 y = 0; y < 2; y++)
+    for(u32 x = 0; x < 4; x++) gpu.vram2D[20 + y][10 + x] = u16(0x5000 + y * 16 + x);
+  submitInitializer({
+    0xc0000000u,
+    xyWord(10, 20),
+    u32(4) | (u32(2) << 16),
+  });
+  CHECK(gpu.io.mode == GPU::Mode::CopyFromVRAM, "read command enters CopyFromVRAM");
+  u32 startStat = gpu.readGP1();
+  CHECK((startStat >> 27) & 1, "GPUSTAT read-ready set");
+  u32 words[4];
+  for(u32 index = 0; index < 4; index++) {
+    words[index] = gpu.readGP0();
+    trace.addU32(words[index]);
+    trace.addU32(gpu.readGP1());
+  }
+  CHECK(words[0] == (0x5000u | (0x5001u << 16)), "read word 0 packed pixels");
+  CHECK(words[1] == (0x5002u | (0x5003u << 16)), "read word 1 packed pixels");
+  CHECK(words[2] == (0x5010u | (0x5011u << 16)), "read word 2 packed pixels");
+  CHECK(words[3] == (0x5012u | (0x5013u << 16)), "read word 3 packed pixels");
+  CHECK(gpu.io.mode == GPU::Mode::Normal, "read transfer returns to normal mode");
+  u32 latched = gpu.readGP0();
+  CHECK(latched == words[0], "read latch keeps first read word");
+  trace.addU32(latched);
+  trace.addU32(gpu.readGP1());
+  record("read.normal.trace", trace.value);
+
+  //odd width: the last line's extra pixel is read from the following VRAM coordinate
+  resetGpu();
+  Digest oddTrace;
+  clearVram(0);
+  for(u32 x = 0; x < 8; x++) gpu.vram2D[7][3 + x] = u16(0x6000 + x);
+  submitInitializer({
+    0xc0000000u,
+    xyWord(3, 7),
+    u32(3) | (u32(1) << 16),
+  });
+  u32 odd0 = gpu.readGP0();
+  u32 odd1 = gpu.readGP0();
+  CHECK(odd0 == (0x6000u | (0x6001u << 16)), "odd read word 0");
+  CHECK(odd1 == (0x6002u | (0x6003u << 16)), "odd read word 1 includes extra pixel");
+  CHECK(gpu.io.mode == GPU::Mode::Normal, "odd read completes");
+  oddTrace.addU32(odd0);
+  oddTrace.addU32(odd1);
+  oddTrace.addU32(gpu.readGP0());
+  oddTrace.addU32(gpu.readGP1());
+  record("read.odd.trace", oddTrace.value);
+
+  //read latch: two words, then GPUREAD keeps returning the first latched word
+  resetGpu();
+  Digest latchTrace;
+  clearVram(0);
+  for(u32 x = 0; x < 4; x++) gpu.vram2D[5][5 + x] = u16(0x7000 + x);
+  submitInitializer({
+    0xc0000000u,
+    xyWord(5, 5),
+    u32(4) | (u32(1) << 16),
+  });
+  u32 latch0 = gpu.readGP0();
+  u32 latch1 = gpu.readGP0();
+  u32 latch2 = gpu.readGP0();
+  CHECK(latch0 == (0x7000u | (0x7001u << 16)), "latch first word");
+  CHECK(latch1 == (0x7002u | (0x7003u << 16)), "latch second word");
+  CHECK(latch2 == latch0, "latch repeats first word");
+  latchTrace.addU32(latch0);
+  latchTrace.addU32(latch1);
+  latchTrace.addU32(latch2);
+  latchTrace.addU32(gpu.readGP1());
+  record("read.latch.trace", latchTrace.value);
+
+  //commands written while CopyFromVRAM are held in readTransferFifo and run once the read completes
+  resetGpu();
+  Digest fifoTrace;
+  clearVram(0);
+  for(u32 x = 0; x < 4; x++) gpu.vram2D[2][2 + x] = u16(0x7400 + x);
+  for(u32 x = 0; x < 4; x++) gpu.vram2D[9][9 + x] = u16(0x7800 + x);
+  submitInitializer({
+    0xc0000000u,
+    xyWord(2, 2),
+    u32(2) | (u32(1) << 16),
+  });
+  CHECK(gpu.io.mode == GPU::Mode::CopyFromVRAM, "fifo test read active");
+  //queue another read command while the first transfer is still reading
+  gpu.writeGP0(0xc0000000u);
+  gpu.writeGP0(xyWord(9, 9));
+  gpu.writeGP0(u32(4) | (u32(1) << 16));
+  CHECK(gpu.io.readTransferFifoLength == 3, "transfer fifo held three words");
+  u32 first = gpu.readGP0();
+  CHECK(first == (0x7400u | (0x7401u << 16)), "fifo test first transfer word");
+  CHECK(gpu.io.mode == GPU::Mode::CopyFromVRAM, "queued read started after first completed");
+  u32 second0 = gpu.readGP0();
+  u32 second1 = gpu.readGP0();
+  CHECK(second0 == (0x7800u | (0x7801u << 16)), "fifo queued read word 0");
+  CHECK(second1 == (0x7802u | (0x7803u << 16)), "fifo queued read word 1");
+  CHECK(gpu.io.mode == GPU::Mode::Normal, "fifo queued read completed");
+  fifoTrace.addU32(first);
+  fifoTrace.addU32(second0);
+  fifoTrace.addU32(second1);
+  fifoTrace.addU32(gpu.readGP1());
+  record("read.fifo.trace", fifoTrace.value);
+}
+
+//---------------------------------------------------------------------------------------------------------------
+//VRAM fill (GP0(02))
+
+auto testFillEquivalenceCase(u32 widthBits, u32 height, bool restricted, u32 vcounter = 0) -> u64 {
+  resetGpu();
+  clearVram(0x5a5a);
+  setMaskBits(false, false);
+  if(restricted) {
+    setDisplayMode(0, true, false, false, true);
+    gpu.io.vcounter = vcounter;
+    gpu.io.drawToDisplay = 0;
+    gpu.io.displayStartY = 0;
+  }
+  //schedule the fill through GP0(02): words 0..2 execute synchronously when idle, setting fill state + pcounter
+  u32 x = 1008;
+  u32 y = 500;
+  u32 color = 0x02000000u | colorWord(0xf8, 0x40, 0x80);
+  gpu.writeGP0(color);
+  gpu.writeGP0(u32(x) | (u32(y) << 16));
+  gpu.writeGP0(u32(widthBits) | (u32(height) << 16));
+  GPU::FillState saved = gpu.fill;
+  CHECK(saved.active, "fill scheduled");
+  CHECK(saved.width == 96, "fill width rounded: %u", (u32)saved.width);
+  CHECK(saved.restricted == restricted, "fill restricted matches mode");
+  std::vector<u8> initialVram(gpu.vram.data, gpu.vram.data + gpu.vram.size);
+
+  u32 clocks = saved.clocks;
+  CHECK(clocks > 0, "fill clocks nonzero");
+
+  //checkpoint schedule shared by both runs: chunk boundaries accumulate to fill.clocks
+  std::vector<u32> checkpoints;
+  u32 accumulated = 0;
+  const u32 chunks[] = {1u, 2u, 5u, 17u, 64u, 193u, 509u};
+  for(u32 chunk : chunks) {
+    if(accumulated >= clocks) break;
+    u32 step = std::min(chunk, clocks - accumulated);
+    accumulated += step;
+    checkpoints.push_back(accumulated);
+  }
+  while(accumulated < clocks) {
+    u32 remaining = clocks - accumulated;
+    u32 step = std::max<u32>(1u, std::min<u32>(remaining, clocks / 7 + 1));
+    accumulated += step;
+    checkpoints.push_back(accumulated);
+    if(checkpoints.size() > 64) { checkpoints.push_back(clocks); break; }
+  }
+  if(checkpoints.empty() || checkpoints.back() != clocks) checkpoints.push_back(clocks);
+
+  struct CheckpointState {
+    u32 elapsed;
+    u32 written;
+    u64 vramHash;
+    bool active;
+  };
+  std::vector<CheckpointState> reference;
+
+  //run A: one clock at a time to every checkpoint
+  std::memcpy(gpu.vram.data, initialVram.data(), gpu.vram.size);
+  gpu.fill = saved;
+  gpu.fill.active = true;
+  u32 previous = 0;
+  for(u32 target : checkpoints) {
+    while(gpu.fill.elapsed < target) {
+      u32 step = std::min<u32>(1u, target - gpu.fill.elapsed);
+      gpu.stepFill(step);
+    }
+    CHECK(gpu.fill.elapsed == target, "step-by-step fill elapsed %u at checkpoint %u", (u32)gpu.fill.elapsed, target);
+    u64 expectedTarget = (u64)saved.width * saved.height * target / clocks;
+    CHECK(gpu.fill.written == expectedTarget, "fill written formula at %u: %u != %llu",
+      target, (u32)gpu.fill.written, (unsigned long long)expectedTarget);
+    reference.push_back({(u32)gpu.fill.elapsed, (u32)gpu.fill.written, fnvVram(), gpu.fill.active});
+    previous = target;
+  }
+  (void)previous;
+  CHECK(!gpu.fill.active && gpu.fill.elapsed == clocks, "step-by-step fill completes");
+
+  //run B: chunked, landing exactly on each checkpoint
+  std::memcpy(gpu.vram.data, initialVram.data(), gpu.vram.size);
+  gpu.fill = saved;
+  gpu.fill.active = true;
+  u32 last = 0;
+  Digest digest;
+  for(size_t index = 0; index < checkpoints.size(); index++) {
+    u32 target = checkpoints[index];
+    gpu.stepFill(target - last);
+    last = target;
+    const auto& want = reference[index];
+    CHECK(gpu.fill.elapsed == want.elapsed, "chunked fill elapsed at checkpoint %u", target);
+    CHECK(gpu.fill.written == want.written, "chunked fill written at checkpoint %u", target);
+    u64 hash = fnvVram();
+    CHECK(hash == want.vramHash, "chunked fill VRAM hash at checkpoint %u", target);
+    digest.addU32((u32)gpu.fill.elapsed);
+    digest.addU32((u32)gpu.fill.written);
+    digest.addU64(hash);
+    digest.addBool(gpu.fill.active);
+  }
+  CHECK(!gpu.fill.active && gpu.fill.elapsed == clocks, "chunked fill completes");
+  CHECK(gpu.fill.written == (u64)saved.width * saved.height, "chunked fill writes all pixels");
+  digest.addU32(clocks);
+  return digest.value;
+}
+
+auto testFill() -> void {
+  resetGpu();
+  Digest trace;
+
+  //normal fill and horizontal/vertical wrapping through GP0(02)
+  clearVram(0x2222);
+  setMaskBits(false, false);
+  submitInitializer({
+    0x02000000u | colorWord(0xf8, 0x40, 0x80),
+    xyWord(16, 10),
+    u32(32) | (u32(4) << 16),
+  });
+  u16 expectedColor = u16(((0xf8 >> 3) << 0) | ((0x40 >> 3) << 5) | ((0x80 >> 3) << 10));
+  for(u32 y = 0; y < 4; y++) {
+    for(u32 x = 0; x < 32; x++) {
+      CHECK(readVramPixel(16 + x, 10 + y) == expectedColor, "fill normal pixel (%u,%u)", x, y);
+    }
+  }
+  CHECK(readVramPixel(15, 10) == 0x2222, "fill normal leaves left");
+  CHECK(readVramPixel(48, 10) == 0x2222, "fill normal leaves right");
+  record("fill.normal.vram", fnvVram());
+  trace.addVram();
+
+  //horizontal wrap: width 64 starting at x=1008 crosses the 1024-pixel edge
+  resetGpu();
+  clearVram(0x3333);
+  submitInitializer({
+    0x02000000u | colorWord(0x20, 0xe0, 0x60),
+    xyWord(1008, 40),
+    u32(64) | (u32(3) << 16),
+  });
+  u16 wrapColor = u16(((0x20 >> 3) << 0) | ((0xe0 >> 3) << 5) | ((0x60 >> 3) << 10));
+  for(u32 y = 0; y < 3; y++) {
+    for(u32 x = 0; x < 64; x++) {
+      CHECK(readVramPixel((1008 + x) & 1023, 40 + y) == wrapColor, "fill horizontal wrap (%u,%u)", x, y);
+    }
+    CHECK(readVramPixel(1007, 40 + y) == 0x3333, "fill horizontal wrap leaves left");
+    CHECK(readVramPixel(48, 40 + y) == 0x3333, "fill horizontal wrap leaves after");
+  }
+  record("fill.wrap.vram", fnvVram());
+
+  //full 1024-pixel width fill wrapping across the edge (width bits 1023 round up to 1024)
+  resetGpu();
+  clearVram(0x3456);
+  submitInitializer({
+    0x02000000u | colorWord(0x00, 0x80, 0xf8),
+    xyWord(1008, 60),
+    u32(1023) | (u32(2) << 16),
+  });
+  u16 fullColor = u16(((0x00 >> 3) << 0) | ((0x80 >> 3) << 5) | ((0xf8 >> 3) << 10));
+  for(u32 y = 0; y < 2; y++) {
+    for(u32 x = 0; x < 1024; x++) {
+      CHECK(readVramPixel(x, 60 + y) == fullColor, "fill 1024-wide pixel %u", x);
+    }
+  }
+  CHECK(readVramPixel(0, 59) == 0x3456 && readVramPixel(0, 62) == 0x3456, "fill 1024-wide leaves rows");
+  record("fill.width1024.vram", fnvVram());
+
+  //vertical wrap: height 32 starting at y=500 crosses the 512-line edge
+  resetGpu();
+  clearVram(0x4567);
+  submitInitializer({
+    0x02000000u | colorWord(0xa0, 0x20, 0xc0),
+    xyWord(32, 500),
+    u32(32) | (u32(32) << 16),
+  });
+  u16 verticalColor = u16(((0xa0 >> 3) << 0) | ((0x20 >> 3) << 5) | ((0xc0 >> 3) << 10));
+  for(u32 y = 0; y < 32; y++) {
+    u32 vy = (500 + y) & 511;
+    for(u32 x = 0; x < 32; x++) CHECK(readVramPixel(32 + x, vy) == verticalColor, "fill vertical wrap (%u,%u)", x, y);
+  }
+  CHECK(readVramPixel(32, 499) == 0x4567 && readVramPixel(32, 20) == 0x4567, "fill vertical wrap leaves rows");
+  record("fill.vertical.vram", fnvVram());
+
+  //interlaced line restriction: odd/even row parity skip
+  resetGpu();
+  clearVram(0x5678);
+  setDisplayMode(0, true, false, false, true);
+  gpu.io.vcounter = 0; //vblank, so displayLineLSB() is displayStartY & 1 == 0
+  gpu.io.displayStartY = 0;
+  gpu.io.drawToDisplay = 0;
+  gpu.writeGP0(0x02000000u | colorWord(0x30, 0xc0, 0x50));
+  gpu.writeGP0(xyWord(16, 20));
+  gpu.writeGP0(u32(16) | (u32(5) << 16));
+  CHECK(gpu.fill.active && gpu.fill.restricted, "interlaced fill is restricted");
+  CHECK(gpu.fill.parity == 0, "interlaced fill parity from displayLineLSB");
+  pumpIdle();
+  u16 interlacedColor = u16(((0x30 >> 3) << 0) | ((0xc0 >> 3) << 5) | ((0x50 >> 3) << 10));
+  for(u32 y = 0; y < 5; y++) {
+    bool skip = ((20 + y) & 1) == 0;
+    for(u32 x = 0; x < 16; x++) {
+      u16 want = skip ? 0x5678 : interlacedColor;
+      CHECK(readVramPixel(16 + x, 20 + y) == want, "interlaced fill row %u x %u", y, x);
+    }
+  }
+  record("fill.interlaced.vram", fnvVram());
+  trace.addVram();
+
+  //step-by-step vs chunked fill equivalence over 1 MiB VRAM, fill.elapsed and fill.written at every checkpoint
+  u64 eqNormal = testFillEquivalenceCase(96, 32, false);
+  u64 eqRestricted = testFillEquivalenceCase(96, 32, true, 0);
+  record("fill.equivalence.normal", eqNormal);
+  record("fill.equivalence.restricted", eqRestricted);
+  trace.addU64(eqNormal);
+  trace.addU64(eqRestricted);
+  record("fill.trace", trace.value);
+}
+
+auto foldCommand(Digest& digest, const std::vector<u32>& words) -> CommandResult {
+  auto result = submitWords(words);
+  digest.addU32(result.immediatePcounter);
+  digest.addU32(result.immediateGpustat);
+  digest.addBool(result.pendingTexture);
+  digest.addU32(result.finalPcounter);
+  digest.addU32(result.finalGpustat);
+  digest.addU32(result.textureCycles);
+  digest.addU32(result.textureBlendPixels);
+  digest.addU64(result.clocksStepped);
+  digest.addVram();
+  return result;
+}
+
+auto lowUV(u32 u, u32 v) -> u32 {
+  return (u & 0xff) | ((v & 0xff) << 8);
+}
+
+auto to16Color(u32 r, u32 g, u32 b) -> u16 {
+  return u16(((r >> 3) & 31) | (((g >> 3) & 31) << 5) | (((b >> 3) & 31) << 10));
+}
+
+auto uploadTextureFixture() -> void {
+  std::vector<u16> texture;
+  for(u32 y = 0; y < 16; y++) {
+    for(u32 x = 0; x < 256; x++) {
+      u32 value = (x * 0x35u + y * 0x71u + x * y * 3u) & 0x7fffu;
+      if(((x + y) % 7) == 0) value |= 0x8000;
+      if((x % 19) == 0 && (y % 5) == 0) value = 0;
+      texture.push_back(u16(value));
+    }
+  }
+  upload(0, 0, 256, 16, texture);
+  std::vector<u16> cluts;
+  for(u32 index = 0; index < 256; index++) {
+    u16 value = u16((index * 37u + 0x123u) & 0x7fffu);
+    if((index % 4) == 0) value |= 0x8000;
+    if((index % 29) == 0) value = 0;
+    cluts.push_back(value);
+  }
+  upload(0, 400, 256, 1, cluts);
+}
+
+auto primitiveWords(u32 idx, bool shade, bool textured, bool quad, bool raw, bool alpha, u32 semi, u32 depth) -> std::vector<u32> {
+  s32 x0 = 16 + (idx * 17) % 180;
+  s32 y0 = 16 + (idx * 29) % 100;
+  s32 x1 = x0 + 36 + (idx % 5);
+  s32 y1 = y0 + 6 + (idx % 7);
+  s32 x2 = x0 + 9 + (idx % 9);
+  s32 y2 = y0 + 38 + (idx % 4);
+  s32 x3 = x0 + 48 + (idx % 11);
+  s32 y3 = y0 + 45 + (idx % 6);
+  u32 cmd = 0x20
+    | (raw ? 1u : 0u)
+    | (alpha ? 2u : 0u)
+    | (textured ? 4u : 0u)
+    | (quad ? 8u : 0u)
+    | (shade ? 0x10u : 0u);
+  auto cw = [&](u32 seed) -> u32 {
+    return colorWord((0x20 + seed * 37 + idx * 13) & 0xff,
+                     (0x30 + seed * 29 + idx * 7) & 0xff,
+                     (0x40 + seed * 23 + idx * 5) & 0xff);
+  };
+  auto uv = [&](u32 seed, u32 uo, u32 vo) -> std::pair<u32, u32> {
+    return {(uo + seed * 19 + idx * 3) & 0xff, (vo + seed * 11 + idx * 5) & 0xff};
+  };
+  std::vector<u32> words;
+  if(!textured) {
+    if(!shade) {
+      words.push_back((cmd << 24) | cw(0));
+      words.push_back(xyWord(x0, y0));
+      words.push_back(xyWord(x1, y1));
+      words.push_back(xyWord(x2, y2));
+      if(quad) words.push_back(xyWord(x3, y3));
+    } else {
+      words.push_back((cmd << 24) | cw(0)); words.push_back(xyWord(x0, y0));
+      words.push_back(cw(1)); words.push_back(xyWord(x1, y1));
+      words.push_back(cw(2)); words.push_back(xyWord(x2, y2));
+      if(quad) { words.push_back(cw(3)); words.push_back(xyWord(x3, y3)); }
+    }
+  } else {
+    auto [u0, v0] = uv(0, 0, 0);
+    auto [u1, v1] = uv(1, 1, 2);
+    auto [u2, v2] = uv(2, 3, 1);
+    auto [u3, v3] = uv(3, 2, 3);
+    if(!shade) {
+      words.push_back((cmd << 24) | cw(0));
+      words.push_back(xyWord(x0, y0)); words.push_back(texWord(u0, v0, 0, 400));
+      words.push_back(xyWord(x1, y1)); words.push_back(pageWord(u1, v1, 0, 0, semi, depth));
+      words.push_back(xyWord(x2, y2)); words.push_back(lowUV(u2, v2));
+      if(quad) { words.push_back(xyWord(x3, y3)); words.push_back(lowUV(u3, v3)); }
+    } else {
+      words.push_back((cmd << 24) | cw(0)); words.push_back(xyWord(x0, y0)); words.push_back(texWord(u0, v0, 0, 400));
+      words.push_back(cw(1)); words.push_back(xyWord(x1, y1)); words.push_back(pageWord(u1, v1, 0, 0, semi, depth));
+      words.push_back(cw(2)); words.push_back(xyWord(x2, y2)); words.push_back(lowUV(u2, v2));
+      if(quad) { words.push_back(cw(3)); words.push_back(xyWord(x3, y3)); words.push_back(lowUV(u3, v3)); }
+    }
+  }
+  return words;
+}
+
+auto testPrimitiveMatrix() -> void {
+  resetGpu();
+  setVramPattern();
+  uploadTextureFixture();
+  setDrawArea(0, 0, 1023, 511);
+  setDrawOffset(0, 0);
+  setMaskBits(false, false);
+
+  Digest trace;
+  u32 idx = 0;
+  for(bool shade : {false, true}) {
+    for(bool quad : {false, true}) {
+      for(bool alpha : {false, true}) {
+        for(u32 semi = 0; semi <= (alpha ? 3u : 0u); semi++) {
+          bool dither = (idx & 1) != 0;
+          setDrawMode(semi, 0, dither);
+          auto words = primitiveWords(idx, shade, false, quad, false, alpha, semi, 0);
+          foldCommand(trace, words);
+          idx++;
+        }
+      }
+      for(bool raw : {false, true}) {
+        for(bool alpha : {false, true}) {
+          for(u32 semi = 0; semi <= (alpha ? 3u : 0u); semi++) {
+            for(u32 depth = 0; depth < 3; depth++) {
+              bool dither = (idx & 1) != 0;
+              setDrawMode(semi, depth, dither);
+              auto words = primitiveWords(idx, shade, true, quad, raw, alpha, semi, depth);
+              foldCommand(trace, words);
+              idx++;
+            }
+          }
+        }
+      }
+    }
+  }
+  record("primitives.matrix.trace", trace.value);
+  record("primitives.matrix.vram", fnvVram());
+}
+
+auto testLinesAndPolylines() -> void {
+  resetGpu();
+  clearVram(0x1111);
+  setDrawArea(0, 0, 1023, 511);
+  setDrawOffset(0, 0);
+  setMaskBits(false, false);
+  Digest trace;
+
+  //flat opaque horizontal line
+  setDrawMode(0, 0, false);
+  auto result = foldCommand(trace, {
+    0x40000000u | colorWord(0xf8, 0x40, 0x80),
+    xyWord(10, 20),
+    xyWord(20, 20),
+  });
+  u16 expected = to16Color(0xf8, 0x40, 0x80);
+  for(u32 x = 10; x <= 20; x++) CHECK(readVramPixel(x, 20) == expected, "line horizontal pixel %u", x);
+  CHECK(readVramPixel(9, 20) == 0x1111 && readVramPixel(21, 20) == 0x1111, "line horizontal leaves neighbors");
+  CHECK(result.immediatePcounter > 0 && result.finalPcounter == 0, "line timing drains");
+
+  //flat opaque vertical line
+  foldCommand(trace, {
+    0x40000000u | colorWord(0x18, 0xd8, 0x68),
+    xyWord(30, 10),
+    xyWord(30, 25),
+  });
+  u16 verticalColor = to16Color(0x18, 0xd8, 0x68);
+  for(u32 y = 10; y <= 25; y++) CHECK(readVramPixel(30, y) == verticalColor, "line vertical pixel %u", y);
+  CHECK(readVramPixel(30, 9) == 0x1111 && readVramPixel(30, 26) == 0x1111, "line vertical leaves neighbors");
+
+  //diagonal and shallow lines
+  foldCommand(trace, {0x40000000u | colorWord(0xc8, 0x28, 0x38), xyWord(40, 10), xyWord(55, 27)});
+  foldCommand(trace, {0x40000000u | colorWord(0x38, 0x28, 0xf8), xyWord(60, 40), xyWord(90, 35)});
+  foldCommand(trace, {0x40000000u | colorWord(0xf8, 0xd8, 0x18), xyWord(70, 60), xyWord(72, 90)});
+
+  //semi-transparent lines, modes 0..3
+  for(u32 semi = 0; semi < 4; semi++) {
+    setDrawMode(semi, 0, false);
+    foldCommand(trace, {0x42000000u | colorWord(0xa0, 0x60, 0xe0), xyWord(20 + semi * 12, 70), xyWord(70 + semi * 12, 90)});
+  }
+  //shaded lines, opaque and semi-transparent
+  setDrawMode(0, 0, false);
+  foldCommand(trace, {
+    0x50000000u | colorWord(0xf8, 0x20, 0x20), xyWord(10, 110),
+    colorWord(0x20, 0xf8, 0x20), xyWord(120, 125),
+  });
+  setDrawMode(2, 0, false);
+  foldCommand(trace, {
+    0x52000000u | colorWord(0x20, 0x20, 0xf8), xyWord(10, 140),
+    colorWord(0xf8, 0xf8, 0x20), xyWord(110, 150),
+  });
+  setDrawMode(0, 0, false);
+  foldCommand(trace, {
+    0x51000000u | colorWord(0xf8, 0x80, 0x20), xyWord(130, 110),
+    colorWord(0x20, 0xf8, 0xf8), xyWord(135, 160),
+  });
+
+  //monochrome polyline, opaque and semi-transparent
+  setDrawMode(0, 0, false);
+  foldCommand(trace, {
+    0x48000000u | colorWord(0xf8, 0x40, 0x80),
+    xyWord(60, 20), xyWord(75, 25), xyWord(80, 40), xyWord(95, 45), xyWord(110, 30),
+    0x50005000u,
+  });
+  CHECK(readVramPixel(60, 20) == expected, "polyline start point drawn");
+  setDrawMode(1, 0, false);
+  foldCommand(trace, {
+    0x4a000000u | colorWord(0x40, 0xf8, 0x80),
+    xyWord(100, 80), xyWord(115, 95), xyWord(130, 80), xyWord(145, 100),
+    0x50005000u,
+  });
+
+  //shaded polyline, opaque and semi-transparent
+  setDrawMode(0, 0, false);
+  foldCommand(trace, {
+    0x58000000u | colorWord(0xf8, 0x20, 0x20), xyWord(140, 20),
+    colorWord(0x20, 0xf8, 0x20), xyWord(155, 30),
+    colorWord(0x20, 0x20, 0xf8), xyWord(160, 45),
+    colorWord(0xf8, 0xf8, 0x20), xyWord(180, 50),
+    0x50005000u,
+  });
+  setDrawMode(3, 0, false);
+  foldCommand(trace, {
+    0x5a000000u | colorWord(0xf8, 0x80, 0x20), xyWord(170, 90),
+    colorWord(0x20, 0xf8, 0xf8), xyWord(190, 100),
+    colorWord(0xf8, 0x20, 0xf8), xyWord(205, 115),
+    0x50005000u,
+  });
+
+  record("primitives.lines.trace", trace.value);
+  record("primitives.lines.vram", fnvVram());
+}
+
+auto testRectangles() -> void {
+  resetGpu();
+  clearVram(0x2020);
+  uploadTextureFixture();
+  setDrawArea(0, 0, 1023, 511);
+  setDrawOffset(0, 0);
+  setMaskBits(false, false);
+  Digest trace;
+
+  //untextured variable, 1x1, 8x8, 16x16
+  const u32 monoCommands[4] = {0x60, 0x68, 0x70, 0x78};
+  for(u32 index = 0; index < 4; index++) {
+    setDrawMode(0, 0, false);
+    u32 cmd = monoCommands[index];
+    std::vector<u32> words;
+    words.push_back((cmd << 24) | colorWord(0xf8, 0x40, 0x80));
+    words.push_back(xyWord(20 + index * 40, 30 + index * 12));
+    if(cmd == 0x60) words.push_back(u32(24) | (u32(10) << 16));
+    foldCommand(trace, words);
+  }
+  u16 monoExpected = to16Color(0xf8, 0x40, 0x80);
+  for(u32 y = 0; y < 10; y++)
+    for(u32 x = 0; x < 24; x++) CHECK(readVramPixel(20 + x, 30 + y) == monoExpected, "rectangle mono variable (%u,%u)", x, y);
+  CHECK(readVramPixel(19, 30) == 0x2020 && readVramPixel(44, 30) == 0x2020, "rectangle mono variable leaves edges");
+
+  //untextured semi-transparent rectangles, modes 0..3
+  for(u32 semi = 0; semi < 4; semi++) {
+    setDrawMode(semi, 0, false);
+    foldCommand(trace, {
+      0x62000000u | colorWord(0x80, 0x40, 0x20),
+      xyWord(200 + semi * 20, 30),
+      u32(8) | (u32(12) << 16),
+    });
+    foldCommand(trace, {
+      0x7a000000u | colorWord(0x20, 0x80, 0x40),
+      xyWord(200 + semi * 20 + 4, 60),
+    });
+  }
+
+  //textured rectangles for all four sizes, three depths, opaque and semi-transparent
+  const u32 texCommands[4] = {0x64, 0x6c, 0x74, 0x7c};
+  for(u32 depth = 0; depth < 3; depth++) {
+    for(u32 size = 0; size < 4; size++) {
+      for(bool alpha : {false, true}) {
+        u32 semi = alpha ? (depth + size) % 4 : 0;
+        bool dither = ((depth + size) & 1) != 0;
+        setDrawMode(semi, depth, dither);
+        u32 cmd = texCommands[size] | (alpha ? 2u : 0u);
+        std::vector<u32> words;
+        words.push_back((cmd << 24) | colorWord(0xc0, 0x80 + depth * 16, 0x40));
+        words.push_back(xyWord(40 + size * 40 + depth * 13, 160 + size * 20 + depth * 11));
+        words.push_back(texWord((size * 7 + depth * 3) & 0xff, (size * 5 + depth * 9) & 0xff, 0, 400));
+        if((cmd & 0x78) == 0x60) words.push_back(u32(20 + size * 4) | (u32(14 + depth * 3) << 16));
+        foldCommand(trace, words);
+      }
+    }
+  }
+
+  //textured raw rectangles
+  for(u32 depth = 0; depth < 3; depth++) {
+    setDrawMode(0, depth, false);
+    std::vector<u32> words;
+    words.push_back((0x65u << 24) | colorWord(0x40, 0xc0, 0xf8));
+    words.push_back(xyWord(300, 200 + depth * 20));
+    words.push_back(texWord(10 + depth, 4 + depth, 0, 400));
+    words.push_back(u32(24) | (u32(10) << 16));
+    foldCommand(trace, words);
+  }
+
+  record("primitives.rects.trace", trace.value);
+  record("primitives.rects.vram", fnvVram());
+}
+
+auto testTextureWindowsAndFlips() -> void {
+  resetGpu();
+  setVramPattern();
+  uploadTextureFixture();
+  setDrawArea(0, 0, 1023, 511);
+  setDrawOffset(0, 0);
+  setMaskBits(false, false);
+  Digest trace;
+
+  struct Window { u32 maskX, maskY, offsetX, offsetY; };
+  const Window windows[] = {
+    {0, 0, 0, 0},
+    {1, 1, 1, 0},
+    {3, 2, 5, 3},
+    {31, 31, 0, 0},
+    {7, 15, 2, 1},
+  };
+  for(u32 depth = 0; depth < 3; depth++) {
+    for(u32 windowIndex = 0; windowIndex < 5; windowIndex++) {
+      const auto& window = windows[windowIndex];
+      setTextureWindow(window.maskX, window.maskY, window.offsetX, window.offsetY);
+      setDrawMode(0, depth, false);
+      foldCommand(trace, {
+        0x64000000u | colorWord(0xd0, 0x90, 0x50),
+        xyWord(60 + windowIndex * 48, 100 + depth * 20),
+        texWord(3 + windowIndex * 2, 1 + depth, 0, 400),
+        u32(32) | (u32(12) << 16),
+      });
+    }
+  }
+  //semi-transparent textured rectangle with windows too
+  setTextureWindow(3, 2, 5, 3);
+  setDrawMode(2, 0, false);
+  foldCommand(trace, {
+    0x66000000u | colorWord(0x80, 0x40, 0xc0),
+    xyWord(80, 170),
+    texWord(5, 7, 0, 400),
+    u32(36) | (u32(14) << 16),
+  });
+
+  //flips across depths and uv alignments (pawn error mask and rectangle texture coords)
+  setTextureWindow(0, 0, 0, 0);
+  for(u32 depth = 0; depth < 3; depth++) {
+    for(u32 flip = 0; flip < 4; flip++) {
+      bool flipX = (flip & 1) != 0;
+      bool flipY = (flip & 2) != 0;
+      setDrawMode(0, depth, false, false, flipX, flipY);
+      foldCommand(trace, {
+        0x64000000u | colorWord(0x90, 0xc0, 0x60),
+        xyWord(60 + flip * 40, 220 + depth * 20),
+        texWord(1 + (flip & 1), 2 + depth, 0, 400),
+        u32(36) | (u32(16) << 16),
+      });
+    }
+  }
+
+  //textured triangle with window and flip interaction
+  setTextureWindow(1, 1, 1, 0);
+  for(u32 depth = 0; depth < 3; depth++) {
+    setDrawMode(1, depth, true, false, depth == 1, depth == 2);
+    foldCommand(trace, {
+      0x26000000u | colorWord(0xc0, 0xc0, 0xc0),
+      xyWord(300, 60), texWord(1, 1, 0, 400),
+      xyWord(340, 70), pageWord(3, 2, 0, 0, 1, depth),
+      xyWord(310, 110), lowUV(7, 5),
+    });
+  }
+
+  record("primitives.texture.trace", trace.value);
+  record("primitives.texture.vram", fnvVram());
+}
+
+auto testDithering() -> void {
+  resetGpu();
+  clearVram(0x4040);
+  setDrawArea(0, 0, 1023, 511);
+  setDrawOffset(0, 0);
+  setMaskBits(false, false);
+  const std::vector<u32> triangle = {
+    0x30000000u | colorWord(0x85, 0x43, 0x27), xyWord(50, 50),
+    colorWord(0x9b, 0x77, 0x35), xyWord(130, 60),
+    colorWord(0x63, 0x89, 0xab), xyWord(70, 140),
+  };
+  setDrawMode(0, 0, false);
+  submitWords(triangle);
+  u64 noDither = fnvVram();
+  clearVram(0x4040);
+  setDrawMode(0, 0, true);
+  submitWords(triangle);
+  u64 withDither = fnvVram();
+  CHECK(noDither != withDither, "dithering changes shaded triangle");
+
+  //dithering on a textured triangle too
+  const std::vector<u32> texturedTriangle = {
+    0x24000000u | colorWord(0x90, 0x70, 0x50),
+    xyWord(80, 80), texWord(1, 2, 0, 400),
+    xyWord(140, 90), pageWord(3, 2, 0, 0, 0, 0),
+    xyWord(90, 150), lowUV(5, 4),
+  };
+  clearVram(0x4040);
+  uploadTextureFixture();
+  setDrawMode(0, 0, false);
+  submitWords(texturedTriangle);
+  u64 texNoDither = fnvVram();
+  clearVram(0x4040);
+  uploadTextureFixture();
+  setDrawMode(0, 0, true);
+  submitWords(texturedTriangle);
+  u64 texWithDither = fnvVram();
+  CHECK(texNoDither != texWithDither, "dithering changes textured triangle");
+
+  Digest trace;
+  trace.addU64(noDither);
+  trace.addU64(withDither);
+  trace.addU64(texNoDither);
+  trace.addU64(texWithDither);
+  record("primitives.dither.trace", trace.value);
+}
+
+auto testMaskBits() -> void {
+  resetGpu();
+  clearVram(0x5050);
+  uploadTextureFixture();
+  setDrawArea(0, 0, 1023, 511);
+  setDrawOffset(0, 0);
+  Digest trace;
+  const u16 drawColor = to16Color(0x80, 0xc0, 0x40);
+  for(u32 combo = 0; combo < 4; combo++) {
+    bool force = (combo & 1) != 0;
+    bool check = (combo & 2) != 0;
+    //reset the mono target block at (40,40), 8x8 and the textured target block at (200,200), 8x8
+    for(u32 y = 0; y < 8; y++) {
+      for(u32 x = 0; x < 8; x++) {
+        gpu.vram2D[40 + y][40 + x] = u16((((x + y) & 1) ? 0x9000 : 0x1000) | x);
+        gpu.vram2D[200 + y][200 + x] = u16((((x * 3 + y) & 1) ? 0x8800 : 0x0800) | y);
+      }
+    }
+    setMaskBits(force, check);
+    setDrawMode(0, 0, false);
+    submitWords({
+      0x70000000u | colorWord(0x80, 0xc0, 0x40),
+      xyWord(40, 40),
+    });
+    for(u32 y = 0; y < 8; y++) {
+      for(u32 x = 0; x < 8; x++) {
+        u16 original = u16((((x + y) & 1) ? 0x9000 : 0x1000) | x);
+        u16 want = (check && (original & 0x8000)) ? original : u16(drawColor | (force ? 0x8000 : 0));
+        CHECK(readVramPixel(40 + x, 40 + y) == want, "mono mask combo %u pixel (%u,%u)", combo, x, y);
+      }
+    }
+    setDrawMode(0, 0, false);
+    submitWords({
+      0x74000000u | colorWord(0x80, 0x80, 0x80),
+      xyWord(200, 200),
+      texWord(4, 4, 0, 400),
+    });
+    setMaskBits(false, false);
+    trace.addVram();
+    trace.addU32(gpu.readGP1());
+  }
+  //mask bits on a line and a textured triangle
+  setMaskBits(true, true);
+  setDrawMode(0, 0, false);
+  foldCommand(trace, {0x40000000u | colorWord(0xf8, 0x80, 0x20), xyWord(40, 80), xyWord(70, 90)});
+  setDrawMode(1, 0, false);
+  foldCommand(trace, {
+    0x26000000u | colorWord(0xa0, 0xa0, 0xa0),
+    xyWord(250, 250), texWord(1, 1, 0, 400),
+    xyWord(300, 260), pageWord(3, 3, 0, 0, 1, 0),
+    xyWord(270, 300), lowUV(6, 4),
+  });
+  setMaskBits(false, false);
+  record("primitives.mask.trace", trace.value);
+  record("primitives.mask.vram", fnvVram());
+}
+
+auto testClipAndOffset() -> void {
+  resetGpu();
+  clearVram(0x6060);
+  uploadTextureFixture();
+  setMaskBits(false, false);
+  setDrawArea(30, 20, 80, 70);
+  setDrawOffset(7, 5);
+  std::vector<u16> before;
+  before.resize(512 * 1024);
+  for(u32 y = 0; y < 512; y++)
+    for(u32 x = 0; x < 1024; x++) before[y * 1024 + x] = readVramPixel(x, y);
+  Digest trace;
+  setDrawMode(0, 0, false);
+  foldCommand(trace, {
+    0x20000000u | colorWord(0xc0, 0x40, 0x40),
+    xyWord(20, 10), xyWord(70, 18), xyWord(35, 60),
+  });
+  foldCommand(trace, {0x40000000u | colorWord(0x20, 0xc0, 0x40), xyWord(5, 5), xyWord(90, 90)});
+  setDrawMode(0, 0, false);
+  foldCommand(trace, {
+    0x64000000u | colorWord(0x80, 0x80, 0xc0),
+    xyWord(10, 10), texWord(2, 2, 0, 400),
+    u32(60) | (u32(40) << 16),
+  });
+  //final opaque rectangle covers the clip area
+  foldCommand(trace, {
+    0x60000000u | colorWord(0x20, 0x40, 0xc0),
+    xyWord(10, 10),
+    u32(100) | (u32(80) << 16),
+  });
+  u32 outsideChanged = 0;
+  for(u32 y = 0; y < 512; y++) {
+    for(u32 x = 0; x < 1024; x++) {
+      bool inside = x >= 30 && x <= 80 && y >= 20 && y <= 70;
+      if(!inside && readVramPixel(x, y) != before[y * 1024 + x]) outsideChanged++;
+    }
+  }
+  CHECK(outsideChanged == 0, "clip/offset leaves every pixel outside the drawing area (%u changed)", outsideChanged);
+  u16 clipColor = to16Color(0x20, 0x40, 0xc0);
+  CHECK(readVramPixel(30, 20) == clipColor, "clip top-left pixel drawn");
+  CHECK(readVramPixel(80, 70) == clipColor, "clip bottom-right pixel drawn");
+  record("primitives.clip.trace", trace.value);
+  record("primitives.clip.vram", fnvVram());
+}
+
+auto testDegenerateAndWinding() -> void {
+  resetGpu();
+  clearVram(0x6060);
+  setDrawArea(0, 0, 1023, 511);
+  setDrawOffset(0, 0);
+  setMaskBits(false, false);
+  Digest trace;
+
+  //degenerate and out-of-range triangles/lines draw nothing
+  u64 before = fnvVram();
+  setDrawMode(0, 0, false);
+  submitWords({0x20000000u | colorWord(0xf8, 0x40, 0x80), xyWord(10, 10), xyWord(20, 20), xyWord(30, 30)});
+  submitWords({0x20000000u | colorWord(0xf8, 0x40, 0x80), xyWord(-500, 0), xyWord(600, 100), xyWord(0, 600)});
+  submitWords({0x40000000u | colorWord(0xf8, 0x40, 0x80), xyWord(-1024, 0), xyWord(1023, 0)});
+  CHECK(fnvVram() == before, "degenerate/out-of-range primitives draw nothing");
+  record("primitives.degenerate.vram", fnvVram());
+  trace.addVram();
+
+  //wound triangles: both windings cover the same pixels for a flat color
+  clearVram(0x6060);
+  submitWords({0x20000000u | colorWord(0x60, 0xc0, 0x80), xyWord(100, 100), xyWord(160, 110), xyWord(120, 160)});
+  u64 woundA = fnvVram();
+  clearVram(0x6060);
+  submitWords({0x20000000u | colorWord(0x60, 0xc0, 0x80), xyWord(120, 160), xyWord(160, 110), xyWord(100, 100)});
+  u64 woundB = fnvVram();
+  CHECK(woundA == woundB, "winding order yields the same flat triangle");
+  record("primitives.winding.vram", fnvVram());
+  trace.addU64(woundA);
+  trace.addU64(woundB);
+  record("primitives.degenerate.trace", trace.value);
+}
+
+auto testRenderToTextureLookahead() -> void {
+  resetGpu();
+  clearVram(0x1010);
+  uploadTextureFixture();
+  setDrawArea(0, 0, 1023, 511);
+  setDrawOffset(0, 0);
+  setMaskBits(false, false);
+  Digest trace;
+  for(u32 depth = 0; depth < 3; depth++) {
+    setDrawMode(0, depth, false);
+    //destination rectangle overlaps the texture rows it samples, with widths across writeSpan's 17-pixel batches
+    const u32 widths[] = {17, 18, 34, 40};
+    for(u32 index = 0; index < 4; index++) {
+      u32 x = (index & 1) ? 4 : 0;
+      foldCommand(trace, {
+        0x64000000u | colorWord(0x80, 0x80, 0x80),
+        xyWord(x, 0),
+        texWord(0, 0, 0, 400),
+        u32(widths[index]) | (u32(4) << 16),
+      });
+    }
+    //textured triangle's writeSpan over the same rows
+    foldCommand(trace, {
+      0x24000000u | colorWord(0x80, 0x80, 0x80),
+      xyWord(0, 0), texWord(0, 0, 0, 400),
+      xyWord(39, 0), pageWord(0, 3, 0, 0, 0, depth),
+      xyWord(0, 3), lowUV(0, 3),
+    });
+  }
+  record("primitives.renderToTexture.trace", trace.value);
+  record("primitives.renderToTexture.vram", fnvVram());
+}
+
+//---------------------------------------------------------------------------------------------------------------
+//Scanout (scanout.cpp)
+
+auto scanoutLine(u32 signalY) -> void {
+  gpu.io.vcounter = signalY;
+  gpu.io.hcounter = 0;
+  gpu.scanout.lineStart();
+  if(!gpu.scanout.displayCountLatched && gpu.io.displayRangeX1 != 0) {
+    gpu.scanout.clock(gpu.io.displayRangeX1);
+  }
+  gpu.scanout.lineEnd();
+}
+
+auto setupScanoutRegisters(u32 horizontalResolution, bool verticalResolution, bool videoMode,
+                           bool colorDepth, bool interlace, bool disable, bool pixelAccuracy = false,
+                           u32 startX = 0, u32 startY = 0,
+                           u32 rangeX1 = 512, u32 rangeX2 = 3072,
+                           u32 rangeY1 = 16, u32 rangeY2 = 256) -> void {
+  resetGpu(pixelAccuracy);
+  setDisplayMode(horizontalResolution, verticalResolution, videoMode, colorDepth, interlace);
+  writeGP1(0x03000000u | (disable ? 1u : 0u));
+  writeGP1(0x05000000u | ((startX & 0x3ff) & ~1u) | ((startY & 0x1ff) << 10));
+  writeGP1(0x06000000u | (rangeX1 & 0xfff) | ((rangeX2 & 0xfff) << 12));
+  writeGP1(0x07000000u | (rangeY1 & 0x3ff) | ((rangeY2 & 0x3ff) << 10));
+  //what Scanout::queue() latches from the registers at the start of a frame
+  gpu.scanout.interlace = gpu.io.interlace;
+  gpu.scanout.interleaved = gpu.io.verticalResolution && gpu.io.interlace;
+  gpu.scanout.pal = gpu.io.videoMode;
+  gpu.scanout.rangeY1 = gpu.io.displayRangeY1;
+  gpu.scanout.rangeY2 = gpu.io.displayRangeY2;
+  gpu.io.field = 0;
+  gpu.io.displayField = 0;
+  gpu.io.vcounter = 16;
+  gpu.io.hcounter = 0;
+}
+
+auto testScanoutCompactDividers() -> void {
+  Digest trace;
+  struct DividerCase { u32 hres; u32 divider; };
+  const DividerCase cases[] = {{0, 10}, {1, 8}, {2, 5}, {3, 4}, {4, 7}};
+  for(const auto& item : cases) {
+    setupScanoutRegisters(item.hres, false, false, false, false, false, false, 0, 4);
+    setVramPattern();
+    clearScreen(0xdeadbeef);
+    for(u32 signalY = 16; signalY < 256; signalY++) scanoutLine(signalY);
+    CHECK(gpu.scanout.compactEligible, "compact divider %u eligible", item.divider);
+    CHECK(gpu.scanout.compactDivider == item.divider, "compact divider %u selected (got %u)", item.divider, (u32)gpu.scanout.compactDivider);
+    auto front = gpu.screen->pixels(0);
+    u32 firstX = gpu.io.displayRangeX1 - 488;
+    u32 outX = firstX / item.divider;
+    u32 expected0 = (1u << 24) | (gpu.vram2D[4][0] & 0x7fff);
+    u32 expectedLast = (1u << 24) | (gpu.vram2D[243][0] & 0x7fff);
+    CHECK(front[0 * ares::PlayStation::GPU::Scanout::OutputPitch + outX] == expected0,
+      "compact divider %u first pixel", item.divider);
+    CHECK(front[239 * ares::PlayStation::GPU::Scanout::OutputPitch + outX] == expectedLast,
+      "compact divider %u last pixel", item.divider);
+    trace.addU64(fnvFrame(false));
+    trace.addU32(gpu.readGP1());
+  }
+  record("scanout.compact.trace", trace.value);
+}
+
+auto testScanoutDepth24() -> void {
+  setupScanoutRegisters(0, false, false, true, false, false, false, 0, 4);
+  setVramPattern();
+  clearScreen(0xdeadbeef);
+  for(u32 signalY = 16; signalY < 256; signalY++) scanoutLine(signalY);
+  auto front = gpu.screen->pixels(0);
+  u32 firstX = gpu.io.displayRangeX1 - 488;
+  u32 outX = firstX / 10;
+  auto rgbAt = [&](u32 row) -> u32 {
+    u32 base = row * 2048;
+    return u32(gpu.vram.data[base + 0]) | (u32(gpu.vram.data[base + 1]) << 8) | (u32(gpu.vram.data[base + 2]) << 16);
+  };
+  CHECK(front[0 * ares::PlayStation::GPU::Scanout::OutputPitch + outX] == rgbAt(4), "24bpp first pixel");
+  CHECK(front[239 * ares::PlayStation::GPU::Scanout::OutputPitch + outX] == rgbAt(243), "24bpp last pixel");
+  record("scanout.depth24.trace", fnvFrame(false));
+}
+
+auto testScanoutDisplayDisable() -> void {
+  Digest trace;
+  //15bpp compact disabled after an enabled line established compactDivider
+  setupScanoutRegisters(0, false, false, false, false, false);
+  setVramPattern();
+  clearScreen(0);
+  scanoutLine(16);
+  CHECK(gpu.scanout.compactDivider == 10, "disabled test compact divider established");
+  clearScreen(0xdeadbeef);
+  writeGP1(0x03000001u);
+  scanoutLine(16);
+  auto front = gpu.screen->pixels(0);
+  CHECK(front[0 * ares::PlayStation::GPU::Scanout::OutputPitch + 2] == (1u << 24), "disabled compact 15bpp blank");
+  CHECK(front[0 * ares::PlayStation::GPU::Scanout::OutputPitch + 1] == 0xdeadbeef, "disabled compact 15bpp leaves left");
+  trace.addU64(fnvFrame(false));
+
+  //24bpp compact disabled
+  setupScanoutRegisters(0, false, false, true, false, false);
+  setVramPattern();
+  clearScreen(0);
+  scanoutLine(16);
+  CHECK(gpu.scanout.compactDivider == 10, "disabled 24bpp compact divider established");
+  clearScreen(0xdeadbeef);
+  writeGP1(0x03000001u);
+  scanoutLine(16);
+  front = gpu.screen->pixels(0);
+  CHECK(front[0 * ares::PlayStation::GPU::Scanout::OutputPitch + 2] == 0u, "disabled compact 24bpp blank");
+  CHECK(front[0 * ares::PlayStation::GPU::Scanout::OutputPitch + 1] == 0xdeadbeef, "disabled compact 24bpp leaves left");
+  trace.addU64(fnvFrame(false));
+
+  //full (non-compact) path disabled, reached by leaving compact mode through expandCompactToFull()
+  setupScanoutRegisters(0, false, false, false, false, true);
+  gpu.scanout.expandCompactToFull();
+  CHECK(!gpu.scanout.compactEligible, "disabled full test leaves compact mode");
+  setVramPattern();
+  clearScreen(0xdeadbeef);
+  scanoutLine(16);
+  front = gpu.screen->pixels(0);
+  CHECK(front[0 * ares::PlayStation::GPU::Scanout::OutputPitch + 24] == (1u << 24), "disabled full 15bpp blank");
+  CHECK(front[0 * ares::PlayStation::GPU::Scanout::OutputPitch + 23] == 0xdeadbeef, "disabled full 15bpp leaves left");
+  trace.addU64(fnvFrame(false));
+
+  setupScanoutRegisters(0, false, false, true, false, true);
+  gpu.scanout.expandCompactToFull();
+  setVramPattern();
+  clearScreen(0xdeadbeef);
+  scanoutLine(16);
+  front = gpu.screen->pixels(0);
+  CHECK(front[0 * ares::PlayStation::GPU::Scanout::OutputPitch + 24] == 0u, "disabled full 24bpp blank");
+  CHECK(front[0 * ares::PlayStation::GPU::Scanout::OutputPitch + 23] == 0xdeadbeef, "disabled full 24bpp leaves left");
+  trace.addU64(fnvFrame(false));
+  record("scanout.disabled.trace", trace.value);
+}
+
+auto testScanoutInterlaceFields() -> void {
+  Digest trace;
+  //interleaved fields: verticalResolution and interlace both set
+  setupScanoutRegisters(0, true, false, false, true, false, false, 0, 2);
+  setVramPattern();
+  clearScreen(0xabcdef01);
+  gpu.io.field = 0; gpu.io.displayField = 0;
+  for(u32 signalY = 16; signalY < 256; signalY++) scanoutLine(signalY);
+  gpu.io.field = 1; gpu.io.displayField = 1;
+  for(u32 signalY = 16; signalY < 256; signalY++) scanoutLine(signalY);
+  auto front = gpu.screen->pixels(0);
+  u32 outX = (gpu.io.displayRangeX1 - 488) / 10;
+  const u32 pitch = ares::PlayStation::GPU::Scanout::OutputPitch;
+  CHECK(front[0 * pitch + outX] == ((1u << 24) | (gpu.vram2D[2][0] & 0x7fff)), "interlace field0 row0");
+  CHECK(front[1 * pitch + outX] == ((1u << 24) | (gpu.vram2D[3][0] & 0x7fff)), "interlace field1 row1");
+  CHECK(front[478 * pitch + outX] == ((1u << 24) | (gpu.vram2D[480][0] & 0x7fff)), "interlace field0 last");
+  CHECK(front[479 * pitch + outX] == ((1u << 24) | (gpu.vram2D[481][0] & 0x7fff)), "interlace field1 last");
+  trace.addU64(fnvFrame(false));
+
+  //interlace with verticalResolution clear: not interleaved; both fields sample the same source rows
+  setupScanoutRegisters(0, false, false, false, true, false, false, 0, 3);
+  setVramPattern();
+  clearScreen(0xabcdef02);
+  gpu.io.field = 0; gpu.io.displayField = 0;
+  for(u32 signalY = 16; signalY < 256; signalY++) scanoutLine(signalY);
+  gpu.io.field = 1; gpu.io.displayField = 1;
+  for(u32 signalY = 16; signalY < 256; signalY++) scanoutLine(signalY);
+  front = gpu.screen->pixels(0);
+  CHECK(front[0 * pitch + outX] == ((1u << 24) | (gpu.vram2D[3][0] & 0x7fff)), "interlace non-interleaved row0 field0");
+  CHECK(front[1 * pitch + outX] == ((1u << 24) | (gpu.vram2D[3][0] & 0x7fff)), "interlace non-interleaved row1 field1");
+  CHECK(front[478 * pitch + outX] == ((1u << 24) | (gpu.vram2D[242][0] & 0x7fff)), "interlace non-interleaved last field0");
+  trace.addU64(fnvFrame(false));
+  record("scanout.interlace.trace", trace.value);
+}
+
+auto testScanoutExpandMixed() -> void {
+  setupScanoutRegisters(2, false, false, false, false, false, false, 0, 0);
+  setVramPattern();
+  clearScreen(0xfeedface);
+  for(u32 signalY = 16; signalY < 24; signalY++) scanoutLine(signalY);
+  CHECK(gpu.scanout.compactEligible, "mixed before expand compact eligible");
+  CHECK(gpu.scanout.compactDivider == 5, "mixed before expand divider 5");
+  CHECK(gpu.scanout.compactMaxY == 7, "mixed before expand maxY 7");
+
+  //switch dividers mid-frame: renderLine calls expandCompactToFull() before drawing the new full row
+  setDisplayMode(1, false, false, false, false);
+  scanoutLine(24);
+  CHECK(!gpu.scanout.compactEligible, "mixed after expand compact disabled");
+  CHECK(gpu.scanout.compactDivider == 0 && gpu.scanout.compactMaxY == 0, "mixed after expand compact reset");
+  auto front = gpu.screen->pixels(0);
+  const u32 pitch = ares::PlayStation::GPU::Scanout::OutputPitch;
+  for(u32 row = 0; row < 8; row++) {
+    for(u32 sample : {0u, 1u, 7u, 100u, 511u}) {
+      u32 color = (1u << 24) | (gpu.vram2D[row][sample] & 0x7fff);
+      u32 compactX = (gpu.io.displayRangeX1 - 488) / 5 + sample;
+      for(u32 j = 0; j < 5; j++) {
+        CHECK(front[(row * 2) * pitch + compactX * 5 + j] == color, "mixed expand row %u pixel %u lane %u", row, sample, j);
+        CHECK(front[(row * 2 + 1) * pitch + compactX * 5 + j] == color, "mixed expand duplicate row %u pixel %u lane %u", row, sample, j);
+      }
+    }
+  }
+  record("scanout.expandMixed.trace", fnvFrame(false));
+
+  //interlace compact rows expand horizontally only
+  setupScanoutRegisters(2, true, false, false, true, false, false, 0, 0);
+  setVramPattern();
+  clearScreen(0xfaceb00c);
+  gpu.io.field = 0;
+  gpu.io.displayField = 0;
+  for(u32 signalY = 16; signalY < 20; signalY++) scanoutLine(signalY);
+  CHECK(gpu.scanout.compactDivider == 5 && gpu.scanout.compactMaxY == 6, "interlace expand compact state");
+  gpu.scanout.expandCompactToFull();
+  CHECK(!gpu.scanout.compactEligible && gpu.scanout.compactDivider == 0, "interlace expand complete");
+  front = gpu.screen->pixels(0);
+  for(u32 row : {0u, 2u, 4u, 6u}) {
+    for(u32 sample : {0u, 5u, 100u, 511u}) {
+      u32 color = (1u << 24) | (gpu.vram2D[row][sample] & 0x7fff);
+      u32 compactX = (gpu.io.displayRangeX1 - 488) / 5 + sample;
+      for(u32 j = 0; j < 5; j++) {
+        CHECK(front[row * pitch + compactX * 5 + j] == color, "interlace expand row %u pixel %u lane %u", row, sample, j);
+      }
+    }
+  }
+  CHECK(front[1 * pitch + 4 * 5] == 0xfaceb00c, "interlace expand leaves odd row");
+  record("scanout.expandInterlace.trace", fnvFrame(false));
+}
+
+auto testScanoutAccurate() -> void {
+  for(bool depth24 : {false, true}) {
+    setupScanoutRegisters(0, false, false, depth24, false, false, true, 0, 4);
+    setVramPattern();
+    clearScreen(0x0badc0de);
+    for(u32 signalY = 16; signalY < 24; signalY++) {
+      u32 htotal = gpu.nextHtotal();
+      u32 timerHblankClock = min(gpu.hblankStart(), htotal);
+      gpu.io.hcounter = 0;
+      gpu.io.dotcounter = 0;
+      gpu.io.timerDotcounter = 0;
+      gpu.io.hblankClock = timerHblankClock;
+      gpu.io.lineClocks = htotal;
+      gpu.io.hblankFired = timerHblankClock >= htotal;
+      gpu.io.vcounter = signalY;
+      gpu.scanout.lineStart();
+      gpu.step(htotal);
+      CHECK(gpu.io.hcounter == htotal, "accurate line clock completes (%u != %u)", (u32)gpu.io.hcounter, htotal);
+      gpu.io.hcounter = htotal;
+      gpu.scanout.lineEnd();
+      timer.hsync(0);
+      gpu.io.hcounter = 0;
+    }
+    auto front = gpu.screen->pixels(0);
+    const u32 pitch = ares::PlayStation::GPU::Scanout::OutputPitch;
+    u32 expected;
+    if(!depth24) {
+      expected = (1u << 24) | (gpu.vram2D[4][0] & 0x7fff);
+    } else {
+      u32 base = 4 * 2048;
+      expected = u32(gpu.vram.data[base + 0]) | (u32(gpu.vram.data[base + 1]) << 8) | (u32(gpu.vram.data[base + 2]) << 16);
+    }
+    CHECK(front[0 * pitch + 24] == expected, "accurate 15/24 first flushed pixel");
+    record(depth24 ? "scanout.accurate24.trace" : "scanout.accurate15.trace", fnvFrame(false));
+  }
+
+  //concurrent fill during accurate pixel stepping: the fill and scanout share VRAM row 8 on the visible line
+  for(bool depth24 : {false, true}) {
+    setupScanoutRegisters(0, false, false, depth24, false, false, true, 0, 0);
+    setVramPattern();
+    clearScreen(0x0badc0de);
+    setMaskBits(false, false);
+    gpu.writeGP0(0x02000000u | colorWord(0xe0, 0x40, 0x80));
+    gpu.writeGP0(xyWord(0, 0));
+    gpu.writeGP0(u32(1023) | (u32(511) << 16));
+    CHECK(gpu.fill.active, "accurate concurrent fill scheduled");
+    CHECK(!gpu.fill.restricted && gpu.fill.width == 1024 && gpu.fill.height == 511, "accurate concurrent fill bounds");
+    const u32 signalY = 24; //source row 8 is filled while accurate scanout reads it
+    const u32 htotal = gpu.nextHtotal();
+    const u32 timerHblankClock = min(gpu.hblankStart(), htotal);
+    gpu.io.hcounter = 0;
+    gpu.io.dotcounter = 0;
+    gpu.io.timerDotcounter = 0;
+    gpu.io.hblankClock = timerHblankClock;
+    gpu.io.lineClocks = htotal;
+    gpu.io.hblankFired = timerHblankClock >= htotal;
+    gpu.io.vcounter = signalY;
+    //let the GPU step the whole line in large spans if not forced to 1-clock steps by accurate fill mode
+    const u64 savedCpuClock = cpu.clock();
+    const u64 savedDmaClock = dma.clock();
+    const u64 savedSpuClock = spu.clock();
+    const u64 savedMdecClock = mdec.clock();
+    const u64 ahead = gpu.clock() + (u64)1000000 * gpu.scalar();
+    cpu.setClock(ahead);
+    dma.setClock(ahead);
+    spu.setClock(ahead);
+    mdec.setClock(ahead);
+    gpu.scanout.lineStart();
+    gpu.step(htotal);
+    cpu.setClock(savedCpuClock);
+    dma.setClock(savedDmaClock);
+    spu.setClock(savedSpuClock);
+    mdec.setClock(savedMdecClock);
+    CHECK(gpu.io.hcounter == htotal, "accurate fill line clock completes (%u != %u)", (u32)gpu.io.hcounter, htotal);
+    CHECK(gpu.fill.elapsed == htotal, "accurate fill elapsed tracks line clocks (%u != %u)", (u32)gpu.fill.elapsed, htotal);
+    u64 expectedWritten = (u64)gpu.fill.width * gpu.fill.height * htotal / gpu.fill.clocks;
+    CHECK(gpu.fill.written == expectedWritten, "accurate fill written formula (%u != %llu)",
+      (u32)gpu.fill.written, (unsigned long long)expectedWritten);
+    gpu.io.hcounter = htotal;
+    gpu.scanout.lineEnd();
+    timer.hsync(0);
+    gpu.io.hcounter = 0;
+    auto front = gpu.screen->pixels(0);
+    const u32 pitch = ares::PlayStation::GPU::Scanout::OutputPitch;
+    bool anyChanged = false;
+    for(u32 x = 0; x < 2800; x++) {
+      if(front[16 * pitch + x] != 0x0badc0de) {
+        anyChanged = true;
+        break;
+      }
+    }
+    CHECK(anyChanged, "accurate concurrent fill line produced pixels");
+    record(depth24 ? "scanout.accurate24.fill" : "scanout.accurate15.fill", fnvFrame(false));
+  }
+}
+
+auto testScanoutMidlineTimerClock() -> void {
+  setupScanoutRegisters(0, false, false, false, false, false, false, 0, 0);
+  setVramPattern();
+  clearScreen(0);
+  timer.timers[0].clock = 0;
+  timer.timers[0].counter = 0;
+  timer.timers[0].resetPending = 0;
+  timer.timers[0].wait = 0;
+
+  const u32 signalY = 24;
+  const u32 htotal = gpu.nextHtotal();
+  const u32 timerHblankClock = min(gpu.hblankStart(), htotal);
+  gpu.io.hcounter = 0;
+  gpu.io.dotcounter = 0;
+  gpu.io.timerDotcounter = 0;
+  gpu.io.hblankClock = timerHblankClock;
+  gpu.io.lineClocks = htotal;
+  gpu.io.hblankFired = timerHblankClock >= htotal;
+  gpu.io.vcounter = signalY;
+
+  cpu.setClock(0);
+  dma.setClock(0);
+  spu.setClock(0);
+  mdec.setClock(0);
+
+  ares::scheduler.reset();
+  ares::Thread runner;
+  cothread_t hostHandle = co_active();
+  bool toggled = false;
+  runner.create(1.0, [&]() {
+    if(!toggled) {
+      toggled = true;
+      timer.timers[0].clock = 1;
+      co_switch(hostHandle);
+    }
+    runner.setClock(gpu.clock());
+    co_switch(hostHandle);
+  });
+
+  gpu.scanout.lineStart();
+  gpu.step(htotal);
+  CHECK(gpu.io.hcounter == htotal, "mid-line timer clock line completes");
+  CHECK(toggled, "mid-line timer clock toggle ran during synchronize");
+  CHECK((u32)timer.timers[0].counter > 0, "mid-line Timer 0 clock change is observed after synchronize");
+  gpu.io.hcounter = htotal;
+  gpu.scanout.lineEnd();
+  timer.hsync(0);
+  gpu.io.hcounter = 0;
+
+  ares::scheduler.reset();
+  timer.power(true);
+}
+
+auto testReadTransferFifoTextured() -> void {
+  resetGpu();
+  clearVram(0x1010);
+  uploadTextureFixture();
+  setDrawArea(0, 0, 1023, 511);
+  setDrawOffset(0, 0);
+  setMaskBits(false, false);
+  setDrawMode(0, 0, false);
+  pumpIdle();
+
+  gpu.writeGP0(0xc0000000u);
+  gpu.writeGP0(xyWord(200, 200));
+  gpu.writeGP0(u32(4) | (u32(1) << 16));
+  CHECK(gpu.io.mode == GPU::Mode::CopyFromVRAM, "read transfer active before queued textured commands");
+
+  //hold two textured rectangles in readTransferFifo; both execute back-to-back at the end of the read
+  gpu.writeGP0(0x64000000u | colorWord(0x80, 0x90, 0xa0));
+  gpu.writeGP0(xyWord(64, 64));
+  gpu.writeGP0(texWord(1, 1, 0, 400));
+  gpu.writeGP0(u32(16) | (u32(8) << 16));
+  gpu.writeGP0(0x64000000u | colorWord(0xc0, 0x60, 0x40));
+  gpu.writeGP0(xyWord(96, 64));
+  gpu.writeGP0(texWord(2, 3, 0, 400));
+  gpu.writeGP0(u32(16) | (u32(8) << 16));
+  CHECK(gpu.io.readTransferFifoLength == 8, "readTransferFifo holds both textured commands");
+
+  u32 first = gpu.readGP0();
+  u32 second = gpu.readGP0();
+  CHECK(first == 0x10101010u && second == 0x10101010u, "read transferred background pixels");
+  CHECK(gpu.io.mode == GPU::Mode::Normal, "read transfer ended after queued commands drained");
+  CHECK(gpu.pendingTextureTiming, "second textured draw pending after back-to-back FIFO drain");
+  pumpIdle();
+  CHECK(!gpu.pendingTextureTiming, "back-to-back textured pending timing drained");
+  CHECK(gpu.io.pcounter == 0, "back-to-back textured timing cleared");
+  CHECK(gpu.renderer.fifo.empty(), "back-to-back textured renderer queue drained");
+  CHECK(gpu.renderer.completedSequence.load(std::memory_order_acquire) >= gpu.renderer.workSequence.load(std::memory_order_acquire),
+    "back-to-back textured renders completed");
+  CHECK(gpu.renderer.textureCycles > 0, "back-to-back textured texture cycles accumulated");
+  u32 changed1 = 0, changed2 = 0;
+  for(u32 y = 0; y < 8; y++) {
+    for(u32 x = 0; x < 16; x++) {
+      changed1 += readVramPixel(64 + x, 64 + y) != 0x1010;
+      changed2 += readVramPixel(96 + x, 64 + y) != 0x1010;
+    }
+  }
+  CHECK(changed1 > 0 && changed2 > 0, "both back-to-back textured rectangles rendered");
+}
+
+auto runSchedulerCallback(const std::function<void()>& callback) -> void {
+  ares::scheduler.reset();
+  ares::Thread runner;
+  runner.create(1.0, [&]() { callback(); });
+  ares::scheduler.power(runner);
+  ares::scheduler.setSynchronize(true);
+  ares::scheduler.enter(ares::Scheduler::Mode::Run);
+  ares::scheduler.reset();
+}
+
+auto testScanoutQueue() -> void {
+  setupScanoutRegisters(0, false, false, false, false, false);
+  setVramPattern();
+  clearScreen(0);
+  Digest trace;
+
+  //first frame: no compact divider yet, so queue sets full-size geometry and swaps the frame
+  runSchedulerCallback([&]() { gpu.scanout.queue(); });
+  CHECK(gpu.screen->width() == 2800 && gpu.screen->height() == 480, "queue full frame size (%u x %u)",
+    gpu.screen->width(), gpu.screen->height());
+  CHECK(gpu.screen->viewportX() == 0 && gpu.screen->viewportY() == 0, "queue full viewport");
+  CHECK(gpu.screen->scaleX() == 0.25 && gpu.screen->scaleY() == 1.0, "queue full scale");
+  CHECK(gpu.scanout.compactEligible, "queue restores compact eligible");
+  clearScreen(0);
+  for(u32 signalY = 16; signalY < 256; signalY++) scanoutLine(signalY);
+  CHECK(gpu.scanout.compactDivider == 10, "queue frame chose compact divider");
+  trace.addU64(fnvFrame(false));
+
+  //second frame: compact divider known, so queue sets compact geometry and resets compact state
+  runSchedulerCallback([&]() { gpu.scanout.queue(); });
+  CHECK(gpu.screen->width() == 280 && gpu.screen->height() == 240, "queue compact frame size (%u x %u)",
+    gpu.screen->width(), gpu.screen->height());
+  CHECK(gpu.screen->viewportX() == 0 && gpu.screen->viewportY() == 0, "queue compact viewport");
+  CHECK(gpu.screen->scaleX() == 2.5 && gpu.screen->scaleY() == 2.0, "queue compact scale");
+  CHECK(gpu.scanout.compactDivider == 0 && gpu.scanout.compactMaxY == 0, "queue resets compact state");
+  trace.addU32(gpu.readGP1());
+  record("scanout.queue.trace", trace.value);
+}
+
+//---------------------------------------------------------------------------------------------------------------
+//Mid-frame save-state round-trip
+
+struct SaveStateHashes {
+  u64 frame;
+  u64 vram;
+  u64 scalars;
+};
+
+auto saveStateScalarDigest() -> u64 {
+  Digest digest;
+  digest.addU32((u32)gpu.io.pcounter);
+  digest.addU32(gpu.readGP1());
+  digest.addU32(gpu.fill.elapsed);
+  digest.addU32(gpu.fill.written);
+  digest.addBool(gpu.fill.active);
+  digest.addU32(gpu.io.copy.px);
+  digest.addU32(gpu.io.copy.py);
+  digest.addBool(gpu.io.copy.pendingHalf);
+  digest.addU32((u32)gpu.io.mode);
+  digest.addU32(gpu.io.vcounter);
+  digest.addU32(gpu.io.hcounter);
+  return digest.value;
+}
+
+auto testSaveStateRoundTrip() -> void {
+  Digest trace;
+
+  //case A: mid-frame scanout plus a partially elapsed fill
+  resetGpu();
+  setVramPattern();
+  clearScreen(0);
+  setDisplayMode(0, false, false, false, false);
+  writeGP1(0x03000000u);
+  writeGP1(0x05000000u | (2u << 10));
+  for(u32 signalY = 16; signalY < 40; signalY++) scanoutLine(signalY);
+  gpu.writeGP0(0x02000000u | colorWord(0xf0, 0x30, 0x90));
+  gpu.writeGP0(xyWord(1008, 500));
+  gpu.writeGP0(u32(96) | (u32(32) << 16));
+  CHECK(gpu.fill.active, "savestate fill active before snapshot");
+  gpu.stepFill(11);
+  CHECK(gpu.fill.elapsed == 11, "savestate fill partial elapsed");
+  u32 savedWritten = gpu.fill.written;
+  std::vector<u32> savedFront;
+  {
+    auto front = gpu.screen->pixels(0);
+    savedFront.assign(front.begin(), front.end());
+  }
+  serializer writer;
+  gpu.serialize(writer);
+  serializer reader(writer.data(), writer.size());
+
+  auto continueFill = [&]() -> SaveStateHashes {
+    for(u32 signalY = 40; signalY < 256; signalY++) scanoutLine(signalY);
+    scanoutLine(256); //next line is not visible, leaving lineVisible clear for GPU::step
+    pumpIdle();
+    setDrawArea(0, 0, 1023, 511);
+    setDrawOffset(0, 0);
+    setMaskBits(false, false);
+    setDrawMode(0, 0, false);
+    submitInitializer({
+      0x60000000u | colorWord(0x30, 0x80, 0xf0),
+      xyWord(120, 120),
+      u32(24) | (u32(12) << 16),
+    });
+    return {fnvFrame(false), fnvVram(), saveStateScalarDigest()};
+  };
+  SaveStateHashes originalFill = continueFill();
+  {
+    auto front = gpu.screen->pixels(0);
+    std::copy(savedFront.begin(), savedFront.end(), front.begin());
+  }
+  gpu.serialize(reader);
+  CHECK(gpu.fill.active && gpu.fill.elapsed == 11 && gpu.fill.written == savedWritten,
+    "savestate restored partial fill fields");
+  SaveStateHashes restoredFill = continueFill();
+  CHECK(originalFill.frame == restoredFill.frame, "savestate fill frame matches");
+  CHECK(originalFill.vram == restoredFill.vram, "savestate fill vram matches");
+  CHECK(originalFill.scalars == restoredFill.scalars, "savestate fill scalars match");
+  record("savestate.fill.frame", originalFill.frame);
+  record("savestate.fill.vram", originalFill.vram);
+  record("savestate.fill.scalars", originalFill.scalars);
+  trace.addU64(originalFill.frame);
+  trace.addU64(originalFill.vram);
+
+  //case B: mid-frame scanout plus a CPU-to-VRAM upload paused with pendingHalf
+  resetGpu();
+  setVramPattern();
+  clearScreen(0);
+  setDisplayMode(0, false, false, false, false);
+  writeGP1(0x03000000u);
+  writeGP1(0x05000000u | (2u << 10));
+  for(u32 signalY = 16; signalY < 40; signalY++) scanoutLine(signalY);
+  setMaskBits(false, false);
+  std::vector<u16> oddPixels;
+  for(u32 index = 0; index < 10; index++) oddPixels.push_back(u16(0x9000 + index * 7));
+  gpu.writeGP0(0xa0000000u);
+  gpu.writeGP0(xyWord(20, 300));
+  gpu.writeGP0(u32(5) | (u32(2) << 16));
+  for(u32 word = 0; word < 3; word++) {
+    gpu.writeGP0(oddPixels[word * 2] | (u32(oddPixels[word * 2 + 1]) << 16));
+  }
+  CHECK(gpu.io.mode == GPU::Mode::CopyToVRAM && gpu.io.copy.pendingHalf && gpu.io.copy.px == 1 && gpu.io.copy.py == 1,
+    "savestate upload pendingHalf before snapshot");
+  savedFront.clear();
+  {
+    auto front = gpu.screen->pixels(0);
+    savedFront.assign(front.begin(), front.end());
+  }
+  serializer uploadWriter;
+  gpu.serialize(uploadWriter);
+  serializer uploadReader(uploadWriter.data(), uploadWriter.size());
+  auto continueUpload = [&]() -> SaveStateHashes {
+    for(u32 word = 3; word < 5; word++) {
+      gpu.writeGP0(oddPixels[word * 2] | (u32(oddPixels[word * 2 + 1]) << 16));
+    }
+    for(u32 signalY = 40; signalY < 256; signalY++) scanoutLine(signalY);
+    scanoutLine(256);
+    pumpIdle();
+    submitInitializer({
+      0x80000000u,
+      xyWord(20, 300),
+      xyWord(40, 300),
+      u32(8) | (u32(2) << 16),
+    });
+    return {fnvFrame(false), fnvVram(), saveStateScalarDigest()};
+  };
+  SaveStateHashes originalUpload = continueUpload();
+  CHECK(gpu.io.mode == GPU::Mode::Normal, "savestate upload continuation completes");
+  {
+    auto front = gpu.screen->pixels(0);
+    std::copy(savedFront.begin(), savedFront.end(), front.begin());
+  }
+  gpu.serialize(uploadReader);
+  CHECK(gpu.io.mode == GPU::Mode::CopyToVRAM && gpu.io.copy.pendingHalf && gpu.io.copy.px == 1 && gpu.io.copy.py == 1,
+    "savestate restored upload pendingHalf fields");
+  SaveStateHashes restoredUpload = continueUpload();
+  CHECK(originalUpload.frame == restoredUpload.frame, "savestate upload frame matches");
+  CHECK(originalUpload.vram == restoredUpload.vram, "savestate upload vram matches");
+  CHECK(originalUpload.scalars == restoredUpload.scalars, "savestate upload scalars match");
+  record("savestate.upload.frame", originalUpload.frame);
+  record("savestate.upload.vram", originalUpload.vram);
+  record("savestate.upload.scalars", originalUpload.scalars);
+  trace.addU64(originalUpload.frame);
+  trace.addU64(originalUpload.vram);
+  record("savestate.trace", trace.value);
+}
+
+//---------------------------------------------------------------------------------------------------------------
+//DMA::canSkipWait fast path: exact return value across all seven channels
+
+auto testDmaCanSkipWait() -> void {
+  pumpIdle();
+  const bool savedBlocked = dma.blocked;
+  const u8 savedRunning = dma.runningMask;
+  const u8 savedEnabled = dma.enabledMask;
+  const bool savedBusAccess = cpu.busAccess;
+  const u32 savedDmaDirection = gpu.io.dmaDirection;
+  bool savedTriggers[7];
+  bool savedDirections[7];
+  for(u32 id = 0; id < 7; id++) {
+    savedTriggers[id] = (bool)dma.channels[id].trigger;
+    savedDirections[id] = (bool)dma.channels[id].direction;
+  }
+
+  auto setTriggers = [&](bool value) {
+    for(u32 id = 0; id < 7; id++) dma.channels[id].trigger = value ? 1 : 0;
+  };
+  auto setDirections = [&]() {
+    //each channel's direction with no request asserted: unhandled cases, and GPU/SPU/expansion idle
+    for(u32 id = 0; id < 7; id++) dma.channels[id].direction = (id == 1 || id == 3) ? 1 : 0;
+  };
+
+  setTriggers(false);
+  setDirections();
+  dma.enabledMask = 0x7f;
+  gpu.io.dmaDirection = 0;
+  dma.blocked = false;
+  dma.runningMask = 0;
+  cpu.busAccess = true;
+  CHECK(!dma.canSkipWait(), "canSkipWait false when DMA not blocked");
+
+  dma.blocked = true;
+  dma.runningMask = 1;
+  CHECK(!dma.canSkipWait(), "canSkipWait false when a channel runs");
+  dma.runningMask = 0;
+
+  cpu.busAccess = true;
+  dma.enabledMask = 0;
+  CHECK(dma.canSkipWait(), "canSkipWait true with CPU bus access and no enabled channels");
+  cpu.busAccess = false;
+  CHECK(!dma.canSkipWait(), "canSkipWait false with no enabled channels");
+
+  //the GPU-only enabled mask special case
+  dma.enabledMask = 1 << 2;
+  gpu.io.dmaDirection = 0;
+  dma.channels[2].trigger = 1;
+  CHECK(!dma.canSkipWait(), "GPU-only mask honours trigger");
+  dma.channels[2].trigger = 0;
+  CHECK(dma.canSkipWait(), "GPU-only mask skips when GPU cannot write");
+  gpu.io.dmaDirection = 1;
+  CHECK(!dma.canSkipWait(), "GPU-only mask waits when GPU can write");
+  gpu.io.dmaDirection = 0;
+  dma.channels[2].direction = 0;
+
+  //all seven channels together
+  setTriggers(false);
+  setDirections();
+  dma.enabledMask = 0x7f;
+  CHECK(dma.canSkipWait(), "all seven enabled with no request skips");
+  for(u32 id = 0; id < 7; id++) {
+    setTriggers(false);
+    dma.enabledMask = 0x7f;
+    dma.channels[id].trigger = 1;
+    CHECK(!dma.canSkipWait(), "all-seven mask waits for channel %u request", id);
+    dma.channels[id].trigger = 0;
+
+    dma.enabledMask = 1 << id;
+    dma.channels[id].trigger = 1;
+    CHECK(!dma.canSkipWait(), "channel %u alone waits on its request", id);
+    dma.channels[id].trigger = 0;
+    CHECK(dma.canSkipWait(), "channel %u alone skips with no request", id);
+
+    u32 other = (id + 1) % 7;
+    dma.enabledMask = 1 << other;
+    dma.channels[id].trigger = 1;
+    CHECK(dma.canSkipWait(), "disabled channel %u request is ignored", id);
+    dma.channels[id].trigger = 0;
+  }
+
+  for(u32 id = 0; id < 7; id++) {
+    dma.channels[id].trigger = savedTriggers[id] ? 1 : 0;
+    dma.channels[id].direction = savedDirections[id] ? 1 : 0;
+  }
+  dma.blocked = savedBlocked;
+  dma.runningMask = savedRunning;
+  dma.enabledMask = savedEnabled;
+  cpu.busAccess = savedBusAccess;
+  gpu.io.dmaDirection = savedDmaDirection;
+}
+
+//---------------------------------------------------------------------------------------------------------------
+//Per-draw completion sequence: finishPendingRender waits only for its primitive, not later queued commands
+
+auto testPerDrawCompletion() -> void {
+  resetGpu();
+  setVramPattern();
+  uploadTextureFixture();
+  setDrawArea(0, 0, 1023, 511);
+  setDrawOffset(0, 0);
+  setMaskBits(false, false);
+  setDrawMode(0, 0, false);
+  //a transparent CLUT makes every textured alpha pixel count in textureBlendPixels
+  for(u32 index = 0; index < 16; index++) gpu.vram2D[400][index] = u16(0x8000 | (0x100 + index * 11));
+  pumpIdle();
+  const u32 cyclesBefore = gpu.renderer.textureCycles;
+  const u32 blendBefore = gpu.renderer.textureBlendPixels;
+  CHECK(cyclesBefore == 0 && blendBefore == 0, "per-draw timing counters start clean");
+
+  //schedule a semi-transparent textured rectangle without draining its timing
+  gpu.writeGP0(0x66000000u | colorWord(0x80, 0x90, 0xa0));
+  gpu.writeGP0(xyWord(64, 64));
+  gpu.writeGP0(texWord(2, 3, 0, 400));
+  gpu.writeGP0(u32(24) | (u32(16) << 16));
+  CHECK(gpu.pendingTextureTiming, "per-draw textured draw pending");
+  const u32 target = gpu.pendingTextureSequence;
+  CHECK(target != 0, "per-draw target sequence recorded");
+  const u32 basePcounter = (u32)gpu.io.pcounter;
+  const u32 cyclesAtQueue = gpu.textureCyclesAtQueue;
+  const u32 blendAtQueue = gpu.textureBlendPixelsAtQueue;
+  CHECK(basePcounter > 0, "per-draw base draw timing recorded");
+
+  //queue later renderer work directly: workSequence is now well past the draw's target
+  for(u32 index = 0; index < 256; index++) {
+    GPU::Render invalidation{};
+    invalidation.command = 0x103;
+    gpu.renderer.queue(invalidation);
+  }
+  CHECK(gpu.renderer.workSequence.load(std::memory_order_acquire) > target, "later commands queued beyond target");
+
+  gpu.finishPendingRender();
+  CHECK(!gpu.pendingTextureTiming, "finishPendingRender clears pending timing");
+  CHECK(s32(gpu.renderer.completedSequence.load(std::memory_order_acquire) - target) >= 0,
+    "target sequence completed before later commands necessarily finish");
+  const u32 cyclesDelta = gpu.renderer.textureCycles - cyclesAtQueue;
+  const u32 blendDelta = gpu.renderer.textureBlendPixels - blendAtQueue;
+  CHECK(cyclesDelta > 0, "per-draw finish observed texture cycles (%u)", cyclesDelta);
+  CHECK(blendDelta > 0, "per-draw finish observed blend pixels (%u)", blendDelta);
+  const u32 expectedPcounter = basePcounter + cyclesDelta + (u32)(blendDelta * (1.298 - 0.858));
+  CHECK((u32)gpu.io.pcounter == expectedPcounter, "per-draw finish adds exact texture timing (%u != %u)",
+    (u32)gpu.io.pcounter, expectedPcounter);
+  pumpIdle();
+  CHECK(gpu.renderer.fifo.empty(), "per-draw renderer queue drained");
+  CHECK(gpu.renderer.completedSequence.load(std::memory_order_acquire) >= gpu.renderer.workSequence.load(std::memory_order_acquire),
+    "all later queued commands completed");
+}
+
+//---------------------------------------------------------------------------------------------------------------
+//Threaded concurrency stress
+
+auto testThreadedStress() -> void {
+  resetGpu();
+  setVramPattern();
+  uploadTextureFixture();
+  setDrawArea(0, 0, 1023, 511);
+  setDrawOffset(0, 0);
+  setMaskBits(false, false);
+  clearScreen(0);
+
+  std::atomic<bool> done{false};
+  std::atomic<u64> progress{0};
+  std::thread watchdog([&]() {
+    u32 quiet = 0;
+    u64 last = ~0ull;
+    while(!done.load(std::memory_order_relaxed)) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      u64 now = progress.load(std::memory_order_relaxed);
+      if(now == last) {
+        if(++quiet >= 300) {
+          std::printf("  FAIL stress stalled (no progress for 30 s)\n");
+          std::fflush(stdout);
+          std::_Exit(1);
+        }
+      } else {
+        quiet = 0;
+        last = now;
+      }
+    }
+  });
+
+  Digest trace;
+  auto flowWrite = [&](u32 word) {
+    if(gpu.fifo.size() >= 12) pumpIdle();
+    gpu.writeGP0(word);
+  };
+
+  //rapid textured draws and fills: destinations and fill regions are disjoint, so VRAM output is deterministic
+  //regardless of the host scheduling between the GPU and renderer threads
+  for(u32 iteration = 0; iteration < 240; iteration++) {
+    u32 depth = iteration % 3;
+    u32 semi = (iteration / 3) % 4;
+    bool alpha = (iteration & 1) == 0;
+    bool raw = (iteration % 3) == 1;
+    bool dither = (iteration % 4) < 2;
+    bool flipX = (iteration % 7) == 0;
+    bool flipY = (iteration % 11) == 0;
+    u32 e1 = 0xe1000000u
+      | ((semi & 3) << 5)
+      | ((depth & 3) << 7)
+      | ((dither ? 1u : 0u) << 9)
+      | ((flipX ? 1u : 0u) << 12)
+      | ((flipY ? 1u : 0u) << 13);
+    flowWrite(e1);
+    u32 cmd = 0x64u | (raw ? 1u : 0u) | (alpha ? 2u : 0u);
+    u32 x = 8 + (iteration * 17) % 180;
+    u32 y = 8 + (iteration * 29) % 96;
+    u32 width = ((iteration * 5) % 24) + 2;
+    u32 height = ((iteration * 3) % 20) + 2;
+    u32 color = colorWord(0x80 + ((iteration * 5) & 0x7f), 0x40 + ((iteration * 3) & 0x7f), 0xc0 - (iteration & 0x3f));
+    flowWrite((cmd << 24) | color);
+    flowWrite(xyWord(x, y));
+    flowWrite(texWord((iteration * 11) & 0xff, (iteration * 7) & 0xff, 0, 400));
+    flowWrite(width | (height << 16));
+    if((iteration % 5) == 4) {
+      u32 fillY = 300 + (iteration & 7);
+      flowWrite(0x02000000u | colorWord(0x10 + (iteration & 0x7f), 0x80, 0xf0 - (iteration & 0x1f)));
+      flowWrite(xyWord(1008, fillY));
+      flowWrite(u32(16) | (u32(4 + (iteration % 5)) << 16));
+    }
+    if((iteration % 4) == 3) pumpIdle();
+    if((iteration % 25) == 24) std::this_thread::yield();
+    if((iteration % 60) == 59) std::this_thread::sleep_for(std::chrono::microseconds(200));
+    progress.fetch_add(1, std::memory_order_relaxed);
+  }
+  pumpIdle();
+  progress.fetch_add(1, std::memory_order_relaxed);
+
+  //synthetic burst larger than a 4096-entry renderer queue: must yield/wait and drain, never drop or deadlock
+  for(u32 iteration = 0; iteration < 20000; iteration++) {
+    gpu.writeGP0(0x01000000u);
+    if((iteration % 256) == 255) progress.fetch_add(1, std::memory_order_relaxed);
+  }
+  pumpIdle();
+  CHECK(gpu.renderer.fifo.empty(), "stress renderer queue drained after burst");
+  CHECK(gpu.renderer.completedSequence.load(std::memory_order_acquire) >= gpu.renderer.workSequence.load(std::memory_order_acquire),
+    "stress every queued render completed");
+  progress.fetch_add(1, std::memory_order_relaxed);
+
+  //scanout queue path through the scheduler, then a rendered frame
+  writeGP1(0x03000000u);
+  setDisplayMode(0, false, false, false, false);
+  clearScreen(0);
+  runSchedulerCallback([&]() { gpu.scanout.queue(); });
+  for(u32 signalY = 16; signalY < 256; signalY++) scanoutLine(signalY);
+  u64 stressFrameA = fnvFrame(false);
+  progress.fetch_add(1, std::memory_order_relaxed);
+
+  //VRAM transfers after syncing: upload, copy and readback inside the scanned display rectangle
+  std::vector<u16> block;
+  for(u32 index = 0; index < 16 * 4; index++) block.push_back(u16(0xa000 + index * 3));
+  upload(64, 64, 16, 4, block);
+  submitInitializer({
+    0x80000000u,
+    xyWord(64, 64),
+    xyWord(96, 96),
+    u32(16) | (u32(4) << 16),
+  });
+  submitInitializer({
+    0xc0000000u,
+    xyWord(96, 96),
+    u32(4) | (u32(1) << 16),
+  });
+  u32 read0 = gpu.readGP0();
+  u32 read1 = gpu.readGP0();
+  CHECK(read0 == (u32(block[0]) | (u32(block[1]) << 16)), "stress readback word 0");
+  CHECK(read1 == (u32(block[2]) | (u32(block[3]) << 16)), "stress readback word 1");
+  progress.fetch_add(1, std::memory_order_relaxed);
+
+  //final scanout frame after transfers
+  clearScreen(0);
+  runSchedulerCallback([&]() { gpu.scanout.queue(); });
+  for(u32 signalY = 16; signalY < 256; signalY++) scanoutLine(signalY);
+  u64 stressFrameB = fnvFrame(false);
+  CHECK(stressFrameA != stressFrameB, "stress transfer inside the display rectangle changes the scanned frame");
+  progress.fetch_add(1, std::memory_order_relaxed);
+
+  done.store(true, std::memory_order_relaxed);
+  watchdog.join();
+
+  trace.addU64(stressFrameA);
+  trace.addU64(stressFrameB);
+  trace.addVram();
+  trace.addU32(gpu.readGP1());
+  record("stress.frameA", stressFrameA);
+  record("stress.frameB", stressFrameB);
+  record("stress.vram", fnvVram());
+  record("stress.trace", trace.value);
+}
+
+//---------------------------------------------------------------------------------------------------------------
+//Tier 1b differential tests: independent reference models of the baseline rasterizer and scanout formulas.
+
+struct RefColor { u8 r, g, b; };
+
+struct RefVram {
+  struct CacheEntry { u32 tag; u16 data[4]; };
+  std::vector<u16> data;
+  CacheEntry cache[256];
+  u16 clut[256];
+  u32 textureBlendPixels;
+
+  auto invalidate() -> void {
+    for(auto& entry : cache) entry.tag = ~0u;
+    textureBlendPixels = 0;
+  }
+  auto row(u32 y) -> u16* { return data.data() + (y & 511) * 1024; }
+  auto row(u32 y) const -> const u16* { return data.data() + (y & 511) * 1024; }
+};
+
+static alwaysinline auto refI11(s32 value) -> s32 {
+  return ((value & 0x7ff) ^ 0x400) - 0x400;
+}
+
+static alwaysinline auto refClamp8(s64 value) -> u8 {
+  return value < 0 ? u8(0) : value > 255 ? u8(255) : u8(value);
+}
+
+static alwaysinline auto refFromRGB(s32 r, s32 g, s32 b) -> RefColor {
+  return {u8(std::clamp(r, 0, 255)), u8(std::clamp(g, 0, 255)), u8(std::clamp(b, 0, 255))};
+}
+
+static alwaysinline auto refFrom16(u16 data) -> RefColor {
+  u32 r = data >> 0 & 31;
+  u32 g = data >> 5 & 31;
+  u32 b = data >> 10 & 31;
+  return {u8(r << 3 | r >> 2), u8(g << 3 | g >> 2), u8(b << 3 | b >> 2)};
+}
+
+static alwaysinline auto refTo16(RefColor c) -> u16 {
+  return u16((c.r >> 3) << 0 | (c.g >> 3) << 5 | (c.b >> 3) << 10);
+}
+
+static alwaysinline auto refModulate(RefColor texel, RefColor color) -> RefColor {
+  texel.r = min(255, (color.r * (texel.r & 0xf8)) >> 7);
+  texel.g = min(255, (color.g * (texel.g & 0xf8)) >> 7);
+  texel.b = min(255, (color.b * (texel.b & 0xf8)) >> 7);
+  return texel;
+}
+
+static alwaysinline auto refAlpha(u32 semiTransparency, u16 above, u16 below) -> u16 {
+  switch(semiTransparency) {
+  case 0: {
+    below |= 0x8000;
+    return ((above + below) - ((above ^ below) & 0x0421)) >> 1;
+  }
+  case 1: {
+    below &= ~0x8000;
+    u32 sum = above + below;
+    u32 carry = (sum - ((above ^ below) & 0x8421)) & 0x8420;
+    return (sum - carry) | (carry - (carry >> 5));
+  }
+  case 2: {
+    below |= 0x8000;
+    above &= ~0x8000;
+    u32 diff = below - above + 0x108420;
+    u32 borrow = (diff - ((below ^ above) & 0x108420)) & 0x108420;
+    return (diff - borrow) & (borrow - (borrow >> 5));
+  }
+  case 3: {
+    above = ((above >> 2) & 0x1ce7) | 0x8000;
+    below &= ~0x8000;
+    u32 sum = above + below;
+    u32 carry = (sum - ((above ^ below) & 0x8421)) & 0x8420;
+    return (sum - carry) | (carry - (carry >> 5));
+  }
+  }
+  return above;
+}
+
+static alwaysinline auto refDither(RefColor c, s32 x, s32 y) -> RefColor {
+  static constexpr s8 table[4][4] = {
+    {-4, +0, -3, +1},
+    {+2, -2, +3, -1},
+    {-3, +1, -4, +0},
+    {+3, -1, +2, -2},
+  };
+  s8 d = table[y & 3][x & 3];
+  auto apply = [&](u8 value) -> u8 {
+    s32 result = s32(value) + d;
+    return u8(result < 0 ? 0 : result > 255 ? 255 : result);
+  };
+  c.r = apply(c.r);
+  c.g = apply(c.g);
+  c.b = apply(c.b);
+  return c;
+}
+
+static void refLoadClut(RefVram& vram, const GPU::Render& cfg) {
+  if(cfg.textureDepth >= 2) return;
+  u32 count = cfg.textureDepth == 0 ? 16 : 256;
+  u32 paletteY = cfg.texturePaletteY & 511;
+  u32 paletteX = cfg.texturePaletteX;
+  const u16* row = vram.row(paletteY);
+  for(u32 index = 0; index < count; index++) {
+    vram.clut[index] = row[(paletteX + index) & 1023];
+  }
+}
+
+static alwaysinline auto refReadTexture(RefVram& vram, const GPU::Render& cfg, u32 byteX, u32 y) -> u16 {
+  byteX &= 2047;
+  u32 cacheIndex = cfg.textureDepth == 0
+    ? ((byteX >> 3) & 0x03) | ((y << 2) & 0xfc)
+    : ((byteX >> 3) & 0x07) | ((y << 3) & 0xf8);
+  auto& entry = vram.cache[cacheIndex];
+  u32 tag = (y << 11) | (byteX & 0x7f8);
+  if(entry.tag != tag) {
+    u32 base = byteX >> 1 & ~3u;
+    if(tag >= 0x100000) {
+      entry.data[0] = 0x7fff;
+      entry.data[1] = 0x7fff;
+      entry.data[2] = 0x7fff;
+      entry.data[3] = 0x7fff;
+    } else {
+      const u16* row = vram.row(y) + base;
+      entry.data[0] = row[0];
+      entry.data[1] = row[1];
+      entry.data[2] = row[2];
+      entry.data[3] = row[3];
+    }
+    entry.tag = tag;
+  }
+  return entry.data[byteX >> 1 & 3];
+}
+
+static alwaysinline auto refTexel(RefVram& vram, const GPU::Render& cfg, s32 px, s32 py, bool checkError) -> u16 {
+  u32 tx = u32(px) & 0xff;
+  u32 ty = (u32(py) & 0xff) & cfg.texelMaskY | cfg.texelOffsetY;
+  if(checkError) {
+    if(cfg.texelErrorMask && (tx & cfg.texelErrorMask) == 0) {
+      tx = (tx - 1) & 0xff;
+      tx = (tx & cfg.texelMaskX | cfg.texelOffsetX) & 0xff;
+      if(cfg.textureDepth == 0 && !(tx & 8)) tx = (tx + 1) & 0xff;
+    } else {
+      tx = (tx & cfg.texelMaskX | cfg.texelOffsetX) & 0xff;
+    }
+  } else {
+    tx = (tx & cfg.texelMaskX | cfg.texelOffsetX) & 0xff;
+  }
+  if(cfg.textureDepth == 0) {
+    u32 byteX = (tx >> 1) + (cfg.texturePageBaseX << 1);
+    u16 index = refReadTexture(vram, cfg, byteX, ty + cfg.texturePageBaseY);
+    u16 entry = index >> ((byteX & 1) * 8) >> ((tx & 1) * 4) & 15;
+    return vram.clut[entry];
+  }
+  if(cfg.textureDepth == 1) {
+    u32 byteX = tx + (cfg.texturePageBaseX << 1);
+    u16 index = refReadTexture(vram, cfg, byteX, ty + cfg.texturePageBaseY);
+    u16 entry = index >> (byteX & 1) * 8 & 255;
+    return vram.clut[entry];
+  }
+  return refReadTexture(vram, cfg, (tx + cfg.texturePageBaseX) << 1, ty + cfg.texturePageBaseY);
+}
+
+static void refPixel(RefVram& vram, const GPU::Render& cfg, u32 flags, s32 x, s32 y,
+                     s32 ux, s32 uy, RefColor rgb, u16* destination) {
+  if(cfg.interlacedRendering && ((y & 1) == (cfg.activeLineLSB ? 1 : 0))) return;
+
+  RefColor above;
+  bool transparent;
+  bool maskBit = cfg.forceMaskBit;
+
+  if(flags & GPU::Texture) {
+    u16 pixel = refTexel(vram, cfg, ux, uy, (flags & GPU::Rectangle) != 0);
+    if(!pixel) return;
+    transparent = (pixel >> 15) != 0;
+    if((flags & GPU::Alpha) && (flags & GPU::Rectangle)) {
+      if(transparent) vram.textureBlendPixels++;
+    }
+    maskBit = maskBit || transparent;
+    if(flags & GPU::Raw) {
+      above = refFrom16(pixel);
+    } else {
+      above = refModulate(refFrom16(pixel), rgb);
+    }
+  } else {
+    transparent = true;
+    above = rgb;
+  }
+
+  if((flags & GPU::Dither) && cfg.dithering) above = refDither(above, x, y);
+
+  if(!destination) destination = vram.row(y) + (x & 1023);
+  u16 input = *destination;
+  u16 output = refTo16(above);
+
+  if(flags & GPU::Alpha) {
+    if(transparent) output = refAlpha(cfg.semiTransparency, u16(output | 0x8000), input);
+  }
+  if(!(flags & GPU::Texture)) output &= 0x7fff;
+
+  if(cfg.checkMaskBit && (input & 0x8000)) return;
+  *destination = u16(output | (maskBit ? 0x8000 : 0));
+}
+
+template<typename Draw>
+static void refWriteSpan(RefVram& vram, s32 x, s32 y, s32 width, Draw&& draw) {
+  u16 buffer[18];
+  s32 pending = 0;
+  s32 written = 0;
+  s32 rendered = 0;
+  s32 batch = 17;
+  const s32 tail = (x & 1) ? 2 : 1;
+  u16* row = vram.row(y);
+  while(rendered < width) {
+    s32 count = std::min(batch, width - rendered);
+    for(s32 i = 0; i < count; i++) {
+      buffer[pending + i] = row[(x + rendered + i) & 1023];
+    }
+    for(s32 i = 0; i < count; i++) {
+      draw(x + rendered + i, &buffer[pending + i]);
+    }
+    rendered += count;
+    pending += count;
+    s32 drain = rendered == width ? pending : pending - tail;
+    for(s32 i = 0; i < drain; i++) {
+      row[(x + written++) & 1023] = buffer[i];
+    }
+    pending -= drain;
+    for(s32 i = 0; i < pending; i++) buffer[i] = buffer[drain + i];
+    batch = 16;
+  }
+}
+
+struct RefDelta { s32 x, y; };
+
+static alwaysinline auto refWeight(GPU::Point a, GPU::Point b, GPU::Point c) -> s32 {
+  return (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y);
+}
+
+static alwaysinline auto refDrawableArea(GPU::Point a, GPU::Point b, GPU::Point c) -> s32 {
+  GPU::Point vmin{std::min({a.x, b.x, c.x}), std::min({a.y, b.y, c.y})};
+  GPU::Point vmax{std::max({a.x, b.x, c.x}), std::max({a.y, b.y, c.y})};
+  if(vmax.x - vmin.x >= 1024 || vmax.y - vmin.y >= 512) return 0;
+  return refWeight(a, b, c);
+}
+
+static auto refDelta(GPU::Point a, GPU::Point b, GPU::Point c, s32 d[3], s32 area) -> RefDelta {
+  s64 x = s64(b.y - c.y) * d[0] + s64(c.y - a.y) * d[1] + s64(a.y - b.y) * d[2];
+  s64 y = s64(c.x - b.x) * d[0] + s64(a.x - c.x) * d[1] + s64(b.x - a.x) * d[2];
+  return {s32((x << 12) / area), s32((y << 12) / area)};
+}
+
+static void refTriangle(const GPU::Render& cfg, RefVram& vram, u32 Flags) {
+  static constexpr s32 EdgeBits = 20;
+  static constexpr s64 EdgeFraction = (1ll << EdgeBits) - 1;
+  u32 Dithering = ((
+    ((Flags & GPU::Shade) && !((Flags & GPU::Texture) && (Flags & GPU::Raw)))
+    || ((Flags & GPU::Texture) && !(Flags & GPU::Raw))
+  ) && !(Flags & GPU::Rectangle)) ? GPU::Dither : 0u;
+  u32 DrawFlags = Flags | Dithering;
+
+  if(Flags & GPU::Texture) refLoadClut(vram, cfg);
+
+  auto g0 = cfg.v0;
+  auto g1 = cfg.v1;
+  auto g2 = cfg.v2;
+
+  s32 signedArea = refDrawableArea(g0, g1, g2);
+  s32 area = signedArea;
+  if(area == 0) return;
+  if(area < 0) std::swap(g1, g2), area = -area;
+
+  RefDelta dr{}, dg{}, db{}, du{}, dv{};
+  s64 rBase = s64(g0.r) << 12;
+  s64 gBase = s64(g0.g) << 12;
+  s64 bBase = s64(g0.b) << 12;
+  s64 uBase = 0;
+  s64 vBase = 0;
+
+  if(Flags & GPU::Shade) {
+    s32 r[3] = {g0.r, g1.r, g2.r};
+    s32 g[3] = {g0.g, g1.g, g2.g};
+    s32 b[3] = {g0.b, g1.b, g2.b};
+    dr = refDelta(g0, g1, g2, r, area);
+    dg = refDelta(g0, g1, g2, g, area);
+    db = refDelta(g0, g1, g2, b, area);
+  }
+
+  if(Flags & GPU::Texture) {
+    s32 u[3] = {g0.u, g1.u, g2.u};
+    s32 v[3] = {g0.v, g1.v, g2.v};
+    du = refDelta(g0, g1, g2, u, area);
+    dv = refDelta(g0, g1, g2, v, area);
+  }
+
+  auto xs0 = cfg.v0, xs1 = cfg.v1, xs2 = cfg.v2;
+  if(xs1.y < xs0.y) std::swap(xs0, xs1);
+  if(xs2.y < xs1.y) std::swap(xs1, xs2);
+  if(xs1.y < xs0.y) std::swap(xs0, xs1);
+  if(signedArea < 0) std::swap(xs0, xs2);
+  if(xs1.x < xs0.x) std::swap(xs0, xs1);
+  if(xs2.x < xs1.x) std::swap(xs1, xs2);
+  if(xs1.x < xs0.x) std::swap(xs0, xs1);
+
+  if(Flags & GPU::Shade) {
+    rBase = (s64(xs0.r) << 12) + (1 << 11);
+    gBase = (s64(xs0.g) << 12) + (1 << 11);
+    bBase = (s64(xs0.b) << 12) + (1 << 11);
+  }
+  if(Flags & GPU::Texture) {
+    uBase = (s64(xs0.u) << 12) + (1 << 11);
+    vBase = (s64(xs0.v) << 12) + (1 << 11);
+  }
+
+  struct Edge {
+    s32 y0 = 0;
+    s32 y1 = 0;
+    s64 x = 0;
+    s64 step = 0;
+    bool active = false;
+  };
+
+  auto makeEdge = [&](GPU::Vertex from, GPU::Vertex to) -> Edge {
+    Edge edge;
+    if(from.y == to.y) return edge;
+    s32 height = std::abs(to.y - from.y);
+    edge.y0 = from.y;
+    edge.y1 = to.y;
+    edge.x = (s64(from.x) << EdgeBits) | EdgeFraction;
+    edge.step = (s64(to.x - from.x) << EdgeBits) / height;
+    if(edge.step < 0) edge.step--;
+    if(to.y < from.y) edge.step = -edge.step;
+    edge.active = true;
+    return edge;
+  };
+
+  auto edgeXAt = [&](Edge edge, s32 y) -> s64 {
+    return edge.x + edge.step * (y - edge.y0);
+  };
+
+  auto drawSpan = [&](s32 y, s32 xStart, s32 xEnd) -> u32 {
+    if(xEnd <= xStart) return 0;
+    s32 screenX = refI11(xStart + cfg.drawingAreaOffsetX);
+    s32 screenY = refI11(xs0.y + cfg.drawingAreaOffsetY) + (y - xs0.y);
+    s32 baseX = refI11(xs0.x + cfg.drawingAreaOffsetX);
+    s32 baseY = refI11(xs0.y + cfg.drawingAreaOffsetY);
+    s64 rPoint = rBase + s64(dr.x) * (screenX - baseX) + s64(dr.y) * (screenY - baseY);
+    s64 gPoint = gBase + s64(dg.x) * (screenX - baseX) + s64(dg.y) * (screenY - baseY);
+    s64 bPoint = bBase + s64(db.x) * (screenX - baseX) + s64(db.y) * (screenY - baseY);
+    s64 uPoint = uBase + s64(du.x) * (screenX - baseX) + s64(du.y) * (screenY - baseY);
+    s64 vPoint = vBase + s64(dv.x) * (screenX - baseX) + s64(dv.y) * (screenY - baseY);
+
+    s32 skip = std::max(0, cfg.drawingAreaOriginX1 - screenX);
+    s32 width = std::min(xEnd - xStart - skip, cfg.drawingAreaOriginX2 + 1 - (screenX + skip));
+    if(width <= 0 || screenY < cfg.drawingAreaOriginY1 || screenY > cfg.drawingAreaOriginY2) return 0;
+    screenX += skip;
+    if(Flags & GPU::Shade) {
+      rPoint += s64(dr.x) * skip, gPoint += s64(dg.x) * skip, bPoint += s64(db.x) * skip;
+    }
+    if(Flags & GPU::Texture) {
+      uPoint += s64(du.x) * skip, vPoint += s64(dv.x) * skip;
+    }
+    RefColor flatColor = refFromRGB(g0.r, g0.g, g0.b);
+    auto draw = [&](s32 x, u16* destination) {
+      RefColor rgb{};
+      s32 ux = 0, uy = 0;
+      if constexpr(true) {
+        if(Flags & GPU::Shade) {
+          rgb = refFromRGB(
+            refClamp8(rPoint >> 12),
+            refClamp8(gPoint >> 12),
+            refClamp8(bPoint >> 12)
+          );
+        } else {
+          rgb = flatColor;
+        }
+      }
+      if(Flags & GPU::Texture) {
+        ux = s32(uPoint >> 12);
+        uy = s32(vPoint >> 12);
+      }
+      refPixel(vram, cfg, DrawFlags, x, screenY, ux, uy, rgb, destination);
+      if(Flags & GPU::Shade) {
+        rPoint += dr.x, gPoint += dg.x, bPoint += db.x;
+      }
+      if(Flags & GPU::Texture) uPoint += du.x, vPoint += dv.x;
+    };
+    if(Flags & GPU::Texture) {
+      refWriteSpan(vram, screenX, screenY, width, draw);
+    } else {
+      s32 first = screenX;
+      for(s32 x = first; x < first + width; x++) draw(x, nullptr);
+    }
+    return (u32)width;
+  };
+
+  auto drawPart = [&](s32 yStart, s32 yEnd, Edge left, Edge right) -> u32 {
+    if(yEnd == yStart) return 0;
+    u32 pixels = 0;
+    bool up = yEnd < yStart;
+    s32 step = up ? -1 : 1;
+    for(s32 row = yStart; row != yEnd; row += step) {
+      s32 y = row - s32(up);
+      s64 xa = edgeXAt(left, y);
+      s64 xb = edgeXAt(right, y);
+      if(xa < xb) {
+        pixels += drawSpan(y, s32(xa >> EdgeBits), s32(xb >> EdgeBits));
+      }
+    }
+    return pixels;
+  };
+
+  auto t0 = g0, t1 = g1, t2 = g2;
+  if(t1.y < t0.y) std::swap(t0, t1);
+  if(t2.y < t1.y) std::swap(t1, t2);
+  if(t1.y < t0.y) std::swap(t0, t1);
+
+  if(t0.y != t2.y) {
+    bool minorLeft = refWeight(t0, t1, t2) < 0;
+    auto part = [&](s32 start, s32 end, Edge minor, Edge major) {
+      return minorLeft ? drawPart(start, end, minor, major) : drawPart(start, end, major, minor);
+    };
+    if(xs0.y == t0.y) {
+      auto major = makeEdge(t0, t2);
+      part(t0.y, t1.y, makeEdge(t0, t1), major);
+      part(t1.y, t2.y, makeEdge(t1, t2), major);
+    } else if(xs0.y == t2.y) {
+      auto major = makeEdge(t2, t0);
+      part(t2.y, t1.y, makeEdge(t2, t1), major);
+      part(t1.y, t0.y, makeEdge(t1, t0), major);
+    } else {
+      auto major = makeEdge(t0, t2);
+      part(t1.y, t2.y, makeEdge(t1, t2), major);
+      part(t1.y, t0.y, makeEdge(t1, t0), major);
+    }
+  }
+}
+
+static void refRectangle(const GPU::Render& cfgIn, RefVram& vram, u32 Flags) {
+  if(Flags & GPU::Texture) refLoadClut(vram, cfgIn);
+  GPU::Render cfg = cfgIn;
+
+  s32 x0 = refI11(cfg.v0.x + cfg.drawingAreaOffsetX);
+  s32 y0 = refI11(cfg.v0.y + cfg.drawingAreaOffsetY);
+  s32 x1 = x0 + cfg.size.w;
+  s32 y1 = y0 + cfg.size.h;
+  if(cfg.size.w == 0 || cfg.size.h == 0) return;
+  if(x1 <= cfg.drawingAreaOriginX1 || y1 <= cfg.drawingAreaOriginY1) return;
+  if(x0 > cfg.drawingAreaOriginX2 || y0 > cfg.drawingAreaOriginY2) return;
+
+  s32 u = cfg.v0.u;
+  s32 v = cfg.v0.v;
+  s32 uinc = 1;
+  s32 vinc = 1;
+  if(Flags & GPU::Texture) {
+    cfg.texelErrorMask = !cfg.textureFlipX && (cfg.v0.u & 1) ? (cfg.textureDepth < 2 ? 0x07 : 0x03) : 0;
+    if(cfg.textureFlipX) {
+      u = cfg.v0.u | 1;
+      uinc = -1;
+    }
+    if(cfg.textureFlipY) {
+      vinc = -1;
+    }
+  }
+
+  s32 xStart = std::max(x0, cfg.drawingAreaOriginX1);
+  s32 yStart = std::max(y0, cfg.drawingAreaOriginY1);
+  s32 xEnd = std::min(x1, cfg.drawingAreaOriginX2 + 1);
+  s32 yEnd = std::min(y1, cfg.drawingAreaOriginY2 + 1);
+  if(Flags & GPU::Texture) {
+    u += (xStart - x0) * uinc;
+    v += (yStart - y0) * vinc;
+  }
+
+  RefColor rgb = refFromRGB(cfg.v0.r, cfg.v0.g, cfg.v0.b);
+  u32 DrawFlags = Flags | GPU::Rectangle;
+  for(s32 y = yStart; y < yEnd; y++) {
+    s32 uLine = u;
+    if(Flags & GPU::Texture) {
+      auto draw = [&](s32 x, u16* destination) {
+        refPixel(vram, cfg, DrawFlags, x, y, u8(uLine), u8(v), rgb, destination);
+        uLine += uinc;
+      };
+      refWriteSpan(vram, xStart, y, xEnd - xStart, draw);
+    } else {
+      for(s32 x = xStart; x < xEnd; x++) {
+        refPixel(vram, cfg, DrawFlags, x, y, 0, 0, rgb, nullptr);
+      }
+    }
+    if(Flags & GPU::Texture) v += vinc;
+  }
+}
+
+auto testColorFrom16Exhaustive() -> void {
+  u32 mismatches = 0;
+  for(u32 value = 0; value < 65536; value++) {
+    u16 data = u16(value);
+    u32 r = data >> 0 & 31;
+    u32 g = data >> 5 & 31;
+    u32 b = data >> 10 & 31;
+    u8 expectedR = u8(r << 3 | r >> 2);
+    u8 expectedG = u8(g << 3 | g >> 2);
+    u8 expectedB = u8(b << 3 | b >> 2);
+    GPU::Color color = GPU::Color::from16(data);
+    if(color.r != expectedR || color.g != expectedG || color.b != expectedB) {
+      mismatches++;
+      if(mismatches <= 8) {
+        std::printf("  FAIL Color::from16(0x%04x) = (%u,%u,%u), expected (%u,%u,%u)\n",
+          value, color.r, color.g, color.b, expectedR, expectedG, expectedB);
+      }
+    }
+  }
+  CHECK(mismatches == 0, "Color::from16 matches the table formula for all 65536 inputs (%u mismatches)", mismatches);
+  CHECK(GPU::Color::from16(0x0000).r == 0 && GPU::Color::from16(0x7fff).r == 255, "Color::from16 endpoint values");
+  CHECK(GPU::Color::from16(0x8000).r == 0 && GPU::Color::from16(0xffff).r == 255, "Color::from16 ignores alpha bit");
+}
+
+auto testTier1bRasterizerDifferential() -> void {
+  resetGpu();
+  gpu.renderer.synchronize();
+
+  std::vector<u16> base(512 * 1024);
+  for(u32 y = 0; y < 512; y++) {
+    for(u32 x = 0; x < 1024; x++) {
+      u32 v = (x * 0x9e37u + y * 0x85ebu + ((x ^ y) * 0x1f3u) + 0x5a5au) & 0x7fffu;
+      if(((x + y * 3) % 7) == 0) v = 0;
+      else if(((x * 5 + y * 3) % 13) == 0) v |= 0x8000;
+      base[y * 1024 + x] = u16(v);
+    }
+  }
+  std::memcpy(gpu.vram.data, base.data(), base.size() * sizeof(u16));
+  RefVram ref;
+  ref.data.resize(base.size());
+  ref.invalidate();
+
+  u32 differentialCases = 0;
+  u32 differentialFailures = 0;
+
+  auto runCase = [&](const char* label, const GPU::Render& cfg, u32 flags, bool rectangle) {
+    std::memcpy(gpu.vram.data, base.data(), base.size() * sizeof(u16));
+    std::memcpy(ref.data.data(), base.data(), base.size() * sizeof(u16));
+    ref.invalidate();
+    gpu.invalidateCache();
+    gpu.renderer.textureCycles = 0;
+    gpu.renderer.textureBlendPixels = 0;
+    GPU::Render actual = cfg;
+    actual.execute();
+    u32 actualBlend = gpu.renderer.textureBlendPixels;
+    if(rectangle) refRectangle(cfg, ref, flags);
+    else refTriangle(cfg, ref, flags);
+    differentialCases++;
+    bool same = std::memcmp(gpu.vram.data, ref.data.data(), base.size() * sizeof(u16)) == 0;
+    bool blendSame = actualBlend == ref.textureBlendPixels;
+    if(!same || !blendSame) {
+      differentialFailures++;
+      if(differentialFailures <= 8) {
+        std::printf("  FAIL Tier 1b differential %s (flags=0x%x rectangle=%d same=%d blend=%u/%u)\n",
+          label, flags, rectangle ? 1 : 0, same ? 1 : 0, actualBlend, ref.textureBlendPixels);
+        if(!same) {
+          for(u32 y = 0; y < 512; y++) {
+            for(u32 x = 0; x < 1024; x++) {
+              u16 a = gpu.vram2D[y][x];
+              u16 b = ref.row(y)[x];
+              if(a != b) {
+                std::printf("    first diff at (%u,%u): actual=0x%04x ref=0x%04x\n", x, y, a, b);
+                y = 512;
+                break;
+              }
+            }
+          }
+        }
+      }
+    }
+  };
+
+  auto makeConfig = [&](u32 command, u32 semi, u32 depth, bool dither,
+                        bool force, bool check, bool flipX, bool flipY,
+                        u32 maskX, u32 maskY, u32 offsetX, u32 offsetY) -> GPU::Render {
+    GPU::Render cfg;
+    cfg.command = command;
+    cfg.dithering = dither;
+    cfg.interlacedRendering = false;
+    cfg.activeLineLSB = false;
+    cfg.semiTransparency = semi;
+    cfg.checkMaskBit = check;
+    cfg.forceMaskBit = force;
+    cfg.drawingAreaOriginX1 = 100;
+    cfg.drawingAreaOriginY1 = 80;
+    cfg.drawingAreaOriginX2 = 163;
+    cfg.drawingAreaOriginY2 = 143;
+    cfg.drawingAreaOffsetX = 0;
+    cfg.drawingAreaOffsetY = 0;
+    cfg.textureDepth = depth;
+    cfg.texturePageBaseX = 0;
+    cfg.texturePageBaseY = 0;
+    cfg.texturePaletteX = 0;
+    cfg.texturePaletteY = 400;
+    cfg.texelMaskX = ~(maskX * 8u);
+    cfg.texelMaskY = ~(maskY * 8u);
+    cfg.texelOffsetX = (offsetX & maskX) * 8;
+    cfg.texelOffsetY = (offsetY & maskY) * 8;
+    cfg.texelErrorMask = 0;
+    cfg.textureFlipX = flipX;
+    cfg.textureFlipY = flipY;
+    return cfg;
+  };
+
+  auto setTriangle = [&](GPU::Render& cfg, s32 x0, s32 y0, s32 x1, s32 y1, s32 x2, s32 y2) {
+    cfg.v0.setPoint(x0, y0).setColor(0xf0, 0x80, 0x40).setTexel(3, 5);
+    cfg.v1.setPoint(x1, y1).setColor(0x50, 0xe0, 0xb0).setTexel(61, 37);
+    cfg.v2.setPoint(x2, y2).setColor(0x30, 0x70, 0xf0).setTexel(19, 113);
+  };
+
+  //Sweep A: full depth x semi-transparency x dither x mask x flip x window cross on a textured alpha triangle.
+  struct WindowCase { u32 maskX, maskY, offsetX, offsetY; };
+  const WindowCase windowCases[] = {
+    {0, 0, 0, 0},
+    {3, 2, 5, 3},
+  };
+  const bool ditherCases[] = {false, true};
+  const bool bitCases[] = {false, true};
+  for(u32 depth = 0; depth < 3; depth++) {
+    for(u32 semi = 0; semi < 4; semi++) {
+      for(bool dither : ditherCases) {
+        for(u32 maskCombo = 0; maskCombo < 4; maskCombo++) {
+          for(u32 flip = 0; flip < 4; flip++) {
+            for(u32 wi = 0; wi < 2; wi++) {
+              auto cfg = makeConfig(0x26, semi, depth, dither,
+                maskCombo & 1, maskCombo & 2, flip & 1, flip & 2,
+                windowCases[wi].maskX, windowCases[wi].maskY,
+                windowCases[wi].offsetX, windowCases[wi].offsetY);
+              cfg.texturePageBaseX = (depth == 2 ? 3 : 0) << 6;
+              cfg.texturePageBaseY = (depth == 1 ? 1 : 0) << 8;
+              setTriangle(cfg, 96, 76, 178, 96, 118, 158);
+              char label[96];
+              std::snprintf(label, sizeof(label), "sweepA d%u s%u dith%u m%u f%u w%u",
+                depth, semi, dither ? 1u : 0u, maskCombo, flip, wi);
+              runCase(label, cfg, GPU::Texture | GPU::Alpha, false);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  //Sweep B: every triangle command flags combination across depths, semi modes, dither and mask bits.
+  const u32 triangleCommands[] = {
+    0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27,
+    0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37,
+  };
+  for(u32 command : triangleCommands) {
+    u32 flags = command & 0x7;
+    if(command & 0x10) flags |= GPU::Shade;
+    bool textured = (flags & GPU::Texture) != 0;
+    for(u32 depth = 0; depth < (textured ? 3u : 1u); depth++) {
+      for(u32 semi = 0; semi < 4; semi++) {
+        for(bool dither : ditherCases) {
+          for(u32 maskCombo = 0; maskCombo < 4; maskCombo++) {
+            auto cfg = makeConfig(command, semi, depth, dither,
+              maskCombo & 1, maskCombo & 2, false, false, 1, 1, 1, 0);
+            setTriangle(cfg, 102, 79, 169, 92, 112, 149);
+            char label[96];
+            std::snprintf(label, sizeof(label), "sweepB cmd%02x d%u s%u dith%u m%u",
+              command, depth, semi, dither ? 1u : 0u, maskCombo);
+            runCase(label, cfg, flags, false);
+          }
+        }
+      }
+    }
+  }
+
+  //Sweep C: every rectangle command flags combination across depths, semi modes, masks and flips.
+  for(u32 command = 0x60; command <= 0x67; command++) {
+    u32 flags = command & 0x7;
+    bool textured = (flags & GPU::Texture) != 0;
+    for(u32 depth = 0; depth < (textured ? 3u : 1u); depth++) {
+      for(u32 semi = 0; semi < 4; semi++) {
+        for(u32 maskCombo = 0; maskCombo < 4; maskCombo++) {
+          for(u32 flip = 0; flip < (textured ? 4u : 1u); flip++) {
+            auto cfg = makeConfig(command, semi, depth, false,
+              maskCombo & 1, maskCombo & 2, flip & 1, flip & 2, 3, 2, 5, 3);
+            cfg.v0.setPoint(103, 83).setColor(0xc0, 0x60, 0x30).setTexel(5, 7);
+            cfg.v1.setPoint(0, 0);
+            cfg.v2.setPoint(0, 0);
+            cfg.v3.setPoint(0, 0);
+            cfg.size.w = 43;
+            cfg.size.h = 37;
+            char label[96];
+            std::snprintf(label, sizeof(label), "sweepC cmd%02x d%u s%u m%u f%u",
+              command, depth, semi, maskCombo, flip);
+            runCase(label, cfg, flags, true);
+          }
+        }
+      }
+    }
+  }
+
+  //Sweep D: render-to-texture 17-pixel lookahead boundaries (odd/even x and widths around 17/16 batches).
+  const u32 lookaheadWidths[] = {1, 2, 17, 18, 33, 34, 35, 40};
+  for(u32 depth = 0; depth < 3; depth++) {
+    for(u32 x : {0u, 1u, 2u, 3u, 4u}) {
+      for(u32 width : lookaheadWidths) {
+        auto cfg = makeConfig(0x66, 2, depth, false, false, false, false, false, 0, 0, 0, 0);
+        cfg.drawingAreaOriginX1 = 0;
+        cfg.drawingAreaOriginY1 = 0;
+        cfg.drawingAreaOriginX2 = 1023;
+        cfg.drawingAreaOriginY2 = 511;
+        cfg.texturePageBaseX = 0;
+        cfg.texturePageBaseY = 0;
+        cfg.texturePaletteY = 400;
+        cfg.v0.setPoint(s32(x), 0).setColor(0x90, 0xa0, 0xb0).setTexel(0, 0);
+        cfg.v1.setPoint(0, 0);
+        cfg.v2.setPoint(0, 0);
+        cfg.v3.setPoint(0, 0);
+        cfg.size.w = width;
+        cfg.size.h = 4;
+        char label[96];
+        std::snprintf(label, sizeof(label), "lookahead d%u x%u w%u", depth, x, width);
+        runCase(label, cfg, GPU::Texture | GPU::Alpha, true);
+      }
+    }
+  }
+
+  //Sweep E: edge-wrapping spans at x=1024 and y=512 boundaries, including i11 vertex/offset wrap.
+  for(u32 depth = 0; depth < 3; depth++) {
+    for(u32 semi = 0; semi < 4; semi++) {
+      for(bool dither : ditherCases) {
+        for(u32 maskCombo = 0; maskCombo < 4; maskCombo++) {
+          for(u32 flip = 0; flip < 4; flip++) {
+            auto cfg = makeConfig(0x26, semi, depth, dither,
+              maskCombo & 1, maskCombo & 2, flip & 1, flip & 2, 3, 5, 2, 7);
+            cfg.drawingAreaOriginX1 = 980;
+            cfg.drawingAreaOriginY1 = 480;
+            cfg.drawingAreaOriginX2 = 1023;
+            cfg.drawingAreaOriginY2 = 560;
+            cfg.drawingAreaOffsetX = 17;
+            cfg.drawingAreaOffsetY = 29;
+            cfg.texturePageBaseX = 12 << 6;
+            cfg.texturePageBaseY = (depth == 2 ? 2 : 1) << 8;
+            setTriangle(cfg, 300, 270, 1020, 300, 340, 590);
+            char label[96];
+            std::snprintf(label, sizeof(label), "edgewrap tri d%u s%u dith%u m%u f%u",
+              depth, semi, dither ? 1u : 0u, maskCombo, flip);
+            runCase(label, cfg, GPU::Texture | GPU::Alpha, false);
+          }
+        }
+      }
+    }
+  }
+  for(u32 depth = 0; depth < 3; depth++) {
+    for(u32 semi = 0; semi < 4; semi++) {
+      for(u32 maskCombo = 0; maskCombo < 4; maskCombo++) {
+        for(u32 flip = 0; flip < 4; flip++) {
+          auto rect = makeConfig(0x66, semi, depth, false,
+            maskCombo & 1, maskCombo & 2, flip & 1, flip & 2, 3, 5, 2, 7);
+          rect.drawingAreaOriginX1 = 990;
+          rect.drawingAreaOriginY1 = 500;
+          rect.drawingAreaOriginX2 = 1023;
+          rect.drawingAreaOriginY2 = 560;
+          rect.drawingAreaOffsetX = 0;
+          rect.drawingAreaOffsetY = 0;
+          rect.v0.setPoint(1004, 498).setColor(0x70, 0x90, 0xc0).setTexel(7, 9);
+          rect.v1.setPoint(0, 0);
+          rect.v2.setPoint(0, 0);
+          rect.v3.setPoint(0, 0);
+          rect.size.w = 40;
+          rect.size.h = 70;
+          char label[96];
+          std::snprintf(label, sizeof(label), "edgewrap rect d%u s%u m%u f%u", depth, semi, maskCombo, flip);
+          runCase(label, rect, GPU::Texture | GPU::Alpha, true);
+        }
+      }
+    }
+  }
+
+  CHECK(differentialCases > 2000, "Tier 1b differential coverage (%u cases)", differentialCases);
+  CHECK(differentialFailures == 0, "Tier 1b differential rasterizer parity (%u/%u mismatches)",
+    differentialFailures, differentialCases);
+
+  //Steep, wide, negative-slope and degenerate triangles checked against the multiplying edge reference.
+  struct EdgeTriangleCase { s32 x0, y0, x1, y1, x2, y2; u32 command; };
+  const EdgeTriangleCase edgeCases[] = {
+    {100, 10, 101, 500, 102, 200, 0x20},       //steep narrow, upward/downward edges
+    {100, 10, 102, 500, 1000, 250, 0x30},      //wide + steep combination, shaded
+    {10, 100, 1010, 120, 500, 130, 0x20},      //wide shallow
+    {500, 300, 10, 100, 900, 20, 0x20},        //negative slopes, all windings
+    {900, 20, 10, 100, 500, 300, 0x30},        //opposite winding, shaded
+    {200, 200, 200, 10, 200, 500, 0x20},       //degenerate colinear
+    {50, 50, 50, 50, 50, 50, 0x20},            //degenerate point
+    {100, 100, 300, 100, 500, 100, 0x20},      //horizontal degenerate
+    {20, 300, 1000, 400, 500, 20, 0x20},       //xs0.y == t0.y branch with wide span
+    {20, 20, 1000, 400, 500, 300, 0x20},       //other vertex order
+    {-1024, 0, 0, 511, 1023, 511, 0x20},       //drawableArea rejects x span >= 1024
+  };
+  for(const auto& item : edgeCases) {
+    for(bool shaded : {false}) {
+      (void)shaded;
+      auto cfg = makeConfig(item.command, 0, 0, false, false, false, false, false, 0, 0, 0, 0);
+      cfg.drawingAreaOriginX1 = 0;
+      cfg.drawingAreaOriginY1 = 0;
+      cfg.drawingAreaOriginX2 = 1023;
+      cfg.drawingAreaOriginY2 = 511;
+      setTriangle(cfg, item.x0, item.y0, item.x1, item.y1, item.x2, item.y2);
+      u32 flags = (item.command & 0x10) ? GPU::Shade : 0u;
+      char label[64];
+      std::snprintf(label, sizeof(label), "edges cmd%02x (%d,%d)-(%d,%d)-(%d,%d)",
+        item.command, item.x0, item.y0, item.x1, item.y1, item.x2, item.y2);
+      runCase(label, cfg, flags, false);
+    }
+  }
+
+  CHECK(differentialFailures == 0, "Tier 1b edge stepping differential parity (%u failures)", differentialFailures);
+  (void)gpu.renderer.textureCycles;
+}
+
+auto testScanoutWrapAndExpand() -> void {
+  const u32 pitch = GPU::Scanout::OutputPitch;
+  const u32 height = GPU::Scanout::OutputHeight;
+  const u32 sentinel = 0xdeadbeefu;
+  const u32 dividerCases[] = {10, 8, 5, 4, 7};
+
+  auto color15 = [&](u32 sourceY, u32 sourceX) -> u32 {
+    return (1u << 24) | (gpu.vram2D[sourceY & 511][(sourceX >> 1) & 1023] & 0x7fff);
+  };
+  auto color24 = [&](u32 sourceY, u32 sourceX) -> u32 {
+    const u8* row = gpu.vram.data + (sourceY & 511) * 2048;
+    sourceX &= 2047;
+    return u32(row[sourceX]) | u32(row[(sourceX + 1) & 2047]) << 8 | u32(row[(sourceX + 2) & 2047]) << 16;
+  };
+
+  for(bool depth24 : {false, true}) {
+    for(u32 hr = 0; hr < 5; hr++) {
+      for(bool compact : {false, true}) {
+        setupScanoutRegisters(hr, false, false, depth24, false, false, false, 1022, 4);
+        setVramPattern();
+        clearScreen(sentinel);
+        if(!compact) gpu.scanout.compactEligible = false;
+        for(u32 signalY = 16; signalY < 256; signalY++) scanoutLine(signalY);
+
+        auto front = gpu.screen->pixels(0);
+        std::vector<u32> expected(front.size(), sentinel);
+        u32 divider = dividerCases[hr];
+        u32 firstX = 512 - 488;
+        u32 lastX = 3288 - 488;
+        u32 pixelBytes = depth24 ? 3 : 2;
+        u32 remaining = (((3072 - 512) / divider) + 2) & ~3u;
+        u32 phase0 = 512 % divider;
+        for(u32 signalY = 16; signalY < 256; signalY++) {
+          u32 sourceY = (4 + (signalY - 16)) & 511;
+          u32 targetY = (signalY - 16) * (compact ? 1 : 2);
+          if(compact) {
+            u32 outX = firstX / divider;
+            u32 outEnd = lastX / divider;
+            u32 sourcePixel = 0;
+            u32 sourceX = (1022 * 2) & 2047;
+            while(outX < outEnd && sourcePixel < remaining) {
+              expected[targetY * pitch + outX++] = depth24 ? color24(sourceY, sourceX) : color15(sourceY, sourceX);
+              sourcePixel++;
+              sourceX = (sourceX + pixelBytes) & 2047;
+            }
+          } else {
+            u32 x = firstX;
+            u32 sourcePixel = 0;
+            u32 sourceX = (1022 * 2) & 2047;
+            u32 phase = phase0;
+            while(x < lastX && sourcePixel < remaining) {
+              u32 color = depth24 ? color24(sourceY, sourceX) : color15(sourceY, sourceX);
+              if(phase == 0 && x + divider <= lastX) {
+                for(u32 i = 0; i < divider; i++) expected[targetY * pitch + x + i] = color;
+                x += divider;
+                sourcePixel++;
+                sourceX = (sourceX + pixelBytes) & 2047;
+                continue;
+              }
+              u32 run = std::min(divider - phase, lastX - x);
+              for(u32 i = 0; i < run; i++) expected[targetY * pitch + x + i] = color;
+              x += run;
+              phase += run;
+              if(phase >= divider) {
+                phase -= divider;
+                sourcePixel++;
+                sourceX = (sourceX + pixelBytes) & 2047;
+              }
+            }
+            if(targetY + 1 < height && x > firstX) {
+              std::memcpy(&expected[(targetY + 1) * pitch + firstX],
+                &expected[targetY * pitch + firstX], (x - firstX) * sizeof(u32));
+            }
+          }
+        }
+        bool same = std::equal(front.begin(), front.end(), expected.begin());
+        CHECK(same, "scanout wrap %s divider %u compact=%d", depth24 ? "24bpp" : "15bpp", divider, compact ? 1 : 0);
+      }
+    }
+  }
+
+  //Non-compact divider expansion for every compact divider, progressive and interlace.
+  for(u32 hr = 0; hr < 5; hr++) {
+    for(bool interlace : {false, true}) {
+      u32 divider = dividerCases[hr];
+      setupScanoutRegisters(hr, interlace, false, false, interlace, false, false, 1000, 4);
+      setVramPattern();
+      clearScreen(sentinel);
+      gpu.io.field = 0;
+      gpu.io.displayField = 0;
+      u32 lastY = interlace ? 22 : 247;
+      for(u32 signalY = 16; signalY < lastY; signalY++) scanoutLine(signalY);
+      auto front = gpu.screen->pixels(0);
+      std::vector<u32> compact(front.begin(), front.end());
+      u32 compactMaxY = gpu.scanout.compactMaxY;
+      gpu.scanout.expandCompactToFull();
+      u32 activeWidth = 3288 - 488;
+      u32 compactWidth = activeWidth / divider;
+      std::vector<u32> expected(front.size(), sentinel);
+      if(interlace) {
+        for(u32 y = 0; y <= compactMaxY; y++) {
+          if(y & 1) continue;
+          const u32* src = &compact[y * pitch];
+          u32* dst = &expected[y * pitch];
+          for(u32 x = 0; x < compactWidth; x++) {
+            u32 color = src[x];
+            for(u32 i = 0; i < divider; i++) dst[x * divider + i] = color;
+          }
+        }
+      } else {
+        for(u32 y = 0; y <= compactMaxY; y++) {
+          const u32* src = &compact[y * pitch];
+          u32 dstY = y * 2;
+          if(dstY >= height) continue;
+          u32* dst = &expected[dstY * pitch];
+          for(u32 x = 0; x < compactWidth; x++) {
+            u32 color = src[x];
+            for(u32 i = 0; i < divider; i++) dst[x * divider + i] = color;
+          }
+          if(dstY + 1 < height) {
+            std::memcpy(&expected[(dstY + 1) * pitch], dst, activeWidth * sizeof(u32));
+          }
+        }
+      }
+      bool same = std::equal(front.begin(), front.end(), expected.begin());
+      CHECK(same, "expandCompactToFull divider %u interlace=%d", divider, interlace ? 1 : 0);
+    }
+  }
+}
+
+//---------------------------------------------------------------------------------------------------------------
+//Optional host microbenchmark (PHOBOS_PS1_GPU_BENCH=1): rasterizer triangles and compact scanout.
+
+auto benchCaptureRender(u32 command) -> ares::PlayStation::GPU::Render {
+  auto& io = gpu.io;
+  ares::PlayStation::GPU::Render render;
+  render.command = command;
+  render.dithering = io.dithering;
+  render.interlacedRendering = io.verticalResolution && io.interlace && !io.drawToDisplay;
+  render.activeLineLSB = gpu.displayLineLSB();
+  render.semiTransparency = io.semiTransparency;
+  render.checkMaskBit = io.checkMaskBit;
+  render.forceMaskBit = io.forceMaskBit;
+  render.drawingAreaOriginX1 = io.drawingAreaOriginX1;
+  render.drawingAreaOriginY1 = io.drawingAreaOriginY1;
+  render.drawingAreaOriginX2 = io.drawingAreaOriginX2;
+  render.drawingAreaOriginY2 = io.drawingAreaOriginY2;
+  render.drawingAreaOffsetX = io.drawingAreaOffsetX;
+  render.drawingAreaOffsetY = io.drawingAreaOffsetY;
+  render.textureDepth = io.textureDepth;
+  render.texturePageBaseX = io.texturePageBaseX << 6;
+  render.texturePageBaseY = io.texturePageBaseY << 8 | io.texturePageBaseY2 << 9;
+  render.texturePaletteX = io.texturePaletteX << 4;
+  render.texturePaletteY = io.texturePaletteY << 0;
+  render.texelMaskX = ~(io.textureWindowMaskX * 8);
+  render.texelMaskY = ~(io.textureWindowMaskY * 8);
+  render.texelOffsetX = (io.textureWindowOffsetX & io.textureWindowMaskX) * 8;
+  render.texelOffsetY = (io.textureWindowOffsetY & io.textureWindowMaskY) * 8;
+  render.textureFlipX = io.textureFlipX;
+  render.textureFlipY = io.textureFlipY;
+  return render;
+}
+
+auto runHostBenchmark() -> void {
+  auto now = []() { return std::chrono::steady_clock::now(); };
+  auto elapsedMs = [](auto start, auto end) {
+    return std::chrono::duration<double, std::milli>(end - start).count();
+  };
+
+  resetGpu();
+  clearVram(0x1010);
+  uploadTextureFixture();
+  setDrawArea(0, 0, 1023, 511);
+  setDrawOffset(0, 0);
+  setMaskBits(false, false);
+  gpu.io.texturePaletteX = 0;
+  gpu.io.texturePaletteY = 400;
+  gpu.io.texturePageBaseX = 0;
+  gpu.io.texturePageBaseY = 0;
+  gpu.io.texturePageBaseY2 = 0;
+  setTextureWindow(0, 0, 0, 0);
+  gpu.renderer.synchronize();
+
+  ares::PlayStation::GPU::Vertex a, b, c;
+  a.setPoint(40, 20).setColor(0xff, 0x80, 0x40).setTexel(0, 0);
+  b.setPoint(980, 120).setColor(0x60, 0xff, 0xc0).setTexel(250, 15);
+  c.setPoint(300, 470).setColor(0x40, 0x80, 0xff).setTexel(100, 7);
+
+  const double area = std::abs(double((b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y))) * 0.5;
+
+  auto benchTriangle = [&](const char* name, u32 command, u32 semi, u32 depth, bool dither) {
+    setDrawMode(semi, depth, dither);
+    auto render = benchCaptureRender(command);
+    render.v0 = a; render.v1 = b; render.v2 = c;
+    const u32 draws = 200;
+    gpu.renderer.synchronize();
+    double best = 1e30;
+    for(u32 trial = 0; trial < 3; trial++) {
+      auto start = now();
+      for(u32 index = 0; index < draws; index++) gpu.renderer.queue(render);
+      gpu.renderer.synchronize();
+      auto end = now();
+      best = std::min(best, elapsedMs(start, end));
+    }
+    double nsPerPixel = best * 1.0e6 / (area * draws);
+    std::printf("BENCH %-22s %7.2f ms  %6.2f ns/pixel  (%u draws, %.0f px/draw)\n",
+      name, best, nsPerPixel, draws, area);
+  };
+
+  benchTriangle("triangle<12> 4bpp", 0x34, 0, 0, false);
+  benchTriangle("triangle<12> 8bpp", 0x34, 0, 1, false);
+  benchTriangle("triangle<12> 15bpp", 0x34, 0, 2, false);
+  benchTriangle("triangle<6> 4bpp", 0x26, 0, 0, false);
+  benchTriangle("triangle<8> shade", 0x30, 0, 0, false);
+  benchTriangle("triangle<8> dither", 0x30, 0, 0, true);
+
+  auto benchScanout = [&](const char* name, bool depth24) {
+    setupScanoutRegisters(0, false, false, depth24, false, false, false, 1000, 4);
+    setVramPattern();
+    clearScreen(0);
+    for(u32 signalY = 16; signalY < 256; signalY++) scanoutLine(signalY);
+    const u32 frames = 60;
+    double best = 1e30;
+    for(u32 trial = 0; trial < 3; trial++) {
+      auto start = now();
+      for(u32 frame = 0; frame < frames; frame++)
+        for(u32 signalY = 16; signalY < 256; signalY++) scanoutLine(signalY);
+      auto end = now();
+      best = std::min(best, elapsedMs(start, end));
+    }
+    double msPerFrame = best / frames;
+    std::printf("BENCH %-22s %7.2f ms  %6.3f ms/frame  (%u frames x 240 lines)\n",
+      name, best, msPerFrame, frames);
+  };
+
+  benchScanout("scanout 15bpp compact", false);
+  benchScanout("scanout 24bpp compact", true);
+}
+
+} //namespace
+
+int main(int argc, char** argv) {
+  for(int index = 1; index < argc; index++) {
+    if(!std::strcmp(argv[index], "--dump")) dumpMode = true;
+  }
+
+  ares::PlayStation::random.entropy(ares::Random::Entropy::None);
+  ares::Node::Object root = std::make_shared<ares::Core::Object>("ps1-gpu-test");
+  gpu.load(root);
+  if(gpu.screen) gpu.screen->quit(); //stop the video thread: the harness reads the raw frame buffers
+
+  testUpload();
+  testVramCopy();
+  testVramRead();
+  testFill();
+  testPrimitiveMatrix();
+  testLinesAndPolylines();
+  testRectangles();
+  testTextureWindowsAndFlips();
+  testDithering();
+  testMaskBits();
+  testClipAndOffset();
+  testDegenerateAndWinding();
+  testRenderToTextureLookahead();
+  testScanoutCompactDividers();
+  testScanoutDepth24();
+  testScanoutDisplayDisable();
+  testScanoutInterlaceFields();
+  testScanoutExpandMixed();
+  testScanoutAccurate();
+  testScanoutMidlineTimerClock();
+  testScanoutQueue();
+  testSaveStateRoundTrip();
+  testReadTransferFifoTextured();
+  testThreadedStress();
+  testDmaCanSkipWait();
+  testPerDrawCompletion();
+  testColorFrom16Exhaustive();
+  testTier1bRasterizerDifferential();
+  testScanoutWrapAndExpand();
+
+  gpu.unload();
+  root.reset();
+
+  const char* benchSetting = std::getenv("PHOBOS_PS1_GPU_BENCH");
+  if(benchSetting && benchSetting[0] && benchSetting[0] != '0') {
+    //re-load a clean GPU instance for the host benchmark (the checks above already unloaded it)
+    ares::PlayStation::random.entropy(ares::Random::Entropy::None);
+    root = std::make_shared<ares::Core::Object>("ps1-gpu-bench");
+    gpu.load(root);
+    if(gpu.screen) gpu.screen->quit();
+    runHostBenchmark();
+    gpu.unload();
+    root.reset();
+  }
+
+  std::printf("ps1-gpu: %u checks, %u failed\n", checks, failures);
+  return failures ? 1 : 0;
+}
