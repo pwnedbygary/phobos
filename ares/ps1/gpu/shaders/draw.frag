@@ -49,6 +49,8 @@ layout(push_constant) uniform DrawPush {
   uint checkMask;
   uint forceMask;
   uint counterSlot;
+  uint hiScale;
+  uint metaOffset;
 } pc;
 
 layout(location = 0) flat in uint spanIndex;

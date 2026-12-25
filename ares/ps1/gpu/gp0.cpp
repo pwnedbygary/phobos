@@ -683,7 +683,7 @@ auto GPU::executeGP0(u32 value, bool isThread) -> void {
         }
       }
     }
-    if(gpu.vulkan) vramHostModified();
+    if(gpu.vulkan) vramHostModifiedRect(targetX, targetY, width, height);
     return queue.reset();
   }
 
@@ -815,7 +815,7 @@ auto GPU::flushUploadRow(u32 count) -> void {
     if(!(vram2D[y][x] >> 15 & io.checkMaskBit))
       vram2D[y][x] = io.copy.row[column] | io.forceMaskBit << 15;
   }
-  if(gpu.vulkan) vramHostModified();
+  if(gpu.vulkan) vramHostModifiedRect(io.copy.x, y, count, 1);
   vram.mutex.unlock();
 }
 

@@ -76,11 +76,105 @@ Standing notes:
   RSP NEON and GE-profile workflows. A nightly pre-release publishes on every push to `master`;
   tagged releases carry the desktop packages; the app updates itself from GitHub (Settings → About).
 
+## Task 64 Tier 2 Phase 2b — 2x–4x dual-resolution Vulkan PS1 GPU and PS1-only renderer/resolution UI (2026-12-25, branch `feat/ps1-gpu-vulkan`)
+
+Base `37bab9bb04404e0606858deeb914abb73e21a947` (Phase 2a); uncommitted for independent review.
+Default renderer remains **Software** and default internal resolution **1x** pending RP6 Adreno
+validation (RP6 is on its secure lockscreen and was not touched). Implementation:
+- **Canonical 1x invariants preserved:** the 1024×512 `u32` VRAM storage buffer remains the sole
+  source of truth for CPU readbacks (GP0 C0h/DMA read), texture/CLUT fetches (nearest, exact 4/8/
+  15bpp + texture window/error mask), 24bpp/FMV display, and save-state serialization. At
+  `internalScale == 1` no high-resolution render target is allocated and the 63 baseline goldens
+  are byte-identical to Phase 2a.
+- **Dual-resolution N× target (`scale = 1,2,3,4`):** for N>1 a device-local `R32_UINT`
+  `(1024*N)×(512*N)` storage image (at 4× 4096×2048 = 32 MiB, plus an 8 MiB `R8_UNORM` dummy
+  attachment for the read-modify-write pass) is allocated with `maxImageDimension2D` /
+  `maxFramebufferWidth/Height` / `maxViewportDimensions` and `R32_UINT` storage-format checks;
+  allocation failure (or unsupported limits) degrades cleanly to 1× with a notice. A 64×32-pixel
+  tile ownership map (16×16 = 256 tiles) marks crisp hi-res-owned VRAM regions. On a draw's first
+  claim of a tile, a prepare pass nearest-upscales canonical VRAM into that tile before the N×
+  pass; triangles/quads/lines/rectangles then rasterize at true N× resolution with 16.16
+  fixed-point Gouraud/texture gradients (`hires.vert/frag`), nearest PS1 texel sampling from
+  canonical VRAM/CLUT shadow, 4×4 dithering aligned to source pixels, all four semi-transparency
+  modes and mask bits against the N× destination. Canonical 1× VRAM is still updated exactly by
+  the original span pass. CPU `GP0 A0h`/DMA upload rows, `fillRect` (`02h`) and VRAM `copyRect`
+  (`80h`) invalidate their touched tiles (wrap-aware) so scanout never shows stale hi-res ghosts;
+  save-state restore, Software fallback and Run-Ahead suspension clear ownership.
+- **GPU scanout/compositing and `shot()`:** `scan.frag` keeps the exact 2812×576 1× path
+  byte-for-byte. At N>1 (15bpp) it renders the view at N× PS1 pixel resolution (e.g. 640×448 at
+  2× and 1280×896 at 4× for 320×224) and composites owned tiles from the N× target with
+  canonical 1× VRAM for everything else; 24bpp modes always read canonical 1× VRAM directly.
+  `present.frag` fills the already-aspect-sized SurfaceView swapchain extent for the view-only
+  hi-res image (1× keeps its original aspect-fit path). Dynamic scan extent/staging resources are
+  recreated per scale, and `shot()`/`readScanPixels()` return readable N× frames at every scale.
+- **Live switching and Android exclusive window ownership:** `PlayStation::setInternalResolution`
+  (`option("Internal Resolution")`) clamps 1–4 and safely drains/recreates the N× target while
+  preserving canonical VRAM; `GPU::vulkanSetInternalResolution` stores the requested scale for a
+  later Vulkan start. `vulkanSuspendForSoftware()` synchronizes GPU VRAM back to the CPU mirror,
+  materializes caches and destroys the `VkSwapchainKHR`/`VkSurfaceKHR` (waiting GPU idle) before
+  Software can `ANativeWindow_lock()` the shared window; `vulkanResumeForRenderer()` restores the
+  software gate when Run-Ahead > 0, re-uploads canonical VRAM and reconnects the retained window.
+  `PhobosRunner` applies live `ps1Renderer`/`ps1InternalResolution` changes at the frame boundary
+  under `runMutex`+`windowMutex`, resets the CPU host's cached buffer geometry on each handoff
+  (`PhobosHost::forgetWindowGeometry`), always installs the host Vulkan loader for PS1 loads, and
+  supports `debug.phobos.ps1.renderer=vulkan|software` and
+  `debug.phobos.ps1.internal_resolution=1|2|3|4` overrides preserved until unload.
+- **R2 review fixes:** `vulkanRunAhead()` and `vulkanSuspendForSoftware()` now disconnect the
+  `VkSurfaceKHR`/`VkSwapchainKHR` unconditionally even when the backend is lost/failed or fence
+  waits fail; every lost/failed transition goes through `failDevice()`, which tears the surface
+  down (waits skipped safely on a lost device) and frees the hi-res target, and `destroySwapchain()`
+  skips waits on a lost device so Software can always lock the `ANativeWindow`. `ensureScanExtent()`
+  builds and clears replacement scan resources into local handles, swaps them only after complete
+  success and never permanently latches `scanUnsupported` (a failed hi-res extent leaves the valid
+  previous canvas intact and 1× recovers cleanly). `maxInternalScale` also accounts for PAL 480i
+  interlaced scanout height `576*N` and requires `R32_UINT` transfer-src support. The hi-res target
+  is freed when switching to Software or Run-Ahead > 0 (keeping `desiredScale`), restored on
+  re-enable, and resolution changes while inactive only store the desired scale. ADB override
+  values are stored before the release presence flags; dead `readVram` GLSL and `writes[0]` alias
+  are removed; `EmulationMenu` reuses `showPs1VideoSettings()`. New R2 regressions cover PAL clamp
+  limits, 4×→Software target release/restore, Run-Ahead target release/restore and transactional
+  scan-extent failure recovery.
+- **PS1-only UI/settings:** persisted `ps1Renderer` (`"Software"` default / `"Vulkan"`) and
+  `ps1InternalResolution` (1 default to 4) in `SettingsStore`, `PhobosCore`, `MainViewModel`,
+  `PhobosJNI`, `PhobosRunner` and `util/Ps1Video.kt`; the Renderer and Internal Resolution rows
+  live strictly inside the existing `if (systemName == "PlayStation")` pause-menu block (same
+  PlayStation-only block as the DualShock section), with Internal Resolution disabled and
+  explained as Vulkan-only under Software. Run-Ahead's description notes it uses Software while
+  active. Zero leakage to N64/PSP/SNES/GB/other systems.
+- **Verification:** `ps1-gpu` Software **5,310/5,310**; Vulkan **6,695/6,695** (63/63 baseline
+  goldens byte-exact at 1×; new Phase 2b tests cover canonical parity at 2×/3×/4×, 4× diagonal
+  edge subpixel resolution vs 1× staircase, dual-res A0h upload + hi-res overlay + invalidation,
+  fillRect/copyRect tile clearing/propagation, textured/semi-transparent/mask hi-res output,
+  24bpp canonical scanout, `shot()` at N×, live 1×→2×→4×→1× and Software↔Vulkan switching,
+  clamping, Run-Ahead gating, save-state wire/restore ownership parity, PAL 576-row max-scale
+  clamps, Software/Run-Ahead target release and restore, and transactional scan-extent failure
+  recovery). **Khronos Vulkan
+  validation layer: 0 validation errors** across the full `ps1-gpu --vulkan` run. `ps1-runahead`
+  **238/238** Software and Vulkan (also 238/238 at `PHOBOS_PS1_GPU_SCALE=2` and `=4`), with exact
+  `4,421,117` B captured / `4,421,658` B full snapshot sizes at every scale; `ps1-recompiler`
+  162/162; `ps1-controller` 95/95; desktop `ctest` 13 tests (12 passed, `sgb-owner-files`
+  skipped). `.github/scripts/check-ps1-shaders.sh` passes (glslang 16.7.0; 12/12 SPIR-V modules
+  valid for Vulkan 1.0). **Clang 23.1.7 ASan+UBSan:** `ps1-gpu` Software 5,310/5,310 and Vulkan
+  6,695/6,695, `ps1-runahead` 238/238 (Software, Vulkan 1× and Vulkan 4×), `ps1-controller`
+  95/95 — zero ASan/UBSan findings; LSan reports only the pre-existing 12×128 KiB `MemoryCard`
+  `Writable` leak and RADV driver allocations (2×128 B `ps1-gpu`, 6×128 B `ps1-runahead`, no
+  Phobos frame); the disk-backed ASan build directory was removed immediately after the runs.
+  **Android:** both JVM suites (`:app:testLegacyDebugUnitTest`, `:app:testModernDebugUnitTest`)
+  each **112 suites / 864 tests / 0 failures / 0 errors / 0 skipped** (new
+  `Ps1VideoSettingsTest` and `Ps1VideoMenuTest`); `:app:assembleModernRelease` (NDK
+  28.2.13676358 / r28c) `app-modern-release.apk` **41,522,097 bytes**, SHA-256
+  `1c58b3ddac67cc2cc23fe63bde85d8013ae3a81760c681c931928ca8eba1428f`, versionCode `216407`,
+  versionName `2.4.0-696-g37bab9bb0`, embedded `lib/arm64-v8a/libphobos_android.so` 21,659,168
+  bytes, SHA-256 `2d37b778667765339b0e226524fa1c2d836db729cf9972e12b7185731b03fddb`, GNU Build ID
+  `60b2b251931fcf7e01fc375d3d1df318e7e6a51f`; no Gradle daemon left. **Limits:** default stays
+  Software/1×; RP6 Adreno 740 visual/FPS/thermal validation of Vulkan 1×–4× and live switching
+  awaits user unlock; accurate per-dot scanout (`Pixel Accuracy`) stays CPU.
+
 ## Task 64 Tier 2 Phase 2a — opt-in 1x byte-exact Vulkan PS1 GPU and direct Android presentation (2026-12-25, branch `feat/ps1-gpu-vulkan`)
 
 Base `0df5e2214` (`feat/ps1-input-latency-feel`); uncommitted for independent review (R2 fixes);
-**default renderer stays Software** until Phase 2b UI and RP6 Adreno validation (RP6 is currently
-on its secure lockscreen and was not touched). Implementation:
+**default renderer stays Software** until RP6 Adreno validation (Phase 2b landed above; RP6 is
+currently on its secure lockscreen and was not touched). Implementation:
 - **Isolated Vulkan backend (`ares/ps1/gpu/vulkan.cpp`, namespace `ares::PlayStation::GPUVulkan`):**
   its own `VK_NO_PROTOTYPES` dynamic loader (`libvulkan.so.1`/`libvulkan.so`, host-provided
   `vkGetInstanceProcAddr` path), instance/device/queue/command pools, 1024×512 VRAM as a
@@ -132,7 +226,7 @@ on its secure lockscreen and was not touched). Implementation:
   Software), `Renderer Check`, `vulkanLoader(window)`, bypasses `ANativeWindow_lock`/
   `unlockAndPost` while `PlayStation::presenting()`, keeps the present-completion latency hook,
   and uses `PlayStation::settle()/shot()` for pause/UI screenshots under `runMutex` (no frame can
-  present between settle and shot). Switch use MAILBOX preferred (FIFO fallback, non-sRGB format
+  present between settle and shot). Swapchain uses MAILBOX preferred (FIFO fallback, non-sRGB format
   preferred), one frame in flight, recreate on OUT_OF_DATE/SUBOPTIMAL/resize, surface
   drop/recreate on lifecycle changes, and automatic Software fallback on device loss. `System`
   now protects its retained `ANativeWindow` reference under `windowMutex` (acquired on
@@ -182,8 +276,8 @@ on its secure lockscreen and was not touched). Implementation:
   `.github/scripts/check-ps1-shaders.sh` passes (glslang 16.7.0; 8/8 SPIR-V modules valid
   for Vulkan 1.0). **Limits:** GPU rasterization at 1x is opt-in only; accurate per-dot scanout
   (`Pixel Accuracy`) stays CPU; RP6 Adreno driver/performance validation is pending user unlock,
-  and Phase 2b (1x–4x upscaling, PS1-only renderer/resolution UI, controller-feel settings UI
-  polish) is next.
+  and Phase 2b landed above on the same branch (2×–4× dual-resolution scaling and PS1-only
+  renderer/resolution UI); RP6 Adreno validation remains pending.
 
 ## RP6 validation of `0df5e2214` — Track 2 input latency, controller feel and 120 Hz display (2026-12-25, `versionCode 216406`)
 
@@ -707,6 +801,7 @@ translucent once both pixels had alpha `0xff`.
 | Date | Milestone |
 |---|---|
 | 2026-12-25 | RP6 validation of `0fc4c4e57` (`versionCode 216402`): MGS CHD cold boot 0 stalls (was 13.04 s), Konami ~6 s (was ~19 s), 0 audio xruns, 473–499 MB RAM (was 1,158 MB); Ape Escape 0 stalls, 437.6 FPS peak, 462–471 MB |
+| 2026-12-25 | Track 3 PS1 Vulkan Phase 2b (`feat/ps1-gpu-vulkan`, uncommitted on `37bab9bb0`): 2×–4× dual-resolution N× storage-image target with 64×32 tile ownership, prepare/invalidation for uploads/fills/copies, true N× 16.16 fixed-point rasterization (`hires`/`prepare` shaders), N× 15bpp scanout compositing + canonical 24bpp, dynamic scan extent/shot at N×, live scale and Software↔Vulkan switching with Android window handoff, PS1-only Renderer/Internal Resolution settings (`Software`/`Vulkan`, 1×–4×) and ADB overrides; 63/63 goldens byte-exact at 1×, `ps1-gpu` 6,695/6,695 Vulkan (5,310 Software), 0 Vulkan validation errors, `ps1-runahead` 238/238 both modes and at 2×/4× with exact `4,421,117` B state, Clang ASan+UBSan clean (known LSan only), Android JVM 864/864 each flavor, APK 41,522,097 bytes SHA-256 `1c58b3ddac67cc2cc23fe63bde85d8013ae3a81760c681c931928ca8eba1428f` Build ID `60b2b251931fcf7e01fc375d3d1df318e7e6a51f`; RP6 Adreno validation awaits user unlock | 2026-12-25 |
 | 2026-12-25 | Track 3 PS1 Vulkan Phase 2a R2 (`feat/ps1-gpu-vulkan`, uncommitted on `0df5e2214`): opt-in 1× byte-exact Vulkan PS1 GPU + GPU scanout + direct Android swapchain; validation-clean global SSBO self-dependency/barriers, flush-awaiting synchronize, transactional tryExecute rollback, retained-window lifetime and rotated acquire semaphores; 63/63 goldens match both modes, `ps1-gpu` 5,485/5,485 Vulkan (5,310 Software), Vulkan validation 0 errors, `ps1-runahead` 238/238 both modes, Clang ASan+UBSan clean (RADV LSan allocations only); Android JVM 858/858 each flavor, APK 41,491,661 bytes SHA-256 `5b4b856d2ba67ef683f569a243c14bf3d33f714482411018e1d9ff50344cf2f0` Build ID `1e3d7b59ff085d64c695d5157568a43fba4a6041`; default Software pending RP6 Adreno validation + Phase 2b |
 | 2026-12-25 | Track 2 PS1 input latency/controller feel (`0df5e2214`, RP6 `versionCode 216406`): DualShock 133%/0%/analog-in-digital defaults live, allocation-free input path + JNI dedupe, PS1 high-refresh integer-multiple display selection (120 Hz locked 20/20, `AvgFrameTime 4.767` vs 15.547 ms), opt-in hybrid wait kept default 0, input→present median 15.6/10.6 ms RA0/1, PS1-only pause menu verified; host `ps1-controller` 95/95, `ps1-runahead` 238/238, `ps1-recompiler` 162/162, ctest 13; APK 41,427,741 bytes SHA-256 `1a800d467007e435be5b2e6ba931178a24ec8d3d73e39dc6af6383966b09bb3f`, Build ID `d99195368d666607cab7707e0278329d0dd11fba` |
 | 2026-12-25 | Serializer bulk-copy fast path (`adaca5699`, RP6 `versionCode 216404`): `avgSerializeUs 14,200 -> 266–388 us`, `avgUnserializeUs 9,050 -> 274–456 us` (23.2 ms -> ~0.58 ms, ~40×); exposed four Run-Ahead JIT bugs (full cache wipes, libco JIT stack UAF, pre-emit budget spiral, sticky `writeQueue.stalled`); R2 fix on `fix/ps1-runahead-jit-retention` RP6-validated at `0f60321b1` (`versionCode 216405`): Ape Escape 59.90/55.25/37.38 FPS RA0/1/2 (software-GPU compute-bound, JIT resets=0/icacheClears=0), MGS 59.88/59.90/59.90 FPS RA0/1/2 (zero resets/xruns), old 120 → 60 Hz mode downshift measured (SF present 16.714 ms) |
@@ -743,10 +838,11 @@ open items:
   + direct Android swapchain: all 63 native goldens match byte-for-byte in both modes,
   `ps1-gpu` 5,485/5,485 checks in Vulkan mode (0 Vulkan validation errors), `ps1-runahead`
   238/238 in both modes with exact `4,421,117`/`4,421,658` B save states; default remains
-  Software. **Next:** RP6 Adreno 740
-  validation (pending device unlock) and Phase 2b (1x–4x scaling, PS1-only UI/settings),
-  plus any host/device profiling before changing `Thread::synchronize` cadence or exposing
-  Vulkan as default.
+  Software. **Phase 2b** (2026-12-25, same branch) adds 2×–4× dual-resolution upscaling and the
+  PS1-only Renderer/Internal Resolution pause-menu settings with live switching; host tests,
+  validation and Android builds pass. **Next:** RP6 Adreno 740 validation (pending device
+  unlock), plus any host/device profiling before changing `Thread::synchronize` cadence or
+  exposing Vulkan as default.
 - **PS1 input/audio latency and Run-Ahead (`6023be73f` RP6-validated; serializer `adaca5699` RP6-validated `versionCode 216404`; JIT retention fix RP6-validated at `0f60321b1` `versionCode 216405`):**
   AAudio low-latency callback (`bufferSize=384` / 8.0 ms, `ring avg=25–28%`, `xruns=0`), PS1 sync
   present and adaptive frame delay (`Over20ms=0`, `avgFrameDelayUs=7.4–8.3 ms`) are validated on
@@ -841,7 +937,8 @@ open items:
   `debug.phobos.ps1.runahead` (`0|1|2` look-ahead frames),
   `debug.phobos.ps1.analog_sensitivity` (`100..150`), `.analog_deadzone` (`0..30`),
   `.analog_in_digital` (`0|1`), `.hybrid_wait_us` (`0..2000`), `.input_latency_log` (`0|1`),
-  `.renderer` (`vulkan|software`; default software, 1× byte-exact opt-in) and `.failcheck`
+  `.renderer` (`vulkan|software`; default software, exact 1× opt-in), `.internal_resolution`
+  (`1|2|3|4`; Vulkan internal upscale, default 1) and `.failcheck`
   (`1`: force the Vulkan start-up check to fail for fallback tests), plus
   `debug.phobos.display.prefer_high_refresh` (`0|1`, PS1 default on). The PSP's fast file I/O is a live
   setting (Settings and the pause menu, through JNI), not a property; master reads no

@@ -52,21 +52,27 @@ struct GPUDrawPush {
   u32 checkMask = 0;
   u32 forceMask = 0;
   u32 counterSlot = 0;
+  u32 hiScale = 1;
+  u32 metaOffset = 0;
 };
-static_assert(sizeof(GPUDrawPush) == 68);
+static_assert(sizeof(GPUDrawPush) == 76);
 
 struct GPUScanPush {
   u32 depth = 0, divider = 0, displayStartX = 0, displayStartY = 0;
   u32 rangeX1 = 0, rangeX2 = 0, rangeY1 = 0, rangeY2 = 0;
   u32 pal = 0, disabled = 0, field = 0, interlace = 0, interleaved = 0;
   u32 activeX1 = 0, activeX2 = 0, activeY1 = 0, activeY2 = 0;
+  u32 hiScale = 1, hiOutWidth = 0, hiOutHeight = 0;
+  u32 viewX1 = 0, viewX2 = 0, viewY1 = 0, viewY2 = 0;
+  u32 tileBits[8] = {};
 };
-static_assert(sizeof(GPUScanPush) == 68);
+static_assert(sizeof(GPUScanPush) == 128);
 
 struct GPUPresentPush {
   u32 srcX = 0, srcY = 0, srcWidth = 0, srcHeight = 0, extentWidth = 0, extentHeight = 0;
+  u32 stretch = 0;
 };
-static_assert(sizeof(GPUPresentPush) == 24);
+static_assert(sizeof(GPUPresentPush) == 28);
 
 struct GPUCachePush {
   u32 metaOffset = 0;
@@ -135,6 +141,21 @@ template<typename T> static auto made(VkStructureType type) -> T {
   return value;
 }
 
+static auto ps1MaxInternalScaleForLimits(u32 maxImageDim2D, u32 maxFbWidth, u32 maxFbHeight,
+                                         u32 maxViewportWidth, u32 maxViewportHeight) -> u32 {
+  u32 limit = 4;
+  if(maxImageDim2D) limit = std::min(limit, maxImageDim2D / 1024);
+  if(maxFbWidth) limit = std::min(limit, maxFbWidth / 1024);
+  if(maxFbHeight) limit = std::min(limit, maxFbHeight / 512);
+  if(maxViewportWidth) limit = std::min(limit, maxViewportWidth / 1024);
+  if(maxViewportHeight) limit = std::min(limit, maxViewportHeight / 512);
+  // PAL 480i interlaced scanout reaches 576*N rows (2*288*N), larger than the 512*N VRAM target.
+  if(maxImageDim2D) limit = std::min(limit, maxImageDim2D / 576);
+  if(maxFbHeight) limit = std::min(limit, maxFbHeight / 576);
+  if(maxViewportHeight) limit = std::min(limit, maxViewportHeight / 576);
+  return limit >= 2 ? limit : 1;
+}
+
 struct GPUVulkan {
   struct Buffer {
     VkBuffer buffer = VK_NULL_HANDLE;
@@ -152,12 +173,13 @@ struct GPUVulkan {
     Buffer meta;
     Buffer counters;
     VkDescriptorSet set = VK_NULL_HANDLE;
+    VkDescriptorSet hiSet = VK_NULL_HANDLE;
     //pending textureBlendPixels records for sequences in this batch
     std::vector<std::pair<u32, u32>> pendingBlend;  //(sequence, counterSlot)
     bool hasPendingBlend = false;
   };
   struct Op {
-    enum class Kind : u8 { Draw, Cache };
+    enum class Kind : u8 { Draw, Cache, HiDraw, HiPrepare };
     Kind kind = Kind::Draw;
     u32 firstSpan = 0;
     u32 spanCount = 0;
@@ -199,10 +221,18 @@ struct GPUVulkan {
   VkDescriptorPool descriptorPool = VK_NULL_HANDLE;
   VkPipelineLayout drawLayout = VK_NULL_HANDLE;
   VkPipelineLayout cacheLayout = VK_NULL_HANDLE;
+  VkPipelineLayout hiLayout = VK_NULL_HANDLE;
   VkPipeline drawPipeline = VK_NULL_HANDLE;
   VkPipeline cachePipeline = VK_NULL_HANDLE;
+  VkPipeline hiPipeline = VK_NULL_HANDLE;
+  VkPipeline preparePipeline = VK_NULL_HANDLE;
   VkShaderModule drawVert = VK_NULL_HANDLE, drawFrag = VK_NULL_HANDLE;
   VkShaderModule cacheVert = VK_NULL_HANDLE, cacheFrag = VK_NULL_HANDLE;
+  VkShaderModule hiVert = VK_NULL_HANDLE, hiFrag = VK_NULL_HANDLE;
+  VkShaderModule prepareVert = VK_NULL_HANDLE, prepareFrag = VK_NULL_HANDLE;
+  VkDescriptorSetLayout hiSetLayout = VK_NULL_HANDLE;
+  VkRenderPass hiResPass = VK_NULL_HANDLE;
+  VkFormat hiColorFormat = VK_FORMAT_R8_UNORM;
   VkCommandPool commandPool = VK_NULL_HANDLE;
   VkCommandBuffer transferCommand = VK_NULL_HANDLE;
   VkFence transferFence = VK_NULL_HANDLE;
@@ -234,9 +264,31 @@ struct GPUVulkan {
   bool stateSnapshotPending = true;  //next GPU op must snapshot CPU caches into stateDev
   bool forceFullUpload = true;    //next GPU op must upload full CPU VRAM/state (after power/software)
   bool captureFailed = false;
+  bool hiCaptureFailed = false;
   bool cpuCachesAuthoritative = false;
   std::vector<GPUSpan> captureSpans;
   std::vector<u32> captureGroups;
+  std::vector<GPUSpan> captureHiSpans;
+  std::vector<u32> captureHiGroups;
+  std::array<u64, 4> hiResOwned{};  //256 64x32 tiles over 1024x512 1x VRAM
+  u32 internalScale = 1;
+  u32 desiredScale = 1;
+  u32 maxInternalScale = 1;
+  std::atomic<bool> testFailNextScanExtent{false};
+  u32 maxImageDim2D = 0, maxFramebufferWidth = 0, maxFramebufferHeight = 0;
+  u32 maxViewportW = 0, maxViewportH = 0;
+  //High-resolution colour target (only allocated while internalScale>1).
+  VkImage hiResImage = VK_NULL_HANDLE;
+  VkDeviceMemory hiResImageMemory = VK_NULL_HANDLE;
+  VkImageView hiResImageView = VK_NULL_HANDLE;
+  VkImage hiDummyColor = VK_NULL_HANDLE;
+  VkDeviceMemory hiDummyColorMemory = VK_NULL_HANDLE;
+  VkImageView hiDummyColorView = VK_NULL_HANDLE;
+  VkFramebuffer hiFramebuffer = VK_NULL_HANDLE;
+  u32 hiExtentWidth = 0, hiExtentHeight = 0;
+  VkImage placeholderImage = VK_NULL_HANDLE;
+  VkDeviceMemory placeholderMemory = VK_NULL_HANDLE;
+  VkImageView placeholderView = VK_NULL_HANDLE;
   //VRAM dirty tracking.
   std::array<u64, 8> cpuDirtyRows{};  //host -> device
   std::array<u64, 8> gpuDirtyRows{};  //device -> host
@@ -274,6 +326,7 @@ struct GPUVulkan {
   VkDeviceMemory scanImageMemory = VK_NULL_HANDLE;
   VkImageView scanImageView = VK_NULL_HANDLE;
   VkFramebuffer scanFramebuffer = VK_NULL_HANDLE;
+  u32 scanOutWidth = 2812, scanOutHeight = 576;
   VkRenderPass scanOutPass = VK_NULL_HANDLE;    //scan shader writes scanImage
   VkRenderPass presentPass = VK_NULL_HANDLE;    //present shader samples scanImage into swapchain
   VkDescriptorSetLayout presentSetLayout = VK_NULL_HANDLE;
@@ -302,6 +355,8 @@ struct GPUVulkan {
     u32 activeWidth = 0, activeHeight = 0;
     u32 activeX1 = 488, activeX2 = 3288, activeY1 = 16, activeY2 = 256;
     u32 viewX1 = 488, viewX2 = 3288, viewY1 = 16, viewY2 = 256;
+    u32 hiScale = 1;
+    u32 hiOutWidth = 0, hiOutHeight = 0;
   } scanParams;
   std::atomic<bool> lastShotValid{false};
   u32 lastShotWidth = 0, lastShotHeight = 0;
@@ -369,6 +424,14 @@ struct GPUVulkan {
 
   //Presentation / scanout (vulkan_scanout.cpp or below).
   auto createPresentResources() -> bool;
+  auto setInternalResolution(u32 scale) -> bool;
+  auto releaseHiResTargetLocked() -> void;
+  auto failDevice(bool deviceLost, const char* notice = nullptr) -> void;
+  auto ensureHiTarget(u32 scale) -> bool;
+  auto destroyHiTarget() -> void;
+  auto updateHiResDescriptors() -> void;
+  auto invalidateHiResRect(s32 x, s32 y, u32 width, u32 height) -> void;
+  auto ensureScanExtent(u32 width, u32 height) -> bool;
   auto destroySwapchain() -> void;
   auto destroyPresentResourcesOnly() -> void;
   auto destroySurface() -> void;
@@ -393,6 +456,7 @@ struct GPUVulkan {
   auto canPresent() const -> bool {
     return hasSurface && nativeWindow.load(std::memory_order_acquire) &&
            !surfaceFailed.load(std::memory_order_acquire) && !lost.load(std::memory_order_acquire) &&
+           !failed.load(std::memory_order_acquire) &&
            !suspended.load(std::memory_order_acquire) && !scanUnsupported.load(std::memory_order_acquire);
   }
 };
@@ -575,6 +639,25 @@ auto GPUVulkan::create(void* getInstanceProcAddr, std::string& errorOut) -> bool
   }
   if(!physical) { errorOut = "no Vulkan GPU"; return false; }
   vk.vkGetPhysicalDeviceMemoryProperties(physical, &memoryProperties);
+  {
+    VkPhysicalDeviceProperties props{};
+    vk.vkGetPhysicalDeviceProperties(physical, &props);
+    maxImageDim2D = props.limits.maxImageDimension2D;
+    maxFramebufferWidth = props.limits.maxFramebufferWidth;
+    maxFramebufferHeight = props.limits.maxFramebufferHeight;
+    maxViewportW = props.limits.maxViewportDimensions[0];
+    maxViewportH = props.limits.maxViewportDimensions[1];
+    u32 limit = ps1MaxInternalScaleForLimits(maxImageDim2D, maxFramebufferWidth, maxFramebufferHeight,
+                                              maxViewportW, maxViewportH);
+    VkFormatProperties r32{}, r8{};
+    vk.vkGetPhysicalDeviceFormatProperties(physical, VK_FORMAT_R32_UINT, &r32);
+    vk.vkGetPhysicalDeviceFormatProperties(physical, VK_FORMAT_R8_UNORM, &r8);
+    VkFormatFeatureFlags r32Need = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
+                                   VK_FORMAT_FEATURE_TRANSFER_SRC_BIT;
+    if((r32.optimalTilingFeatures & r32Need) != r32Need) limit = 1;
+    if(!(r8.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) limit = 1;
+    maxInternalScale = limit >= 2 ? limit : 1;
+  }
 
   //No optional device extensions are required: 1x parity uses core storage buffers only.
   u32 extensionCount = 0;
@@ -784,18 +867,91 @@ auto GPUVulkan::create(void* getInstanceProcAddr, std::string& errorOut) -> bool
     errorOut = "no descriptor set layout";
     return false;
   }
-  VkDescriptorPoolSize poolSizes[2] = {
+  VkDescriptorPoolSize poolSizes[3] = {
     {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 32},
+    {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 8},
     {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4},
   };
   auto descriptorPoolInfo = made<VkDescriptorPoolCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO);
-  descriptorPoolInfo.maxSets = 12;
-  descriptorPoolInfo.poolSizeCount = 2;
+  descriptorPoolInfo.maxSets = 16;
+  descriptorPoolInfo.poolSizeCount = 3;
   descriptorPoolInfo.pPoolSizes = poolSizes;
   if(vk.vkCreateDescriptorPool(device, &descriptorPoolInfo, nullptr, &descriptorPool) != VK_SUCCESS) {
     errorOut = "no descriptor pool";
     return false;
   }
+  //1x1 placeholder storage image so hi descriptor bindings are always valid; the real hi-res target is allocated
+  //only while internalScale>1 (1x allocates no hi-res target).
+  auto makePlaceholder = [&]() -> bool {
+    auto info = made<VkImageCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO);
+    info.imageType = VK_IMAGE_TYPE_2D;
+    info.format = VK_FORMAT_R32_UINT;
+    info.extent = {1, 1, 1};
+    info.mipLevels = 1;
+    info.arrayLayers = 1;
+    info.samples = VK_SAMPLE_COUNT_1_BIT;
+    info.tiling = VK_IMAGE_TILING_OPTIMAL;
+    info.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if(vk.vkCreateImage(device, &info, nullptr, &placeholderImage) != VK_SUCCESS) return false;
+    VkMemoryRequirements req{};
+    vk.vkGetImageMemoryRequirements(device, placeholderImage, &req);
+    u32 type = memoryType(memoryProperties, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if(type == ~0u) return false;
+    auto alloc = made<VkMemoryAllocateInfo>(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO);
+    alloc.allocationSize = req.size;
+    alloc.memoryTypeIndex = type;
+    if(vk.vkAllocateMemory(device, &alloc, nullptr, &placeholderMemory) != VK_SUCCESS) return false;
+    if(vk.vkBindImageMemory(device, placeholderImage, placeholderMemory, 0) != VK_SUCCESS) return false;
+    auto viewInfo = made<VkImageViewCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO);
+    viewInfo.image = placeholderImage;
+    viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    viewInfo.format = VK_FORMAT_R32_UINT;
+    viewInfo.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    if(vk.vkCreateImageView(device, &viewInfo, nullptr, &placeholderView) != VK_SUCCESS) return false;
+    vk.vkResetCommandBuffer(transferCommand, 0);
+    auto begin = made<VkCommandBufferBeginInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vk.vkBeginCommandBuffer(transferCommand, &begin);
+    VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, 0,
+      VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+      placeholderImage, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    vk.vkCmdPipelineBarrier(transferCommand, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+    vk.vkEndCommandBuffer(transferCommand);
+    vk.vkResetFences(device, 1, &transferFence);
+    auto submit = made<VkSubmitInfo>(VK_STRUCTURE_TYPE_SUBMIT_INFO);
+    submit.commandBufferCount = 1;
+    submit.pCommandBuffers = &transferCommand;
+    if(vk.vkQueueSubmit(queue, 1, &submit, transferFence) != VK_SUCCESS) return false;
+    if(vk.vkWaitForFences(device, 1, &transferFence, VK_TRUE, 5000000000ull) != VK_SUCCESS) return false;
+    vk.vkResetFences(device, 1, &transferFence);
+    return true;
+  };
+  if(!makePlaceholder()) { errorOut = "no placeholder image"; return false; }
+
+  //Hi-res descriptor layout: the 1x bindings plus the hi-res storage image (binding 5).
+  VkDescriptorSetLayoutBinding hiBindings[6]{};
+  for(u32 index = 0; index < 5; index++) {
+    hiBindings[index].binding = index;
+    hiBindings[index].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    hiBindings[index].descriptorCount = 1;
+    hiBindings[index].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT |
+      ((index == 0 || index == 3) ? VK_SHADER_STAGE_VERTEX_BIT : 0);
+  }
+  hiBindings[5].binding = 5;
+  hiBindings[5].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+  hiBindings[5].descriptorCount = 1;
+  hiBindings[5].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+  auto hiLayoutInfo = made<VkDescriptorSetLayoutCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO);
+  hiLayoutInfo.bindingCount = 6;
+  hiLayoutInfo.pBindings = hiBindings;
+  if(vk.vkCreateDescriptorSetLayout(device, &hiLayoutInfo, nullptr, &hiSetLayout) != VK_SUCCESS) {
+    errorOut = "no hi-res descriptor set layout";
+    return false;
+  }
+
   auto setAllocate = made<VkDescriptorSetAllocateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO);
   setAllocate.descriptorPool = descriptorPool;
   setAllocate.descriptorSetCount = 1;
@@ -823,6 +979,36 @@ auto GPUVulkan::create(void* getInstanceProcAddr, std::string& errorOut) -> bool
     }
     vk.vkUpdateDescriptorSets(device, 5, writes, 0, nullptr);
   }
+  auto hiSetAllocate = made<VkDescriptorSetAllocateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO);
+  hiSetAllocate.descriptorPool = descriptorPool;
+  hiSetAllocate.descriptorSetCount = 1;
+  hiSetAllocate.pSetLayouts = &hiSetLayout;
+  for(u32 index = 0; index < Slots; index++) {
+    if(vk.vkAllocateDescriptorSets(device, &hiSetAllocate, &slots[index].hiSet) != VK_SUCCESS) {
+      errorOut = "no hi-res descriptor set";
+      return false;
+    }
+    VkDescriptorBufferInfo bufferInfo[5] = {
+      {slots[index].spans.buffer, 0, VK_WHOLE_SIZE},
+      {vramDev.buffer, 0, VK_WHOLE_SIZE},
+      {stateDev.buffer, 0, VK_WHOLE_SIZE},
+      {slots[index].meta.buffer, 0, VK_WHOLE_SIZE},
+      {slots[index].counters.buffer, 0, VK_WHOLE_SIZE},
+    };
+    VkDescriptorImageInfo imageInfo{nullptr, placeholderView, VK_IMAGE_LAYOUT_GENERAL};
+    VkWriteDescriptorSet writes[6]{};
+    for(u32 binding = 0; binding < 6; binding++) {
+      writes[binding] = made<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
+      writes[binding].dstSet = slots[index].hiSet;
+      writes[binding].dstBinding = binding;
+      writes[binding].descriptorCount = 1;
+      writes[binding].descriptorType = binding == 5 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+                                                     : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+      if(binding == 5) writes[binding].pImageInfo = &imageInfo;
+      else writes[binding].pBufferInfo = &bufferInfo[binding];
+    }
+    vk.vkUpdateDescriptorSets(device, 6, writes, 0, nullptr);
+  }
 
   auto pushRange = [](VkShaderStageFlags stage, u32 offset, u32 size) {
     VkPushConstantRange range{stage, offset, size};
@@ -844,6 +1030,13 @@ auto GPUVulkan::create(void* getInstanceProcAddr, std::string& errorOut) -> bool
     errorOut = "no cache pipeline layout";
     return false;
   }
+  auto hiRange = pushRange(VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(GPUDrawPush));
+  layoutInfo.pSetLayouts = &hiSetLayout;
+  layoutInfo.pPushConstantRanges = &hiRange;
+  if(vk.vkCreatePipelineLayout(device, &layoutInfo, nullptr, &hiLayout) != VK_SUCCESS) {
+    errorOut = "no hi-res pipeline layout";
+    return false;
+  }
 
   auto makeShader = [&](const u32* words, size_t size, VkShaderModule& module) -> bool {
     auto info = made<VkShaderModuleCreateInfo>(VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO);
@@ -854,13 +1047,60 @@ auto GPUVulkan::create(void* getInstanceProcAddr, std::string& errorOut) -> bool
   if(!makeShader(GPUShaders::drawVertexSPIRV, sizeof(GPUShaders::drawVertexSPIRV), drawVert) ||
      !makeShader(GPUShaders::drawFragmentSPIRV, sizeof(GPUShaders::drawFragmentSPIRV), drawFrag) ||
      !makeShader(GPUShaders::cacheVertexSPIRV, sizeof(GPUShaders::cacheVertexSPIRV), cacheVert) ||
-     !makeShader(GPUShaders::cacheFragmentSPIRV, sizeof(GPUShaders::cacheFragmentSPIRV), cacheFrag)) {
+     !makeShader(GPUShaders::cacheFragmentSPIRV, sizeof(GPUShaders::cacheFragmentSPIRV), cacheFrag) ||
+     !makeShader(GPUShaders::hiresVertexSPIRV, sizeof(GPUShaders::hiresVertexSPIRV), hiVert) ||
+     !makeShader(GPUShaders::hiresFragmentSPIRV, sizeof(GPUShaders::hiresFragmentSPIRV), hiFrag) ||
+     !makeShader(GPUShaders::prepareVertexSPIRV, sizeof(GPUShaders::prepareVertexSPIRV), prepareVert) ||
+     !makeShader(GPUShaders::prepareFragmentSPIRV, sizeof(GPUShaders::prepareFragmentSPIRV), prepareFrag)) {
     errorOut = "no shader modules";
     return false;
   }
 
+  //Hi-res pass: one R8_UNORM dummy attachment (color writes disabled; shaders write the storage image).
+  {
+    VkAttachmentDescription attachment{};
+    attachment.format = hiColorFormat;
+    attachment.samples = VK_SAMPLE_COUNT_1_BIT;
+    attachment.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    attachment.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    attachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    attachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    attachment.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    attachment.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    VkAttachmentReference attachmentRef{};
+    attachmentRef.attachment = 0;
+    attachmentRef.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    VkSubpassDescription subpass{};
+    subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    subpass.colorAttachmentCount = 1;
+    subpass.pColorAttachments = &attachmentRef;
+    VkSubpassDependency dependencies[2]{};
+    dependencies[0].srcSubpass = VK_SUBPASS_EXTERNAL;
+    dependencies[0].dstSubpass = 0;
+    dependencies[0].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    dependencies[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    dependencies[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    dependencies[1].srcSubpass = 0;
+    dependencies[1].dstSubpass = 0;
+    dependencies[1].srcStageMask = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    dependencies[1].dstStageMask = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    dependencies[1].srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    dependencies[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    auto passInfo = made<VkRenderPassCreateInfo>(VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO);
+    passInfo.attachmentCount = 1;
+    passInfo.pAttachments = &attachment;
+    passInfo.subpassCount = 1;
+    passInfo.pSubpasses = &subpass;
+    passInfo.dependencyCount = 2;
+    passInfo.pDependencies = dependencies;
+    if(vk.vkCreateRenderPass(device, &passInfo, nullptr, &hiResPass) != VK_SUCCESS) {
+      errorOut = "no hi-res render pass";
+      return false;
+    }
+  }
+
   auto makePipeline = [&](VkPipelineLayout layout, VkShaderModule vertex, VkShaderModule fragment,
-                          VkPipeline& pipeline) -> bool {
+                          VkRenderPass pass, VkPipeline& pipeline) -> bool {
     VkPipelineShaderStageCreateInfo stages[2]{};
     stages[0] = made<VkPipelineShaderStageCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO);
     stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
@@ -905,12 +1145,14 @@ auto GPUVulkan::create(void* getInstanceProcAddr, std::string& errorOut) -> bool
     info.pColorBlendState = &blend;
     info.pDynamicState = &dynamic;
     info.layout = layout;
-    info.renderPass = renderPass;
+    info.renderPass = pass;
     info.subpass = 0;
     return vk.vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline) == VK_SUCCESS;
   };
-  if(!makePipeline(drawLayout, drawVert, drawFrag, drawPipeline) ||
-     !makePipeline(cacheLayout, cacheVert, cacheFrag, cachePipeline)) {
+  if(!makePipeline(drawLayout, drawVert, drawFrag, renderPass, drawPipeline) ||
+     !makePipeline(cacheLayout, cacheVert, cacheFrag, renderPass, cachePipeline) ||
+     !makePipeline(hiLayout, hiVert, hiFrag, hiResPass, hiPipeline) ||
+     !makePipeline(hiLayout, prepareVert, prepareFrag, hiResPass, preparePipeline)) {
     errorOut = "no graphics pipelines";
     return false;
   }
@@ -977,6 +1219,19 @@ auto GPUVulkan::destroy() -> void {
   destroySwapchain();
   destroyPresentResourcesOnly();
   destroySurface();
+  destroyHiTarget();
+  if(placeholderView) { vk.vkDestroyImageView(device, placeholderView, nullptr); placeholderView = VK_NULL_HANDLE; }
+  if(placeholderImage) { vk.vkDestroyImage(device, placeholderImage, nullptr); placeholderImage = VK_NULL_HANDLE; }
+  if(placeholderMemory) { vk.vkFreeMemory(device, placeholderMemory, nullptr); placeholderMemory = VK_NULL_HANDLE; }
+  if(hiPipeline) { vk.vkDestroyPipeline(device, hiPipeline, nullptr); hiPipeline = VK_NULL_HANDLE; }
+  if(preparePipeline) { vk.vkDestroyPipeline(device, preparePipeline, nullptr); preparePipeline = VK_NULL_HANDLE; }
+  if(hiVert) { vk.vkDestroyShaderModule(device, hiVert, nullptr); hiVert = VK_NULL_HANDLE; }
+  if(hiFrag) { vk.vkDestroyShaderModule(device, hiFrag, nullptr); hiFrag = VK_NULL_HANDLE; }
+  if(prepareVert) { vk.vkDestroyShaderModule(device, prepareVert, nullptr); prepareVert = VK_NULL_HANDLE; }
+  if(prepareFrag) { vk.vkDestroyShaderModule(device, prepareFrag, nullptr); prepareFrag = VK_NULL_HANDLE; }
+  if(hiLayout) { vk.vkDestroyPipelineLayout(device, hiLayout, nullptr); hiLayout = VK_NULL_HANDLE; }
+  if(hiSetLayout) { vk.vkDestroyDescriptorSetLayout(device, hiSetLayout, nullptr); hiSetLayout = VK_NULL_HANDLE; }
+  if(hiResPass) { vk.vkDestroyRenderPass(device, hiResPass, nullptr); hiResPass = VK_NULL_HANDLE; }
   #if defined(__ANDROID__)
   if(auto window = nativeWindow.exchange(nullptr, std::memory_order_acq_rel)) {
     ANativeWindow_release((ANativeWindow*)window);
@@ -1022,6 +1277,263 @@ auto GPUVulkan::destroy() -> void {
   active = {};
   for(u32 index = 0; index < Slots; index++) slots[index] = {};
   scanImage = VK_NULL_HANDLE;
+  scanImageView = VK_NULL_HANDLE;
+  scanImageMemory = VK_NULL_HANDLE;
+  scanFramebuffer = VK_NULL_HANDLE;
+  scanOutWidth = 2812;
+  scanOutHeight = 576;
+  internalScale = 1;
+  hiResOwned = {};
+}
+
+auto GPUVulkan::invalidateHiResRect(s32 x, s32 y, u32 width, u32 height) -> void {
+  if(!width || !height || hiResOwned[0] == 0 && hiResOwned[1] == 0 && hiResOwned[2] == 0 && hiResOwned[3] == 0)
+    return;
+  auto overlaps = [](int start, u32 span, int lo, int hi, int total) -> bool {
+    if(span >= (u32)total) return true;
+    int s = ((start % total) + total) % total;
+    int e = s + (int)span;
+    return (s < hi && e > lo) || (s < hi + total && e > lo + total);
+  };
+  for(u32 ty = 0; ty < 16; ty++) {
+    if(!overlaps(y, height, int(ty * 32), int(ty * 32 + 32), 512)) continue;
+    for(u32 tx = 0; tx < 16; tx++) {
+      if(!overlaps(x, width, int(tx * 64), int(tx * 64 + 64), 1024)) continue;
+      u32 tile = ty * 16 + tx;
+      hiResOwned[tile >> 6] &= ~(1ull << (tile & 63));
+    }
+  }
+}
+
+auto GPUVulkan::updateHiResDescriptors() -> void {
+  if(!device || !descriptorPool) return;
+  VkImageView view = hiResImageView ? hiResImageView : placeholderView;
+  if(!view) return;
+  VkDescriptorImageInfo imageInfo{nullptr, view, VK_IMAGE_LAYOUT_GENERAL};
+  VkWriteDescriptorSet writes[Slots + 1]{};
+  u32 count = 0;
+  for(u32 index = 0; index < Slots; index++) {
+    if(!slots[index].hiSet) continue;
+    auto& write = writes[count++];
+    write = made<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
+    write.dstSet = slots[index].hiSet;
+    write.dstBinding = 5;
+    write.descriptorCount = 1;
+    write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    write.pImageInfo = &imageInfo;
+  }
+  if(scanSetLayout && scanSet) {
+    auto& write = writes[count++];
+    write = made<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
+    write.dstSet = scanSet;
+    write.dstBinding = 1;
+    write.descriptorCount = 1;
+    write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    write.pImageInfo = &imageInfo;
+  }
+  if(count) vk.vkUpdateDescriptorSets(device, count, writes, 0, nullptr);
+}
+
+auto GPUVulkan::releaseHiResTargetLocked() -> void {
+  if(device && hiResImage) {
+    if(!lost.load()) {
+      if(presentFenceInFlight) {
+        vk.vkWaitForFences(device, 1, &presentFence, VK_TRUE, 5000000000ull);
+        presentFenceInFlight = false;
+      }
+      if(vk.vkDeviceWaitIdle) vk.vkDeviceWaitIdle(device);
+    }
+    destroyHiTarget();
+  }
+  internalScale = 1;
+  hiResOwned.fill(0);
+}
+
+auto GPUVulkan::failDevice(bool deviceLost, const char* notice) -> void {
+  if(deviceLost) lost.store(true, std::memory_order_release);
+  failed.store(true, std::memory_order_release);
+  presentingActive.store(false, std::memory_order_release);
+  if(notice && *notice) pendingNotice = notice;
+  //A failed/lost Vulkan backend must let go of the shared ANativeWindow producer so Software can lock it.
+  destroySurface();
+  releaseHiResTargetLocked();
+}
+
+auto GPUVulkan::destroyHiTarget() -> void {
+  if(!device) return;
+  if(hiFramebuffer) { vk.vkDestroyFramebuffer(device, hiFramebuffer, nullptr); hiFramebuffer = VK_NULL_HANDLE; }
+  if(hiDummyColorView) { vk.vkDestroyImageView(device, hiDummyColorView, nullptr); hiDummyColorView = VK_NULL_HANDLE; }
+  if(hiDummyColor) { vk.vkDestroyImage(device, hiDummyColor, nullptr); hiDummyColor = VK_NULL_HANDLE; }
+  if(hiDummyColorMemory) { vk.vkFreeMemory(device, hiDummyColorMemory, nullptr); hiDummyColorMemory = VK_NULL_HANDLE; }
+  if(hiResImageView) { vk.vkDestroyImageView(device, hiResImageView, nullptr); hiResImageView = VK_NULL_HANDLE; }
+  if(hiResImage) { vk.vkDestroyImage(device, hiResImage, nullptr); hiResImage = VK_NULL_HANDLE; }
+  if(hiResImageMemory) { vk.vkFreeMemory(device, hiResImageMemory, nullptr); hiResImageMemory = VK_NULL_HANDLE; }
+  hiExtentWidth = 0;
+  hiExtentHeight = 0;
+  hiResOwned.fill(0);
+  updateHiResDescriptors();
+}
+
+auto GPUVulkan::ensureHiTarget(u32 scale) -> bool {
+  if(!device || scale < 2 || scale > 4) return false;
+  u32 width = 1024 * scale, height = 512 * scale;
+  auto imageInfo = made<VkImageCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO);
+  imageInfo.imageType = VK_IMAGE_TYPE_2D;
+  imageInfo.format = VK_FORMAT_R32_UINT;
+  imageInfo.extent = {width, height, 1};
+  imageInfo.mipLevels = 1;
+  imageInfo.arrayLayers = 1;
+  imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
+  imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
+  imageInfo.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+  imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+  imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+  if(vk.vkCreateImage(device, &imageInfo, nullptr, &hiResImage) != VK_SUCCESS) return false;
+  VkMemoryRequirements req{};
+  vk.vkGetImageMemoryRequirements(device, hiResImage, &req);
+  u32 type = memoryType(memoryProperties, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+  if(type == ~0u) { destroyHiTarget(); return false; }
+  auto alloc = made<VkMemoryAllocateInfo>(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO);
+  alloc.allocationSize = req.size;
+  alloc.memoryTypeIndex = type;
+  if(vk.vkAllocateMemory(device, &alloc, nullptr, &hiResImageMemory) != VK_SUCCESS) {
+    destroyHiTarget();
+    return false;
+  }
+  if(vk.vkBindImageMemory(device, hiResImage, hiResImageMemory, 0) != VK_SUCCESS) {
+    destroyHiTarget();
+    return false;
+  }
+  auto viewInfo = made<VkImageViewCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO);
+  viewInfo.image = hiResImage;
+  viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+  viewInfo.format = VK_FORMAT_R32_UINT;
+  viewInfo.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+  if(vk.vkCreateImageView(device, &viewInfo, nullptr, &hiResImageView) != VK_SUCCESS) {
+    destroyHiTarget();
+    return false;
+  }
+  auto dummyInfo = made<VkImageCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO);
+  dummyInfo.imageType = VK_IMAGE_TYPE_2D;
+  dummyInfo.format = hiColorFormat;
+  dummyInfo.extent = {width, height, 1};
+  dummyInfo.mipLevels = 1;
+  dummyInfo.arrayLayers = 1;
+  dummyInfo.samples = VK_SAMPLE_COUNT_1_BIT;
+  dummyInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
+  dummyInfo.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+  dummyInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+  dummyInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+  if(vk.vkCreateImage(device, &dummyInfo, nullptr, &hiDummyColor) != VK_SUCCESS) {
+    destroyHiTarget();
+    return false;
+  }
+  VkMemoryRequirements dummyReq{};
+  vk.vkGetImageMemoryRequirements(device, hiDummyColor, &dummyReq);
+  u32 dummyType = memoryType(memoryProperties, dummyReq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+  if(dummyType == ~0u) { destroyHiTarget(); return false; }
+  auto dummyAlloc = made<VkMemoryAllocateInfo>(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO);
+  dummyAlloc.allocationSize = dummyReq.size;
+  dummyAlloc.memoryTypeIndex = dummyType;
+  if(vk.vkAllocateMemory(device, &dummyAlloc, nullptr, &hiDummyColorMemory) != VK_SUCCESS ||
+     vk.vkBindImageMemory(device, hiDummyColor, hiDummyColorMemory, 0) != VK_SUCCESS) {
+    destroyHiTarget();
+    return false;
+  }
+  viewInfo.image = hiDummyColor;
+  viewInfo.format = hiColorFormat;
+  if(vk.vkCreateImageView(device, &viewInfo, nullptr, &hiDummyColorView) != VK_SUCCESS) {
+    destroyHiTarget();
+    return false;
+  }
+  auto fbInfo = made<VkFramebufferCreateInfo>(VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO);
+  fbInfo.renderPass = hiResPass;
+  fbInfo.attachmentCount = 1;
+  fbInfo.pAttachments = &hiDummyColorView;
+  fbInfo.width = width;
+  fbInfo.height = height;
+  fbInfo.layers = 1;
+  if(vk.vkCreateFramebuffer(device, &fbInfo, nullptr, &hiFramebuffer) != VK_SUCCESS) {
+    destroyHiTarget();
+    return false;
+  }
+  hiExtentWidth = width;
+  hiExtentHeight = height;
+  hiResOwned.fill(0);
+  updateHiResDescriptors();
+  //Put the storage image in GENERAL layout and zero it once.
+  vk.vkResetCommandBuffer(transferCommand, 0);
+  auto begin = made<VkCommandBufferBeginInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
+  begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+  if(vk.vkBeginCommandBuffer(transferCommand, &begin) != VK_SUCCESS) { destroyHiTarget(); return false; }
+  VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+    VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+    hiResImage, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+  vk.vkCmdPipelineBarrier(transferCommand, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                          0, nullptr, 0, nullptr, 1, &barrier);
+  VkClearColorValue clear{{0, 0, 0, 0}};
+  VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+  vk.vkCmdClearColorImage(transferCommand, hiResImage, VK_IMAGE_LAYOUT_GENERAL, &clear, 1, &range);
+  barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+  barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+  vk.vkCmdPipelineBarrier(transferCommand, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                          VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, 0,
+                          0, nullptr, 0, nullptr, 1, &barrier);
+  if(vk.vkEndCommandBuffer(transferCommand) != VK_SUCCESS) { destroyHiTarget(); return false; }
+  vk.vkResetFences(device, 1, &transferFence);
+  auto submit = made<VkSubmitInfo>(VK_STRUCTURE_TYPE_SUBMIT_INFO);
+  submit.commandBufferCount = 1;
+  submit.pCommandBuffers = &transferCommand;
+  if(vk.vkQueueSubmit(queue, 1, &submit, transferFence) != VK_SUCCESS) { destroyHiTarget(); return false; }
+  if(vk.vkWaitForFences(device, 1, &transferFence, VK_TRUE, 5000000000ull) != VK_SUCCESS) {
+    destroyHiTarget();
+    return false;
+  }
+  vk.vkResetFences(device, 1, &transferFence);
+  return true;
+}
+
+auto GPUVulkan::setInternalResolution(u32 scale) -> bool {
+  std::lock_guard lock(backendMutex);
+  scale = std::clamp<u32>(scale, 1, 4);
+  u32 desired = std::min(scale, std::max<u32>(1, maxInternalScale));
+  desiredScale = desired;
+  if(lost.load() || failed || !device) {
+    internalScale = 1;
+    hiResOwned.fill(0);
+    return false;
+  }
+  //Do not allocate or retain the hi-res target while Software is selected or Run-Ahead suspends Vulkan.
+  bool activeVulkan = gpu.rendererRequestVulkan && !suspended.load(std::memory_order_acquire);
+  if(!activeVulkan) {
+    if(hiResImage) releaseHiResTargetLocked();
+    else {
+      internalScale = 1;
+      hiResOwned.fill(0);
+    }
+    return true;
+  }
+  if(active.open) flushLocked();
+  if(!waitAllSubmittedLocked()) { internalScale = 1; hiResOwned.fill(0); return false; }
+  if(presentFenceInFlight) {
+    if(!lost.load()) vk.vkWaitForFences(device, 1, &presentFence, VK_TRUE, 5000000000ull);
+    presentFenceInFlight = false;
+  }
+  if(!lost.load() && !failed && vk.vkDeviceWaitIdle) vk.vkDeviceWaitIdle(device);
+  u32 target = desired;
+  if(target == internalScale && (target == 1 ? hiResImage == VK_NULL_HANDLE : hiResImage != VK_NULL_HANDLE))
+    return true;
+  destroyHiTarget();
+  if(target > 1) {
+    if(!ensureHiTarget(target)) {
+      pendingNotice = "the Vulkan renderer's high-resolution target couldn't be allocated: staying at 1x";
+      target = 1;
+    }
+  }
+  internalScale = target;
+  if(target == 1) hiResOwned.fill(0);
+  return true;
 }
 
 auto GPUVulkan::selfCheck() -> bool {
@@ -1111,9 +1623,7 @@ auto GPUVulkan::reapSlotLocked(Slot& slot) -> void {
   if(slot.fence) {
     VkResult result = vk.vkWaitForFences(device, 1, &slot.fence, VK_TRUE, 5000000000ull);
     if(result == VK_TIMEOUT || result == VK_ERROR_DEVICE_LOST) {
-      lost.store(true);
-      failed = true;
-      pendingNotice = "the Vulkan device stopped answering";
+      failDevice(true, "the Vulkan device stopped answering");
       return;
     }
   }
@@ -1348,7 +1858,7 @@ auto GPUVulkan::flushLocked() -> bool {
   vk.vkResetCommandBuffer(slot.command, 0);
   auto begin = made<VkCommandBufferBeginInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
   begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-  if(vk.vkBeginCommandBuffer(slot.command, &begin) != VK_SUCCESS) { failed = true; return false; }
+  if(vk.vkBeginCommandBuffer(slot.command, &begin) != VK_SUCCESS) { failDevice(false); return false; }
   auto command = slot.command;
   for(auto& copy : copies) {
     VkBufferCopy region{copy.srcOffset, copy.dstOffset, copy.size};
@@ -1361,14 +1871,46 @@ auto GPUVulkan::flushLocked() -> bool {
                             VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                             0, 1, &barrier, 0, nullptr, 0, nullptr);
   }
-  auto passInfo = made<VkRenderPassBeginInfo>(VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO);
-  passInfo.renderPass = renderPass;
-  passInfo.framebuffer = framebuffer;
-  passInfo.renderArea = {{0, 0}, {1024, 1024}};
-  vk.vkCmdBeginRenderPass(command, &passInfo, VK_SUBPASS_CONTENTS_INLINE);
+  bool inPass = false;
+  bool passHi = false;
   bool first = true;
+  auto beginPass = [&](bool hi) -> bool {
+    auto passInfo = made<VkRenderPassBeginInfo>(VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO);
+    if(hi) {
+      if(!hiResPass || !hiFramebuffer) return false;
+      passInfo.renderPass = hiResPass;
+      passInfo.framebuffer = hiFramebuffer;
+      passInfo.renderArea = {{0, 0}, {hiExtentWidth, hiExtentHeight}};
+    } else {
+      passInfo.renderPass = renderPass;
+      passInfo.framebuffer = framebuffer;
+      passInfo.renderArea = {{0, 0}, {1024, 1024}};
+    }
+    vk.vkCmdBeginRenderPass(command, &passInfo, VK_SUBPASS_CONTENTS_INLINE);
+    inPass = true;
+    passHi = hi;
+    first = true;
+    return true;
+  };
+  auto switchPass = [&](bool hi) -> bool {
+    if(inPass) {
+      vk.vkCmdEndRenderPass(command);
+      inPass = false;
+      VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+        VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT};
+      vk.vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
+                              1, &barrier, 0, nullptr, 0, nullptr);
+    }
+    return beginPass(hi);
+  };
   for(auto& op : active.ops) {
-    if(!first) emitBarrier(command);
+    bool opHi = op.kind == Op::Kind::HiDraw || op.kind == Op::Kind::HiPrepare;
+    if(!inPass || opHi != passHi) {
+      if(!switchPass(opHi)) { failDevice(false); return false; }
+    } else if(!first) {
+      emitBarrier(command);
+    }
     first = false;
     if(op.kind == Op::Kind::Draw) {
       VkViewport viewport{0.0f, 0.0f, 1024.0f, 1024.0f, 0.0f, 1.0f};
@@ -1379,7 +1921,7 @@ auto GPUVulkan::flushLocked() -> bool {
       vk.vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, drawLayout, 0, 1, &slot.set, 0, nullptr);
       vk.vkCmdPushConstants(command, drawLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(GPUDrawPush), &op.draw);
       vk.vkCmdDraw(command, 4, op.spanCount, 0, op.firstSpan);
-    } else {
+    } else if(op.kind == Op::Kind::Cache) {
       VkViewport viewport{0.0f, 0.0f, 256.0f, 1.0f, 0.0f, 1.0f};
       VkRect2D scissor{{0, 0}, {256, 1}};
       vk.vkCmdSetViewport(command, 0, 1, &viewport);
@@ -1389,19 +1931,37 @@ auto GPUVulkan::flushLocked() -> bool {
                                  nullptr);
       vk.vkCmdPushConstants(command, cacheLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(GPUCachePush), &op.cache);
       vk.vkCmdDraw(command, 4, 1, 0, 0);
+    } else if(op.kind == Op::Kind::HiPrepare) {
+      VkViewport viewport{0.0f, 0.0f, (f32)hiExtentWidth, (f32)hiExtentHeight, 0.0f, 1.0f};
+      VkRect2D scissor{{0, 0}, {hiExtentWidth, hiExtentHeight}};
+      vk.vkCmdSetViewport(command, 0, 1, &viewport);
+      vk.vkCmdSetScissor(command, 0, 1, &scissor);
+      vk.vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, preparePipeline);
+      vk.vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, hiLayout, 0, 1, &slot.hiSet, 0, nullptr);
+      vk.vkCmdPushConstants(command, hiLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                            sizeof(GPUDrawPush), &op.draw);
+      vk.vkCmdDraw(command, 4, op.spanCount, 0, 0);
+    } else {
+      VkViewport viewport{0.0f, 0.0f, (f32)hiExtentWidth, (f32)hiExtentHeight, 0.0f, 1.0f};
+      VkRect2D scissor{{0, 0}, {hiExtentWidth, hiExtentHeight}};
+      vk.vkCmdSetViewport(command, 0, 1, &viewport);
+      vk.vkCmdSetScissor(command, 0, 1, &scissor);
+      vk.vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, hiPipeline);
+      vk.vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, hiLayout, 0, 1, &slot.hiSet, 0, nullptr);
+      vk.vkCmdPushConstants(command, hiLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                            sizeof(GPUDrawPush), &op.draw);
+      vk.vkCmdDraw(command, 4, op.spanCount, 0, op.firstSpan);
     }
   }
-  vk.vkCmdEndRenderPass(command);
-  if(vk.vkEndCommandBuffer(command) != VK_SUCCESS) { failed = true; return false; }
+  if(inPass) vk.vkCmdEndRenderPass(command);
+  if(vk.vkEndCommandBuffer(command) != VK_SUCCESS) { failDevice(false); return false; }
 
   vk.vkResetFences(device, 1, &slot.fence);
   auto submit = made<VkSubmitInfo>(VK_STRUCTURE_TYPE_SUBMIT_INFO);
   submit.commandBufferCount = 1;
   submit.pCommandBuffers = &command;
   if(vk.vkQueueSubmit(queue, 1, &submit, slot.fence) != VK_SUCCESS) {
-    lost.store(true);
-    failed = true;
-    pendingNotice = "the Vulkan queue rejected a batch";
+    failDevice(true, "the Vulkan queue rejected a batch");
     return false;
   }
   slot.busy = true;
@@ -1452,9 +2012,9 @@ auto GPUVulkan::syncToHostLocked() -> void {
   auto submit = made<VkSubmitInfo>(VK_STRUCTURE_TYPE_SUBMIT_INFO);
   submit.commandBufferCount = 1;
   submit.pCommandBuffers = &transferCommand;
-  if(vk.vkQueueSubmit(queue, 1, &submit, transferFence) != VK_SUCCESS) { lost.store(true); return; }
+  if(vk.vkQueueSubmit(queue, 1, &submit, transferFence) != VK_SUCCESS) { failDevice(true); return; }
   result = vk.vkWaitForFences(device, 1, &transferFence, VK_TRUE, 5000000000ull);
-  if(result != VK_SUCCESS) { lost.store(true); failed = true; return; }
+  if(result != VK_SUCCESS) { failDevice(true); return; }
   invalidateBuffer(transfer, 0, VramBytes);
   for(auto [rowStart, rowEnd] : runs) {
     for(u32 row = rowStart; row < rowEnd; row++) {
@@ -1488,9 +2048,9 @@ auto GPUVulkan::materialiseCachesLocked() -> void {
   auto submit = made<VkSubmitInfo>(VK_STRUCTURE_TYPE_SUBMIT_INFO);
   submit.commandBufferCount = 1;
   submit.pCommandBuffers = &transferCommand;
-  if(vk.vkQueueSubmit(queue, 1, &submit, transferFence) != VK_SUCCESS) { lost.store(true); return; }
+  if(vk.vkQueueSubmit(queue, 1, &submit, transferFence) != VK_SUCCESS) { failDevice(true); return; }
   VkResult result = vk.vkWaitForFences(device, 1, &transferFence, VK_TRUE, 5000000000ull);
-  if(result != VK_SUCCESS) { lost.store(true); failed = true; return; }
+  if(result != VK_SUCCESS) { failDevice(true); return; }
   invalidateBuffer(transfer, VramBytes, StateBytes);
   const u32* words = (const u32*)(transfer.mapped + VramBytes);
   for(u32 index = 0; index < 256; index++) {
@@ -1518,6 +2078,7 @@ auto GPUVulkan::prepareForSoftware() -> void {
   stateSnapshotPending = true;
   forceFullUpload = true;
   allCpuDirty = true;
+  hiResOwned.fill(0);
   for(u32 index = 0; index < 256; index++) entryStale[index] = gpu.textureCache[index].tag != ~0u;
 }
 
@@ -1529,6 +2090,7 @@ auto GPUVulkan::noteSoftwareRender() -> void {
   forceFullUpload = true;
   gpuDiverged = false;
   hostStateFresh = true;
+  hiResOwned.fill(0);
   for(u32 index = 0; index < 256; index++) entryStale[index] = gpu.textureCache[index].tag != ~0u;
 }
 
@@ -1562,6 +2124,7 @@ auto GPUVulkan::resetFromCpu() -> void {
   scanParams.valid = false;
   lastShotValid = false;
   lastShotPixels.clear();
+  hiResOwned.fill(0);
 }
 
 auto GPUVulkan::collectBlend(u32 sequence) -> u32 {
@@ -1619,13 +2182,17 @@ auto GPU::vulkanBeginCapture() -> void {
   if(!vulkan) return;
   vulkan->captureSpans.clear();
   vulkan->captureGroups.clear();
+  vulkan->captureHiSpans.clear();
+  vulkan->captureHiGroups.clear();
   vulkan->captureFailed = false;
+  vulkan->hiCaptureFailed = false;
   vulkanCapturing = true;
 }
 
 auto GPU::vulkanBeginGroup() -> void {
   if(!vulkan || !vulkanCapturing) return;
-  vulkan->captureGroups.push_back((u32)vulkan->captureSpans.size());
+  if(vulkanCapturingHi) vulkan->captureHiGroups.push_back((u32)vulkan->captureHiSpans.size());
+  else vulkan->captureGroups.push_back((u32)vulkan->captureSpans.size());
 }
 
 auto GPU::vulkanCaptureSpan(u32 flags, s32 x, s32 y, s32 width, s32 drx, s32 dgx, s32 dbx,
@@ -1641,8 +2208,24 @@ auto GPU::vulkanCaptureSpan(u32 flags, s32 x, s32 y, s32 width, s32 drx, s32 dgx
   vulkan->captureSpans.push_back(span);
 }
 
+auto GPU::vulkanCaptureHiSpan(u32 flags, s32 x, s32 y, s32 width, s32 drx, s32 dgx, s32 dbx,
+                              s32 dux, s32 dvx, s32 rPoint, s32 gPoint, s32 bPoint, s32 uPoint, s32 vPoint) -> void {
+  (void)flags;
+  if(!vulkan || !vulkanCapturing || !vulkanCapturingHi) return;
+  if(width <= 0) return;
+  GPUSpan span;
+  span.x = x; span.y = y; span.width = width;
+  span.drx = drx; span.dgx = dgx; span.dbx = dbx; span.dux = dux; span.dvx = dvx;
+  span.rPoint = rPoint; span.gPoint = gPoint; span.bPoint = bPoint;
+  span.uPoint = uPoint; span.vPoint = vPoint;
+  vulkan->captureHiSpans.push_back(span);
+}
+
 auto GPU::vulkanCaptureFail() -> void {
-  if(vulkan) vulkan->captureFailed = true;
+  if(vulkan) {
+    if(vulkanCapturingHi) vulkan->hiCaptureFailed = true;
+    else vulkan->captureFailed = true;
+  }
 }
 
 auto GPUVulkan::tryExecute(GPU::Render& render) -> bool {
@@ -1696,6 +2279,38 @@ auto GPUVulkan::tryExecute(GPU::Render& render) -> bool {
   const auto& groups = captureGroups;
   captureFailed = false;
 
+  const bool hiWanted = internalScale > 1 && hiResImage != VK_NULL_HANDLE && hiResPass && hiFramebuffer;
+  const s32 hiScale = hiWanted ? (s32)internalScale : 1;
+  bool hiCaptured = false;
+  if(hiWanted) {
+    captureHiSpans.clear();
+    captureHiGroups.clear();
+    this->hiCaptureFailed = false;
+    GPU::Render hi = render;
+    hi.v0.x *= hiScale; hi.v0.y *= hiScale;
+    hi.v1.x *= hiScale; hi.v1.y *= hiScale;
+    hi.v2.x *= hiScale; hi.v2.y *= hiScale;
+    hi.v3.x *= hiScale; hi.v3.y *= hiScale;
+    hi.drawingAreaOriginX1 *= hiScale;
+    hi.drawingAreaOriginY1 *= hiScale;
+    hi.drawingAreaOriginX2 = (hi.drawingAreaOriginX2 + 1) * hiScale - 1;
+    hi.drawingAreaOriginY2 = (hi.drawingAreaOriginY2 + 1) * hiScale - 1;
+    hi.drawingAreaOffsetX *= hiScale;
+    hi.drawingAreaOffsetY *= hiScale;
+    if(command >= 0x60 && command <= 0x7f) {
+      hi.size.w *= hiScale;
+      hi.size.h *= hiScale;
+    }
+    gpu.vulkanCapturing = true;
+    gpu.vulkanCapturingHi = true;
+    gpu.vulkanCaptureScale = (u32)hiScale;
+    hi.execute();
+    gpu.vulkanCapturingHi = false;
+    gpu.vulkanCaptureScale = 1;
+    gpu.vulkanCapturing = false;
+    hiCaptured = true;
+  }
+
   //Effective flags matching Render::execute's template arguments.
   u32 flags = 0;
   bool textured = false;
@@ -1731,6 +2346,8 @@ auto GPUVulkan::tryExecute(GPU::Render& render) -> bool {
   push.checkMask = render.checkMaskBit ? 1u : 0u;
   push.forceMask = render.forceMaskBit ? 1u : 0u;
   push.counterSlot = 0;
+  push.hiScale = 1;
+  push.metaOffset = 0;
 
   if(totalSpans > SpansBytes / sizeof(GPUSpan)) failedCapture = true;
   for(auto& span : captureSpans) {
@@ -1744,6 +2361,39 @@ auto GPUVulkan::tryExecute(GPU::Render& render) -> bool {
     if(textured) {
       if(!fitsSpan(span.uPoint, span.dux, span.width) ||
          !fitsSpan(span.vPoint, span.dvx, span.width)) { failedCapture = true; break; }
+    }
+  }
+  const u32 totalHiSpans = hiCaptured ? (u32)captureHiSpans.size() : 0;
+  std::array<u64, 4> drawTiles{};
+  if(hiCaptured) {
+    if(this->hiCaptureFailed) failedCapture = true;
+    this->hiCaptureFailed = false;
+    if(captureHiGroups.size() != groups.size()) failedCapture = true;
+    if(totalHiSpans > SpansBytes / sizeof(GPUSpan)) failedCapture = true;
+    const s32 limitX = 1024 * hiScale;
+    const s32 limitY = 1024 * hiScale;
+    for(auto& span : captureHiSpans) {
+      if(span.x < 0 || span.y < 0 || span.x >= limitX || span.y >= limitY || span.width <= 0 ||
+         span.x + span.width > limitX) { failedCapture = true; break; }
+      if(flags & 8u) {
+        if(!fitsSpan(span.rPoint, span.drx, span.width) ||
+           !fitsSpan(span.gPoint, span.dgx, span.width) ||
+           !fitsSpan(span.bPoint, span.dbx, span.width)) { failedCapture = true; break; }
+      }
+      if(textured && !(flags & 128u)) {
+        if(!fitsSpan(span.uPoint, span.dux, span.width) ||
+           !fitsSpan(span.vPoint, span.dvx, span.width)) { failedCapture = true; break; }
+      }
+      s32 srcX0 = span.x / hiScale;
+      s32 srcX1 = (span.x + span.width - 1) / hiScale;
+      s32 srcY = ((span.y % (512 * hiScale)) + 512 * hiScale) % (512 * hiScale) / hiScale;
+      u32 ty = (u32)((srcY / 32) & 15);
+      s32 tx0 = std::clamp(srcX0 / 64, 0, 15);
+      s32 tx1 = std::clamp(srcX1 / 64, 0, 15);
+      for(s32 tx = tx0; tx <= tx1; tx++) {
+        u32 tile = ty * 16 + (u32)tx;
+        drawTiles[tile >> 6] |= 1ull << (tile & 63);
+      }
     }
   }
   if(failedCapture) {
@@ -1861,6 +2511,15 @@ auto GPUVulkan::tryExecute(GPU::Render& render) -> bool {
   bool hasDraw = totalSpans > 0 && !groups.empty();
   bool hasClut = clutLoad;
   bool alphaRect = textured && (flags & 2u) && (flags & 128u);
+  bool hiDrawActive = hasDraw && hiCaptured && totalHiSpans > 0;
+  std::vector<u32> newTileList;
+  if(hiDrawActive) {
+    for(u32 tile = 0; tile < 256; tile++) {
+      bool marked = (drawTiles[tile >> 6] >> (tile & 63)) & 1ull;
+      bool owned = (hiResOwned[tile >> 6] >> (tile & 63)) & 1ull;
+      if(marked && !owned) newTileList.push_back(tile);
+    }
+  }
 
   //Update staleness flags for the next draw's conservative eviction check.
   std::array<bool, 256> postStale = preStale;
@@ -1889,9 +2548,11 @@ auto GPUVulkan::tryExecute(GPU::Render& render) -> bool {
   }
   //Flush if the batch cannot fit this draw's spans/meta.
   u32 neededMeta = (u32)(tagsChanged || dirtyAny ? 264 : (hasClut ? 0 : 0));
+  u32 hiSpansNeeded = hiDrawActive ? totalHiSpans : 0;
+  u32 tileMetaNeeded = hiDrawActive ? (u32)newTileList.size() : 0;
   if(alphaRect || (active.open &&
-     (active.spans.size() + totalSpans > SpansBytes / sizeof(GPUSpan) ||
-      active.meta.size() + neededMeta + 264 > MetaBytes / 4))) {
+     (active.spans.size() + totalSpans + hiSpansNeeded > SpansBytes / sizeof(GPUSpan) ||
+      active.meta.size() + neededMeta + tileMetaNeeded + 264 > MetaBytes / 4))) {
     if(active.open && !flushLocked()) return false;
   }
 
@@ -1912,6 +2573,7 @@ auto GPUVulkan::tryExecute(GPU::Render& render) -> bool {
   const bool savedGpuVramDirty = gpuVramDirty.load(std::memory_order_acquire);
   const bool savedGpuDiverged = gpuDiverged;
   const bool savedHostStateFresh = hostStateFresh;
+  const auto savedHiResOwned = hiResOwned;
   const bool savedActiveOpen = active.open;
   Slot* const savedActiveSlot = active.slot;
   const size_t savedSpansSize = active.spans.size();
@@ -1946,6 +2608,7 @@ auto GPUVulkan::tryExecute(GPU::Render& render) -> bool {
     gpuVramDirty.store(savedGpuVramDirty, std::memory_order_release);
     gpuDiverged = savedGpuDiverged;
     hostStateFresh = savedHostStateFresh;
+    hiResOwned = savedHiResOwned;
     if(savedActiveOpen) {
       active.open = true;
       active.slot = savedActiveSlot;
@@ -1994,6 +2657,18 @@ auto GPUVulkan::tryExecute(GPU::Render& render) -> bool {
     if(!appendCacheClutOnlyLocked(clutCount, render.texturePaletteX, render.texturePaletteY)) return failRecording();
   }
   if(hasDraw) {
+    if(tileMetaNeeded) {
+      u32 offset = (u32)active.meta.size();
+      for(u32 tile : newTileList) active.meta.push_back(tile);
+      Op prepare;
+      prepare.kind = Op::Kind::HiPrepare;
+      prepare.firstSpan = offset;
+      prepare.spanCount = tileMetaNeeded;
+      prepare.draw = push;
+      prepare.draw.hiScale = (u32)hiScale;
+      prepare.draw.metaOffset = offset;
+      active.ops.push_back(prepare);
+    }
     u32 groupCount = (u32)groups.size();
     for(u32 gi = 0; gi < groupCount; gi++) {
       u32 start = groups[gi];
@@ -2007,6 +2682,22 @@ auto GPUVulkan::tryExecute(GPU::Render& render) -> bool {
       op.spanCount = end - start;
       op.draw = push;
       active.ops.push_back(op);
+      if(hiDrawActive) {
+        u32 hiStart = captureHiGroups[gi];
+        u32 hiEnd = gi + 1 < groupCount ? captureHiGroups[gi + 1] : totalHiSpans;
+        if(hiEnd > hiStart) {
+          u32 firstHiSpan = (u32)active.spans.size();
+          active.spans.insert(active.spans.end(), captureHiSpans.begin() + hiStart,
+                              captureHiSpans.begin() + hiEnd);
+          Op hiOp;
+          hiOp.kind = Op::Kind::HiDraw;
+          hiOp.firstSpan = firstHiSpan;
+          hiOp.spanCount = hiEnd - hiStart;
+          hiOp.draw = push;
+          hiOp.draw.hiScale = (u32)hiScale;
+          active.ops.push_back(hiOp);
+        }
+      }
     }
   }
   //Post-draw cache shadow refresh (tags and reloaded dirty entries).
@@ -2039,6 +2730,9 @@ auto GPUVulkan::tryExecute(GPU::Render& render) -> bool {
       if(rowMax[row] >= 0) gpuDirtyRows[row >> 6] |= 1ull << (row & 63);
     }
     gpuVramDirty.store(true, std::memory_order_release);
+    if(hiDrawActive) {
+      for(u32 index = 0; index < 4; index++) hiResOwned[index] |= drawTiles[index];
+    }
   }
   cpuCachesAuthoritative = false;
   return true;
@@ -2059,6 +2753,7 @@ auto GPUVulkan::noteHostWriteLocked() -> void {
 auto GPU::initializeVulkan() -> bool {
   if(vulkan) return true;
   if(!rendererRequestVulkan) return false;
+  u32 requestedScale = std::clamp<u32>(internalScale, 1, 4);
   std::string failure;
   auto* backend = new GPUVulkan(*this);
   if(!backend->create(system.vulkanLoader, failure)) {
@@ -2086,6 +2781,7 @@ auto GPU::initializeVulkan() -> bool {
     return false;
   }
   if(system.runAheadFrames > 0) vulkan->suspended.store(true);
+  if(requestedScale > 1) vulkan->setInternalResolution(requestedScale);
   //Window might have been handed over before the backend existed; keep the system's retained window alive under
   //windowMutex while the backend acquires its own reference and swaps to it.
   system.syncHostWindow();
@@ -2133,20 +2829,38 @@ auto GPU::executeRender(Render& render) -> void {
 auto GPU::vulkanRunAhead(u32 frames) -> void {
   system.runAheadFrames = frames;
   if(!vulkan) return;
+  if(frames > 0 && !vulkan->suspended.load(std::memory_order_acquire)) {
+    //Leaving the GPU path for Run-Ahead: sync VRAM back to the CPU mirror, free the hi-res target and
+    //unconditionally disconnect the Android swapchain/surface before the next software frame locks the window.
+    renderer.synchronize();
+    std::lock_guard lock(vulkan->backendMutex);
+    if(!vulkan->lost.load() && !vulkan->failed) {
+      if(vulkan->active.open) vulkan->flushLocked();
+      if(vulkan->waitAllSubmittedLocked()) vulkan->prepareForSoftware();
+    }
+    vulkan->releaseHiResTargetLocked();
+    vulkan->destroySurface();
+    vulkan->suspended.store(true, std::memory_order_release);
+    vulkan->presentingActive.store(false, std::memory_order_release);
+    return;
+  }
   std::lock_guard lock(vulkan->backendMutex);
-  bool nowSuspended = frames > 0;
+  bool nowSuspended = frames > 0 || !gpu.rendererRequestVulkan;
   bool wasSuspended = vulkan->suspended.exchange(nowSuspended);
   if(wasSuspended && !nowSuspended) {
-    //Re-enable: next GPU draw uploads the current software state cleanly.
+    //Re-enable: next GPU draw uploads the current software state cleanly; restore the configured hi-res target.
     vulkan->resumeFullSync.store(true);
     vulkan->stateSnapshotPending = true;
     vulkan->forceFullUpload = true;
     vulkan->allCpuDirty = true;
     vulkan->cpuCachesAuthoritative = true;
+    vulkan->hiResOwned.fill(0);
     vulkan->presentingActive = false;  //presenting resumes once the surface is shown again
+    if(vulkan->desiredScale > 1) vulkan->setInternalResolution(vulkan->desiredScale);
   }
   if(!wasSuspended && nowSuspended) {
-    //Suspend: materialise GPU state on the next software op (worker tryExecute does this) and stop presenting.
+    vulkan->releaseHiResTargetLocked();
+    vulkan->destroySurface();
     vulkan->presentingActive = false;
   }
 }
@@ -2196,6 +2910,7 @@ auto GPU::vulkanAfterRestore() -> void {
   vulkan->cpuCachesAuthoritative = true;
   vulkan->gpuDiverged = false;
   vulkan->hostStateFresh = true;
+  vulkan->hiResOwned.fill(0);
   for(u32 i = 0; i < 256; i++) vulkan->entryStale[i] = gpu.textureCache[i].tag != ~0u;
 }
 
@@ -2207,16 +2922,15 @@ auto GPU::vulkanPrepareFillStart() -> void {
 
 auto GPU::vulkanFillFinished() -> void {
   if(!vulkan) return;
-  vramHostModified();
+  std::lock_guard lock(vulkan->backendMutex);
+  vulkan->invalidateHiResRect(fill.x, fill.y, fill.width, fill.height);
+  vulkan->noteHostWriteLocked();
 }
 
 auto GPU::vulkanSimulateDeviceLost() -> void {
   if(!vulkan) return;
   std::lock_guard lock(vulkan->backendMutex);
-  vulkan->lost.store(true, std::memory_order_release);
-  vulkan->failed.store(true, std::memory_order_release);
-  vulkan->presentingActive.store(false, std::memory_order_release);
-  vulkan->pendingNotice = "the Vulkan device was lost (simulated): the software renderer draws from now on";
+  vulkan->failDevice(true, "the Vulkan device was lost (simulated): the software renderer draws from now on");
 }
 
 auto GPU::vulkanSimulateRecordFailure() -> void {
@@ -2239,19 +2953,38 @@ auto GPU::vulkanFlushWorker() -> void {
 auto GPU::vulkanResumeForRenderer() -> void {
   if(!vulkan) return;
   std::lock_guard lock(vulkan->backendMutex);
-  bool wasSuspended = vulkan->suspended.exchange(false);
-  if(wasSuspended) {
+  bool nowSuspended = system.runAheadFrames > 0;
+  bool wasSuspended = vulkan->suspended.exchange(nowSuspended);
+  if(wasSuspended && !nowSuspended) {
     vulkan->resumeFullSync.store(true);
     vulkan->stateSnapshotPending = true;
     vulkan->forceFullUpload = true;
     vulkan->allCpuDirty = true;
     vulkan->cpuCachesAuthoritative = true;
+    vulkan->hiResOwned.fill(0);
     vulkan->presentingActive = false;
+    if(vulkan->desiredScale > 1) vulkan->setInternalResolution(vulkan->desiredScale);
   }
+  if(nowSuspended) vulkan->presentingActive.store(false, std::memory_order_release);
 }
 
 auto GPU::vulkanSuspendForSoftware() -> void {
-  if(vulkan) vulkan->suspended.store(true);
+  if(!vulkan) return;
+  renderer.synchronize();
+  std::lock_guard lock(vulkan->backendMutex);
+  if(!vulkan->lost.load() && !vulkan->failed) {
+    if(vulkan->active.open) vulkan->flushLocked();
+    if(vulkan->waitAllSubmittedLocked()) {
+      //Sync canonical VRAM back to the CPU mirror before any software frame locks the shared ANativeWindow.
+      vulkan->prepareForSoftware();
+    }
+  }
+  //Unconditionally release the hi-res target and disconnect the VkSurface/VkSwapchain, including on a lost/failed
+  //device, so Software can always take the shared ANativeWindow BufferQueue producer.
+  vulkan->releaseHiResTargetLocked();
+  vulkan->destroySurface();
+  vulkan->suspended.store(true, std::memory_order_release);
+  vulkan->presentingActive.store(false, std::memory_order_release);
 }
 
 auto GPU::vulkanSetWindow(void* window) -> void {
@@ -2267,6 +3000,110 @@ auto GPU::vulkanSettle() -> void {
 auto GPU::vulkanShot(std::vector<u32>& pixels, u32& width, u32& height) -> bool {
   if(!vulkan) return false;
   return vulkan->shotPixels(pixels, width, height);
+}
+
+auto GPU::vulkanSetInternalResolution(u32 scale) -> void {
+  scale = std::clamp<u32>(scale, 1, 4);
+  internalScale = scale;
+  if(vulkan) vulkan->setInternalResolution(scale);
+}
+
+auto GPU::vulkanInternalScale() const -> u32 {
+  if(!vulkan || vulkan->lost.load() || vulkan->failed) return 1;
+  return vulkan->internalScale;
+}
+
+auto GPU::vulkanMaxInternalScale() const -> u32 {
+  return vulkan ? vulkan->maxInternalScale : 1;
+}
+
+auto GPU::vulkanScanoutExtent(u32& width, u32& height) const -> void {
+  if(!vulkan) { width = 2812; height = 576; return; }
+  auto* v = const_cast<GPUVulkan*>(vulkan);
+  std::lock_guard lock(v->backendMutex);
+  width = v->scanOutWidth;
+  height = v->scanOutHeight;
+}
+
+auto GPU::vulkanHiResOwnedAny() const -> bool {
+  if(!vulkan) return false;
+  auto* v = const_cast<GPUVulkan*>(vulkan);
+  std::lock_guard lock(v->backendMutex);
+  for(u64 bits : v->hiResOwned) if(bits) return true;
+  return false;
+}
+
+auto GPU::vulkanHiResOwnedCount() const -> u32 {
+  if(!vulkan) return 0;
+  auto* v = const_cast<GPUVulkan*>(vulkan);
+  std::lock_guard lock(v->backendMutex);
+  u32 count = 0;
+  for(u64 bits : v->hiResOwned) count += (u32)__builtin_popcountll(bits);
+  return count;
+}
+
+auto GPU::vulkanHiResTargetActive() const -> bool {
+  if(!vulkan) return false;
+  auto* v = const_cast<GPUVulkan*>(vulkan);
+  std::lock_guard lock(v->backendMutex);
+  return v->hiResImage != VK_NULL_HANDLE;
+}
+
+auto GPU::vulkanMaxInternalScaleForLimits(u32 maxImageDim2D, u32 maxFbWidth, u32 maxFbHeight,
+                                          u32 maxViewportWidth, u32 maxViewportHeight) const -> u32 {
+  return ps1MaxInternalScaleForLimits(maxImageDim2D, maxFbWidth, maxFbHeight, maxViewportWidth, maxViewportHeight);
+}
+
+auto GPU::vulkanSimulateScanExtentFailure() -> void {
+  if(!vulkan) return;
+  auto* v = const_cast<GPUVulkan*>(vulkan);
+  std::lock_guard lock(v->backendMutex);
+  v->testFailNextScanExtent.store(true, std::memory_order_release);
+}
+
+auto GPU::vulkanReadHiResPixels(std::vector<u32>& pixels) const -> bool {
+  if(!vulkan) return false;
+  auto& v = *const_cast<GPUVulkan*>(vulkan);
+  std::lock_guard lock(v.backendMutex);
+  if(v.lost.load() || v.failed || !v.hiResImage || !v.device) return false;
+  if(v.active.open) v.flushLocked();
+  if(!v.waitAllSubmittedLocked()) return false;
+  u32 width = v.hiExtentWidth, height = v.hiExtentHeight;
+  if(!width || !height) return false;
+  VkDeviceSize bytes = (VkDeviceSize)width * height * 4ull;
+  GPUVulkan::Buffer temp{};
+  if(!v.createBuffer(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, true, temp)) return false;
+  v.vk.vkResetCommandBuffer(v.transferCommand, 0);
+  auto begin = made<VkCommandBufferBeginInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
+  begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+  v.vk.vkBeginCommandBuffer(v.transferCommand, &begin);
+  VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT,
+                          VK_ACCESS_TRANSFER_READ_BIT};
+  v.vk.vkCmdPipelineBarrier(v.transferCommand, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                            1, &barrier, 0, nullptr, 0, nullptr);
+  VkBufferImageCopy copy{};
+  copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+  copy.imageExtent = {width, height, 1};
+  v.vk.vkCmdCopyImageToBuffer(v.transferCommand, v.hiResImage, VK_IMAGE_LAYOUT_GENERAL, temp.buffer, 1, &copy);
+  v.vk.vkEndCommandBuffer(v.transferCommand);
+  v.vk.vkResetFences(v.device, 1, &v.transferFence);
+  auto submit = made<VkSubmitInfo>(VK_STRUCTURE_TYPE_SUBMIT_INFO);
+  submit.commandBufferCount = 1;
+  submit.pCommandBuffers = &v.transferCommand;
+  if(v.vk.vkQueueSubmit(v.queue, 1, &submit, v.transferFence) != VK_SUCCESS) {
+    v.destroyBuffer(temp);
+    return false;
+  }
+  if(v.vk.vkWaitForFences(v.device, 1, &v.transferFence, VK_TRUE, 5000000000ull) != VK_SUCCESS) {
+    v.destroyBuffer(temp);
+    return false;
+  }
+  v.vk.vkResetFences(v.device, 1, &v.transferFence);
+  v.invalidateBuffer(temp, 0, bytes);
+  const u32* source = (const u32*)temp.mapped;
+  pixels.assign(source, source + (size_t)width * height);
+  v.destroyBuffer(temp);
+  return true;
 }
 
 auto GPU::vramSyncToHost() -> void {
@@ -2300,6 +3137,14 @@ auto GPU::vramHostPrepareWrite() -> void {
 auto GPU::vramHostModified() -> void {
   if(!vulkan) return;
   std::lock_guard lock(vulkan->backendMutex);
+  vulkan->hiResOwned.fill(0);
+  vulkan->noteHostWriteLocked();
+}
+
+auto GPU::vramHostModifiedRect(s32 x, s32 y, u32 width, u32 height) -> void {
+  if(!vulkan) return;
+  std::lock_guard lock(vulkan->backendMutex);
+  vulkan->invalidateHiResRect(x, y, width, height);
   vulkan->noteHostWriteLocked();
 }
 
@@ -2349,7 +3194,15 @@ auto GPUVulkan::readShot() -> bool {
   if(presentFenceInFlight) {
     VkResult waitResult = vk.vkWaitForFences(device, 1, &presentFence, VK_TRUE, 5000000000ull);
     presentFenceInFlight = false;
-    if(waitResult != VK_SUCCESS) { lost.store(true); return false; }
+    if(waitResult != VK_SUCCESS) { failDevice(true); return false; }
+  }
+  const ScanParams& p = lastScanParams;
+  if(p.hiScale > 1) {
+    u32 wantWidth = p.hiOutWidth;
+    u32 wantHeight = p.hiOutHeight;
+    if(!ensureScanExtent(wantWidth, wantHeight)) return false;
+  } else if(scanOutWidth != 2812 || scanOutHeight != 576) {
+    if(!ensureScanExtent(2812, 576)) return false;
   }
   vk.vkResetCommandBuffer(transferCommand, 0);
   auto begin = made<VkCommandBufferBeginInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
@@ -2365,27 +3218,38 @@ auto GPUVulkan::readShot() -> bool {
   VkBufferImageCopy copy{};
   copy.bufferOffset = VramBytes;
   copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-  copy.imageExtent = {2812, 576, 1};
+  copy.imageExtent = {scanOutWidth, scanOutHeight, 1};
   vk.vkCmdCopyImageToBuffer(transferCommand, scanImage, VK_IMAGE_LAYOUT_GENERAL, scanStaging.buffer, 1, &copy);
   vk.vkEndCommandBuffer(transferCommand);
   vk.vkResetFences(device, 1, &transferFence);
   auto submit = made<VkSubmitInfo>(VK_STRUCTURE_TYPE_SUBMIT_INFO);
   submit.commandBufferCount = 1;
   submit.pCommandBuffers = &transferCommand;
-  if(vk.vkQueueSubmit(queue, 1, &submit, transferFence) != VK_SUCCESS) { lost.store(true); return false; }
-  if(vk.vkWaitForFences(device, 1, &transferFence, VK_TRUE, 5000000000ull) != VK_SUCCESS) { lost.store(true); return false; }
-  invalidateBuffer(scanStaging, VramBytes, 2812ull * 576ull * 4ull);
+  if(vk.vkQueueSubmit(queue, 1, &submit, transferFence) != VK_SUCCESS) { failDevice(true); return false; }
+  if(vk.vkWaitForFences(device, 1, &transferFence, VK_TRUE, 5000000000ull) != VK_SUCCESS) { failDevice(true); return false; }
+  invalidateBuffer(scanStaging, VramBytes, (VkDeviceSize)scanOutWidth * scanOutHeight * 4ull);
   const u32* canvas = (const u32*)(scanStaging.mapped + VramBytes);
-  const ScanParams& p = lastScanParams;
   if(!p.valid) return false;
-  u32 srcX = (p.viewX1 - p.activeX1);
-  u32 srcY = (p.viewY1 - p.activeY1) * 2;
-  u32 width = std::min<u32>(p.viewX2 - p.viewX1, 2812 - srcX);
-  u32 height = std::min<u32>((p.viewY2 - p.viewY1) * 2, 576 - srcY);
+  u32 srcX;
+  u32 srcY;
+  u32 width;
+  u32 height;
+  if(p.hiScale > 1) {
+    //Hi-res scan image is already the view-only picture at N-times resolution.
+    srcX = 0;
+    srcY = 0;
+    width = scanOutWidth;
+    height = scanOutHeight;
+  } else {
+    srcX = (p.viewX1 - p.activeX1);
+    srcY = (p.viewY1 - p.activeY1) * 2;
+    width = std::min<u32>(p.viewX2 - p.viewX1, 2812 - srcX);
+    height = std::min<u32>((p.viewY2 - p.viewY1) * 2, 576 - srcY);
+  }
   if(!width || !height) return false;
   lastShotPixels.resize((size_t)width * height);
   for(u32 y = 0; y < height; y++) {
-    const u32* row = canvas + (size_t)(srcY + y) * 2812 + srcX;
+    const u32* row = canvas + (size_t)(srcY + y) * scanOutWidth + srcX;
     u32* out = lastShotPixels.data() + (size_t)y * width;
     for(u32 x = 0; x < width; x++) {
       u32 raw = row[x];
@@ -2515,15 +3379,21 @@ auto GPUVulkan::ensureScanResources() -> bool {
   framebufferInfo.height = 576;
   framebufferInfo.layers = 1;
   if(vk.vkCreateFramebuffer(device, &framebufferInfo, nullptr, &scanFramebuffer) != VK_SUCCESS) { scanUnsupported = true; return false; }
+  scanOutWidth = 2812;
+  scanOutHeight = 576;
 
-  VkDescriptorSetLayoutBinding scanBinding{};
-  scanBinding.binding = 0;
-  scanBinding.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-  scanBinding.descriptorCount = 1;
-  scanBinding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+  VkDescriptorSetLayoutBinding scanBindings[2]{};
+  scanBindings[0].binding = 0;
+  scanBindings[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+  scanBindings[0].descriptorCount = 1;
+  scanBindings[0].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+  scanBindings[1].binding = 1;
+  scanBindings[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+  scanBindings[1].descriptorCount = 1;
+  scanBindings[1].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
   auto scanSetLayoutInfo = made<VkDescriptorSetLayoutCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO);
-  scanSetLayoutInfo.bindingCount = 1;
-  scanSetLayoutInfo.pBindings = &scanBinding;
+  scanSetLayoutInfo.bindingCount = 2;
+  scanSetLayoutInfo.pBindings = scanBindings;
   if(vk.vkCreateDescriptorSetLayout(device, &scanSetLayoutInfo, nullptr, &scanSetLayout) != VK_SUCCESS) { scanUnsupported = true; return false; }
   auto allocateSet = made<VkDescriptorSetAllocateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO);
   allocateSet.descriptorPool = descriptorPool;
@@ -2531,13 +3401,21 @@ auto GPUVulkan::ensureScanResources() -> bool {
   allocateSet.pSetLayouts = &scanSetLayout;
   if(vk.vkAllocateDescriptorSets(device, &allocateSet, &scanSet) != VK_SUCCESS) { scanUnsupported = true; return false; }
   VkDescriptorBufferInfo vramInfo{vramDev.buffer, 0, VK_WHOLE_SIZE};
-  auto write = made<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
-  write.dstSet = scanSet;
-  write.dstBinding = 0;
-  write.descriptorCount = 1;
-  write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-  write.pBufferInfo = &vramInfo;
-  vk.vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
+  VkDescriptorImageInfo hiInfo{nullptr, hiResImageView ? hiResImageView : placeholderView, VK_IMAGE_LAYOUT_GENERAL};
+  VkWriteDescriptorSet writes[2]{};
+  writes[0] = made<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
+  writes[0].dstSet = scanSet;
+  writes[0].dstBinding = 0;
+  writes[0].descriptorCount = 1;
+  writes[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+  writes[0].pBufferInfo = &vramInfo;
+  writes[1] = made<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
+  writes[1].dstSet = scanSet;
+  writes[1].dstBinding = 1;
+  writes[1].descriptorCount = 1;
+  writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+  writes[1].pImageInfo = &hiInfo;
+  vk.vkUpdateDescriptorSets(device, 2, writes, 0, nullptr);
 
   auto makeShader = [&](const u32* words, size_t size, VkShaderModule& module) -> bool {
     auto info = made<VkShaderModuleCreateInfo>(VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO);
@@ -2646,7 +3524,7 @@ auto GPUVulkan::ensureScanResources() -> bool {
   allocateSet.pSetLayouts = &presentSetLayout;
   if(vk.vkAllocateDescriptorSets(device, &allocateSet, &presentSet) != VK_SUCCESS) { scanUnsupported = true; return false; }
   VkDescriptorImageInfo imageInfo2{scanSampler, scanImageView, VK_IMAGE_LAYOUT_GENERAL};
-  write = made<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
+  auto write = made<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
   write.dstSet = presentSet;
   write.dstBinding = 0;
   write.descriptorCount = 1;
@@ -2712,6 +3590,152 @@ auto GPUVulkan::ensureScanResources() -> bool {
   return true;
 }
 
+auto GPUVulkan::ensureScanExtent(u32 width, u32 height) -> bool {
+  if(!scanResourcesReady || !device) return false;
+  width = std::max<u32>(1, width);
+  height = std::max<u32>(1, height);
+  if(scanImage && scanImageView && scanFramebuffer && scanStaging.mapped &&
+     scanOutWidth == width && scanOutHeight == height) return true;
+
+  //Build the replacement scan target into local handles first; only swap it in after every creation, clear and
+  //descriptor update succeeds. A transient failure leaves the previous valid target intact (and never latches
+  //scanUnsupported), so dropping back to 1x recovers cleanly.
+  VkImage newImage = VK_NULL_HANDLE;
+  VkDeviceMemory newMemory = VK_NULL_HANDLE;
+  VkImageView newView = VK_NULL_HANDLE;
+  VkFramebuffer newFramebuffer = VK_NULL_HANDLE;
+  Buffer newStaging{};
+  auto cleanupNew = [&]() -> void {
+    if(newFramebuffer) { vk.vkDestroyFramebuffer(device, newFramebuffer, nullptr); newFramebuffer = VK_NULL_HANDLE; }
+    if(newView) { vk.vkDestroyImageView(device, newView, nullptr); newView = VK_NULL_HANDLE; }
+    if(newImage) { vk.vkDestroyImage(device, newImage, nullptr); newImage = VK_NULL_HANDLE; }
+    if(newMemory) { vk.vkFreeMemory(device, newMemory, nullptr); newMemory = VK_NULL_HANDLE; }
+    if(newStaging.buffer) destroyBuffer(newStaging);
+    newStaging = {};
+  };
+  auto imageInfo = made<VkImageCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO);
+  imageInfo.imageType = VK_IMAGE_TYPE_2D;
+  imageInfo.format = VK_FORMAT_R32_UINT;
+  imageInfo.extent = {width, height, 1};
+  imageInfo.mipLevels = 1;
+  imageInfo.arrayLayers = 1;
+  imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
+  imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
+  imageInfo.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+  imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+  imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+  if(vk.vkCreateImage(device, &imageInfo, nullptr, &newImage) != VK_SUCCESS) {
+    cleanupNew();
+    return false;
+  }
+  VkMemoryRequirements requirements{};
+  vk.vkGetImageMemoryRequirements(device, newImage, &requirements);
+  u32 type = memoryType(memoryProperties, requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+  if(type == ~0u) { cleanupNew(); return false; }
+  auto allocate = made<VkMemoryAllocateInfo>(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO);
+  allocate.allocationSize = requirements.size;
+  allocate.memoryTypeIndex = type;
+  if(vk.vkAllocateMemory(device, &allocate, nullptr, &newMemory) != VK_SUCCESS ||
+     vk.vkBindImageMemory(device, newImage, newMemory, 0) != VK_SUCCESS) {
+    cleanupNew();
+    return false;
+  }
+  auto viewInfo = made<VkImageViewCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO);
+  viewInfo.image = newImage;
+  viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+  viewInfo.format = VK_FORMAT_R32_UINT;
+  viewInfo.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+  if(vk.vkCreateImageView(device, &viewInfo, nullptr, &newView) != VK_SUCCESS) {
+    cleanupNew();
+    return false;
+  }
+  VkDeviceSize stagingBytes = VramBytes + (VkDeviceSize)width * height * 4ull;
+  if(!createBuffer(stagingBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, true,
+                   newStaging)) {
+    cleanupNew();
+    return false;
+  }
+  auto framebufferInfo = made<VkFramebufferCreateInfo>(VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO);
+  framebufferInfo.renderPass = scanOutPass;
+  framebufferInfo.attachmentCount = 1;
+  framebufferInfo.pAttachments = &newView;
+  framebufferInfo.width = width;
+  framebufferInfo.height = height;
+  framebufferInfo.layers = 1;
+  if(vk.vkCreateFramebuffer(device, &framebufferInfo, nullptr, &newFramebuffer) != VK_SUCCESS) {
+    cleanupNew();
+    return false;
+  }
+  if(testFailNextScanExtent.exchange(false, std::memory_order_acq_rel)) {
+    cleanupNew();
+    return false;
+  }
+  if(!presentCommand) { cleanupNew(); return false; }
+  //Clear and put the new canvas in GENERAL layout before swapping it in.
+  vk.vkResetCommandBuffer(presentCommand, 0);
+  auto begin = made<VkCommandBufferBeginInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
+  begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+  if(vk.vkBeginCommandBuffer(presentCommand, &begin) != VK_SUCCESS) { cleanupNew(); return false; }
+  VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+    VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+    newImage, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+  vk.vkCmdPipelineBarrier(presentCommand, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                          0, nullptr, 0, nullptr, 1, &barrier);
+  VkClearColorValue clear{{0, 0, 0, 0}};
+  VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+  vk.vkCmdClearColorImage(presentCommand, newImage, VK_IMAGE_LAYOUT_GENERAL, &clear, 1, &range);
+  barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+  barrier.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT |
+                          VK_ACCESS_TRANSFER_READ_BIT;
+  vk.vkCmdPipelineBarrier(presentCommand, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                          VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                          VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+  if(vk.vkEndCommandBuffer(presentCommand) != VK_SUCCESS) { cleanupNew(); return false; }
+  vk.vkResetFences(device, 1, &presentFence);
+  auto submit = made<VkSubmitInfo>(VK_STRUCTURE_TYPE_SUBMIT_INFO);
+  submit.commandBufferCount = 1;
+  submit.pCommandBuffers = &presentCommand;
+  VkResult submitResult = vk.vkQueueSubmit(queue, 1, &submit, presentFence);
+  if(submitResult != VK_SUCCESS) {
+    cleanupNew();
+    if(submitResult == VK_ERROR_DEVICE_LOST) failDevice(true, "the Vulkan device was lost: the software renderer draws from now on");
+    return false;
+  }
+  VkResult waitResult = vk.vkWaitForFences(device, 1, &presentFence, VK_TRUE, 5000000000ull);
+  if(waitResult != VK_SUCCESS) {
+    cleanupNew();
+    if(waitResult == VK_ERROR_DEVICE_LOST) failDevice(true, "the Vulkan device was lost: the software renderer draws from now on");
+    return false;
+  }
+  vk.vkResetFences(device, 1, &presentFence);
+  //Descriptor update first, then destroy the old target and swap the new handles in.
+  if(presentSet && presentSetLayout && scanSampler) {
+    VkDescriptorImageInfo info{scanSampler, newView, VK_IMAGE_LAYOUT_GENERAL};
+    auto write = made<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
+    write.dstSet = presentSet;
+    write.dstBinding = 0;
+    write.descriptorCount = 1;
+    write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    write.pImageInfo = &info;
+    vk.vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
+  }
+  if(scanFramebuffer) { vk.vkDestroyFramebuffer(device, scanFramebuffer, nullptr); scanFramebuffer = VK_NULL_HANDLE; }
+  if(scanImageView) { vk.vkDestroyImageView(device, scanImageView, nullptr); scanImageView = VK_NULL_HANDLE; }
+  if(scanImage) { vk.vkDestroyImage(device, scanImage, nullptr); scanImage = VK_NULL_HANDLE; }
+  if(scanImageMemory) { vk.vkFreeMemory(device, scanImageMemory, nullptr); scanImageMemory = VK_NULL_HANDLE; }
+  if(scanStaging.buffer) destroyBuffer(scanStaging);
+  scanImage = newImage;
+  scanImageMemory = newMemory;
+  scanImageView = newView;
+  scanFramebuffer = newFramebuffer;
+  scanStaging = newStaging;
+  newStaging = {};
+  scanOutWidth = width;
+  scanOutHeight = height;
+  return true;
+}
+
 auto GPUVulkan::uploadDirtyVramToDeviceLocked(VkCommandBuffer command, VkDeviceSize& stagingBytes) -> bool {
   constexpr VkDeviceSize VramBytes = 1024u * 512u * 4u;
   std::vector<std::pair<u32, u32>> runs;
@@ -2770,13 +3794,24 @@ auto GPUVulkan::encodeScanPass(VkCommandBuffer command, const ScanParams& params
   push.activeX2 = params.activeX2;
   push.activeY1 = params.activeY1;
   push.activeY2 = params.activeY2;
+  push.hiScale = params.hiScale > 1 ? params.hiScale : 1;
+  push.hiOutWidth = params.hiScale > 1 ? params.hiOutWidth : 0;
+  push.hiOutHeight = params.hiScale > 1 ? params.hiOutHeight : 0;
+  push.viewX1 = params.viewX1;
+  push.viewX2 = params.viewX2;
+  push.viewY1 = params.viewY1;
+  push.viewY2 = params.viewY2;
+  for(u32 index = 0; index < 4; index++) {
+    push.tileBits[index * 2 + 0] = (u32)(hiResOwned[index] & 0xffffffffull);
+    push.tileBits[index * 2 + 1] = (u32)(hiResOwned[index] >> 32);
+  }
   auto passInfo = made<VkRenderPassBeginInfo>(VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO);
   passInfo.renderPass = scanOutPass;
   passInfo.framebuffer = scanFramebuffer;
-  passInfo.renderArea = {{0, 0}, {2812, 576}};
+  passInfo.renderArea = {{0, 0}, {scanOutWidth, scanOutHeight}};
   vk.vkCmdBeginRenderPass(command, &passInfo, VK_SUBPASS_CONTENTS_INLINE);
-  VkViewport viewport{0.0f, 0.0f, 2812.0f, 576.0f, 0.0f, 1.0f};
-  VkRect2D scissor{{0, 0}, {2812, 576}};
+  VkViewport viewport{0.0f, 0.0f, (f32)scanOutWidth, (f32)scanOutHeight, 0.0f, 1.0f};
+  VkRect2D scissor{{0, 0}, {scanOutWidth, scanOutHeight}};
   vk.vkCmdSetViewport(command, 0, 1, &viewport);
   vk.vkCmdSetScissor(command, 0, 1, &scissor);
   vk.vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, scanPipeline);
@@ -2794,8 +3829,11 @@ auto GPUVulkan::renderScanOffscreen(const ScanParams& params) -> bool {
   if(presentFenceInFlight) {
     VkResult result = vk.vkWaitForFences(device, 1, &presentFence, VK_TRUE, 5000000000ull);
     presentFenceInFlight = false;
-    if(result != VK_SUCCESS) { lost.store(true); return false; }
+    if(result != VK_SUCCESS) { failDevice(true); return false; }
   }
+  u32 wantWidth = params.hiScale > 1 ? params.hiOutWidth : 2812;
+  u32 wantHeight = params.hiScale > 1 ? params.hiOutHeight : 576;
+  if(!ensureScanExtent(wantWidth, wantHeight)) return false;
   vk.vkResetCommandBuffer(presentCommand, 0);
   auto begin = made<VkCommandBufferBeginInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
   begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -2832,19 +3870,20 @@ auto GPUVulkan::renderScanOffscreen(const ScanParams& params) -> bool {
   VkBufferImageCopy copy{};
   copy.bufferOffset = VramBytes;
   copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-  copy.imageExtent = {2812, 576, 1};
+  copy.imageExtent = {scanOutWidth, scanOutHeight, 1};
   vk.vkCmdCopyImageToBuffer(presentCommand, scanImage, VK_IMAGE_LAYOUT_GENERAL, scanStaging.buffer, 1, &copy);
   vk.vkEndCommandBuffer(presentCommand);
   vk.vkResetFences(device, 1, &presentFence);
   auto submit = made<VkSubmitInfo>(VK_STRUCTURE_TYPE_SUBMIT_INFO);
   submit.commandBufferCount = 1;
   submit.pCommandBuffers = &presentCommand;
-  if(vk.vkQueueSubmit(queue, 1, &submit, presentFence) != VK_SUCCESS) { lost.store(true); return false; }
+  if(vk.vkQueueSubmit(queue, 1, &submit, presentFence) != VK_SUCCESS) { failDevice(true); return false; }
   VkResult result = vk.vkWaitForFences(device, 1, &presentFence, VK_TRUE, 5000000000ull);
-  if(result != VK_SUCCESS) { lost.store(true); return false; }
+  if(result != VK_SUCCESS) { failDevice(true); return false; }
   vk.vkResetFences(device, 1, &presentFence);
-  invalidateBuffer(scanStaging, VramBytes, 2812ull * 576ull * 4ull);
+  invalidateBuffer(scanStaging, VramBytes, (VkDeviceSize)scanOutWidth * scanOutHeight * 4ull);
   lastScanParams = params;
+  lastShotValid.store(false, std::memory_order_release);
   return true;
 }
 
@@ -2855,7 +3894,13 @@ auto GPUVulkan::clearScanImage(u32 rawColor) -> bool {
   if(presentFenceInFlight) {
     VkResult waitResult = vk.vkWaitForFences(device, 1, &presentFence, VK_TRUE, 5000000000ull);
     presentFenceInFlight = false;
-    if(waitResult != VK_SUCCESS) { lost.store(true); return false; }
+    if(waitResult != VK_SUCCESS) { failDevice(true); return false; }
+  }
+  {
+    auto params = buildScanParams();
+    u32 wantWidth = params.hiScale > 1 ? params.hiOutWidth : 2812;
+    u32 wantHeight = params.hiScale > 1 ? params.hiOutHeight : 576;
+    if(!ensureScanExtent(wantWidth, wantHeight)) return false;
   }
   vk.vkResetCommandBuffer(presentCommand, 0);
   auto begin = made<VkCommandBufferBeginInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
@@ -2878,9 +3923,9 @@ auto GPUVulkan::clearScanImage(u32 rawColor) -> bool {
   auto submit = made<VkSubmitInfo>(VK_STRUCTURE_TYPE_SUBMIT_INFO);
   submit.commandBufferCount = 1;
   submit.pCommandBuffers = &presentCommand;
-  if(vk.vkQueueSubmit(queue, 1, &submit, presentFence) != VK_SUCCESS) { lost.store(true); return false; }
+  if(vk.vkQueueSubmit(queue, 1, &submit, presentFence) != VK_SUCCESS) { failDevice(true); return false; }
   VkResult result = vk.vkWaitForFences(device, 1, &presentFence, VK_TRUE, 5000000000ull);
-  if(result != VK_SUCCESS) { lost.store(true); return false; }
+  if(result != VK_SUCCESS) { failDevice(true); return false; }
   vk.vkResetFences(device, 1, &presentFence);
   return true;
 }
@@ -2889,7 +3934,7 @@ auto GPUVulkan::readScanPixels(std::vector<u32>& pixels) -> bool {
   std::lock_guard lock(backendMutex);
   if(!scanResourcesReady || !scanStaging.mapped) return false;
   const u32* source = (const u32*)(scanStaging.mapped + VramBytes);
-  pixels.assign(source, source + 2812u * 576u);
+  pixels.assign(source, source + (size_t)scanOutWidth * scanOutHeight);
   return true;
 }
 
@@ -2932,6 +3977,17 @@ auto GPUVulkan::buildScanParams() -> ScanParams {
   p.viewHeight = (viewY2 - viewY1) * 2;
   p.viewportX = viewX1 - p.activeX1;
   p.viewportY = (viewY1 - p.activeY1) * 2;
+  p.hiScale = (internalScale > 1 && hiResImage != VK_NULL_HANDLE) ? internalScale : 1;
+  if(p.hiScale > 1) {
+    u32 divider = p.divider ? p.divider : 1;
+    double outW = (double)(p.viewX2 - p.viewX1) * p.hiScale / divider;
+    p.hiOutWidth = std::max<u32>(1, (u32)std::llround(outW));
+    u32 lines = p.viewY2 > p.viewY1 ? p.viewY2 - p.viewY1 : 0;
+    p.hiOutHeight = std::max<u32>(1, lines * p.hiScale * (p.interlace ? 2u : 1u));
+  } else {
+    p.hiOutWidth = 0;
+    p.hiOutHeight = 0;
+  }
   return p;
 }
 
@@ -2962,11 +4018,11 @@ auto GPUVulkan::makeSurface() -> bool {
 auto GPUVulkan::destroySwapchain() -> void {
   if(!device) return;
   if(presentFenceInFlight) {
-    vk.vkWaitForFences(device, 1, &presentFence, VK_TRUE, 2000000000ull);
+    if(!lost.load()) vk.vkWaitForFences(device, 1, &presentFence, VK_TRUE, 2000000000ull);
     presentFenceInFlight = false;
   }
   if(!swapImages.empty() || swapchain) {
-    vk.vkDeviceWaitIdle(device);
+    if(!lost.load() && vk.vkDeviceWaitIdle) vk.vkDeviceWaitIdle(device);
     for(auto& image : swapImages) {
       if(image.rendered) vk.vkDestroySemaphore(device, image.rendered, nullptr);
       if(image.framebuffer) vk.vkDestroyFramebuffer(device, image.framebuffer, nullptr);
@@ -2975,6 +4031,13 @@ auto GPUVulkan::destroySwapchain() -> void {
     swapImages.clear();
     if(swapchain) vk.vkDestroySwapchainKHR(device, swapchain, nullptr);
     swapchain = VK_NULL_HANDLE;
+  }
+  if(!retiredAcquireSemaphores.empty()) {
+    if(!lost.load() && vk.vkDeviceWaitIdle) vk.vkDeviceWaitIdle(device);
+    for(auto semaphore : retiredAcquireSemaphores) {
+      if(semaphore) vk.vkDestroySemaphore(device, semaphore, nullptr);
+    }
+    retiredAcquireSemaphores.clear();
   }
   swapImageCount = 0;
   presentingActive.store(false, std::memory_order_release);
@@ -3253,9 +4316,7 @@ auto GPUVulkan::acquireImage(u32& image) -> bool {
     if(result == VK_ERROR_OUT_OF_DATE_KHR) { destroySwapchain(); continue; }
     if(result == VK_ERROR_SURFACE_LOST_KHR) { destroySurface(); continue; }
     if(result == VK_ERROR_DEVICE_LOST) {
-      lost.store(true, std::memory_order_release);
-      failed.store(true, std::memory_order_release);
-      presentingActive.store(false, std::memory_order_release);
+      failDevice(true, "the Vulkan device was lost: the software renderer draws from now on");
       return false;
     }
     return false;
@@ -3275,11 +4336,14 @@ auto GPUVulkan::presentScan(const ScanParams& params) -> bool {
     VkResult result = vk.vkWaitForFences(device, 1, &presentFence, VK_TRUE, 5000000000ull);
     presentFenceInFlight = false;
     if(result != VK_SUCCESS) {
-      lost.store(true, std::memory_order_release);
-      failed.store(true, std::memory_order_release);
-      presentingActive.store(false, std::memory_order_release);
+      failDevice(true, "the Vulkan device was lost: the software renderer draws from now on");
       return false;
     }
+  }
+  {
+    u32 wantWidth = params.hiScale > 1 ? params.hiOutWidth : 2812;
+    u32 wantHeight = params.hiScale > 1 ? params.hiOutHeight : 576;
+    if(!ensureScanExtent(wantWidth, wantHeight)) { presentingActive.store(false, std::memory_order_release); return false; }
   }
   u32 imageIndex = 0;
   if(!acquireImage(imageIndex)) {
@@ -3353,10 +4417,19 @@ auto GPUVulkan::presentScan(const ScanParams& params) -> bool {
   vk.vkCmdBindDescriptorSets(presentCommand, VK_PIPELINE_BIND_POINT_GRAPHICS, presentLayout, 0, 1, &presentSet, 0,
                              nullptr);
   GPUPresentPush push{};
-  push.srcX = params.viewX1 - params.activeX1;
-  push.srcY = (params.viewY1 - params.activeY1) * 2;
-  push.srcWidth = params.viewX2 - params.viewX1;
-  push.srcHeight = (params.viewY2 - params.viewY1) * 2;
+  if(params.hiScale > 1) {
+    push.srcX = 0;
+    push.srcY = 0;
+    push.srcWidth = scanOutWidth;
+    push.srcHeight = scanOutHeight;
+    push.stretch = 1;
+  } else {
+    push.srcX = params.viewX1 - params.activeX1;
+    push.srcY = (params.viewY1 - params.activeY1) * 2;
+    push.srcWidth = params.viewX2 - params.viewX1;
+    push.srcHeight = (params.viewY2 - params.viewY1) * 2;
+    push.stretch = 0;
+  }
   push.extentWidth = swapExtent.width;
   push.extentHeight = swapExtent.height;
   vk.vkCmdPushConstants(presentCommand, presentLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(GPUPresentPush),
@@ -3386,8 +4459,7 @@ auto GPUVulkan::presentScan(const ScanParams& params) -> bool {
   submit.pSignalSemaphores = signalSemaphores;
   vk.vkResetFences(device, 1, &presentFence);
   if(vk.vkQueueSubmit(queue, 1, &submit, presentFence) != VK_SUCCESS) {
-    lost.store(true, std::memory_order_release);
-    failed.store(true, std::memory_order_release);
+    failDevice(true, "the Vulkan queue rejected a present");
     return abortPresent();
   }
   presentFenceInFlight = true;
@@ -3399,9 +4471,7 @@ auto GPUVulkan::presentScan(const ScanParams& params) -> bool {
   presentInfo.pImageIndices = &imageIndex;
   VkResult presentResult = vk.vkQueuePresentKHR(queue, &presentInfo);
   if(presentResult == VK_ERROR_DEVICE_LOST) {
-    lost.store(true, std::memory_order_release);
-    failed.store(true, std::memory_order_release);
-    presentingActive.store(false, std::memory_order_release);
+    failDevice(true, "the Vulkan device was lost: the software renderer draws from now on");
     return false;
   }
   if(presentResult == VK_ERROR_SURFACE_LOST_KHR) {

@@ -9,7 +9,7 @@
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 OUT=$HERE/shaders.hpp
-ALL="draw.vert draw.frag cache.vert cache.frag scan.vert scan.frag present.vert present.frag compile.sh"
+ALL="draw.vert draw.frag hires.vert hires.frag prepare.vert prepare.frag cache.vert cache.frag scan.vert scan.frag present.vert present.frag compile.sh"
 
 sha256() {
   if command -v sha256sum > /dev/null; then sha256sum | cut -d' ' -f1; else shasum -a 256 | cut -d' ' -f1; fi
@@ -20,10 +20,10 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/ps1-shaders.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 
 compileAll() {
-  for stage in draw.vert draw.frag cache.vert cache.frag scan.vert scan.frag present.vert present.frag; do
+  for stage in draw.vert draw.frag hires.vert hires.frag prepare.vert prepare.frag cache.vert cache.frag scan.vert scan.frag present.vert present.frag; do
     { echo '#version 450'; cat "$HERE/$stage"; } > "$work/$stage"
   done
-  for stage in draw.vert draw.frag cache.vert cache.frag scan.vert scan.frag present.vert present.frag; do
+  for stage in draw.vert draw.frag hires.vert hires.frag prepare.vert prepare.frag cache.vert cache.frag scan.vert scan.frag present.vert present.frag; do
     glslangValidator -V --target-env vulkan1.0 -o "$work/$stage.spv" "$work/$stage" > "$work/log" 2>&1 ||
       { cat "$work/log"; exit 1; }
   done
@@ -44,6 +44,14 @@ header() {
   echo "static const u32 drawVertexSPIRV[] = {"; words "$work/draw.vert.spv"; echo "};"
   echo
   echo "static const u32 drawFragmentSPIRV[] = {"; words "$work/draw.frag.spv"; echo "};"
+  echo
+  echo "static const u32 hiresVertexSPIRV[] = {"; words "$work/hires.vert.spv"; echo "};"
+  echo
+  echo "static const u32 hiresFragmentSPIRV[] = {"; words "$work/hires.frag.spv"; echo "};"
+  echo
+  echo "static const u32 prepareVertexSPIRV[] = {"; words "$work/prepare.vert.spv"; echo "};"
+  echo
+  echo "static const u32 prepareFragmentSPIRV[] = {"; words "$work/prepare.frag.spv"; echo "};"
   echo
   echo "static const u32 cacheVertexSPIRV[] = {"; words "$work/cache.vert.spv"; echo "};"
   echo

@@ -44,6 +44,10 @@ object PhobosCore {
     external fun setPs1Recompiler(enabled: Boolean)
     /** PlayStation Run-Ahead: 0 off, 1 or 2 look-ahead frames. Applies at the next frame. */
     external fun setPs1RunAhead(frames: Int)
+    /** PlayStation renderer ("Software" or "Vulkan"). Applies live at the next frame boundary. */
+    external fun setPs1Renderer(renderer: String)
+    /** PlayStation Vulkan internal resolution: 1 (Native) through 4. Applies live at the next frame boundary. */
+    external fun setPs1InternalResolution(scale: Int)
     external fun setCustomDriverPath(path: String)
     external fun setPs1AnalogMode(enabled: Boolean)
     /** PS1 DualShock controller feel: sensitivity 100..150%, deadzone 0..30%, stick in digital mode. */

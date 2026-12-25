@@ -68,7 +68,8 @@ Device-side tooling:
   more) and `.failcheck`, read as a game starts (`docs/psp-core.md` records them).
 - **PS1/Android:** `debug.phobos.ps1.recompiler`, `.stats`, `.gpustats`, `.sync_video`,
   `.runahead`, `.analog_sensitivity`, `.analog_deadzone`, `.analog_in_digital`,
-  `.hybrid_wait_us`, `.input_latency_log`, and `debug.phobos.display.prefer_high_refresh`
+  `.hybrid_wait_us`, `.input_latency_log`, `.renderer` (`vulkan|software`),
+  `.internal_resolution` (`1|2|3|4`), and `debug.phobos.display.prefer_high_refresh`
   (documented in `docs/handoff.md`); `PS1 Loop Stats:`/`PS1 JIT Stats:`/`PS1 InputLatency:`
   lines and `dumpsys SurfaceFlinger --latency` for present timing.
 
@@ -588,11 +589,88 @@ input→present median 15.6/10.6 ms RA0/1, PS1-only pause menu verified).
   pause menu showed 133%/0%/analog-in-digital, non-PS1 pause menu full scroll zero PS1 token
   leakage; 0 crashes/ANRs, 15/15 PS1 + 5/5 GB states hash-identical, properties cleared.
 
+### 2026-12-25 Task 64 Tier 2 Phase 2b: 2x–4x dual-resolution Vulkan PS1 GPU and PS1-only UI
+
+Branch `feat/ps1-gpu-vulkan` (base `37bab9bb04404e0606858deeb914abb73e21a947`; uncommitted for
+independent review). Defaults remain **Software / 1x** pending RP6 Adreno validation (RP6 on its
+secure lockscreen; untouched).
+
+- **Dual-resolution architecture (`ares/ps1/gpu/vulkan.cpp`, `renderer.cpp`,
+  `shaders/{hires,prepare}.{vert,frag}`, `scan.frag`, `present.frag`):** canonical 1× 1024×512
+  `u32` VRAM remains authoritative for CPU readback, texture/CLUT fetches, 24bpp/FMV scanout and
+  save-state bytes; at `scale == 1` no hi-res target is allocated and all 63 baseline goldens
+  match byte-for-byte. For `scale ∈ {2,3,4}`, a device-local `R32_UINT` `(1024*N)×(512*N)`
+  storage-image target (32 MiB at 4×) plus an 8 MiB `R8_UNORM` dummy attachment is allocated and
+  checked against `maxImageDimension2D`, `maxFramebufferWidth/Height`, `maxViewportDimensions`
+  and `R32_UINT` storage/transfer support; limits clamp 1–4 and allocation failure falls back to
+  1× with a notice. A 256-bit 64×32-pixel tile ownership map tracks hi-res-owned VRAM; newly
+  claimed tiles are prepared by a nearest-upscale pass from canonical VRAM before the N× draw.
+  Triangles/quads/lines/rectangles re-rasterize at true N× resolution with 16.16 fixed-point
+  Gouraud/texture gradients, nearest PS1 texel/CLUT sampling, texture windows/error mask,
+  source-aligned dither, all four semi-transparency modes and mask bits against the N×
+  destination, while the original 1× span pass still updates canonical VRAM exactly. CPU A0h/DMA
+  uploads, `fillRect` (02h) and `copyRect` (80h) wrap-aware invalidate touched tiles; save-state
+  restore, software fallback and Run-Ahead suspension clear ownership. 15bpp scanout at N>1
+  renders a view-only N× image (e.g. 640×448 at 2×, 1280×896 at 4× for 320×224) compositing owned
+  tiles from the N× target with canonical 1× VRAM elsewhere; 24bpp always reads canonical VRAM.
+  Dynamic scan extent/staging and `shot()` return clean RGBA frames at every scale.
+- **R2 review fixes:** every lost/failed path now calls `failDevice()` (surface/swapchain
+  teardown safe on a lost device, hi-res target freed) and suspend paths disconnect the surface
+  unconditionally; `ensureScanExtent()` reallocates transactionally into local handles (old valid
+  canvas kept on failure, no permanent `scanUnsupported` latch); `maxInternalScale` accounts for
+  PAL 480i `576*N` rows and `R32_UINT` transfer-src; the hi-res target is freed while Software or
+  Run-Ahead > 0 is active and restored from `desiredScale` on return; ADB override values publish
+  before their release flags; dead shader/descriptor alias code removed; `EmulationMenu` reuses
+  `showPs1VideoSettings()`. Regression tests cover PAL limit clamps, 4×↔Software and Run-Ahead
+  target release/restore and injected transactional scan-extent failure recovery.
+- **Live switching and Android window handoff:** `option("Internal Resolution")` /
+  `PlayStation::setInternalResolution` clamps 1–4 and drains/recreates the N× target preserving
+  canonical VRAM; `vulkanSuspendForSoftware()` syncs VRAM back to CPU and destroys the
+  `VkSwapchainKHR`/`VkSurfaceKHR` (device idle) before Software can lock the shared
+  `ANativeWindow`; `vulkanResumeForRenderer()` respects the Run-Ahead > 0 Software gate,
+  re-uploads canonical VRAM and reconnects the retained window. `PhobosRunner` applies live
+  renderer/resolution updates at frame boundaries under `runMutex`+`windowMutex`, resets CPU host
+  geometry on handoff (`PhobosHost::forgetWindowGeometry`), always supplies the PS1 host Vulkan
+  loader, and honors `debug.phobos.ps1.renderer` / `.internal_resolution` overrides until unload.
+  The `drain retiredAcquireSemaphores` cleanup now also runs inside `destroySwapchain()` after
+  device idle.
+- **PS1-only UI/settings:** `ps1_renderer` (`"Software"` default / `"Vulkan"`) and
+  `ps1_internal_resolution` (1 default–4, clamped) in `SettingsStore`/`MainViewModel`/`PhobosCore`/
+  `PhobosJNI`/`PhobosRunner`, with `util/Ps1Video.kt` helpers. Renderer and Internal Resolution
+  rows sit strictly inside the PlayStation-only pause-menu block; Internal Resolution is disabled
+  with a Vulkan-only explanation when Software is selected, and Run-Ahead notes it uses Software.
+- **Verification:** `ps1-gpu` Software 5,310/5,310; Vulkan **6,695/6,695** (63/63 goldens
+  byte-exact at 1×; new tests: canonical parity at 2×/3×/4×, 4× diagonal subpixel edge proof,
+  dual-res upload + hi-res overlay + A0h invalidation, fill/copy tile handling, textured/semi/
+  mask hi-res output, 24bpp canonical scanout, `shot()` at 2×, live 1×→2×→4×→1× and
+  Software↔Vulkan switching, clamping, Run-Ahead gate, save-state wire/restore ownership).
+  **Khronos validation layer** (`VK_LAYER_PATH` from host Android SDK emulator,
+  `VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation`): **0 validation errors** across the full
+  `ps1-gpu --vulkan` run (6,695 checks). `.github/scripts/check-ps1-shaders.sh`: glslang 16.7.0, 12/12 SPIR-V
+  modules valid for Vulkan 1.0 (source hash, byte-for-byte recompile, `spirv-val`).
+  `ps1-runahead` **238/238** Software and Vulkan, and 238/238 at `PHOBOS_PS1_GPU_SCALE=2`/`=4`,
+  exact `4,421,117` B captured / `4,421,658` B full state; `ps1-recompiler` 162/162;
+  `ps1-controller` 95/95; desktop `ctest` 13 (12 passed + `sgb-owner-files` skipped).
+  **Clang 23.1.7 ASan+UBSan** (`-O1 -g -fsanitize=address,undefined -fno-sanitize=function
+  -fno-sanitize-recover=undefined -fno-omit-frame-pointer -mllvm -asan-stack=0`): `ps1-gpu`
+  Software 5,310/5,310 and Vulkan 6,695/6,695, `ps1-runahead` 238/238 (Software, Vulkan 1× and
+  4×), `ps1-controller` 95/95 — zero ASan/UBSan findings; LSan only the pre-existing 12×128 KiB
+  `MemoryCard` `Writable` leak and RADV driver allocations (2×128 B `ps1-gpu`, 6×128 B
+  `ps1-runahead`, no Phobos frame); ASan build dir removed immediately. **Android:** both JVM
+  suites each **112 suites / 864 tests / 0 failures / 0 errors / 0 skipped**; release APK
+  `app-modern-release.apk` 41,522,097 bytes, SHA-256
+  `1c58b3ddac67cc2cc23fe63bde85d8013ae3a81760c681c931928ca8eba1428f`, versionCode `216407`,
+  versionName `2.4.0-696-g37bab9bb0`, embedded `lib/arm64-v8a/libphobos_android.so` 21,659,168
+  bytes SHA-256 `2d37b778667765339b0e226524fa1c2d836db729cf9972e12b7185731b03fddb` GNU Build ID
+  `60b2b251931fcf7e01fc375d3d1df318e7e6a51f` (no Gradle daemon left). **Limits:** no device FPS/
+  thermal/visual claim yet; RP6 Adreno validation of Vulkan 1×–4× and live switching awaits user
+  unlock; accurate per-dot scanout stays CPU.
+
 ### 2026-12-25 Task 64 Tier 2 Phase 2a: opt-in 1x byte-exact Vulkan PS1 GPU and direct Android swapchain
 
 Branch `feat/ps1-gpu-vulkan` (base `0df5e2214`; uncommitted for independent review, R2 fixes).
-Default renderer remains **Software** until Phase 2b UI and RP6 Adreno validation (RP6 on secure
-lockscreen; untouched).
+Default renderer remains **Software** until RP6 Adreno validation (Phase 2b landed above; RP6 on
+secure lockscreen; untouched).
 
 - **Backend (`ares/ps1/gpu/vulkan.cpp`):** isolated `ares::PlayStation::GPUVulkan` with its own
   `VK_NO_PROTOTYPES` dynamic loader/instance/device/queue (no volk/parallel-RDP/PSP collisions).
@@ -678,8 +756,8 @@ lockscreen; untouched).
   bytes, SHA-256 `5f3ffa14516e47e8c0dc59eb9266bfdb44e7f3c697d527159d4fc129549797f2`, GNU Build
   ID `1e3d7b59ff085d64c695d5157568a43fba4a6041`; no Gradle daemon left.
 - **Limits:** 1× exact only (no upscaling/enhanced shader yet), accurate per-dot scanout stays
-  CPU, default Software; RP6 Adreno 740 visual/FPS/latency validation awaits user unlock, then
-  Phase 2b (1x–4x dual-resolution scaling + PS1-only UI/settings).
+  CPU, default Software; RP6 Adreno 740 visual/FPS/latency validation awaits user unlock;
+  Phase 2b (1x–4x dual-resolution scaling + PS1-only UI/settings) landed in the entry above.
 
 ### 2026-12-24 Task 64: PS1 GPU Tier 1a and Tier 1b
 

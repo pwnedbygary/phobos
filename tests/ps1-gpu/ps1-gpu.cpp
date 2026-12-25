@@ -3951,6 +3951,487 @@ auto testVulkanDeviceLostFallback() -> void {
   CHECK(!gpu.rendererVulkanActive(), "backend stays on Software after device loss");
 }
 
+
+//---------------------------------------------------------------------------------------------------------------
+//Phase 2b: 2x-4x dual-resolution upscaling, tile ownership, compositing and live switching.
+
+auto setPs1Scale(u32 scale) -> void {
+  ares::PlayStation::option("Internal Resolution", nall::string{scale});
+}
+
+auto canonicalDigest() -> u64 {
+  gpu.vramSyncToHostIfDirty();
+  Digest digest;
+  digest.addVram();
+  digest.addU32((u32)gpu.io.pcounter);
+  digest.addU32(gpu.readGP1());
+  digest.addU32(gpu.renderer.textureCycles);
+  digest.addU32(gpu.renderer.textureBlendPixels);
+  return digest.value;
+}
+
+auto hiScanoutSetup(u32 hres, bool depth24, bool disabled = false) -> void {
+  scanoutGpuSetup(hres, false, false, depth24, false, disabled, 0);
+  clearScreen(0);
+  CHECK(gpu.vulkanClearScanout(0), "hi scanout clear");
+}
+
+auto renderHiScanout() -> std::vector<u32> {
+  CHECK(gpu.vulkanRenderScanoutOffscreen(), "hi scanout render");
+  std::vector<u32> pixels;
+  CHECK(gpu.vulkanReadScanoutPixels(pixels), "hi scanout read");
+  return pixels;
+}
+
+auto testVulkanHiResCanonicalExactness() -> void {
+  CHECK(gpu.rendererVulkanActive(), "hi-res canonical test on Vulkan");
+  //Canonical 1x VRAM and simulation counters stay byte-identical to Software at 2x/3x/4x.
+  for(u32 scale : {2u, 3u, 4u}) {
+    setPs1Scale(scale);
+    for(u32 kind = 0; kind < 5; kind++) {
+      u64 sw = runFeatureMode(false, kind);
+      setRenderer(true);
+      setPs1Scale(scale);
+      resetGpu();
+      featureScenario(kind);
+      u64 vk = featureHash();
+      CHECK(gpu.vulkanInternalScale() == scale, "scale %u effective", scale);
+      CHECK(vk == sw, "canonical parity at %ux kind %u: 0x%016llx != 0x%016llx", scale, kind,
+            (unsigned long long)vk, (unsigned long long)sw);
+    }
+  }
+  //Save-state wire format parity at 2x/4x and ownership cleared on restore.
+  for(u32 scale : {2u, 4u}) {
+    setRenderer(false);
+    setPs1Scale(1);
+    resetGpu();
+    buildCrossScenario();
+    serializer software;
+    gpu.serialize(software);
+    setRenderer(true);
+    setPs1Scale(scale);
+    resetGpu();
+    buildCrossScenario();
+    CHECK(gpu.vulkanHiResOwnedAny(), "scale %u drew into high-resolution tiles", scale);
+    serializer vulkan;
+    gpu.serialize(vulkan);
+    CHECK(vulkan.size() == software.size(), "scale %u save-state size %u == %u", scale,
+          (u32)vulkan.size(), (u32)software.size());
+    bool same = vulkan.size() == software.size() &&
+      std::memcmp(vulkan.data(), software.data(), software.size()) == 0;
+    CHECK(same, "scale %u save-state wire identical to Software", scale);
+    restoreGpuState(vulkan);
+    CHECK(!gpu.vulkanHiResOwnedAny(), "scale %u restore clears high-resolution tile ownership", scale);
+  }
+  setPs1Scale(1);
+}
+
+auto testVulkanHiResCrispEdges() -> void {
+  for(u32 scale : {2u, 3u, 4u}) {
+    setRenderer(true);
+    setPs1Scale(scale);
+    resetGpu();
+    clearVram(0);
+    setDrawArea(0, 0, 1023, 511);
+    setDrawOffset(0, 0);
+    setMaskBits(false, false);
+    setDrawMode(0, 0, false);
+    //Large diagonal triangle: right edge x == y at 1x; N-times rasterization must resolve steps inside 1x pixels.
+    submitWords({0x20000000u | colorWord(0xf8, 0xf8, 0xf8), xyWord(10, 10), xyWord(10, 210), xyWord(210, 210)});
+    pumpIdle();
+    CHECK(gpu.vulkanInternalScale() == scale, "crisp edge test at %ux", scale);
+    std::vector<u32> hi;
+    CHECK(gpu.vulkanReadHiResPixels(hi), "read %ux target", scale);
+    u32 tw = 1024 * scale, th = 512 * scale;
+    CHECK(hi.size() == (size_t)tw * th, "%ux target size", scale);
+    if(hi.size() == (size_t)tw * th) {
+      s32 maxHx = (s32)(260 * scale);
+      auto edgeAt = [&](int hy) -> int {
+        for(int hx = maxHx; hx >= 0; hx--) {
+          if((hi[(size_t)hy * tw + hx] & 0x7fff) != 0) return hx;
+        }
+        return -1;
+      };
+      u32 changes = 0, total = 0;
+      s32 previous = -1;
+      for(int hy = 60 * (int)scale; hy < 160 * (int)scale; hy++) {
+        s32 edge = edgeAt(hy);
+        CHECK(edge >= 0, "%ux triangle edge found row %d", scale, hy);
+        if(previous >= 0) {
+          total++;
+          if(edge != previous) changes++;
+        }
+        previous = edge;
+      }
+      //A nearest-upscaled 1x staircase would change only once per N hi-res rows (1/N); true N-times
+      //slope-1 geometry changes nearly every hi-res row.
+      CHECK(total > 0 && changes * 100 >= total * 80, "%ux diagonal edge resolves subpixel steps (%u/%u changes)",
+            scale, changes, total);
+      u32 inside = (u32)(100 * scale + scale / 2);
+      CHECK((hi[(size_t)(inside) * tw + (u32)(40 * scale + scale / 2)] & 0x7fff) != 0,
+            "%ux triangle interior lit", scale);
+      CHECK((hi[(size_t)(inside) * tw + (u32)(200 * scale)] & 0x7fff) == 0,
+            "%ux triangle exterior dark", scale);
+    }
+  }
+  //Canonical 1x remains software-identical at 4x.
+  setRenderer(false); setPs1Scale(1); resetGpu();
+  clearVram(0); setDrawArea(0,0,1023,511); setDrawOffset(0,0); setMaskBits(false,false); setDrawMode(0,0,false);
+  submitWords({0x20000000u | colorWord(0xf8, 0xf8, 0xf8), xyWord(10, 10), xyWord(10, 210), xyWord(210, 210)});
+  pumpIdle();
+  u64 sw = canonicalDigest();
+  setRenderer(true); setPs1Scale(4); resetGpu();
+  clearVram(0); setDrawArea(0,0,1023,511); setDrawOffset(0,0); setMaskBits(false,false); setDrawMode(0,0,false);
+  submitWords({0x20000000u | colorWord(0xf8, 0xf8, 0xf8), xyWord(10, 10), xyWord(10, 210), xyWord(210, 210)});
+  pumpIdle();
+  u64 vk = canonicalDigest();
+  CHECK(vk == sw, "4x canonical triangle VRAM matches Software (0x%016llx != 0x%016llx)",
+        (unsigned long long)vk, (unsigned long long)sw);
+  setPs1Scale(1);
+}
+
+struct HiScanProbe {
+  u32 outW = 0, outH = 0;
+  u32 divider = 1, startPixel = 0;
+  u32 viewX1 = 408, viewX2 = 3168, viewY1 = 24, rangeY1 = 16;
+  u32 startX = 0, startY = 0;
+  u32 scale = 1;
+
+  auto build() -> void {
+    u32 pal = gpu.io.videoMode ? 1 : 0;
+    bool over = gpu.screen->overscan();
+    viewX1 = over ? 488 : 608;
+    viewX2 = over ? (pal ? 3300 : 3288) : 3168;
+    viewY1 = over ? (pal ? 20 : 16) : (pal ? 31 : 24);
+    u32 viewY2 = over ? (pal ? 308 : 256) : (pal ? 295 : 248);
+    divider = std::max<u32>(1, gpu.dotclockDivider());
+    startPixel = gpu.io.displayRangeX1 / divider;
+    rangeY1 = gpu.io.displayRangeY1;
+    startX = gpu.io.displayStartX;
+    startY = gpu.io.displayStartY;
+    scale = std::clamp<u32>(gpu.internalScale, 1, 4);
+    outW = std::max<u32>(1, (u32)std::llround((double)(viewX2 - viewX1) * scale / divider));
+    outH = std::max<u32>(1, (viewY2 > viewY1 ? viewY2 - viewY1 : 0) * scale * (gpu.io.interlace ? 2u : 1u));
+  }
+
+  auto probe(const std::vector<u32>& scan, u32 vx, u32 vy) const -> u32 {
+    int srcIndex = int((vx - startX) & 1023);
+    double hclock = (double)(srcIndex + startPixel + 0.5) * divider;
+    int ox = (int)std::floor((hclock - viewX1) * outW / (double)(viewX2 - viewX1));
+    int rowIndex = int((vy - startY) & 511) + (rangeY1 - viewY1);
+    int oy = (int)std::floor((double)rowIndex * scale + scale * 0.5);
+    ox = std::clamp(ox, 0, (int)outW - 1);
+    oy = std::clamp(oy, 0, (int)outH - 1);
+    if(scan.size() < (size_t)outW * outH) return 0;
+    return scan[(size_t)oy * outW + ox];
+  }
+};
+
+auto testVulkanHiResUploadOverlayFillCopy() -> void {
+  setRenderer(true);
+  setPs1Scale(2);
+  //15bpp 320x240 non-compact display, 2x view output.
+  gpu.screen->setOverscan(false);
+  scanoutGpuSetup(1, false, false, false, false, false, 0);
+  gpu.screen->setOverscan(false);
+  HiScanProbe p;
+  p.build();
+  u32 outW = p.outW, outH = p.outH;
+  CHECK(outW == 640 && outH == 448, "2x 320x224 output size (%u x %u)", outW, outH);
+  //CPU upload a 1x solid block (red) at VRAM (100,100), 64x48.
+  clearVram(0);
+  std::vector<u16> red(64 * 48, to16Color(0xf8, 0x20, 0x20));
+  upload(100, 100, 64, 48, red);
+  //A 3D flat blue rectangle drawn on top over (120,110)-(32x24).
+  setDrawArea(0, 0, 1023, 511);
+  setDrawOffset(0, 0);
+  setMaskBits(false, false);
+  setDrawMode(0, 0, false);
+  submitWords({0x60000000u | colorWord(0x20, 0x40, 0xf8), xyWord(120, 110), u32(32) | (u32(24) << 16)});
+  pumpIdle();
+  CHECK(gpu.vulkanHiResOwnedAny(), "overlay draw claims high-resolution tiles");
+  auto scan = renderHiScanout();
+  CHECK(scan.size() == (size_t)outW * outH, "2x scan size");
+  auto raw15 = [](u32 raw) -> u32 { return raw & 0x7fffu; };
+  CHECK(raw15(p.probe(scan, 105, 105)) == to16Color(0xf8, 0x20, 0x20), "uploaded 1x block visible at 2x outside overlay");
+  CHECK(raw15(p.probe(scan, 130, 120)) == to16Color(0x20, 0x40, 0xf8), "hi-res overlay visible over upload");
+  //shot() returns clean RGBA screenshots at the high-resolution output size.
+  {
+    std::vector<u32> shot;
+    u32 shotW = 0, shotH = 0;
+    CHECK(gpu.vulkanShot(shot, shotW, shotH), "shot at 2x");
+    CHECK(shotW == outW && shotH == outH, "2x shot size (%u x %u)", shotW, shotH);
+    CHECK(shot.size() == (size_t)shotW * shotH, "2x shot pixel count");
+    if(shot.size() == (size_t)shotW * shotH) {
+      //Pick the pixel corresponding to the overlay probe and check RGBA channel order.
+      u32 probeRaw = p.probe(scan, 130, 120);
+      CHECK(probeRaw == ((1u << 24) | to16Color(0x20, 0x40, 0xf8)), "overlay raw screen value");
+      auto expand5 = [](u32 v) -> u32 { return (v << 3) | (v >> 2); };
+      u32 wr = expand5(0x20 >> 3), wg = expand5(0x40 >> 3), wb = expand5(0xf8 >> 3);
+      u32 wanted = 0xFF000000u | (wb << 16) | (wg << 8) | wr;
+      bool found = false;
+      for(u32 pidx : shot) if(pidx == wanted) { found = true; break; }
+      CHECK(found, "2x shot contains converted RGBA pixels");
+    }
+  }
+  //CPU A0 upload over the overlay region invalidates ownership; no stale hi-res ghost remains.
+  std::vector<u16> green(32 * 24, to16Color(0x20, 0xf8, 0x40));
+  upload(120, 110, 32, 24, green);
+  auto scan2 = renderHiScanout();
+  CHECK(raw15(p.probe(scan2, 130, 120)) == to16Color(0x20, 0xf8, 0x40), "A0 upload replaces hi-res overlay without ghost");
+  //Redraw overlay, then fill 02h clears it and invalidates hi-res ownership.
+  submitWords({0x60000000u | colorWord(0x20, 0x40, 0xf8), xyWord(120, 110), u32(32) | (u32(24) << 16)});
+  pumpIdle();
+  auto scanOverlay = renderHiScanout();
+  CHECK(raw15(p.probe(scanOverlay, 130, 120)) == to16Color(0x20, 0x40, 0xf8), "redraw overlay");
+  submitInitializer({0x02000000u | colorWord(0x80, 0x80, 0x80), xyWord(112, 104), u32(48) | (u32(32) << 16)});
+  auto scan3 = renderHiScanout();
+  CHECK(raw15(p.probe(scan3, 130, 120)) == to16Color(0x80, 0x80, 0x80), "fill clears hi-res overlay to fill colour");
+  //Draw hi-res content at (180,150), then copy 80h over it; canonical copy propagates cleanly (no ghost).
+  submitWords({0x60000000u | colorWord(0x20, 0x40, 0xf8), xyWord(180, 150), u32(32) | (u32(32) << 16)});
+  pumpIdle();
+  submitInitializer({0x80000000u, xyWord(100, 100), xyWord(180, 150), u32(32) | (u32(32) << 16)});
+  auto scan4 = renderHiScanout();
+  CHECK(raw15(p.probe(scan4, 190, 160)) == to16Color(0xf8, 0x20, 0x20), "VRAM copy invalidates hi-res target and shows copied canonical");
+  //3x and 4x compositing still work over the same upload.
+  for(u32 scale : {3u, 4u}) {
+    setPs1Scale(scale);
+    auto scanN = renderHiScanout();
+    gpu.vulkanScanoutExtent(outW, outH);
+    p.build();
+    CHECK(scanN.size() == (size_t)outW * outH, "scale %u hi scan size", scale);
+    CHECK(raw15(p.probe(scanN, 190, 160)) == to16Color(0xf8, 0x20, 0x20), "scale %u canonical upload probe", scale);
+  }
+  gpu.screen->setOverscan(true);
+  setPs1Scale(1);
+}
+
+auto testVulkanHiResTexturedSemiMask() -> void {
+  setRenderer(true);
+  setPs1Scale(2);
+  resetGpu();
+  clearVram(0x2020);
+  //15bpp texture page 0: deterministic 16x16 pixels with opaque and transparent entries.
+  hostVramBeginWrite();
+  for(u32 y = 0; y < 16; y++) {
+    for(u32 x = 0; x < 16; x++) {
+      u16 pixel = to16Color((x * 17 + 8) & 0xf8, (y * 29 + 16) & 0xf8, ((x + y) * 13 + 24) & 0xf8);
+      if((x + y) % 9 == 0) pixel = 0;
+      gpu.vram2D[y][x] = pixel;
+    }
+  }
+  hostVramEndWrite();
+  setDrawArea(0, 0, 1023, 511);
+  setDrawOffset(0, 0);
+  setMaskBits(false, false);
+  //Raw 15bpp textured rectangle over a background fill, then a semi-transparent untextured rectangle.
+  setDrawMode(0, 2, false, false, false, false, 0, 0);
+  submitWords({0x65000000u | colorWord(0xf8, 0xf8, 0xf8), xyWord(20, 20), texWord(0, 0, 0, 0),
+               u32(16) | (u32(16) << 16)});
+  setDrawMode(0, 0, false);
+  submitWords({0x60000000u | colorWord(0x20, 0x60, 0xc0), xyWord(40, 20), u32(16) | (u32(16) << 16)});
+  setDrawMode(0, 0, false);
+  submitWords({0x62000000u | colorWord(0xf0, 0x40, 0x60), xyWord(44, 24), u32(8) | (u32(8) << 16)});
+  pumpIdle();
+  gpu.vramSyncToHostIfDirty();
+  std::vector<u32> hi;
+  CHECK(gpu.vulkanReadHiResPixels(hi), "read 2x target for textured/semi test");
+  if(hi.size() == (size_t)2048 * 1024) {
+    auto checkBlock = [&](u32 x0, u32 y0, u32 w, u32 h, const char* label) {
+      u32 diffs = 0;
+      for(u32 y = 0; y < h * 2; y++) {
+        for(u32 x = 0; x < w * 2; x++) {
+          u32 hx = x0 * 2 + x, hy = y0 * 2 + y;
+          u16 hiPixel = (u16)(hi[(size_t)hy * 2048 + hx] & 0xffff);
+          u16 canonical = gpu.vram2D[(y0 + y / 2) & 511][(x0 + x / 2) & 1023];
+          if((hiPixel & 0x7fff) != (canonical & 0x7fff)) diffs++;
+        }
+      }
+      CHECK(diffs == 0, "hi-res %s matches canonical block (%u differing subpixels)", label, diffs);
+    };
+    checkBlock(20, 20, 16, 16, "raw textured rectangle");
+    checkBlock(40, 20, 16, 16, "opaque solid rectangle");
+    checkBlock(44, 24, 8, 8, "semi-transparent rectangle");
+  }
+  //Mask bit: a protected destination pixel rejects the next draw in both canonical and hi-res.
+  setMaskBits(true, true);
+  setDrawMode(0, 0, false);
+  submitWords({0x60000000u | colorWord(0xf8, 0x20, 0x20), xyWord(52, 28), u32(4) | (u32(4) << 16)});
+  setMaskBits(false, false);
+  pumpIdle();
+  gpu.vramSyncToHostIfDirty();
+  CHECK(gpu.vulkanReadHiResPixels(hi), "read 2x target for mask test");
+  if(hi.size() == (size_t)2048 * 1024) {
+    bool same = true;
+    for(u32 y = 0; y < 8; y++) {
+      for(u32 x = 0; x < 8; x++) {
+        u16 hiPixel = (u16)(hi[(size_t)(28 * 2 + y) * 2048 + 52 * 2 + x] & 0x7fff);
+        u16 canonical = gpu.vram2D[28 + y / 2][52 + x / 2] & 0x7fff;
+        if(hiPixel != canonical) same = false;
+      }
+    }
+    CHECK(same, "mask bit protected region matches canonical in hi-res target");
+  }
+  setPs1Scale(1);
+}
+
+auto testVulkanHiRes24bppAndLiveSwitch() -> void {
+  setRenderer(true);
+  setPs1Scale(2);
+  //24bpp display mode always scans canonical 1x VRAM even while hi-res tiles are owned.
+  gpu.screen->setOverscan(true);
+  scanoutGpuSetup(1, false, false, true, false, false, 0);
+  HiScanProbe p;
+  p.build();
+  clearVram(0);
+  //24bpp pattern in VRAM row 20.
+  hostVramBeginWrite();
+  for(u32 i = 0; i < 1024 * 3; i++) gpu.vram.data[20 * 2048 + i] = u8((i * 7) & 0xff);
+  hostVramEndWrite();
+  //Own a hi-res tile at row 40 (outside the 24bpp row inspected), so ownership is exercised.
+  setDrawArea(0, 0, 1023, 511); setDrawOffset(0, 0); setMaskBits(false, false); setDrawMode(0, 0, false);
+  submitWords({0x60000000u | colorWord(0xf8, 0xf8, 0xf8), xyWord(100, 40), u32(32) | (u32(16) << 16)});
+  pumpIdle();
+  CHECK(gpu.vulkanHiResOwnedAny(), "hi-res tile owned before 24bpp scan");
+  auto scan = renderHiScanout();
+  u32 outW = 0, outH = 0;
+  gpu.vulkanScanoutExtent(outW, outH);
+  CHECK(gpu.vulkanInternalScale() == 2 && gpu.io.colorDepth == 1, "24bpp hi scan params");
+  CHECK(scan.size() == (size_t)outW * outH, "24bpp hi scan size");
+  u32 expected24 = u32(gpu.vram.data[20 * 2048 + 130 * 3]) |
+                   (u32(gpu.vram.data[20 * 2048 + 130 * 3 + 1]) << 8) |
+                   (u32(gpu.vram.data[20 * 2048 + 130 * 3 + 2]) << 16);
+  if(scan.size() == (size_t)outW * outH) {
+    CHECK((p.probe(scan, 130, 20) & 0xffffffu) == expected24, "24bpp hi scan reads canonical VRAM");
+  }
+  //Live scale switching 1x -> 2x -> 4x -> 1x preserves canonical VRAM.
+  setRenderer(true);
+  setPs1Scale(1);
+  resetGpu();
+  clearVram(0);
+  setDrawArea(0, 0, 1023, 511); setDrawOffset(0, 0); setMaskBits(false, false); setDrawMode(0, 0, false);
+  submitWords({0x60000000u | colorWord(0x88, 0x40, 0xc0), xyWord(40, 40), u32(16) | (u32(16) << 16)});
+  pumpIdle();
+  u64 before = fnvVram();
+  CHECK(gpu.vulkanInternalScale() == 1, "starts at 1x");
+  setPs1Scale(2);
+  CHECK(gpu.vulkanInternalScale() == 2, "live switch to 2x");
+  CHECK(fnvVram() == before, "canonical VRAM preserved switching to 2x");
+  setPs1Scale(4);
+  CHECK(gpu.vulkanInternalScale() == 4, "live switch to 4x");
+  CHECK(fnvVram() == before, "canonical VRAM preserved switching to 4x");
+  setPs1Scale(1);
+  CHECK(gpu.vulkanInternalScale() == 1, "live switch back to 1x");
+  CHECK(fnvVram() == before, "canonical VRAM preserved switching back to 1x");
+  //Scale clamping and device limits.
+  setPs1Scale(9);
+  CHECK(gpu.vulkanInternalScale() >= 2 && gpu.vulkanInternalScale() <= 4, "scale >4 clamped to device range");
+  u32 maxScale = gpu.vulkanMaxInternalScale();
+  CHECK(gpu.vulkanInternalScale() == std::min(4u, maxScale), "scale clamped to max (max=%u)", maxScale);
+  setPs1Scale(0);
+  CHECK(gpu.vulkanInternalScale() == 1, "scale 0 clamps to 1x");
+  //Software <-> Vulkan live switching preserves canonical VRAM and backend state.
+  setPs1Scale(2);
+  setRenderer(false);
+  CHECK(!gpu.rendererVulkanActive(), "live software switch");
+  setDrawArea(0, 0, 1023, 511); setDrawOffset(0, 0); setMaskBits(false, false); setDrawMode(0, 0, false);
+  submitWords({0x60000000u | colorWord(0x30, 0xf0, 0x60), xyWord(80, 80), u32(20) | (u32(20) << 16)});
+  pumpIdle();
+  u64 swVram = fnvVram();
+  setRenderer(true);
+  CHECK(gpu.rendererVulkanActive(), "live Vulkan switch");
+  CHECK(gpu.vulkanInternalScale() == 2, "Vulkan switch keeps selected scale");
+  CHECK(fnvVram() == swVram, "software->Vulkan preserves canonical VRAM");
+  //Run-Ahead safety gate still suspends Vulkan at any scale.
+  ares::PlayStation::setRunAhead(1);
+  CHECK(!gpu.rendererVulkanActive(), "Run-Ahead=1 suspends Vulkan at 2x");
+  ares::PlayStation::setRunAhead(0);
+  CHECK(gpu.rendererVulkanActive(), "Run-Ahead=0 resumes Vulkan at 2x");
+  setPs1Scale(1);
+}
+
+auto testVulkanHiResR2Regressions() -> void {
+  //maxInternalScale clamps against PAL 480i interlaced scanout height (576*N rows), not just the 512*N target.
+  CHECK(gpu.vulkanMaxInternalScaleForLimits(16384, 16384, 2048, 16384, 16384) == 3,
+        "PAL 576-row clamp: maxFramebufferHeight 2048 -> 3x");
+  CHECK(gpu.vulkanMaxInternalScaleForLimits(2048, 16384, 16384, 16384, 16384) == 2,
+        "maxImageDimension2D 2048 also clamps the 1024*N width to 2x");
+  CHECK(gpu.vulkanMaxInternalScaleForLimits(16384, 16384, 4096, 16384, 16384) == 4,
+        "PAL 576-row clamp: maxFramebufferHeight 4096 -> 4x");
+  CHECK(gpu.vulkanMaxInternalScaleForLimits(16384, 16384, 16384, 16384, 2048) == 3,
+        "PAL 576-row clamp: maxViewportHeight 2048 -> 3x");
+  CHECK(gpu.vulkanMaxInternalScaleForLimits(16384, 16384, 1024, 16384, 16384) == 1,
+        "hardware limits below 2x degrade to 1x");
+
+  //Vulkan 4x -> Software frees the hi-res target (storing desired scale) and Software -> Vulkan restores 4x.
+  setRenderer(true);
+  setPs1Scale(4);
+  resetGpu();
+  clearVram(0);
+  setDrawArea(0, 0, 1023, 511); setDrawOffset(0, 0); setMaskBits(false, false); setDrawMode(0, 0, false);
+  submitWords({0x60000000u | colorWord(0x88, 0x40, 0xc0), xyWord(40, 40), u32(16) | (u32(16) << 16)});
+  pumpIdle();
+  u64 savedVram = fnvVram();
+  CHECK(gpu.vulkanInternalScale() == 4 && gpu.vulkanHiResTargetActive(), "4x target active before Software switch");
+  setRenderer(false);
+  CHECK(!gpu.rendererVulkanActive(), "Software live after 4x switch");
+  CHECK(!gpu.vulkanHiResTargetActive(), "Vulkan -> Software frees the hi-res target");
+  CHECK(gpu.vulkanInternalScale() == 1, "effective scale is 1 while Software");
+  CHECK(fnvVram() == savedVram, "4x -> Software preserves canonical VRAM");
+  setRenderer(true);
+  CHECK(gpu.rendererVulkanActive(), "Vulkan live after Software switch");
+  CHECK(gpu.vulkanInternalScale() == 4 && gpu.vulkanHiResTargetActive(), "Software -> Vulkan restores 4x target");
+  CHECK(fnvVram() == savedVram, "Software -> Vulkan restores without VRAM loss");
+  {
+    std::vector<u32> hi;
+    CHECK(gpu.vulkanReadHiResPixels(hi) && hi.size() == (size_t)4096 * 2048, "restored 4x target readable");
+  }
+
+  //Run-Ahead > 0 frees the target and stores resolution changes without allocating until Vulkan resumes.
+  ares::PlayStation::setRunAhead(1);
+  CHECK(!gpu.rendererVulkanActive() && !gpu.vulkanHiResTargetActive(), "Run-Ahead=1 frees and suspends the 4x target");
+  setPs1Scale(3);
+  CHECK(!gpu.vulkanHiResTargetActive() && gpu.vulkanInternalScale() == 1,
+        "resolution change while suspended stores desired scale without allocating");
+  ares::PlayStation::setRunAhead(0);
+  CHECK(gpu.rendererVulkanActive(), "Run-Ahead=0 resumes Vulkan");
+  CHECK(gpu.vulkanInternalScale() == 3 && gpu.vulkanHiResTargetActive(), "Run-Ahead=0 restores stored 3x target");
+
+  //Transactional ensureScanExtent failure keeps the previous scan target valid and never permanently disables scanout.
+  gpu.screen->setOverscan(true);
+  setRenderer(true);
+  setPs1Scale(2);
+  scanoutGpuSetup(1, false, false, false, false, false, 0);
+  clearScreen(0);
+  CHECK(gpu.vulkanClearScanout(0), "scan extent recovery: clear 2x");
+  CHECK(gpu.vulkanRenderScanoutOffscreen(), "scan extent recovery: render 2x");
+  u32 oldW = 0, oldH = 0;
+  gpu.vulkanScanoutExtent(oldW, oldH);
+  std::vector<u32> oldPixels;
+  CHECK(gpu.vulkanReadScanoutPixels(oldPixels) && oldPixels.size() == (size_t)oldW * oldH,
+        "scan extent recovery: old 2x scan readable");
+  setPs1Scale(4);
+  gpu.vulkanSimulateScanExtentFailure();
+  CHECK(!gpu.vulkanRenderScanoutOffscreen(), "scan extent recovery: injected hi-res extent failure returns false");
+  u32 keptW = 0, keptH = 0;
+  gpu.vulkanScanoutExtent(keptW, keptH);
+  CHECK(keptW == oldW && keptH == oldH, "scan extent recovery: old scan extent preserved after failure");
+  std::vector<u32> keptPixels;
+  CHECK(gpu.vulkanReadScanoutPixels(keptPixels) && keptPixels.size() == (size_t)oldW * oldH,
+        "scan extent recovery: old scan target remains readable after failure");
+  CHECK(gpu.vulkanRenderScanoutOffscreen(), "scan extent recovery: next 4x render succeeds after transient failure");
+  u32 newW = 0, newH = 0;
+  gpu.vulkanScanoutExtent(newW, newH);
+  CHECK(newW == oldW * 2 && newH == oldH * 2, "scan extent recovery: 4x extent allocated on retry (%u x %u -> %u x %u)",
+        oldW, oldH, newW, newH);
+  setPs1Scale(1);
+  CHECK(gpu.vulkanRenderScanoutOffscreen(), "scan extent recovery: drop back to 1x succeeds");
+  u32 oneW = 0, oneH = 0;
+  gpu.vulkanScanoutExtent(oneW, oneH);
+  CHECK(oneW == 2812 && oneH == 576, "scan extent recovery: 1x extent restored (%u x %u)", oneW, oneH);
+  setPs1Scale(1);
+}
+
 auto testVulkanForcedInitFailureFallback() -> void {
   ares::PlayStation::option("Renderer", "Vulkan");
   ares::PlayStation::option("Renderer Check", "Fail");
@@ -4038,6 +4519,12 @@ int main(int argc, char** argv) {
     testVulkanRunAheadFallback();
     testVulkanSynchronizeWaitsFlush();
     testVulkanRecordFailureRollback();
+    testVulkanHiResCanonicalExactness();
+    testVulkanHiResCrispEdges();
+    testVulkanHiResUploadOverlayFillCopy();
+    testVulkanHiResTexturedSemiMask();
+    testVulkanHiRes24bppAndLiveSwitch();
+    testVulkanHiResR2Regressions();
     testVulkanDeviceLostFallback();
   }
 

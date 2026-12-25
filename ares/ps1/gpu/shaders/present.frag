@@ -1,6 +1,7 @@
 //Present pass: samples the R32_UINT PS1 scanout canvas (raw Screen color values) with nearest filtering,
 //aspect-fits into the swapchain extent (black bars where needed), and converts to RGBA8 exactly as the
-//frontend's Screen palette conversion does for 15bpp and 24bpp.
+//frontend's Screen palette conversion does for 15bpp and 24bpp. When stretch is set (hi-res display output,
+//which is already the view-only picture), it fills the whole extent as the SurfaceView bounds do.
 layout(set = 0, binding = 0) uniform usampler2D scanImage;
 
 layout(push_constant) uniform PresentPush {
@@ -10,6 +11,7 @@ layout(push_constant) uniform PresentPush {
   uint srcHeight;
   uint extentWidth;
   uint extentHeight;
+  uint stretch;
 } pc;
 
 layout(location = 0) out vec4 outColor;
@@ -40,19 +42,32 @@ void main() {
     outColor = vec4(0.0, 0.0, 0.0, 1.0);
     return;
   }
-  float scale = min(extentW / srcW, extentH / srcH);
-  float dispW = srcW * scale;
-  float dispH = srcH * scale;
-  float offX = (extentW - dispW) * 0.5;
-  float offY = (extentH - dispH) * 0.5;
-  vec2 frag = gl_FragCoord.xy;
-  if(frag.x < offX || frag.y < offY || frag.x >= offX + dispW || frag.y >= offY + dispH) {
-    outColor = vec4(0.0, 0.0, 0.0, 1.0);
-    return;
+  float nx;
+  float ny;
+  if(pc.stretch != 0u) {
+    vec2 frag = gl_FragCoord.xy;
+    nx = frag.x / extentW;
+    ny = frag.y / extentH;
+    if(frag.x < 0.0 || frag.y < 0.0 || frag.x >= extentW || frag.y >= extentH) {
+      outColor = vec4(0.0, 0.0, 0.0, 1.0);
+      return;
+    }
+  } else {
+    float scale = min(extentW / srcW, extentH / srcH);
+    float dispW = srcW * scale;
+    float dispH = srcH * scale;
+    float offX = (extentW - dispW) * 0.5;
+    float offY = (extentH - dispH) * 0.5;
+    vec2 frag = gl_FragCoord.xy;
+    if(frag.x < offX || frag.y < offY || frag.x >= offX + dispW || frag.y >= offY + dispH) {
+      outColor = vec4(0.0, 0.0, 0.0, 1.0);
+      return;
+    }
+    nx = (frag.x - offX) / dispW;
+    ny = (frag.y - offY) / dispH;
   }
-  float nx = (frag.x - offX) / dispW;
-  float ny = (frag.y - offY) / dispH;
+  ivec2 maxCoord = ivec2(textureSize(scanImage, 0)) - ivec2(1, 1);
   ivec2 coord = ivec2(int(pc.srcX) + int(floor(nx * srcW)), int(pc.srcY) + int(floor(ny * srcH)));
-  coord = clamp(coord, ivec2(0, 0), ivec2(2811, 575));
+  coord = clamp(coord, ivec2(0, 0), maxCoord);
   outColor = convertRaw(texelFetch(scanImage, coord, 0).r);
 }

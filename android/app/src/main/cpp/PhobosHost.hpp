@@ -28,6 +28,9 @@ auto surfaceReady() -> bool;
 auto lockFrame(std::uint32_t width, std::uint32_t height, Frame& frame) -> LockResult;
 auto unlockFrame() -> void;
 auto hintFrameRate(double hz) -> void;
+// A core's Vulkan renderer is taking over or handing back the shared surface: forget the CPU producer's cached
+// buffer geometry so its next lockFrame() re-requests it after the swapchain disconnects/reconnects.
+auto forgetWindowGeometry() -> void;
 
 // 48 kHz interleaved stereo float. writeAudio() blocks while the device buffer is full, for up to
 // 20 ms, and returns the frames it took (0 or less: the caller drops the rest of the chunk).

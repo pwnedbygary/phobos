@@ -19,6 +19,8 @@ import com.phobos.emulator.ui.touch.DpadMode
 import com.phobos.emulator.ui.touch.HapticLevel
 import com.phobos.emulator.ui.touch.TouchPrefs
 import com.phobos.emulator.util.Ps1ControllerFeel
+import com.phobos.emulator.util.Ps1InternalResolution
+import com.phobos.emulator.util.Ps1Renderer
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
@@ -252,6 +254,10 @@ data class EmulatorSettings(
     val ps1Recompiler: Boolean = true,
     /** PlayStation Run-Ahead: 0 off, 1 or 2 look-ahead frames. Default off. */
     val ps1RunAhead: Int = 0,
+    /** PlayStation renderer: "Software" (default, exact) or "Vulkan" (byte-exact 1x base + internal res). */
+    val ps1Renderer: String = Ps1Renderer.SOFTWARE,
+    /** PlayStation Vulkan internal resolution: 1 (Native, default) through 4. */
+    val ps1InternalResolution: Int = Ps1InternalResolution.DEFAULT,
     val skipBootRom: Boolean = false,
     val customDriverPath: String = "",
     val driverUpdateNotifications: Boolean = true,
@@ -449,6 +455,8 @@ class SettingsStore(private val dataStore: DataStore<Preferences>) {
         val N64_RECOMPILER = booleanPreferencesKey("n64_recompiler")
         val PS1_RECOMPILER = booleanPreferencesKey("ps1_recompiler")
         val PS1_RUN_AHEAD = intPreferencesKey("ps1_run_ahead")
+        val PS1_RENDERER = stringPreferencesKey("ps1_renderer")
+        val PS1_INTERNAL_RESOLUTION = intPreferencesKey("ps1_internal_resolution")
         val SKIP_BOOT_ROM = booleanPreferencesKey("skip_boot_rom")
         val CUSTOM_DRIVER_PATH = stringPreferencesKey("custom_driver_path")
         val DRIVER_UPDATE_NOTIFICATIONS = booleanPreferencesKey("driver_update_notifications")
@@ -700,6 +708,8 @@ class SettingsStore(private val dataStore: DataStore<Preferences>) {
             n64Recompiler = safeGet(N64_RECOMPILER, true),
             ps1Recompiler = safeGet(PS1_RECOMPILER, true),
             ps1RunAhead = safeGet(PS1_RUN_AHEAD, 0).coerceIn(0, 2),
+            ps1Renderer = Ps1Renderer.normalize(safeGetString(PS1_RENDERER, Ps1Renderer.SOFTWARE)),
+            ps1InternalResolution = Ps1InternalResolution.clamp(safeGet(PS1_INTERNAL_RESOLUTION, Ps1InternalResolution.DEFAULT)),
             skipBootRom = safeGet(SKIP_BOOT_ROM, false),
             customDriverPath = safeGetString(CUSTOM_DRIVER_PATH, ""),
             driverUpdateNotifications = safeGet(DRIVER_UPDATE_NOTIFICATIONS, true),
@@ -977,6 +987,10 @@ class SettingsStore(private val dataStore: DataStore<Preferences>) {
     suspend fun setN64Recompiler(enabled: Boolean) = dataStore.edit { it[N64_RECOMPILER] = enabled }
     suspend fun setPs1Recompiler(enabled: Boolean) = dataStore.edit { it[PS1_RECOMPILER] = enabled }
     suspend fun setPs1RunAhead(frames: Int) = dataStore.edit { it[PS1_RUN_AHEAD] = frames.coerceIn(0, 2) }
+    suspend fun setPs1Renderer(renderer: String) = dataStore.edit { it[PS1_RENDERER] = Ps1Renderer.normalize(renderer) }
+    suspend fun setPs1InternalResolution(scale: Int) = dataStore.edit {
+        it[PS1_INTERNAL_RESOLUTION] = Ps1InternalResolution.clamp(scale)
+    }
     suspend fun setSkipBootRom(enabled: Boolean) = dataStore.edit { it[SKIP_BOOT_ROM] = enabled }
     suspend fun setCustomDriverPath(path: String) = dataStore.edit { it[CUSTOM_DRIVER_PATH] = path }
     suspend fun setDriverUpdateNotifications(enabled: Boolean) = dataStore.edit { it[DRIVER_UPDATE_NOTIFICATIONS] = enabled }

@@ -364,6 +364,18 @@ Java_com_phobos_emulator_PhobosCore_setPs1RunAhead(JNIEnv* env, jobject, jint fr
 }
 
 extern "C" JNIEXPORT void JNICALL
+Java_com_phobos_emulator_PhobosCore_setPs1Renderer(JNIEnv* env, jobject, jstring renderer) {
+    const char* nativeRenderer = renderer ? env->GetStringUTFChars(renderer, nullptr) : nullptr;
+    ares::setPs1Renderer(nativeRenderer);
+    if (renderer) env->ReleaseStringUTFChars(renderer, nativeRenderer);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_phobos_emulator_PhobosCore_setPs1InternalResolution(JNIEnv* env, jobject, jint scale) {
+    ares::setPs1InternalResolution((s32)scale);
+}
+
+extern "C" JNIEXPORT void JNICALL
 Java_com_phobos_emulator_PhobosCore_setLogLevel(JNIEnv* env, jobject, jint level) {
     ares::setLogLevel((s32)level);
 }

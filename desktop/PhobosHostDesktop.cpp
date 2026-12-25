@@ -48,6 +48,7 @@ auto unlockFrame() -> void {
 }
 
 auto hintFrameRate(double) -> void {}
+auto forgetWindowGeometry() -> void {}
 
 auto takeFrame(std::uint64_t& serial, std::vector<std::uint32_t>& pixels, std::uint32_t& width, std::uint32_t& height) -> bool {
   std::lock_guard<std::mutex> lock(presentedMutex);

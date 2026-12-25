@@ -95,6 +95,12 @@ auto unlockFrame() -> void {
   locked = false;
 }
 
+auto forgetWindowGeometry() -> void {
+  geometryWidth = 0;
+  geometryHeight = 0;
+  held = false;
+}
+
 // Ask the compositor for a display mode near the game's rate. Looked up at run time
 // since minSdk is 26. On the RP6, FIXED_SOURCE + the two-arg (seamless-only) call
 // registered a 60 Hz override but left the panel at 120 Hz; Mupen's Parallel profile

@@ -97,6 +97,10 @@ namespace ares {
   auto setPs1Recompiler(bool enabled) -> void;
   // PlayStation Run-Ahead: 0 off, 1 or 2 look-ahead frames; applied live at the next frame boundary.
   auto setPs1RunAhead(s32 frames) -> void;
+  // PlayStation renderer ("Software" default or "Vulkan") and Vulkan internal resolution 1x-4x.
+  // Applied live at the next frame boundary when the core permission allows it.
+  auto setPs1Renderer(const char* renderer) -> void;
+  auto setPs1InternalResolution(s32 scale) -> void;
   auto setN64ExpansionPak(bool enabled) -> void;
   auto setN64DisableVIProcessing(bool enabled) -> void;
   auto setN64WeaveDeinterlacing(bool enabled) -> void;

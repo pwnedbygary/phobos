@@ -30,6 +30,8 @@ auto enumerate() -> std::vector<string>;
   // Applied when the GPU powers on (the core API and runner set it before load()/power()).
   auto option(string name, string value) -> bool;
   auto setRunAhead(u32 frames) -> void;
+  // Opt-in Vulkan internal resolution 1x-4x (clamped to what the GPU supports; 1x is exact).
+  auto setInternalResolution(u32 scale) -> void;
   // The host's vkGetInstanceProcAddr (a custom libadrenotools driver on Android included); none for the
   // system loader. Set before power.
   auto vulkanLoader(void* getInstanceProcAddr) -> void;

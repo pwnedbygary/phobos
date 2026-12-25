@@ -52,6 +52,9 @@ struct GPU : Thread, Memory::Interface {
   //vulkan.cpp
   GPUVulkan* vulkan = nullptr;
   bool vulkanCapturing = false;
+  bool vulkanCapturingHi = false;
+  u32 vulkanCaptureScale = 1;
+  u32 internalScale = 1;
   bool rendererRequestVulkan = false;
   bool rendererInitTried = false;
   string rendererLastNotice;
@@ -65,6 +68,8 @@ struct GPU : Thread, Memory::Interface {
   auto vulkanBeginGroup() -> void;
   auto vulkanCaptureSpan(u32 flags, s32 x, s32 y, s32 width, s32 drx, s32 dgx, s32 dbx,
                          s32 dux, s32 dvx, s32 rPoint, s32 gPoint, s32 bPoint, s32 uPoint, s32 vPoint) -> void;
+  auto vulkanCaptureHiSpan(u32 flags, s32 x, s32 y, s32 width, s32 drx, s32 dgx, s32 dbx,
+                           s32 dux, s32 dvx, s32 rPoint, s32 gPoint, s32 bPoint, s32 uPoint, s32 vPoint) -> void;
   auto vulkanCaptureFail() -> void;
   auto vulkanRunAhead(u32 frames) -> void;
   auto vulkanFlushWorker() -> void;
@@ -88,10 +93,22 @@ struct GPU : Thread, Memory::Interface {
   auto vulkanSetWindow(void* window) -> void;
   auto vulkanSettle() -> void;
   auto vulkanShot(std::vector<u32>& pixels, u32& width, u32& height) -> bool;
+  auto vulkanSetInternalResolution(u32 scale) -> void;
+  auto vulkanInternalScale() const -> u32;
+  auto vulkanMaxInternalScale() const -> u32;
+  auto vulkanScanoutExtent(u32& width, u32& height) const -> void;
+  auto vulkanHiResOwnedAny() const -> bool;
+  auto vulkanHiResOwnedCount() const -> u32;
+  auto vulkanHiResTargetActive() const -> bool;
+  auto vulkanMaxInternalScaleForLimits(u32 maxImageDim2D, u32 maxFbWidth, u32 maxFbHeight,
+                                        u32 maxViewportWidth, u32 maxViewportHeight) const -> u32;
+  auto vulkanSimulateScanExtentFailure() -> void;
+  auto vulkanReadHiResPixels(std::vector<u32>& pixels) const -> bool;
   auto vramSyncToHost() -> void;
   auto vramSyncToHostLocked() -> void;
   auto vramHostPrepareWrite() -> void;
   auto vramHostModified() -> void;
+  auto vramHostModifiedRect(s32 x, s32 y, u32 width, u32 height) -> void;
   auto vulkanMaterialiseCachesLocked() -> void;
   auto vulkanNoteHostStateDirty() -> void;
 

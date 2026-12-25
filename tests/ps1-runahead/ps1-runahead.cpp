@@ -198,6 +198,9 @@ auto loadSystem(bool recompiler) -> bool {
     else
       ares::PlayStation::option("Renderer", "Software");
   }
+  if(const char* scale = std::getenv("PHOBOS_PS1_GPU_SCALE")) {
+    ares::PlayStation::option("Internal Resolution", nall::string{std::atoi(scale)});
+  }
   if(!ares::PlayStation::load(root, "[Sony] PlayStation (NTSC-J)")) return false;
   for(auto& screen : root->find<ares::Node::Video::Screen>()) screen->setSyncPresent(true);
   for(auto& port : root->find<ares::Node::Port>()) {

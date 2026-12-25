@@ -20,6 +20,10 @@ auto setRunAhead(u32 frames) -> void {
   gpu.vulkanRunAhead(frames);
 }
 
+auto setInternalResolution(u32 scale) -> void {
+  gpu.vulkanSetInternalResolution(scale);
+}
+
 auto vulkanLoader(void* getInstanceProcAddr) -> void {
   system.vulkanLoader = getInstanceProcAddr;
 }
@@ -87,10 +91,21 @@ auto option(string name, string value) -> bool {
   if(name == "Homebrew Mode") system.homebrewMode = value.boolean();
   if(name == "Pixel Accuracy") gpu.pixelAccuracy = value.boolean();
   if(name == "Renderer") {
-    system.rendererVulkan = value == "Vulkan" || value == "vulkan";
-    gpu.rendererRequestVulkan = system.rendererVulkan;
-    if(system.rendererVulkan) gpu.vulkanResumeForRenderer();
-    else gpu.vulkanSuspendForSoftware();
+    bool wantVulkan = value == "Vulkan" || value == "vulkan";
+    system.rendererVulkan = wantVulkan;
+    gpu.rendererRequestVulkan = wantVulkan;
+    if(wantVulkan) {
+      if(gpu.node && !gpu.vulkan && !gpu.rendererInitTried) gpu.initializeVulkan();
+      if(gpu.vulkan && gpu.internalScale > 1) gpu.vulkanSetInternalResolution(gpu.internalScale);
+      gpu.vulkanResumeForRenderer();
+    } else {
+      gpu.vulkanSuspendForSoftware();
+    }
+    return true;
+  }
+  if(name == "Internal Resolution") {
+    setInternalResolution(value.natural());
+    return true;
   }
   if(name == "Renderer Check") system.rendererCheckFail = value == "Fail" || value == "fail";
   if(name == "Run-Ahead") setRunAhead(value.natural());

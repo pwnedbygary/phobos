@@ -137,6 +137,8 @@ import com.phobos.emulator.util.N64SaveKind
 import com.phobos.emulator.util.N64SaveRead
 import com.phobos.emulator.util.N64SaveTransfer
 import com.phobos.emulator.util.Ps1ControllerFeel
+import com.phobos.emulator.util.Ps1InternalResolution
+import com.phobos.emulator.util.Ps1Renderer
 import com.phobos.emulator.util.PspDialogAnswer
 import com.phobos.emulator.util.PspDialogRequest
 import com.phobos.emulator.util.PspDrawingThreads
@@ -2242,6 +2244,20 @@ class MainViewModel(
         PhobosCore.setPs1RunAhead(clamped)
     }
 
+    /** PlayStation renderer choice ("Software" or "Vulkan"); applies live at the next frame boundary. */
+    fun setPs1Renderer(renderer: String) = viewModelScope.launch(Dispatchers.IO) {
+        val normalized = Ps1Renderer.normalize(renderer)
+        settingsStore.setPs1Renderer(normalized)
+        PhobosCore.setPs1Renderer(normalized)
+    }
+
+    /** PlayStation Vulkan internal resolution 1x-4x; applies live at the next frame boundary. */
+    fun setPs1InternalResolution(scale: Int) = viewModelScope.launch(Dispatchers.IO) {
+        val clamped = Ps1InternalResolution.clamp(scale)
+        settingsStore.setPs1InternalResolution(clamped)
+        PhobosCore.setPs1InternalResolution(clamped)
+    }
+
     fun setSkipBootRom(enabled: Boolean) = viewModelScope.launch {
         settingsStore.setSkipBootRom(enabled)
         PhobosCore.setSkipBootRom(enabled)
@@ -2307,6 +2323,8 @@ class MainViewModel(
             PhobosCore.setPspThreadPlacement(settings.value.pspThreadPlacement)
             PhobosCore.setPspGeTiming(settings.value.pspGeTiming)
             PhobosCore.setPspFastFileIo(settings.value.pspFastFileIo)
+            PhobosCore.setPs1Renderer(Ps1Renderer.normalize(settings.value.ps1Renderer))
+            PhobosCore.setPs1InternalResolution(Ps1InternalResolution.clamp(settings.value.ps1InternalResolution))
             PhobosCore.setZxTapeAuto(settings.value.zxTapeAuto)
             PhobosCore.setN64DebugLogging(settings.value.n64DebugLogging)
             PhobosCore.setN64CountPerOp(if (settings.value.n64UseDefaultCountPerOp) 2 else settings.value.n64CountPerOp)
@@ -3368,6 +3386,8 @@ class MainViewModel(
             PhobosCore.setN64Recompiler(currentSettings.n64Recompiler)
             PhobosCore.setPs1Recompiler(currentSettings.ps1Recompiler)
             PhobosCore.setPs1RunAhead(currentSettings.ps1RunAhead)
+            PhobosCore.setPs1Renderer(Ps1Renderer.normalize(currentSettings.ps1Renderer))
+            PhobosCore.setPs1InternalResolution(Ps1InternalResolution.clamp(currentSettings.ps1InternalResolution))
             PhobosCore.setN64Upscale(currentSettings.n64Upscale)
             PhobosCore.setRegion(currentSettings.regionPreference.ordinal)
             PhobosCore.setFastForwardSpeed(currentSettings.fastForwardSpeed)

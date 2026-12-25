@@ -1105,6 +1105,19 @@ namespace ares {
   static std::atomic<s32> ps1AnalogSensitivitySetting{133};
   static std::atomic<s32> ps1AnalogDeadzoneSetting{0};
   static std::atomic<bool> ps1AnalogInDigitalSetting{true};
+  // PS1 renderer ("Software"/"Vulkan") and Vulkan internal resolution (1x-4x). Synced from Kotlin;
+  // debug.phobos.ps1.renderer/internal_resolution override when explicitly present and are preserved across
+  // live changes of other settings until unload (re-read at the next PlayStation load).
+  static std::atomic<bool> ps1RendererSetting{false};
+  static std::atomic<s32> ps1InternalResolutionSetting{1};
+  static std::atomic<bool> ps1RendererOverridden{false};
+  static std::atomic<bool> ps1RendererOverrideValue{false};
+  static std::atomic<bool> ps1ResolutionOverridden{false};
+  static std::atomic<s32> ps1ResolutionOverrideValue{1};
+  static std::atomic<bool> ps1GraphicsDirty{false};
+  // What the running core currently has applied, so live switches only touch changed fields.
+  static std::atomic<bool> ps1CoreRendererVulkanApplied{false};
+  static s32 ps1CoreResolutionApplied{1};
   // Load-time debug.phobos.ps1.analog_* override presence per field: preserved when another feel
   // control changes live, cleared on unload and re-read at the next PlayStation load.
   static std::atomic<bool> ps1AnalogSensitivityOverridden{false};
@@ -1427,6 +1440,48 @@ namespace ares {
   static std::atomic<bool> pspDrawingThreadsDirty{false};
   static std::atomic<bool> pspGraphicsOverlapDirty{false};
   static std::atomic<bool> pspFastFileIoDirty{false};
+
+  // Applies pending live PlayStation renderer/internal-resolution changes at a frame boundary on the emulation
+  // thread (runMutex held) and between frames of the CPU video path (windowMutex): switching Vulkan -> Software
+  // syncs VRAM and destroys the swapchain/surface before any ANativeWindow_lock; Software -> Vulkan initializes or
+  // resumes the backend on the retained window and syncs canonical VRAM to it.
+  static auto applyPendingPs1GraphicsSettings() -> void {
+    if (!root || root->name() != "PlayStation") return;
+    const bool wantVulkan = ps1RendererOverridden.load(std::memory_order_acquire)
+      ? ps1RendererOverrideValue.load(std::memory_order_relaxed)
+      : ps1RendererSetting.load(std::memory_order_relaxed);
+    const s32 wantResolution = std::clamp(ps1ResolutionOverridden.load(std::memory_order_acquire)
+      ? ps1ResolutionOverrideValue.load(std::memory_order_relaxed)
+      : ps1InternalResolutionSetting.load(std::memory_order_relaxed), 1, 4);
+    const bool appliedVulkan = ps1CoreRendererVulkanApplied.load(std::memory_order_relaxed);
+    const bool rendererChanged = wantVulkan != appliedVulkan;
+    const s32 appliedResolution = ps1CoreResolutionApplied;
+    const bool resolutionChanged = wantResolution != appliedResolution;
+    if (!rendererChanged && !resolutionChanged && !ps1GraphicsDirty.exchange(false, std::memory_order_acq_rel))
+      return;
+    ps1GraphicsDirty.store(false, std::memory_order_release);
+    {
+      std::lock_guard<std::mutex> windowLock(windowMutex);
+      if (rendererChanged) {
+        if (wantVulkan) {
+          phobos::host::forgetWindowGeometry();
+          ::ares::PlayStation::option("Renderer", "Vulkan");
+        } else {
+          ::ares::PlayStation::option("Renderer", "Software");
+          phobos::host::forgetWindowGeometry();
+        }
+        ps1CoreRendererVulkanApplied.store(wantVulkan, std::memory_order_relaxed);
+      }
+      if (resolutionChanged || rendererChanged) {
+        ::ares::PlayStation::option("Internal Resolution", nall::string{wantResolution});
+        ps1CoreResolutionApplied = wantResolution;
+      }
+    }
+    if (rendererChanged)
+      LOGI("PlayStation: renderer switched live to %s", wantVulkan ? "Vulkan" : "Software");
+    if (resolutionChanged)
+      LOGI("PlayStation: internal resolution switched live to %dx", (int)wantResolution);
+  }
 
   // Applies pending live PSP graphics changes at a frame boundary, on the emulation thread (runMutex held), only
   // with a PSP loaded: overlap first (the GE thread settled before threads or resolution change), then the drawing
@@ -2168,6 +2223,7 @@ namespace ares {
               LOGI("PlayStation: CPU recompiler on reset: %s", ps1Recompiler ? "JIT" : "interpreter");
             }
             if (localRoot->name() == "PlayStation Portable") applyPendingPspGraphicsSettings();
+            if (localRoot->name() == "PlayStation") applyPendingPs1GraphicsSettings();
             // power(true) = soft reset. Node::System::power() defaults to
             // reset=false, which would take the N64 cold-boot path and
             // destroy/recreate the Vulkan device (poisoning it on Turnip).
@@ -2277,6 +2333,7 @@ namespace ares {
                 applyPendingVideoSettings();
                 if (isN64Session()) applyPendingN64Settings();
                 if (localRoot->name() == "PlayStation Portable") applyPendingPspGraphicsSettings();
+            if (localRoot->name() == "PlayStation") applyPendingPs1GraphicsSettings();
                 const auto runStart = std::chrono::steady_clock::now();
                 if (ps1UseRunAhead) {
                   // Real frame: video suppressed via runAhead(), audio still produced once (the
@@ -4039,6 +4096,11 @@ namespace ares {
         root->unload();
         root.reset();
         ps1RunAheadCoreApplied = -1;
+        ps1RendererOverridden.store(false, std::memory_order_release);
+        ps1ResolutionOverridden.store(false, std::memory_order_release);
+        ps1GraphicsDirty.store(false, std::memory_order_release);
+        ps1CoreRendererVulkanApplied.store(false, std::memory_order_relaxed);
+        ps1CoreResolutionApplied = 1;
         // Its threads leave the scheduler with it, not at the next load: at exit a core's threads take themselves out
         // of the scheduler's list as they're destroyed, and the scheduler (android_globals.cpp) may be destroyed
         // first, as the order of globals across files allows: with libstdc++ its list is freed without being emptied.
@@ -4326,6 +4388,10 @@ else if (port->type() == "Keyboard") {
     bool ps1Recompiler = ps1RecompilerSetting.load(std::memory_order_relaxed);
     s32 ps1RunAhead = ps1RunAheadSetting.load(std::memory_order_relaxed);
     bool ps1SyncVideo = true;
+    bool ps1RendererVulkan = ps1RendererSetting.load(std::memory_order_relaxed);
+    s32 ps1InternalResolution = ps1InternalResolutionSetting.load(std::memory_order_relaxed);
+    bool ps1RendererByProperty = false;
+    bool ps1ResolutionByProperty = false;
     s32 ps1AnalogSensitivity = ps1AnalogSensitivitySetting.load(std::memory_order_relaxed);
     s32 ps1AnalogDeadzone = ps1AnalogDeadzoneSetting.load(std::memory_order_relaxed);
     bool ps1AnalogInDigital = ps1AnalogInDigitalSetting.load(std::memory_order_relaxed);
@@ -4367,6 +4433,22 @@ else if (port->type() == "Keyboard") {
                                                    ps1AnalogDeadzone, ps1AnalogDeadzoneByProperty);
     ps1AnalogInDigital = propertyBoolWithPresence("debug.phobos.ps1.analog_in_digital",
                                                   ps1AnalogInDigital, ps1AnalogInDigitalByProperty);
+    // PS1 renderer/internal-resolution overrides: debug.phobos.ps1.renderer=vulkan|software and
+    // debug.phobos.ps1.internal_resolution=1..4 override when explicitly set.
+    {
+      char rendererProp[PROP_VALUE_MAX] = {};
+      if (__system_property_get("debug.phobos.ps1.renderer", rendererProp) > 0 && rendererProp[0]) {
+        if (!strcmp(rendererProp, "vulkan") || !strcmp(rendererProp, "Vulkan") || !strcmp(rendererProp, "1")) {
+          ps1RendererVulkan = true;
+          ps1RendererByProperty = true;
+        } else if (!strcmp(rendererProp, "software") || !strcmp(rendererProp, "Software") || !strcmp(rendererProp, "0")) {
+          ps1RendererVulkan = false;
+          ps1RendererByProperty = true;
+        }
+      }
+      ps1InternalResolution = propertyNumberWithPresence("debug.phobos.ps1.internal_resolution", 1, 4,
+                                                          ps1InternalResolution, ps1ResolutionByProperty);
+    }
     // PS1 opt-in pacing/latency probes, default off.
     ps1HybridWait = propertyNumber("debug.phobos.ps1.hybrid_wait_us", 0, 2000, 0);
     ps1InputLatency = propertyOn("debug.phobos.ps1.input_latency_log");
@@ -4888,22 +4970,28 @@ else if (port->type() == "Keyboard") {
     } else if (identifiedSystem == "PlayStation") {
       ::ares::PlayStation::option("Recompiler", ps1Recompiler ? "true" : "false");
       LOGI("PlayStation: CPU recompiler %s", ps1Recompiler ? "enabled" : "disabled");
-      bool ps1RendererVulkan = false;
       bool ps1RendererFailCheck = false;
       #if defined(__ANDROID__)
-      char ps1RendererProp[PROP_VALUE_MAX] = {};
-      if(__system_property_get("debug.phobos.ps1.renderer", ps1RendererProp) > 0) {
-        ps1RendererVulkan = !strcmp(ps1RendererProp, "vulkan") || !strcmp(ps1RendererProp, "Vulkan") || !strcmp(ps1RendererProp, "1");
-      }
       ps1RendererFailCheck = propertyOn("debug.phobos.ps1.failcheck");
       #endif
-      LOGI("PlayStation: renderer %s%s", ps1RendererVulkan ? "Vulkan (1x byte-exact, opt-in)" : "Software (exact)",
-           ps1RendererVulkan ? " (debug.phobos.ps1.renderer)" : "");
+      ps1RendererOverrideValue.store(ps1RendererVulkan, std::memory_order_relaxed);
+      ps1ResolutionOverrideValue.store(ps1InternalResolution, std::memory_order_relaxed);
+      ps1RendererOverridden.store(ps1RendererByProperty, std::memory_order_release);
+      ps1ResolutionOverridden.store(ps1ResolutionByProperty, std::memory_order_release);
+      ps1CoreRendererVulkanApplied.store(ps1RendererVulkan, std::memory_order_relaxed);
+      ps1CoreResolutionApplied = ps1InternalResolution;
+      ps1GraphicsDirty.store(false, std::memory_order_release);
+      LOGI("PlayStation: renderer %s%s, internal resolution %dx%s",
+           ps1RendererVulkan ? "Vulkan (1x byte-exact base, opt-in)" : "Software (exact)",
+           ps1RendererByProperty ? " (debug.phobos.ps1.renderer)" : "", (int)ps1InternalResolution,
+           ps1ResolutionByProperty ? " (debug.phobos.ps1.internal_resolution)" : "");
       ::ares::PlayStation::option("Renderer", ps1RendererVulkan ? "Vulkan" : "Software");
       if(ps1RendererFailCheck) LOGI("PlayStation: the Vulkan renderer's start-up check made to fail (debug.phobos.ps1.failcheck)");
       ::ares::PlayStation::option("Renderer Check", ps1RendererFailCheck ? "Fail" : "Pass");
       ::ares::PlayStation::option("Run-Ahead", string{ps1RunAhead});
-      ::ares::PlayStation::vulkanLoader(ps1RendererVulkan ? phobos::host::vulkanLoader() : nullptr);
+      ::ares::PlayStation::option("Internal Resolution", string{ps1InternalResolution});
+      // Always supply the host loader: a live Software -> Vulkan switch later needs it too.
+      ::ares::PlayStation::vulkanLoader(phobos::host::vulkanLoader());
       ps1RunAheadCoreApplied = ps1RunAhead;
       ps1StatsEnabled.store(ps1Stats, std::memory_order_relaxed);
       resetPs1StatsPrev();
@@ -5508,6 +5596,7 @@ else if (port->type() == "Keyboard") {
       applyPendingPspGraphicsSettings();
       ::ares::PlayStationPortable::system.exactFrame = true;
     }
+    if (root->name() == "PlayStation") applyPendingPs1GraphicsSettings();
     root->run();
     if (psp) ::ares::PlayStationPortable::system.exactFrame = false;
   }
@@ -5685,6 +5774,18 @@ else if (port->type() == "Keyboard") {
     ps1RunAheadSetting.store(frames, std::memory_order_relaxed);
     ps1RunAheadAtomic.store(frames, std::memory_order_relaxed);
     LOGI("PlayStation: Run-Ahead %d frame(s) (applies at the next frame)", frames);
+  }
+  auto setPs1Renderer(const char* renderer) -> void {
+    bool vulkan = renderer && (!strcmp(renderer, "Vulkan") || !strcmp(renderer, "vulkan"));
+    ps1RendererSetting.store(vulkan, std::memory_order_relaxed);
+    ps1GraphicsDirty.store(true, std::memory_order_release);
+    LOGI("PlayStation: renderer setting %s (applies at the next frame boundary)", vulkan ? "Vulkan" : "Software");
+  }
+  auto setPs1InternalResolution(s32 scale) -> void {
+    scale = std::clamp(scale, 1, 4);
+    ps1InternalResolutionSetting.store(scale, std::memory_order_relaxed);
+    ps1GraphicsDirty.store(true, std::memory_order_release);
+    LOGI("PlayStation: internal resolution setting %dx (applies at the next frame boundary)", (int)scale);
   }
   auto setSkipBootRom(bool enabled) -> void { skipBootRom = enabled; LOGI("Skip Boot ROM set to %s (applies on next load)", enabled ? "enabled" : "disabled"); }
   // VI/deinterlace/supersample settings are read by scanoutAsync each frame; the setters
