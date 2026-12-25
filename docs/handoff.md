@@ -187,23 +187,82 @@ no `ares/ps1` change):
   `platform->video()`); switching it off would block the emulation thread on `ANativeWindow`
   presentation for every core, so it was left unchanged (no cross-core risk without device
   evidence).
-- **~6.9 s post-BIOS freeze audit:** the static audit found the emulation thread's synchronous
+- **Boot freeze audit and live RP6 proof:** the static audit found the emulation thread's synchronous
   memory-card `fsync`/`rename`/`directory::create` on scoped storage (now moved to the writer)
-  and the disc image's `nall::vfs::cdrom::wait(offset)` path: `loadChd()` preloads the whole
-  disc on a helper thread and `wait()` blocks the emulation thread until `_loadOffset` passes
-  a requested sector, so an early high-LBA seek can wait for LZMA decoding of preceding disc
-  data. GPU renderer synchronization (`Renderer::synchronize`, `fifo.write` retry), DualShock
-  watchdog, Timer/VBlank and `Event::Frame` were also audited; none is wall-clock based or
-  unbounded except the renderer waiting on its own worker. Under `debug.phobos.ps1.stats=1`
-  the loop now logs `PS1 Stall: run=...ms checkCards=...ms frames=... ff=...` for any >250 ms
-  `run()` or card-check spike (zero overhead off) to pinpoint the blocker in one RP6 pass.
+  and the disc image's `nall::vfs::cdrom::wait(offset)` path: `loadChd()` preloaded the whole
+  disc on a helper thread and `wait()` blocked the emulation thread until `_loadOffset` passed
+  a requested sector, so an early high-LBA seek waited for LZMA decoding of preceding disc
+  data. On RP6 build `76d89978f` (`versionCode 216401`, `debug.phobos.ps1.stats=1`,
+  `ps1Recompiler=off`, `bench.ff=1`, *Metal Gear Solid [Disc 1].chd* cold boot from microSD):
+  `00:18:38.560` `MIA: Successfully loaded medium .../Metal Gear Solid [Disc 1].chd`;
+  `00:18:44.321` `Saves: wrote PS1 memory card 1` (thread 19381); `00:18:48.703`
+  `PS1 Stall: run=4318.3ms checkCards=0.0ms frames=109 ff=1`; `00:18:48.721` `Saves: wrote PS1
+  memory card 2` (thread 19381); `00:18:57.566` `PS1 Stall: run=8719.6ms checkCards=0.0ms
+  frames=28 ff=1`; immediately after the second stall (19.0 s post-open) the Konami logo appeared
+  at 185.0 FPS with 0 stalls thereafter. The async writer kept `checkCards=0.0ms`; the remaining
+  4.32 + 8.72 = 13.04 s CHD preload stall is fixed by the on-demand `cdrom.hpp` change below.
+  Reset System OFF→ON→OFF was verified; `AudioDiag` reported avg=25% with zero play xruns.
+  GPU renderer synchronization (`Renderer::synchronize`, `fifo.write` retry), DualShock watchdog,
+  Timer/VBlank and `Event::Frame` were also audited; none is wall-clock based or unbounded except
+  the renderer waiting on its own worker. Under `debug.phobos.ps1.stats=1` the loop now logs
+  `PS1 Stall: run=...ms checkCards=...ms frames=... ff=...` for any >250 ms `run()` or
+  card-check spike (zero overhead off).
 - **Checks:** desktop build + `ctest` 9/9 passing (`sgb-owner-files` skipped by design);
   `ps1-recompiler` 162 checks and `ps1-gpu` pass; Android `:app:testModernDebugUnitTest`
   833/833 across 105 suites (`Ps1RecompilerSettingsTest` 4/4); modern release APK
   `app-modern-release.apk` 41,389,421 bytes, SHA-256
   `b17daa775b8ec23ec2d7d56136992add136aafb0cefe9287c4cb043ed64b1bf0`, versionCode `216400`,
   versionName `2.4.0-689-gd8c174634`, `libphobos_android.so` BuildID
-  `8d328967ac9d8a9df5fe5dd018a25a17fd91fbb1`. No RP6/device validation (user playing).
+  `8d328967ac9d8a9df5fe5dd018a25a17fd91fbb1`. RP6 proof used build `76d89978f` (`versionCode
+  216401`); the new cdrom fix below has not been tested on RP6 yet.
+
+## VFS CD-ROM CUE wait race and CHD on-demand decoding (2026-12-25)
+
+Branch `fix/cdrom-chd-on-demand` (`nall/nall/vfs/cdrom.hpp`, `nall/nall/decode/chd.hpp`,
+`tests/cdrom`, `CMakeLists.txt`; uncommitted for independent review and RP6 validation):
+
+- **Root cause (RP6 proof above):** `loadChd()` decompressed the whole disc sequentially on a
+  helper thread into a ~700 MB 2448-byte-per-sector `_image`; `wait(offset)` blocked the
+  emulation thread until `_loadOffset` passed an early high-LBA seek, freezing *Metal Gear
+  Solid* for 4.32 s and 8.72 s (13.04 s total) after `MIA` load. Its `_wantNotify` relaxed store
+  / `_loadOffset` acquire-release pair also had an ARM64 lost-wakeup race when a waiter checked
+  the predicate after the loader skipped notification.
+- **CUE loader:** unchanged sequential thread and byte-for-byte image layout, `loadSub()`
+  overlay and `patchSbi()` behavior; wait/loader handshake now serializes `_cancelled` and
+  `_loadOffset` state under `_mutex` with a condition-variable predicate and notifies after every
+  advance/finish. The fast path keeps an acquire load of `_loadOffset`. The destructor cancels
+  under the mutex, notifies and joins (default `thread::join()` handles an unspawned thread).
+- **CHD loader (on demand):** `loadChd()` builds the same `CD::Session`, subchannel array and
+  size mapping, but creates no preload thread and allocates no `_image` until `data()`/`write()`.
+  It keeps only the compact 96-byte/sector subchannel buffer (~25× smaller than the raw image),
+  a 16-sector recent-frame cache, and decodes requested disc LBAs via `CHD::read(lba)` (the old
+  `lbaFileBase` sequence equals the disc LBA for every index, so track/index/gap mapping is
+  unchanged). MODE1 2048-byte frames regenerate the exact sync/MSF/mode-1/RSPC bytes; raw/audio
+  frames use the same byte copy/swap; lead-in/lead-out and gap sectors are zeros. Byte-by-byte
+  `read()` reuses the active 2352-byte frame without locking or allocating; bulk `read(span)`
+  copies whole sectors. `data()` materializes the identical full image for rare raw-pointer
+  callers, and `write()` materializes before writing, preserving old semantics.
+- **CHD hunk cache:** `Decode::CHD` keeps 4 recently used hunks (LRU) instead of one, preventing
+  repeated hunk decompression when audio/data reads alternate; `chd_read` failures return empty
+  instead of using a stale hunk buffer.
+- **Caller audit:** `mia/medium` (PlayStation, Neo Geo CD, Mega CD, PC Engine CD, Saturn, Arcade,
+  Mega LD, PC Engine LD), `ares/ps1/disc` (+ konami-gv), `ares/ng/disc`, `ares/md/mcd`, and
+  `ares/pce/pcd` all seek/read via `vfs::file`; only the PS1 `.exe` executable-disc path calls
+  `data()`, and that file is `vfs::memory`, not `cdrom`.
+- **Tests:** new `tests/cdrom` host suite (ASan+UBSan, `PHOBOS_DESKTOP_TESTS` target `vfs-cdrom`;
+  `ctest` name `vfs-cdrom`): 133 checks pass, generating a tiny uncompressed CHD v5 fixture at
+  runtime (2 tracks: MODE1 data + AUDIO with in-file pregap, 4-frame padding and out-of-file
+  postgap; high-LBA and alternating reads, byte/span crossing, generated subchannel decode,
+  `.sub`/`.sbi`, `data()` parity, `write()`, DVD rejection) plus CUE load/overlay parity and
+  concurrent wait/read/cancel stress. Desktop `cmake --build build/linux-x64`, `ctest` 11/11
+  passing (`sgb-owner-files` skipped by design). Android `:app:testModernDebugUnitTest`
+  833/833 across 105 suites; `:app:assembleModernRelease` `app-modern-release.apk` 41,426,948
+  bytes, SHA-256 `c4120b97561dac40b2cbcaf2a572b548dd73b2f7e01358f9289d2b09b498ed31`,
+  versionCode `216401`, versionName `2.4.0-690-g76d89978f`, `libphobos_android.so` BuildID
+  `eaf7e5507d89aefa0723584570aa8f68bc8a68ec`.
+- **Observation not changed:** on RP6 *Ape Escape* (60 Hz) JIT reported `Over20ms=0`
+  (16.8–19.8 ms) while interpreter had `Over20ms=2..9` (`LongestFrame=23.7–24.5 ms`, `xruns+0`,
+  `avg=25%`) with `ps1FrameDelayMarginUs=1500`; `PhobosRunner.cpp` was left untouched.
 
 ## Non-N64 headroom sweep and Pixel Accuracy default ON — 2026-12-23
 
