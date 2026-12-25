@@ -572,13 +572,14 @@ else()
   # The desktop's host tests (tests/desktop: the hotkeys' rules, and settings.ini reading their keys back;
   # tests/gb-boot-rom: the Game Boy Color's boot ROM as the core loads and maps it; tests/s3511a-rtc: the
   # GBA's S-3511A real-time clock and the WonderSwan's copy of its algorithm; tests/sgb-scheduler: the
-  # cores' schedulers, the Game Boy's its own, and the Super Game Boy; tests/video-screen: the shared
-  # screen's interframe blending), built only when asked for with -DPHOBOS_DESKTOP_TESTS=ON; then
-  # `cmake --build <folder> --target phobos-desktop-tests gb-boot-rom s3511a-rtc scheduler-threads
-  # sgb-cores video-screen phobos` (on Windows, phobos's build copies FFmpeg's DLLs, which sgb-cores
-  # needs) and `ctest --test-dir <folder>`.
+  # cores' schedulers, the Game Boy's its own, and the Super Game Boy; tests/ps1-recompiler: the PS1's R3000A
+  # recompiler against its interpreter; tests/video-screen: the shared screen's interframe blending), built
+  # only when asked for with -DPHOBOS_DESKTOP_TESTS=ON; then `cmake --build <folder> --target
+  # phobos-desktop-tests gb-boot-rom s3511a-rtc scheduler-threads sgb-cores ps1-recompiler video-screen
+  # phobos` (on Windows, phobos's build copies FFmpeg's DLLs, which sgb-cores needs) and
+  # `ctest --test-dir <folder>`.
   option(PHOBOS_DESKTOP_TESTS
-    "Build the desktop's host tests (tests/desktop, tests/gb-boot-rom, tests/s3511a-rtc, tests/sgb-scheduler, tests/video-screen)" OFF)
+    "Build the desktop's host tests (tests/desktop, tests/gb-boot-rom, tests/s3511a-rtc, tests/sgb-scheduler, tests/ps1-recompiler, tests/video-screen)" OFF)
   if(PHOBOS_DESKTOP_TESTS)
     enable_testing()
     add_executable(phobos-desktop-tests tests/desktop/hotkeys.cpp desktop/Hotkeys.cpp desktop/Input.cpp
@@ -610,10 +611,12 @@ else()
     # and the WonderSwan core. The s3511a.cpp copy also picks up the -include and the ares dialect
     # flags set for the file above.
     add_executable(s3511a-rtc tests/s3511a-rtc/s3511a-rtc.cpp ares/component/rtc/s3511a/s3511a.cpp)
+    # tests/ps1-recompiler: the PS1's R3000A recompiler against its interpreter, on phobos_core's own objects
+    add_executable(ps1-recompiler tests/ps1-recompiler/ps1-recompiler.cpp)
     # tests/video-screen: the shared screen's interframe blending (true two-frame averaging,
     # exact pixel assertions, history invalidation).
     add_executable(video-screen tests/video-screen/video-screen.cpp)
-    foreach(core_test gb-boot-rom s3511a-rtc scheduler-threads sgb-cores video-screen)
+    foreach(core_test gb-boot-rom s3511a-rtc scheduler-threads sgb-cores ps1-recompiler video-screen)
       target_link_libraries(${core_test} PRIVATE phobos_core Threads::Threads ${CMAKE_DL_LIBS})
       # nall needs shlwapi and Winsock on Windows, as the program does, and CoreFoundation on macOS, as tests/ngcd does
       # (the program and phobos-desktop-tests get Apple's frameworks through SDL)
@@ -640,19 +643,21 @@ else()
     endif()
     set_property(SOURCE tests/gb-boot-rom/gb-boot-rom.cpp tests/s3511a-rtc/s3511a-rtc.cpp
                      tests/sgb-scheduler/threads.cpp tests/sgb-scheduler/cores.cpp
-                     tests/video-screen/video-screen.cpp
+                     tests/ps1-recompiler/ps1-recompiler.cpp tests/video-screen/video-screen.cpp
       APPEND PROPERTY COMPILE_OPTIONS ${ARES_DIALECT_OPTIONS})
     set(GB_BOOT_ROMS "${CMAKE_CURRENT_SOURCE_DIR}/android/app/src/main/assets/System/Game Boy Color")
     add_test(NAME gb-boot-rom COMMAND gb-boot-rom "${GB_BOOT_ROMS}/boot.cgb-0.rom" "${GB_BOOT_ROMS}/boot.cgb-1.rom")
     add_test(NAME s3511a-rtc COMMAND s3511a-rtc)
     add_test(NAME scheduler-threads COMMAND scheduler-threads)
+    add_test(NAME ps1-recompiler COMMAND ps1-recompiler)
     add_test(NAME gb-save-state COMMAND sgb-cores gb-save-state
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/sgb-scheduler/gb-state-v144.bst")
     add_test(NAME sgb-smoke COMMAND sgb-cores sgb-smoke)
     add_test(NAME sgb-owner-files
       COMMAND sgb-cores sgb-owner-files "${CMAKE_CURRENT_SOURCE_DIR}/ares/System/Super Famicom")
     add_test(NAME video-screen COMMAND video-screen)
-    set_tests_properties(gb-boot-rom s3511a-rtc scheduler-threads gb-save-state sgb-smoke sgb-owner-files video-screen
+    set_tests_properties(gb-boot-rom s3511a-rtc scheduler-threads gb-save-state sgb-smoke sgb-owner-files
+      ps1-recompiler video-screen
       PROPERTIES TIMEOUT 120)
     set_tests_properties(sgb-owner-files PROPERTIES SKIP_RETURN_CODE 77)
   endif()

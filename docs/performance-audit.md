@@ -333,3 +333,43 @@ records `ppu.accurate` and rejects a mismatch before reading the rest of the sta
 setting off, reload the game, then load the state. Baseline methodology notes: the MSX2 re-run
 replaced an MSX misload, *Metal Gear Solid*'s steady rows hold ≈3× headroom with a 5.56 ms
 median frame, and the GBA baseline vs A/B runs are separate cold sessions (internally paired).
+
+### 2026-12-24 Task 63: PS1 R3000A SLJIT recompiler RP6 A/B & simpleperf
+
+The PS1 CPU recompiler (branch `perf/ps1-r3000-recompiler`, Task 63) is a block-level R3000A
+SLJIT JIT with the interpreter as fallback: direct inline KUSEG/KSEG0 RAM and scratchpad
+loads/stores behind a 4 KiB `writePages[512]` SMC table, `CodeMemory = 64_MiB`, compact
+1,920-slot `sectionTable` and 64-bit `codeLines` SMC bitmap, zero-wipe BIOS `FlushCache()`
+exemption (`icachePoisoned`), exact inline `icache.lines[L]` tag/valid checks, native
+`MULT`/`MULTU`/`DIV`/`DIVU` (7/10/14/37-cycle tracking), `LWC2`/`SWC2` and in-block GTE with
+exact pipeline/latch/`LZCR_DELAY` parity, compile-time static load-delay tracking, block-level
+cycle batching and patch-free tail-chaining. Default ON via a PS1-only in-game `CPU Recompiler`
+toggle (`debug.phobos.ps1.recompiler=off|on` override).
+
+- **Host parity and benchmarks (`./build/linux-x64/ps1-recompiler`):** 162 checks, 0 failed
+  (architectural CPU/COP0/GTE/RAM/scratchpad/mulDiv/onDieHalf parity + bounded cycle progress;
+  sub-cycle bus/write-queue/prefetch/ioPoll internals abstracted by the block JIT). Four
+  ~200k-instruction host benchmarks (wall-clock ratios vary slightly per run): ALU **9.16×**,
+  scratchpad **4.95×**, mixed RAM (`loadScheduling=1`) **9.64×**, mixed RAM+GTE (`LWC2`/`SWC2`)
+  **5.57×**.
+- **RP6 verification and `CodeMemory = 64_MiB` follow-up:** default ON confirmed without adb
+  properties; PS1 pause menu shows PS1-only `PlayStation Settings → CPU Recompiler` and
+  `DualShock` with zero N64 leakage, and the N64 menu shows zero PlayStation leakage;
+  JIT↔interpreter save-state cross-load clean. With `CodeMemory = 16_MiB`, inline icache checks
+  grew compiled blocks to ~4 KiB and caused 12×/s resets (`45,869 emits/s`) on *Metal Gear
+  Solid* (dropping it to 95.9 FPS) and 1×/s (`4,904 emits/s`) on *Ape Escape*. Raising
+  `CodeMemory` to `64_MiB` eliminated resets (`resets = 0`, `emits = 50–262/s`), restoring
+  *Metal Gear Solid* to **277.9 FPS median / 325.7 FPS peak** and *Ape Escape* to
+  **215.0–226.7 FPS median / 336.3 FPS peak** (with Task 64 Tier 1a+1b).
+- **Unlocked RP6 paired A/B** (pre-R2 APK, `/top-app` 3.18 GHz, A/B/A/B, uncapped fast-forward):
+  - *Ape Escape*: interpreter **157.2 FPS** median (6.44 ms, mean 165.9) → JIT **215.9 FPS**
+    median (4.68 ms, mean 213.2, peak 270.2) = **+37.3% median (+28.5% mean)**. `simpleperf`:
+    PS1 CPU dropped from ~50% (`CPU::main` 42.6%) to ~18.5% (JIT + `Recompiler::run` +
+    `stepOnce`), zero recompilation thrash (`vbaseDrops=0`, `smcDrops=0`, `icacheClears=0`);
+    the PS1 software GPU is now #1 at ~48.4% of total CPU (`GPU::main` 19.2%,
+    `Renderer::main` 8.0%, `triangle<*>` 16.1%, `texel` 4.2%, `stepFill` 1.0%). 3D title
+    screenshot clean (77 °C / 5.7 W vs 85 °C / 5.9 W).
+  - *Metal Gear Solid (Disc 1)*: interpreter **165.5 FPS** median (6.01 ms, mean 156.2) → JIT
+    **304.7 FPS** median (3.04 ms, mean 309.3, peak 344.7) = **+84.1% median (+98.1% mean)**.
+    `simpleperf`: CHD LZMA streaming 21.5%, PS1 GPU ~17%, CPU JIT ~17%, SPU 8.4%. 3D intro
+    cutscene screenshot clean (78 °C / 5.3 W vs 84 °C / 6.1 W).

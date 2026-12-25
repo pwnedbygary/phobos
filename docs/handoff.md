@@ -74,6 +74,36 @@ Standing notes:
   every push to `master`; tagged releases carry the desktop packages; the app updates itself from
   GitHub (Settings → About).
 
+## PS1 R3000A SLJIT recompiler — Task 63 (2026-12-24)
+
+The PS1 CPU now has a block-level R3000A SLJIT recompiler (`ares/ps1/cpu/recompiler.cpp`,
+`recompiler-ipu.cpp`, behind `Accuracy::CPU::Recompiler` and `option("Recompiler")`), with the
+interpreter kept as a fallback. Milestones 2A.1–2A.4b and a `CodeMemory = 64_MiB` follow-up
+are merged.
+
+- **Architecture:** unified PSP/N64-style block recompiler with direct inline KUSEG/KSEG0 RAM
+  and scratchpad loads/stores guarded by a 4 KiB `writePages[512]` SMC table; compact
+  1,920-slot `sectionTable` and 64-bit `codeLines` bitmap; BIOS `FlushCache()` exemption
+  (`icachePoisoned`); exact inline `icache.lines[L]` tag/valid checks matching `fetchSlow()`
+  (including disabled-icache fills and BIOS mirrors); native `MULT`/`MULTU`/`DIV`/`DIVU` with
+  exact cycle tracking, `LWC2`/`SWC2` and in-block GTE commands with pipeline/latch/`LZCR_DELAY`
+  parity; compile-time static load-delay tracking, block-level cycle batching and patch-free
+  tail-chaining; `CodeMemory` raised to 64 MiB. `<profileable android:shell="true"/>` in
+  `AndroidManifest.xml`.
+- **UI and overrides:** PS1-only in-game `PlayStation Settings → CPU Recompiler` toggle
+  (default ON, `ps1Recompiler` setting; zero leakage to N64/PSP or the global emulation
+  settings screen); load-time sync + `PhobosCore.setPs1Recompiler`; per-load Android override
+  `debug.phobos.ps1.recompiler` (`off`/`false` forces interpreter, `1`/`on`/`true` forces JIT,
+  unset/""/"0" defers to the setting); `debug.phobos.ps1.stats=1` gates a per-second
+  `PS1 JIT Stats:` log. New `Ps1RecompilerSettingsTest` (4 tests).
+- **Verification:** `tests/ps1-recompiler` 162/162 checks (differential CPU/COP0/GTE/RAM/
+  scratchpad/mulDiv/onDieHalf parity + bounded cycle progress); 4 ~200k-instruction host
+  benchmarks (ALU 9.16×, scratchpad 4.95×, mixed RAM 9.64×, mixed RAM+GTE 5.57×). RP6 paired
+  A/B (uncapped FF, pre-R2 APK): *Ape Escape* median 157.2 → 215.9 FPS (+37.3%; PS1 CPU ~50%
+  → ~18.5%), *Metal Gear Solid* disc 1 165.5 → 304.7 FPS (+84.1%). Raising `CodeMemory`
+  16→64 MiB stopped code-cache reset thrash on *Metal Gear Solid* (277.9 FPS median) and
+  *Ape Escape* (215.0–226.7 FPS median). JIT↔interpreter save-state cross-load clean.
+
 ## Non-N64 headroom sweep and Pixel Accuracy default ON — 2026-12-23
 
 The RP6 headroom and accuracy-defaults sweep measured all 23 available non-N64 systems:
@@ -146,6 +176,7 @@ translucent once both pixels had alpha `0xff`.
 
 | Date | Milestone |
 |---|---|
+| 2026-12-24 | PS1 R3000A SLJIT recompiler: default-ON PS1-only CPU Recompiler toggle, 162/162 parity checks, `CodeMemory` 64 MiB; RP6 A/B +37.3% (*Ape Escape*) / +84.1% (*Metal Gear Solid*) median |
 | 2026-12-23 | True two-frame interframe blending fix (previous-frame history, carry-free SWAR average, alpha preserved) plus `video-screen` host suite |
 | 2026-12-23 | GBA S-3511A RTC month-rollover, BCD leap-year, year-wrap and corrupted-save self-heal fixes (WonderSwan copy too); host `s3511a-rtc` suite |
 | 2026-12-23 | Non-N64 headroom sweep; Pixel Accuracy default ON for SNES/GBA/WonderSwan behind a Settings → Video toggle |
@@ -166,8 +197,8 @@ translucent once both pixels had alpha `0xff`.
 The canonical dispositions are in [implementation-plan.md](implementation-plan.md); the headline
 open items:
 
-- **Task 63 — PS1 R3000 recompiler.** Deferred, profile first; wanted eventually (the owner,
-  2026-09-28). Needs the interpreter fallback and independent correctness fixtures.
+- **Task 63 — PS1 R3000 recompiler.** Shipped 2026-12-24 (default ON, PS1-only toggle,
+  interpreter fallback, 162/162 parity checks; see the section above).
 - **Task 64 — PS1 GPU off-CPU / Vulkan.** Deferred, split into measured blitter versus
   high-risk renderer work; wanted eventually (the owner, 2026-09-28).
 - **N64 ROM-hack bugs, open since 2026-10-03** (found by the boot pass of every game on the
@@ -226,10 +257,11 @@ open items:
   playing; restore any settings, saves or states testing touched.
 - **Device measurement properties** (adb `setprop`, read as a game starts; the complete list on
   master): `debug.phobos.psp.renderer`, `.resolution`, `.gethreads`, `.geoverlap`, `.gpustats`,
-  `.slowlog`, `.failcheck`. The PSP's fast file I/O is a live setting (Settings and the pause
-  menu, through JNI), not a property; master reads no `debug.phobos.n64.*` properties. The
-  runner's `PHOBOS_GPU_STATS` and `--frame-times` are documented in
-  `tools/psp-runner/README.md`.
+  `.slowlog`, `.failcheck`; `debug.phobos.bench.ff`; `debug.phobos.accuracy.{sfc_ppu,gba_px,
+  ws_px}`; `debug.phobos.ps1.recompiler`, `.ps1.stats`. The PSP's fast file I/O is a live
+  setting (Settings and the pause menu, through JNI), not a property; master reads no
+  `debug.phobos.n64.*` properties. The runner's `PHOBOS_GPU_STATS` and `--frame-times` are
+  documented in `tools/psp-runner/README.md`.
 - **Versioning:** versionCode is 200000/210000 + the commit count (from 2.0/2.1); versionName is
   the tag on a tagged commit, else `<tag>-<commits>-g<hash>`. Nightlies publish on every master
   push; the release keystore is committed (public), so in-place updates keep data but switching

@@ -5,8 +5,8 @@ name: Desktop Build
 # Phobos.app. A version tag attaches them to that tag's GitHub Release, where the AppImage's
 # update information looks for the .zsync. The Android APKs stay on android.yml. Each job also
 # builds and runs the desktop's host tests (tests/desktop, tests/gb-boot-rom, tests/s3511a-rtc,
-# tests/sgb-scheduler and tests/video-screen, CMake's PHOBOS_DESKTOP_TESTS), which leave the
-# packaged program as it is.
+# tests/sgb-scheduler, tests/ps1-recompiler and tests/video-screen, CMake's PHOBOS_DESKTOP_TESTS),
+# which leave the packaged program as it is.
 #
 # Each carries FFmpeg's libavcodec and libavutil for the PSP's music and movies, built by CMake
 # with thirdparty/ffmpeg/build.sh from FFmpeg's release, which is kept (the build named by its

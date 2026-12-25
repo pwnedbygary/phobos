@@ -105,6 +105,36 @@ namespace ares {
   // resets input right after load). unloadSystem() clears it with the game; on a desktop build, or on every
   // run whose property is unset or "0", it stays false and nothing changes.
   std::atomic<bool> benchFfOverride{false};
+  // PS1 recompiler per-second diagnostic log gate (debug.phobos.ps1.stats=1 read at load); zero overhead off.
+  std::atomic<bool> ps1StatsEnabled{false};
+  static std::mutex statPrevPs1Mutex;
+  static u64 statPrevPs1Blocks = 0;
+  static u64 statPrevPs1Chains = 0;
+  static u64 statPrevPs1Loads = 0;
+  static u64 statPrevPs1Stores = 0;
+  static u64 statPrevPs1ColdMem = 0;
+  static u64 statPrevPs1Smc = 0;
+  static u64 statPrevPs1Overflow = 0;
+  static u64 statPrevPs1IdleExits = 0;
+  static u64 statPrevPs1Emits = 0;
+  static u64 statPrevPs1Resets = 0;
+  static u64 statPrevPs1VbaseDrops = 0;
+  static u64 statPrevPs1IcacheClears = 0;
+  static auto resetPs1StatsPrev() -> void {
+    std::lock_guard<std::mutex> lock(statPrevPs1Mutex);
+    statPrevPs1Blocks = 0;
+    statPrevPs1Chains = 0;
+    statPrevPs1Loads = 0;
+    statPrevPs1Stores = 0;
+    statPrevPs1ColdMem = 0;
+    statPrevPs1Smc = 0;
+    statPrevPs1Overflow = 0;
+    statPrevPs1IdleExits = 0;
+    statPrevPs1Emits = 0;
+    statPrevPs1Resets = 0;
+    statPrevPs1VbaseDrops = 0;
+    statPrevPs1IcacheClears = 0;
+  }
 #if defined(__ANDROID__)
   // Reads an Android system property; true only when it is exactly "1". The debug.phobos.* benchmark
   // and accuracy overrides use it, so an unset property or "0" leaves every default exactly as before.
@@ -122,10 +152,10 @@ namespace ares {
     }
     return *a == *b;
   }
-  // Reads an accuracy property that may force either way: "1"/"on"/"true" forces true, "off"/"false"
-  // forces false, and unset, "" or a bare "0" leaves [fallback] — the app's own Pixel Accuracy setting
-  // — in charge. A leftover "0" from an old bench run therefore never silently overrides the user's
-  // setting, while bench scripts can still force either way explicitly.
+  // Reads an override property that may force either way: "1"/"on"/"true" forces true, "off"/"false"
+  // forces false, and unset, "" or a bare "0" leaves [fallback] in charge. A leftover "0" from an old
+  // bench run therefore never silently overrides the user's setting, while bench scripts can still
+  // force either way explicitly.
   static auto propertyOverride(const char* name, bool fallback) -> bool {
     char value[PROP_VALUE_MAX] = {};
     if (__system_property_get(name, value) <= 0 || !value[0]) return fallback;
@@ -928,6 +958,7 @@ namespace ares {
   }
   static std::atomic<s32>  n64UpscaleFactor{1};
   static std::atomic<bool> n64Recompiler{true};
+  static std::atomic<bool> ps1RecompilerSetting{true};
   static std::atomic<bool> n64ExpansionPak{true};
   static std::atomic<bool> n64DisableVIProcessing{false};
   static std::atomic<bool> n64WeaveDeinterlacing{false};
@@ -1916,6 +1947,52 @@ namespace ares {
             {
               LOGI("Emulation Stats: FPS=%.1f, AvgFrameTime=%.2fms LongestFrame=%.1fms Over20ms=%u Target=%.3f",
                 (f64)currentFps, (f64)avgFrameTime / 1000.0, (f64)longestFrameIntervalUs / 1000.0, slowFrames, refreshRate);
+            }
+            if (ps1StatsEnabled.load(std::memory_order_relaxed) && root && root->name() == "PlayStation") {
+              auto& rc = ::ares::PlayStation::cpu.recompiler;
+              const u64 bl = rc.blocksExecuted;
+              const u64 ch = rc.chainHits;
+              const u64 ld = rc.inlineLoads;
+              const u64 st = rc.inlineStores;
+              const u64 cm = rc.coldMemCalls;
+              const u64 sm = rc.smcInvalidations;
+              const u64 ov = rc.overflowExits;
+              const u64 id = rc.idleExits;
+              const u64 em = rc.totalEmits;
+              const u64 rs = rc.totalResets;
+              const u64 vb = rc.virtualBaseDrops;
+              const u64 ic = rc.icacheClears;
+              auto delta = [](u64 nowVal, u64 prevVal) -> u64 { return nowVal >= prevVal ? nowVal - prevVal : nowVal; };
+              u64 dBl, dCh, dLd, dSt, dCm, dSm, dOv, dId, dEm, dRs, dVb, dIc;
+              {
+                std::lock_guard<std::mutex> lock(statPrevPs1Mutex);
+                dBl = delta(bl, statPrevPs1Blocks);       statPrevPs1Blocks = bl;
+                dCh = delta(ch, statPrevPs1Chains);       statPrevPs1Chains = ch;
+                dLd = delta(ld, statPrevPs1Loads);        statPrevPs1Loads = ld;
+                dSt = delta(st, statPrevPs1Stores);       statPrevPs1Stores = st;
+                dCm = delta(cm, statPrevPs1ColdMem);      statPrevPs1ColdMem = cm;
+                dSm = delta(sm, statPrevPs1Smc);          statPrevPs1Smc = sm;
+                dOv = delta(ov, statPrevPs1Overflow);     statPrevPs1Overflow = ov;
+                dId = delta(id, statPrevPs1IdleExits);    statPrevPs1IdleExits = id;
+                dEm = delta(em, statPrevPs1Emits);        statPrevPs1Emits = em;
+                dRs = delta(rs, statPrevPs1Resets);       statPrevPs1Resets = rs;
+                dVb = delta(vb, statPrevPs1VbaseDrops);   statPrevPs1VbaseDrops = vb;
+                dIc = delta(ic, statPrevPs1IcacheClears); statPrevPs1IcacheClears = ic;
+              }
+              LOGI("PS1 JIT Stats: enabled=%d blocks=%llu chainHits=%llu inlineLoads=%llu inlineStores=%llu coldMem=%llu smc=%llu overflow=%llu idleExits=%llu emits=%llu resets=%llu vbaseDrops=%llu icacheClears=%llu",
+                rc.enabled ? 1 : 0,
+                (unsigned long long)dBl,
+                (unsigned long long)dCh,
+                (unsigned long long)dLd,
+                (unsigned long long)dSt,
+                (unsigned long long)dCm,
+                (unsigned long long)dSm,
+                (unsigned long long)dOv,
+                (unsigned long long)dId,
+                (unsigned long long)dEm,
+                (unsigned long long)dRs,
+                (unsigned long long)dVb,
+                (unsigned long long)dIc);
             }
             frameCount = 0;
             slowFrames = 0;
@@ -3120,6 +3197,8 @@ namespace ares {
     pausedFramesToDraw = 0;
     fastForwardAtomic = false;
     benchFfOverride = false;  // the bench fast-forward override ends with the game
+    ps1StatsEnabled.store(false, std::memory_order_relaxed);
+    resetPs1StatsPrev();
     slowMotionAtomic = 1.0f;
     // Keys held on the on-screen keyboard must not carry into the next game.
     clearOnScreenKeys();
@@ -3566,6 +3645,7 @@ else if (port->type() == "Keyboard") {
     // The app's Pixel Accuracy setting (Settings → Video, default ON) is the fallback for the
     // per-load Android overrides below, and the sole decider off Android.
     const bool pixelAccuracySetting = videoPixelAccuracy.load(std::memory_order_relaxed);
+    bool ps1Recompiler = ps1RecompilerSetting.load(std::memory_order_relaxed);
 
 #if defined(__ANDROID__)
     // ── Accuracy overrides, read at every game load (adb setprop) ───────────────────────────────────
@@ -3586,11 +3666,14 @@ else if (port->type() == "Keyboard") {
       fastForwardAtomic = true;
       ffSpeedLimitAtomic = 0.0f;  // uncapped
     }
+    ps1Recompiler = propertyOverride("debug.phobos.ps1.recompiler", ps1Recompiler);
+    const bool ps1Stats = propertyOn("debug.phobos.ps1.stats");
 #else
     // No adb properties off Android: the setting alone decides, on both platforms.
     const bool sfcPpuAccurate = pixelAccuracySetting;
     const bool gbaPixelAccurate = pixelAccuracySetting;
     const bool wsPixelAccurate = pixelAccuracySetting;
+    const bool ps1Stats = false;
 #endif
     // A load that fails never started the game: put the bench fast-forward state back the way
     // unloadSystem() would, so the failure leaves nothing latched for the next load. Disarmed on
@@ -3602,7 +3685,7 @@ else if (port->type() == "Keyboard") {
       }
     } benchFfOnFailure;
     // One line per load reports the exact configuration, so every benchmark log self-attests it.
-    LOGI("Phobos config: profile=%s benchFF=%s pixelAccuracySetting=%s sfcPpuAccurate=%s gbaPixelAccurate=%s wsPixelAccurate=%s",
+    LOGI("Phobos config: profile=%s benchFF=%s ps1Recompiler=%s ps1Stats=%s pixelAccuracySetting=%s sfcPpuAccurate=%s gbaPixelAccurate=%s wsPixelAccurate=%s",
 #if defined(PROFILE_ACCURACY)
          "PROFILE_ACCURACY"
 #elif defined(PROFILE_PERFORMANCE)
@@ -3611,6 +3694,8 @@ else if (port->type() == "Keyboard") {
          "none"
 #endif
          , benchFfOverride.load(std::memory_order_relaxed) ? "on" : "off",
+         ps1Recompiler ? "on" : "off",
+         ps1Stats ? "on" : "off",
          pixelAccuracySetting ? "on" : "off",
          sfcPpuAccurate ? "on" : "off", gbaPixelAccurate ? "on" : "off",
          wsPixelAccurate ? "on" : "off");
@@ -4097,6 +4182,10 @@ else if (port->type() == "Keyboard") {
     } else if (identifiedSystem == "Famicom") {
       success = ::ares::Famicom::load(root, getRegion("[Nintendo] Famicom (NTSC-U)", "[Nintendo] Famicom (NTSC-J)", "[Nintendo] Famicom (PAL)"));
     } else if (identifiedSystem == "PlayStation") {
+      ::ares::PlayStation::option("Recompiler", ps1Recompiler ? "true" : "false");
+      LOGI("PlayStation: CPU recompiler %s", ps1Recompiler ? "enabled" : "disabled");
+      ps1StatsEnabled.store(ps1Stats, std::memory_order_relaxed);
+      resetPs1StatsPrev();
       success = ::ares::PlayStation::load(root, getRegion("[Sony] PlayStation (NTSC-U)", "[Sony] PlayStation (NTSC-J)", "[Sony] PlayStation (PAL)"));
     } else if (identifiedSystem == "PlayStation Portable") {
       // A PSP emulation thread an unload left stuck inside root->run() (in a GPU driver call) is joined first, as an
@@ -4814,6 +4903,10 @@ else if (port->type() == "Keyboard") {
     // Reset/reload-only: changing the JIT/interpreter mode under a running game
     // can freeze it or leave stale JIT state. Applied in resetSystem/load paths.
     LOGI("N64 recompiler set to %s (applies after Reset System or reloading the game)", enabled ? "enabled" : "disabled");
+  }
+  auto setPs1Recompiler(bool enabled) -> void {
+    ps1RecompilerSetting.store(enabled, std::memory_order_relaxed);
+    LOGI("PlayStation: CPU recompiler setting %s (applies on next game load)", enabled ? "enabled" : "disabled");
   }
   auto setSkipBootRom(bool enabled) -> void { skipBootRom = enabled; LOGI("Skip Boot ROM set to %s (applies on next load)", enabled ? "enabled" : "disabled"); }
   // VI/deinterlace/supersample settings are read by scanoutAsync each frame; the setters

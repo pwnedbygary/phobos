@@ -26,6 +26,8 @@ CPU cpu;
 #include "debugger.cpp"
 #include "serialization.cpp"
 #include "disassembler.cpp"
+#include "recompiler.cpp"
+#include "recompiler-ipu.cpp"
 
 auto CPU::load(Node::Object parent) -> void {
   node = parent->append<Node::Object>("CPU");
@@ -37,6 +39,11 @@ auto CPU::load(Node::Object parent) -> void {
 
 auto CPU::unload() -> void {
   debugger = {};
+  if constexpr(Accuracy::CPU::Recompiler) {
+    recompiler.resetStats();
+    recompiler.reset();
+    recompiler.allocator.reset();  //give the compiled code's memory back (ares/psp/system/system.cpp does the same)
+  }
   scratchpad.reset();
   ram.reset();
   node.reset();
@@ -140,64 +147,100 @@ auto CPU::flushGTEWrites() -> void {
   gtePending.count = 0;
 }
 
+//One whole instruction through the interpreter: CPU::main()'s loop body exactly, from its breakpoint
+//and address checks to its epilogue. It returns whether the CPU leaves -- main() answers each of its
+//exception returns (a breakpoint, a misaligned address, an exception after the fetch or a prefetch)
+//with the epilogue and a return, and so does this; a false return is an instruction that ran and
+//continued. The recompiler runs every instruction it does not compile natively through here, so a
+//block and the interpreter agree instruction for instruction, and the interpreter stays the reference.
+alwaysinline auto CPU::stepOnce() -> u32 {
+  if constexpr(Accuracy::CPU::Breakpoints) {
+    if(unlikely(breakpoint.active) && unlikely(breakpoint.testCode(ipu.pc))) {
+      instructionEpilogue();
+      return true;
+    }
+  }
+
+  if constexpr(Accuracy::CPU::AddressErrors) {
+    if(unlikely(ipu.pc & 3)) {
+      exception.address<Read>(ipu.pc);
+      instructionEpilogue();
+      return true;
+    }
+  }
+
+  u32 instruction;
+  if(prefetched[0].address == ipu.pc) instruction = prefetched[0].instruction;
+  else {
+    prefetched[0] = prefetched[1] = {};
+    instruction = fetch(ipu.pc);
+  }
+  if(unlikely(exception())) { instructionEpilogue(); return true; }
+  return stepAfterFetch(instruction);
+}
+
+//The post-fetch half of stepOnce(), shared with recompilerPrelogue() when a fetch() miss drains the
+//write queue and invalidates the running block's section before reading the instruction word.
+alwaysinline auto CPU::stepAfterFetch(u32 instruction) -> u32 {
+  if(unlikely(readRemaining)) {
+    u32 opcode = instruction >> 26;
+    if((opcode >= 0x20 && opcode <= 0x26) || (opcode >= 0x30 && opcode <= 0x33)) {
+      readHold = 0;
+      if(onDieHalf && opcode == 0x23 && readRemaining > 1 && bus.isOnDie(ipu.r[instruction >> 21 & 31] + (s16)instruction)) readRemaining--;
+      onDieHalf = false;
+      step(readRemaining);
+    }
+  }
+  if(unlikely((readLatency | readWritebackRemaining) && readTarget)) readInterlock(instruction);
+  instructionPrologue(instruction);
+  u32 opcode = instruction >> 26;
+  u32 flowClass = controlFlowClass[opcode];
+  bool controlFlow = flowClass == 1
+                  || (flowClass == 2 && ((0x300ull >> (instruction & 63)) & 1))
+                  || (flowClass == 3 && (instruction >> 21 & 31) == 8);
+  if(likely(!controlFlow)) {
+    if(prefetched[1].address == ipu.pd) prefetched[0] = prefetched[1];
+    else fetchAhead(ipu.pd, prefetched[0]);
+    fetchAhead(ipu.pd + 4, prefetched[1]);
+    if(unlikely(exception())) { instructionEpilogue(); return true; }
+  }
+  decoderEXECUTE();
+  if(unlikely(controlFlow)) {
+    if(unlikely(exception())) { instructionEpilogue(); return true; }
+    if(prefetched[1].address == ipu.pd) prefetched[0] = prefetched[1];
+    else fetchAhead(ipu.pd, prefetched[0]);
+    fetchAhead(delay.branch[1].take ? (u32)delay.branch[1].address : ipu.pd + 4, prefetched[1]);
+    if(unlikely(exception())) { instructionEpilogue(); return true; }
+  }
+  instructionEpilogue();
+  return false;
+}
+
 auto CPU::main() -> void {
   //we need to return periodically to allow save states/exit/etc to function
   //re-entering has high function call overhead; but we can batch instructions
   while(true) {
-    if constexpr(Accuracy::CPU::Breakpoints) {
-      if(unlikely(breakpoint.active) && unlikely(breakpoint.testCode(ipu.pc))) {
-        return (void)instructionEpilogue();
+    if constexpr(Accuracy::CPU::Recompiler) {
+      if(recompiler.enabled) {
+        //the recompiler runs a whole block at a time -- or one instruction in the interpreter where no
+        //block can start or run. `left` is one of main()'s own returns: an exception answered with the
+        //epilogue, which the block's exit has already run, so main() answers it with a return too. The
+        //instructions the block ran are counted here, as the interpreter's per-instruction count would.
+        instructionsSinceYield += recompiler.run();
+        if(recompiler.left) return;
+      } else {
+        if(stepOnce()) return;
+        instructionsSinceYield += 1;
       }
+    } else {
+      if(stepOnce()) return;
+      instructionsSinceYield += 1;
     }
 
-    if constexpr(Accuracy::CPU::AddressErrors) {
-      if(unlikely(ipu.pc & 3)) {
-        exception.address<Read>(ipu.pc);
-        return (void)instructionEpilogue();
-      }
-    }
-
-    u32 instruction;
-    if(prefetched[0].address == ipu.pc) instruction = prefetched[0].instruction;
-    else {
-      prefetched[0] = prefetched[1] = {};
-      instruction = fetch(ipu.pc);
-    }
-    if(unlikely(exception())) return (void)instructionEpilogue();
-    if(unlikely(readRemaining)) {
-      u32 opcode = instruction >> 26;
-      if((opcode >= 0x20 && opcode <= 0x26) || (opcode >= 0x30 && opcode <= 0x33)) {
-        readHold = 0;
-        if(onDieHalf && opcode == 0x23 && readRemaining > 1 && bus.isOnDie(ipu.r[instruction >> 21 & 31] + (s16)instruction)) readRemaining--;
-        onDieHalf = false;
-        step(readRemaining);
-      }
-    }
-    if(unlikely((readLatency | readWritebackRemaining) && readTarget)) readInterlock(instruction);
-    instructionPrologue(instruction);
-    u32 opcode = instruction >> 26;
-    u32 flowClass = controlFlowClass[opcode];
-    bool controlFlow = flowClass == 1
-                    || (flowClass == 2 && ((0x300ull >> (instruction & 63)) & 1))
-                    || (flowClass == 3 && (instruction >> 21 & 31) == 8);
-    if(likely(!controlFlow)) {
-      if(prefetched[1].address == ipu.pd) prefetched[0] = prefetched[1];
-      else fetchAhead(ipu.pd, prefetched[0]);
-      fetchAhead(ipu.pd + 4, prefetched[1]);
-      if(unlikely(exception())) return (void)instructionEpilogue();
-    }
-    decoderEXECUTE();
-    if(unlikely(controlFlow)) {
-      if(unlikely(exception())) return (void)instructionEpilogue();
-      if(prefetched[1].address == ipu.pd) prefetched[0] = prefetched[1];
-      else fetchAhead(ipu.pd, prefetched[0]);
-      fetchAhead(delay.branch[1].take ? (u32)delay.branch[1].address : ipu.pd + 4, prefetched[1]);
-      if(unlikely(exception())) return (void)instructionEpilogue();
-    }
-    instructionEpilogue();
-
-    if(unlikely(++instructionsSinceYield >= 512)) {
-      instructionsSinceYield = 0;
+    if(unlikely(instructionsSinceYield >= 512)) {
+      //Preserve any overshoot when a compiled block crosses 512 so instructionsSinceYield matches
+      //the interpreter modulo 512 (identical to resetting to 0 when stepping one instruction at a time).
+      instructionsSinceYield %= 512;
       synchronize();
       break;
     }
@@ -327,6 +370,10 @@ auto CPU::power(bool reset) -> void {
   timerStepped = 0;
   resetNextEvent();
   instructionsSinceYield = 0;
+  if constexpr(Accuracy::CPU::Recompiler) {
+    recompiler.resetStats();
+    recompiler.reset();  //whatever was compiled came from memory as it was before this power-on/reset
+  }
   mulDivRemaining = 0;
   gte.remaining = 0;
   gte.command = 0;

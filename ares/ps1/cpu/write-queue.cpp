@@ -167,7 +167,9 @@ auto CPU::commitWrite(u32 address, u32 data, u32 size, u32 lanes) -> void {
     }
   };
   if(likely(address <= memory.ramLimit)) {
-    return writeMemory(ram);
+    writeMemory(ram);
+    if constexpr(Accuracy::CPU::Recompiler) recompiler.invalidate(address);  //code compiled from this RAM may be stale now (self-modifying code, DMA's neighbour)
+    return;
   }
   if(address <= 0x007f'ffff) return;
 

@@ -244,6 +244,11 @@ fun EmulationMenu(
                         }
                         if (systemName == "PlayStation") {
                             item {
+                                MenuSection("PlayStation Settings") {
+                                    SettingsSwitchItem("CPU Recompiler", "Use the JIT recompiler instead of the interpreter. Takes effect the next time the game is loaded.", settings.ps1Recompiler) { viewModel.setPs1Recompiler(it) }
+                                }
+                            }
+                            item {
                                 MenuSection("DualShock") {
                                     var ps1Analog by remember { mutableStateOf(settings.ps1AnalogMode) }
                                     LaunchedEffect(settings.ps1AnalogMode) { ps1Analog = settings.ps1AnalogMode }

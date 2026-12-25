@@ -39,7 +39,29 @@ struct CPU : Thread {
   auto load(Node::Object) -> void;
   auto unload() -> void;
 
+  //recompiler.cpp: cold helpers called out-of-line by compiled blocks when an instruction hits MMIO,
+  //KSEG1, BIOS, unmapped space, misaligned addresses, SMC code pages, exceptions, idle loops, or
+  //the BIOS fast-boot trigger (0x8003'0000).
+  template<u32 Size, bool Signed> auto recompilerLoadSlow(u32 rt, u32 address) -> void;
+  template<u32 Size> auto recompilerStoreSlow(u32 address, u32 data) -> void;
+  auto recompilerEpilogue() -> void;
+  auto recompilerRaiseOverflow() -> void { exception.arithmeticOverflow(); }
+  auto recompilerIdleIfSelfBranch() -> u32;
+  auto recompilerFastBootRedirect(u32 target) -> u32;
+  auto recompilerGTE(u32 instruction) -> u32;
+  auto recompilerAdvanceGte(u32 slots, u32 nextFetch) -> void;
+  auto recompilerMulDivStall() -> void;
+  auto recompilerPopulateIcacheWord(u32 address) -> void;
+  auto recompilerPopulateIcacheRange(u32 startAddr, u32 endAddr, u32 prefetch0) -> void;
+  auto recompilerSeedPrefetch() -> void;
+  auto recompilerLwc2(u32 rt, u32 data) -> void;
+  auto recompilerLwc2Slow(u32 rt, u32 address) -> void;
+  auto recompilerGetGteData(u32 rt) -> u32;
+  auto recompilerSwc2Slow(u32 rt, u32 address) -> void;
+
   auto main() -> void;
+  auto stepOnce() -> u32;
+  auto stepAfterFetch(u32 instruction) -> u32;
   auto synchronize() -> void;
   auto resetNextEvent() -> void;
   auto setNextEvent(u32 clocks) -> void;
@@ -268,6 +290,133 @@ struct CPU : Thread {
     u32 lastPC;
     bool active;
   } breakpoint{*this};
+
+  //recompiler.cpp: the recompiler (dynamic recompiler): it translates the R3000A's instructions into the
+  //host's own machine code (ARM64, x86-64, ...) a block at a time, and runs that instead of decoding every
+  //instruction again, which is far faster. A block is the straight run of instructions from an address up
+  //to a branch and its delay slot. Pure integer instructions (ALU, shifts, HI/LO, multiply/divide, branches
+  //and jumps) become native code; every other instruction -- loads and stores, the coprocessors, the GTE,
+  //syscall/break/reserved -- is run through CPU::stepOnce(), the interpreter's own path for one instruction,
+  //and ends the block, so the two always agree and the interpreter stays the reference they are tested
+  //against. It's built on ares's sljit framework (nall/recompiler/generic), as the N64's and PSP's CPUs are.
+  //
+  //Blocks are filed by the memory they start in: the 2 MiB of RAM sectioned by its 2 MiB of storage, and
+  //the 512 KiB of BIOS ROM (immutable: never invalidated). KUSEG, KSEG0, KSEG1 and the RAM's mirrors of
+  //one physical page share a section index but not a fetch behaviour -- KSEG1 bypasses the instruction
+  //cache and the cache tags carry the segment and mirror bits -- so each section records the virtual page
+  //(address & 0xffff'f000) its code was compiled for and is dropped and recompiled when a different one
+  //asks for it. A write to RAM -- by the CPU, by DMA or by the debugger -- drops the section's compiled
+  //code (Recompiler::invalidate()); the instruction cache's line is left untouched, because the
+  //interpreter never drops it on a store either, so the two stay in lockstep on a fetch-store-refetch.
+  struct Recompiler : recompiler::generic {
+    CPU& self;
+    Recompiler(CPU& self) : generic(allocator), self(self) {}
+
+    enum : u32 {
+      SectionSize     = 4_KiB,
+      SectionWords    = SectionSize / 4,
+      SegmentSlots    = 3,                                    //0=KUSEG (seg 0), 1=KSEG0 (seg 4), 2=KSEG1 (seg 5)
+      RamPages        = 2_MiB / SectionSize,                  //512 physical 4 KiB RAM pages
+      RamSections     = RamPages,                             //alias for writePages size and tests
+      BiosPages       = 512_KiB / SectionSize,                //128 physical 4 KiB BIOS pages
+      BiosSectionBase = SegmentSlots * RamPages,              //1536
+      SectionCount    = SegmentSlots * (RamPages + BiosPages), //1920 compact slots (15 KiB)
+      MaxBlock        = 256,                                  //the longest a block may grow
+      CodeMemory      = 64_MiB,                               //how much compiled code may fill before it all goes
+    };
+
+    struct Section {
+      //the 4 KiB virtual page (address & 0xffff'f000) this section's code was compiled for. KUSEG,
+      //KSEG0, and KSEG1 each have their own segmentSlot so normal cross-segment execution never
+      //collides; virtualBase still guards same-segment RAM mirror aliasing (e.g. 0x8020'0000 vs 0x8000'0000).
+      u32 virtualBase = 0;
+      //64-bit codeLines SMC bitmap (one bit per 64-byte line) covering the 4 KiB page.
+      //Writes/DMA landing in non-code lines of a shared page do NOT drop compiled blocks.
+      u64 codeLines = 0;
+      u8* blocks[SectionWords] = {};      //the compiled code starting at each word, or nullptr
+      //Milestone 2A.4: where each word's block body begins (past its prologue), for other compiled blocks
+      //to tail-jump to directly without returning to run(). Every block uses the same beginFunction()
+      //register layout (S0=CPU*, S1=executed, S2=yieldLimit, S3=ram.data, S4=writePagesData).
+      u8* bodies[SectionWords] = {};
+      //1 when the compiled block starting at each word contains any GTE/LWC2/SWC2 instruction.
+      u8 hasGte[SectionWords] = {};
+    };
+
+    //The compiled code finds the CPU's state through sljit's saved register S0, which holds the CPU's
+    //address: a field is at that address plus its offset within the CPU.
+    auto field(const void* member) const -> mem {
+      return mem(sreg(0), (const u8*)member - (const u8*)&self);
+    }
+    auto gpr(u32 index) const -> mem { return field(&self.ipu.r[index]); }
+
+    //recompiler.cpp
+    auto reset() -> void;
+    auto resetStats() -> void;
+    auto recycleCache() -> void;
+    //Drops every compiled section and clears sectionTable/writePages with it, so no table entry can
+    //outlive the Section it points at. icache.cpp and MemoryControl::updateConfiguration() call this.
+    auto clearSections() -> void;
+    auto updateWritePage(u32 ramPage) -> void;
+    auto invalidate(u32 address) -> bool;
+    auto holds(u32 index) const -> bool { return index < sections.size() && sections[index]; }
+    auto sectionIndex(u32 address) const -> u32;
+    auto wordIndex(u32 address) const -> u32;
+    static auto isTracerStubPC(u32 address) -> bool {
+      u32 phys = address & 0x1fff'ffff;
+      return phys == 0x80 || phys == 0xa0 || phys == 0xb0 || phys == 0xc0;
+    }
+    auto compilable(u32 address) const -> bool;
+    auto compileRead(u32 address) const -> u32;
+    auto run() -> u32;
+    auto block(u32 address) -> u8*;
+    auto emit(u32 address, u8*& body, u64& codeLines, u8& hasGteSlot) -> u8*;
+
+    //recompiler-ipu.cpp
+    static auto isNative(u32 instruction) -> bool;
+    static auto isBranch(u32 instruction) -> bool;
+    static auto isLoad(u32 instruction) -> bool;
+    static auto isStore(u32 instruction) -> bool;
+    static auto isLWC2(u32 instruction) -> bool;
+    static auto isSWC2(u32 instruction) -> bool;
+    static auto isGTE(u32 instruction) -> bool;
+    static auto isGTELoad(u32 instruction) -> bool;
+    static auto nativeDestReg(u32 instruction) -> u32;
+    auto emitNative(u32 instruction, sljit_jump** overflowOut = nullptr) -> void;
+    auto emitStore(u32 rd, const op_base& value) -> void;
+    auto emitBranchCompute(u32 instruction, u32 branchAddress) -> u32;
+    auto emitOverflowCheck(bool subtract) -> sljit_jump*;
+    auto emitMultiply(u32 instruction, bool isSigned) -> void;
+    auto emitDivide(u32 instruction, bool isSigned) -> void;
+
+    bool enabled = false;       //off until the "Recompiler" option turns it on
+    u32 executed = 0;           //how many instructions the last block ran, for CPU::main()'s yield
+    bool left = false;          //whether the last run left CPU::main() (an exception: it returns to its scheduler)
+    //Milestone 2A.4: PSP-style 4 KiB write page table for RAM (writePages[page] = nullptr when the page
+    //holds compiled code, else ram.data + page * 4096). Inline stores skip C++ calls completely when non-null.
+    std::vector<u8*> writePages;
+    u8** writePagesData = nullptr;
+    //Flat lookup table mirroring sections[], for patch-free tail-chaining across RAM and BIOS blocks.
+    std::vector<Section*> sectionTable;
+    Section** sectionTableData = nullptr;
+    //Non-serialized scratch values and runtime diagnostics (read by parity tests and stats log).
+    u32 fastLoadValue = 0;
+    u32 fastGteValue = 0;
+    bool icachePoisoned = false;
+    u64 blocksExecuted = 0;
+    u64 chainHits = 0;
+    u64 inlineLoads = 0;
+    u64 inlineStores = 0;
+    u64 coldMemCalls = 0;
+    u64 smcInvalidations = 0;
+    u64 overflowExits = 0;
+    u64 idleExits = 0;
+    u64 totalEmits = 0;
+    u64 totalResets = 0;
+    u64 virtualBaseDrops = 0;
+    u64 icacheClears = 0;
+    bump_allocator allocator;
+    std::vector<std::unique_ptr<Section>> sections;
+  } recompiler{*this};
 
   //serialization.cpp
   auto serialize(serializer&) -> void;
