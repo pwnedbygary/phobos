@@ -62,6 +62,7 @@ auto Screen::power() -> void {
   memory::fill<const u32*>(_lineOverride.data(), _canvasWidth * _canvasHeight, nullptr);
   _phosphorHistoryValid = false;
   _deinterlaceHistoryValid = false;
+  _interframeHistoryValid = false;
 }
 
 auto Screen::pixels(bool frame) -> std::span<u32> {
@@ -76,6 +77,7 @@ auto Screen::resetPalette() -> void {
   refreshPalette();
   _phosphorHistoryValid = false;
   _deinterlaceHistoryValid = false;
+  _interframeHistoryValid = false;
 }
 
 auto Screen::resetSprites() -> void {
@@ -99,7 +101,10 @@ auto Screen::refreshRateHint(double refreshRate) -> void {
 
 auto Screen::setViewport(u32 x, u32 y, u32 width, u32 height) -> void {
   lock_guard<recursive_mutex> lock(_mutex);
-  if(_viewportX != x || _viewportY != y || _viewportWidth != width || _viewportHeight != height) _deinterlaceHistoryValid = false;
+  if(_viewportX != x || _viewportY != y || _viewportWidth != width || _viewportHeight != height) {
+    _deinterlaceHistoryValid = false;
+    _interframeHistoryValid = false;
+  }
   _viewportX = x;
   _viewportY = y;
   _viewportWidth  = width;
@@ -119,7 +124,10 @@ auto Screen::setDirtyBounds(u32 width, u32 height) -> void {
 
 auto Screen::setSize(u32 width, u32 height) -> void {
   lock_guard<recursive_mutex> lock(_mutex);
-  if(_width != width || _height != height) _deinterlaceHistoryValid = false;
+  if(_width != width || _height != height) {
+    _deinterlaceHistoryValid = false;
+    _interframeHistoryValid = false;
+  }
   _width  = width;
   _height = height;
   _phosphorHistoryValid = false;
@@ -161,9 +169,14 @@ auto Screen::setCanvasGeometry(u32 canvasWidth, u32 canvasHeight, u32 width, u32
     _dirtyHeight = _prevDirtyHeight = canvasHeight;
     _deinterlaceHistory.reset();
     _deinterlaceHistoryValid = false;
+    _interframeHistory.reset();
+    _interframeHistoryValid = false;
     _phosphorHistoryValid = false;
   }
-  if(_width != width || _height != height) _deinterlaceHistoryValid = false;
+  if(_width != width || _height != height) {
+    _deinterlaceHistoryValid = false;
+    _interframeHistoryValid = false;
+  }
   _width  = width;
   _height = height;
   _scaleX.store(scaleX, std::memory_order_relaxed);
@@ -186,6 +199,7 @@ auto Screen::setSaturation(f64 saturation) -> void {
   _palette.reset();
   refreshPalette();
   _phosphorHistoryValid = false;
+  _interframeHistoryValid = false;
 }
 
 auto Screen::setGamma(f64 gamma) -> void {
@@ -194,6 +208,7 @@ auto Screen::setGamma(f64 gamma) -> void {
   _palette.reset();
   refreshPalette();
   _phosphorHistoryValid = false;
+  _interframeHistoryValid = false;
 }
 
 auto Screen::setLuminance(f64 luminance) -> void {
@@ -202,12 +217,14 @@ auto Screen::setLuminance(f64 luminance) -> void {
   _palette.reset();
   refreshPalette();
   _phosphorHistoryValid = false;
+  _interframeHistoryValid = false;
 }
 
 auto Screen::setFillColor(u32 fillColor) -> void {
   lock_guard<recursive_mutex> lock(_mutex);
   _fillColor = fillColor;
   _phosphorHistoryValid = false;
+  _interframeHistoryValid = false;
 }
 
 auto Screen::setColorBleed(bool colorBleed) -> void {
@@ -229,6 +246,8 @@ auto Screen::setPhosphor(bool phosphor) -> void {
 auto Screen::setInterframeBlending(bool interframeBlending) -> void {
   lock_guard<recursive_mutex> lock(_mutex);
   _interframeBlending = interframeBlending;
+  if(!interframeBlending) _interframeHistory.reset();
+  _interframeHistoryValid = false;
 }
 
 auto Screen::setRotation(u32 rotation) -> void {
@@ -285,6 +304,7 @@ auto Screen::colors(u32 colors, std::function<n64 (n32)> color) -> void {
   _palette.reset();
   refreshPalette();
   _phosphorHistoryValid = false;
+  _interframeHistoryValid = false;
 }
 
 auto Screen::frame() -> void {
@@ -345,6 +365,7 @@ auto Screen::refresh() -> void {
 
   if(_passthrough) {
     // The frontend presents this frame itself; hand over the viewport only.
+    _interframeHistoryValid = false;
     lock.unlock();
     platform->video(std::static_pointer_cast<Core::Video::Screen>(shared_from_this()), output + viewX + viewY * width, width * sizeof(u32), viewWidth, viewHeight);
     return;
@@ -364,6 +385,16 @@ auto Screen::refresh() -> void {
     _deinterlaceHistory = std::make_unique<u32[]>(width * height);
   }
 
+  //Interframe blending blends each pixel against the pixel the frame before showed at
+  //the same place, kept in its own history buffer rather than read back from the
+  //presented _output (which already holds the last blend, turning the average into an
+  //exponential-decay smear). It applies only where none of the other effects take the
+  //row: interlace, progressive double, phosphor.
+  auto useInterframeBlending = _interframeBlending && !_interlace && !(_progressive && _progressiveDouble) && !_phosphor;
+  if(useInterframeBlending && width && height && !_interframeHistory) {
+    _interframeHistory = std::make_unique<u32[]>(width * height);
+  }
+
   bool viewportOnly = !_colorBleed && !_phosphor && !_interframeBlending && _sprites.empty()
     && _rotation == 0 && !(_interlace && _deinterlace != "Weave")
     && viewWidth > 0 && viewHeight > 0 && viewX + viewWidth <= width && viewY + viewHeight <= height;
@@ -379,9 +410,14 @@ auto Screen::refresh() -> void {
 
     if (_lineOverrideActive[y]) {
       auto source = _lineOverride[y] + xBegin;
+      //Record the override's own pixels in the history too, so that once the override
+      //lifts, the next blended frame blends against what this row was showing, not
+      //against the frame the override replaced.
+      auto history = useInterframeBlending && _interframeHistory ? _interframeHistory.get() + y * width + xBegin : nullptr;
       for(u32 x = xBegin; x < xEnd; x++) {
         auto color = *source++;
         *target++ = color;
+        if(history) *history++ = color;
       }
     } else if(_interlace) {
       if(_deinterlace == "Phosphor") {
@@ -440,11 +476,21 @@ auto Screen::refresh() -> void {
         target++;
       }
     } else if(_interframeBlending) {
-      n32 mask = 1 << 24 | 1 << 16 | 1 << 8 | 1 << 0;
+      //Reached only with useInterframeBlending, which allocated the history above.
+      //A true two-frame average: the current pixel against the previous frame's,
+      //the average of two 8-bit channels without carrying between them, the way
+      //the deinterlace "Blend" averages two fields. Reading the blend back from
+      //the presented _output instead averaged the last blend with this frame, an
+      //exponential decay of every earlier frame, and its (a + b) overflowed 32
+      //bits once both alphas were 0xff, turning opaque pixels translucent.
+      auto history = _interframeHistory.get() + y * width + xBegin;
       for(u32 x = xBegin; x < xEnd; x++) {
-        auto a = *target;
-        auto b = _palette[*source++];
-        *target++ = (a + b - ((a ^ b) & mask)) >> 1;
+        auto current = _palette[*source++];
+        auto previous = *history;
+        *history++ = current;
+        *target++ = _interframeHistoryValid
+          ? (current & previous) + (((current ^ previous) & 0xfefefefe) >> 1)
+          : current;
       }
     } else {
       for(u32 x = xBegin; x < xEnd; x++) {
@@ -456,6 +502,8 @@ auto Screen::refresh() -> void {
 
   if(_phosphor) _phosphorHistoryValid = true;
   if(_interlace && _deinterlace == "Blend") _deinterlaceHistoryValid = true;
+  if(useInterframeBlending) _interframeHistoryValid = true;
+  else _interframeHistoryValid = false;
 
   if (_colorBleed) {
     n32 mask = 1 << 24 | 1 << 16 | 1 << 8 | 1 << 0;
@@ -576,6 +624,7 @@ auto Screen::refreshPalette() -> void {
   lock_guard<recursive_mutex> lock(_mutex);
   if(_palette) return;
   _deinterlaceHistoryValid = false;
+  _interframeHistoryValid = false;
 
   //generate the color lookup palettes to convert native colors to ARGB8888
   _palette = std::make_unique<u32[]>(_colors);
@@ -653,7 +702,7 @@ auto Screen::unserialize(Markup::Node node) -> void {
   _interlace = node["interlace"].natural();
   _deinterlace = node["deinterlace"].string();
   _phosphor = node["phosphor"].boolean();
-  _interframeBlending = node["interframeBlending"].boolean();
+  setInterframeBlending(node["interframeBlending"].boolean());
   _rotation = node["rotation"].natural();
   resetPalette();
   resetSprites();

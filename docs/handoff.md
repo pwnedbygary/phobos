@@ -124,10 +124,29 @@ January–September by one month and reading out of bounds for October–Decembe
   `0x99 -> 0x00` rollover, 12-hour advance, the corrupted 18-byte save, invalid fields,
   69-day catch-up, bounded absurd timestamps and the WonderSwan copy.
 
+## True two-frame interframe blending fix — 2026-12-23
+
+`Screen::refresh()` (`ares/ares/node/video/screen.cpp`) averaged each pixel against the
+already-blended `_output` buffer, producing an IIR smear (`50% f_t + 25% f_{t-1} + ...`), 30 Hz
+flicker that never locked to 50/50, and a 32-bit carry overflow that turned opaque pixels
+translucent once both pixels had alpha `0xff`.
+
+- **Fix:** `Screen` now keeps `_interframeHistory` / `_interframeHistoryValid` (following the
+  deinterlace history idiom), invalidated on power, palette/saturation/gamma/luminance/fill/
+  colors changes, viewport/size/canvas changes, toggle off (buffer freed), passthrough frames,
+  and `unserialize()`. `refresh()` blends each pixel against the previous frame's own pixel with
+  the carry-free SWAR average `(current & previous) + (((current ^ previous) & 0xfefefefe) >> 1)`,
+  preserving alpha `0xff`; line-override pixels enter the history too. Save-state format
+  unchanged; Android's Interframe Blending stays default ON.
+- **Tests:** new `tests/video-screen` host suite (wired under `PHOBOS_DESKTOP_TESTS`): exact
+  first-frame raw pixel, single-frame impulse with zero tail, 30 Hz flicker locked, alpha across
+  SWAR boundary channels, history resets, and scrolling-edge history — 33 checks.
+
 ## Recent milestones (newest first)
 
 | Date | Milestone |
 |---|---|
+| 2026-12-23 | True two-frame interframe blending fix (previous-frame history, carry-free SWAR average, alpha preserved) plus `video-screen` host suite |
 | 2026-12-23 | GBA S-3511A RTC month-rollover, BCD leap-year, year-wrap and corrupted-save self-heal fixes (WonderSwan copy too); host `s3511a-rtc` suite |
 | 2026-12-23 | Non-N64 headroom sweep; Pixel Accuracy default ON for SNES/GBA/WonderSwan behind a Settings → Video toggle |
 | 2026-12-23 | N64: 16-bit TMEM index restored, dynamic shader fallback, 4x perf fixes (#381); HUD horizontal wrap (#380); audio crackle with speed hacks/resume fixed, overclocking aligned with Mupen |
