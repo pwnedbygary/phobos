@@ -182,6 +182,48 @@ namespace ares {
     if (end == value || (end && *end != 0) || parsed < low || parsed > high) return fallback;
     return (s32)parsed;
   }
+  // Explicit boolean override honoring [fallback] when unset/empty: "1"/on/true forces true,
+  // "0"/off/false forces false (unlike propertyOverride, where a bare "0" means unset).
+  static auto propertyBool(const char* name, bool fallback) -> bool {
+    char value[PROP_VALUE_MAX] = {};
+    if (__system_property_get(name, value) <= 0 || !value[0]) return fallback;
+    if (!strcmp(value, "1") || equalsIgnoreCase(value, "on") || equalsIgnoreCase(value, "true")) return true;
+    if (!strcmp(value, "0") || equalsIgnoreCase(value, "off") || equalsIgnoreCase(value, "false")) return false;
+    return fallback;
+  }
+  // Same parsers, reporting whether a valid explicit property was present (for per-field feels).
+  static auto propertyNumberWithPresence(const char* name, s32 low, s32 high, s32 fallback, bool& present) -> s32 {
+    present = false;
+    char value[PROP_VALUE_MAX] = {};
+    if (__system_property_get(name, value) <= 0 || !value[0]) return fallback;
+    char* end = nullptr;
+    long parsed = strtol(value, &end, 10);
+    if (end == value || (end && *end != 0) || parsed < low || parsed > high) return fallback;
+    present = true;
+    return (s32)parsed;
+  }
+  static auto propertyBoolWithPresence(const char* name, bool fallback, bool& present) -> bool {
+    present = false;
+    char value[PROP_VALUE_MAX] = {};
+    if (__system_property_get(name, value) <= 0 || !value[0]) return fallback;
+    if (!strcmp(value, "1") || equalsIgnoreCase(value, "on") || equalsIgnoreCase(value, "true")) {
+      present = true;
+      return true;
+    }
+    if (!strcmp(value, "0") || equalsIgnoreCase(value, "off") || equalsIgnoreCase(value, "false")) {
+      present = true;
+      return false;
+    }
+    return fallback;
+  }
+  // Tri-state override for display refresh: -1 unset/empty, 0 off, 1 on.
+  static auto propertyTriState(const char* name) -> s32 {
+    char value[PROP_VALUE_MAX] = {};
+    if (__system_property_get(name, value) <= 0 || !value[0]) return -1;
+    if (!strcmp(value, "1") || equalsIgnoreCase(value, "on") || equalsIgnoreCase(value, "true")) return 1;
+    if (!strcmp(value, "0") || equalsIgnoreCase(value, "off") || equalsIgnoreCase(value, "false")) return 0;
+    return -1;
+  }
 #endif
   // Slow motion's speed, below 1 (1 is off): the frames come further apart, and each audio stream makes 1/speed output
   // samples of each emulated one, so the sound keeps coming, slowed with the picture.
@@ -1058,6 +1100,23 @@ namespace ares {
   // and is changed live at the next frame boundary by setPs1RunAhead().
   static std::atomic<s32> ps1RunAheadSetting{0};
   static std::atomic<s32> ps1RunAheadAtomic{0};
+  // PS1 DualShock controller feel settings synced from Kotlin, applied live to the core.
+  static std::atomic<s32> ps1AnalogSensitivitySetting{133};
+  static std::atomic<s32> ps1AnalogDeadzoneSetting{0};
+  static std::atomic<bool> ps1AnalogInDigitalSetting{true};
+  // Load-time debug.phobos.ps1.analog_* override presence per field: preserved when another feel
+  // control changes live, cleared on unload and re-read at the next PlayStation load.
+  static std::atomic<bool> ps1AnalogSensitivityOverridden{false};
+  static std::atomic<s32> ps1AnalogSensitivityOverrideValue{133};
+  static std::atomic<bool> ps1AnalogDeadzoneOverridden{false};
+  static std::atomic<s32> ps1AnalogDeadzoneOverrideValue{0};
+  static std::atomic<bool> ps1AnalogInDigitalOverridden{false};
+  static std::atomic<bool> ps1AnalogInDigitalOverrideValue{true};
+  // PS1 opt-in tuning and telemetry (debug.phobos.ps1.*, read at load; zero cost when unset):
+  // hybrid pre-run wait uses the final wait_us as a tight sleep; input_latency_log logs
+  // input arrival -> pad poll -> frame present timestamps.
+  static std::atomic<s32> ps1HybridWaitUs{0};
+  static std::atomic<bool> ps1InputLatencyLog{false};
   static std::atomic<bool> n64ExpansionPak{true};
   static std::atomic<bool> n64DisableVIProcessing{false};
   static std::atomic<bool> n64WeaveDeinterlacing{false};
@@ -1151,6 +1210,120 @@ namespace ares {
       asm volatile("yield" ::: "memory");
       #endif
     }
+  }
+
+  // PS1 opt-in hybrid pre-run wait (debug.phobos.ps1.hybrid_wait_us = 0..2000 us): sleep until
+  // [hybridUs] before the deadline, then busy-wait the final slice with yield/clock checks so
+  // wake jitter drops from sleep_until's ~0.5-1.5 ms to tens of microseconds. Bounded by the
+  // deadline check and an iteration cap so it can never spin forever.
+  static auto waitUntilPs1Hybrid(std::chrono::steady_clock::time_point deadline, s32 hybridUs) -> void {
+    if (hybridUs <= 0) return waitUntil(deadline, false);
+    const auto spin = std::chrono::microseconds(std::clamp(hybridUs, 0, 2000));
+    const auto sleepTarget = deadline - spin;
+    if (std::chrono::steady_clock::now() < sleepTarget) std::this_thread::sleep_until(sleepTarget);
+    u32 iterations = 0;
+    while (iterations++ < 2'000'000) {
+      const auto now = std::chrono::steady_clock::now();
+      if (now >= deadline) break;
+      #if defined(__aarch64__)
+      asm volatile("yield" ::: "memory");
+      #else
+      std::this_thread::yield();
+      #endif
+    }
+  }
+
+  static auto monotonicUs() -> s64 {
+#if defined(CLOCK_MONOTONIC)
+    struct timespec ts{};
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) return (s64)ts.tv_sec * 1'000'000 + ts.tv_nsec / 1'000;
+#endif
+    return (s64)std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+  }
+
+  // Opt-in PS1 end-to-end input latency telemetry (debug.phobos.ps1.input_latency_log=1):
+  // timestamps input state arrival at JNI setInput, the next DualShock pad poll, and the frame
+  // present completion; logs input->poll_us and input->present_us per input edge. Off by
+  // default: each hook checks one relaxed atomic and only then takes the mutex/allocates nothing.
+  struct Ps1InputLatencyEdge {
+    u64 seq = 0;
+    s64 arrivalUs = 0;
+    s64 pollUs = 0;
+    u32 buttons = 0;
+    f32 lx = 0, ly = 0, rx = 0, ry = 0;
+  };
+  static constexpr u32 Ps1InputLatencyCapacity = 64;
+  struct Ps1InputLatencyQueue {
+    Ps1InputLatencyEdge edges[Ps1InputLatencyCapacity]{};
+    u32 head = 0;
+    u32 count = 0;
+    u32 dropped = 0;
+  };
+  static std::mutex ps1InputLatencyMutex;
+  static Ps1InputLatencyQueue ps1InputLatencyPendingPoll;
+  static Ps1InputLatencyQueue ps1InputLatencyPendingPresent;
+  static u64 ps1InputLatencyNextSeq = 1;
+
+  static auto pushPs1InputLatencyEdge(Ps1InputLatencyQueue& queue, const Ps1InputLatencyEdge& edge) -> void {
+    if (queue.count == Ps1InputLatencyCapacity) {
+      queue.head = (queue.head + 1) % Ps1InputLatencyCapacity;
+      queue.count--;
+      queue.dropped++;
+    }
+    queue.edges[(queue.head + queue.count) % Ps1InputLatencyCapacity] = edge;
+    queue.count++;
+  }
+
+  static auto resetPs1InputLatencyState() -> void {
+    std::lock_guard<std::mutex> lock(ps1InputLatencyMutex);
+    ps1InputLatencyPendingPoll = {};
+    ps1InputLatencyPendingPresent = {};
+    ps1InputLatencyNextSeq = 1;
+  }
+
+  static auto onPs1InputArrived(f32 lx, f32 ly, f32 rx, f32 ry, s32 buttons) -> void {
+    if (!ps1InputLatencyLog.load(std::memory_order_acquire)) return;
+    const s64 nowUs = monotonicUs();
+    std::lock_guard<std::mutex> lock(ps1InputLatencyMutex);
+    Ps1InputLatencyEdge edge;
+    edge.seq = ps1InputLatencyNextSeq++;
+    edge.arrivalUs = nowUs;
+    edge.buttons = (u32)buttons;
+    edge.lx = lx; edge.ly = ly; edge.rx = rx; edge.ry = ry;
+    pushPs1InputLatencyEdge(ps1InputLatencyPendingPoll, edge);
+  }
+
+  // DualShock::readPad hook (emulation thread), set only when debug.phobos.ps1.input_latency_log=1.
+  static void onPs1PadPoll() {
+    if (!ps1InputLatencyLog.load(std::memory_order_acquire)) return;
+    const s64 nowUs = monotonicUs();
+    std::lock_guard<std::mutex> lock(ps1InputLatencyMutex);
+    auto& pending = ps1InputLatencyPendingPoll;
+    for (u32 i = 0; i < pending.count; i++) {
+      auto edge = pending.edges[(pending.head + i) % Ps1InputLatencyCapacity];
+      edge.pollUs = nowUs;
+      pushPs1InputLatencyEdge(ps1InputLatencyPendingPresent, edge);
+    }
+    pending.head = pending.count = 0;
+  }
+
+  // video() present completion hook (after unlockFrame -> ANativeWindow_unlockAndPost).
+  static auto onPs1FramePresented() -> void {
+    if (!ps1InputLatencyLog.load(std::memory_order_acquire)) return;
+    const s64 nowUs = monotonicUs();
+    std::lock_guard<std::mutex> lock(ps1InputLatencyMutex);
+    auto& pending = ps1InputLatencyPendingPresent;
+    for (u32 i = 0; i < pending.count; i++) {
+      const auto edge = pending.edges[(pending.head + i) % Ps1InputLatencyCapacity];
+      const s64 pollUs = std::max<s64>(0, edge.pollUs - edge.arrivalUs);
+      const s64 presentUs = std::max<s64>(0, nowUs - edge.arrivalUs);
+      LOGI("PS1 InputLatency: seq=%llu buttons=0x%x axes=%.2f,%.2f,%.2f,%.2f input->poll_us=%lld input->present_us=%lld",
+           (unsigned long long)edge.seq, (unsigned)edge.buttons, (f64)edge.lx, (f64)edge.ly, (f64)edge.rx, (f64)edge.ry,
+           (long long)pollUs, (long long)presentUs);
+    }
+    if (pending.dropped) LOGI("PS1 InputLatency: dropped %u pending edges", pending.dropped);
+    pending.head = pending.count = pending.dropped = 0;
   }
 
   // The CPUs with the highest capacity (the prime core or big cluster), from cpu_capacity
@@ -2022,7 +2195,9 @@ namespace ares {
             auto target = frameDeadline + std::chrono::microseconds((s64)frameTarget - leadUs);
             auto before = std::chrono::steady_clock::now();
             if (before < target) {
-              waitUntil(target, false);
+              const s32 hybridWaitUs = ps1HybridWaitUs.load(std::memory_order_relaxed);
+              if (hybridWaitUs > 0) waitUntilPs1Hybrid(target, hybridWaitUs);
+              else waitUntil(target, false);
               auto after = std::chrono::steady_clock::now();
               s64 lateUs = std::chrono::duration_cast<std::chrono::microseconds>(after - target).count();
               if (lateUs < 0) lateUs = 0;
@@ -3008,6 +3183,9 @@ namespace ares {
           }
       }
       phobos::host::unlockFrame();
+      if (ps1InputLatencyLog.load(std::memory_order_acquire)) {
+          onPs1FramePresented();
+      }
     }
 
     // Copies the N64 Vulkan scanout (RGBA bytes) into the window, forcing alpha.
@@ -3666,6 +3844,14 @@ namespace ares {
     ::ares::setRunAhead(false);
     ::ares::setRunAheadAudio(false);
     ps1StatsEnabled.store(false, std::memory_order_relaxed);
+    ps1HybridWaitUs.store(0, std::memory_order_relaxed);
+    // Clear the telemetry gate (release) before any root teardown; UI-thread probes never touch root.
+    ps1InputLatencyLog.store(false, std::memory_order_release);
+    ::ares::PlayStation::dualShockPollHook.store(nullptr, std::memory_order_release);
+    resetPs1InputLatencyState();
+    ps1AnalogSensitivityOverridden.store(false, std::memory_order_release);
+    ps1AnalogDeadzoneOverridden.store(false, std::memory_order_release);
+    ps1AnalogInDigitalOverridden.store(false, std::memory_order_release);
     resetPs1StatsPrev();
     slowMotionAtomic = 1.0f;
     // Keys held on the on-screen keyboard must not carry into the next game.
@@ -4126,6 +4312,14 @@ else if (port->type() == "Keyboard") {
     bool ps1Recompiler = ps1RecompilerSetting.load(std::memory_order_relaxed);
     s32 ps1RunAhead = ps1RunAheadSetting.load(std::memory_order_relaxed);
     bool ps1SyncVideo = true;
+    s32 ps1AnalogSensitivity = ps1AnalogSensitivitySetting.load(std::memory_order_relaxed);
+    s32 ps1AnalogDeadzone = ps1AnalogDeadzoneSetting.load(std::memory_order_relaxed);
+    bool ps1AnalogInDigital = ps1AnalogInDigitalSetting.load(std::memory_order_relaxed);
+    bool ps1AnalogSensitivityByProperty = false;
+    bool ps1AnalogDeadzoneByProperty = false;
+    bool ps1AnalogInDigitalByProperty = false;
+    s32 ps1HybridWait = 0;
+    bool ps1InputLatency = false;
 
 #if defined(__ANDROID__)
     // ── Accuracy overrides, read at every game load (adb setprop) ───────────────────────────────────
@@ -4152,6 +4346,16 @@ else if (port->type() == "Keyboard") {
     ps1RunAhead = propertyNumber("debug.phobos.ps1.runahead", 0, 2, ps1RunAhead);
     // Penalty-free synchronous PS1 presentation (on by default; =0 for the RP6 A/B).
     ps1SyncVideo = propertyDefaultOn("debug.phobos.ps1.sync_video");
+    // PS1 DualShock controller feel: unset/empty leaves the persisted SettingsStore value in charge.
+    ps1AnalogSensitivity = propertyNumberWithPresence("debug.phobos.ps1.analog_sensitivity", 100, 150,
+                                                      ps1AnalogSensitivity, ps1AnalogSensitivityByProperty);
+    ps1AnalogDeadzone = propertyNumberWithPresence("debug.phobos.ps1.analog_deadzone", 0, 30,
+                                                   ps1AnalogDeadzone, ps1AnalogDeadzoneByProperty);
+    ps1AnalogInDigital = propertyBoolWithPresence("debug.phobos.ps1.analog_in_digital",
+                                                  ps1AnalogInDigital, ps1AnalogInDigitalByProperty);
+    // PS1 opt-in pacing/latency probes, default off.
+    ps1HybridWait = propertyNumber("debug.phobos.ps1.hybrid_wait_us", 0, 2000, 0);
+    ps1InputLatency = propertyOn("debug.phobos.ps1.input_latency_log");
 #else
     // No adb properties off Android: the setting alone decides, on both platforms.
     const bool sfcPpuAccurate = pixelAccuracySetting;
@@ -4956,7 +5160,24 @@ else if (port->type() == "Keyboard") {
         // the default asynchronous screen thread. The A/B property is read once per load.
         for (auto& screen : root->find<Node::Video::Screen>()) screen->setSyncPresent(ps1SyncVideo);
         ps1RunAheadAtomic.store(ps1RunAhead, std::memory_order_relaxed);
+        ps1AnalogSensitivityOverridden.store(ps1AnalogSensitivityByProperty, std::memory_order_release);
+        ps1AnalogSensitivityOverrideValue.store(ps1AnalogSensitivity, std::memory_order_relaxed);
+        ps1AnalogDeadzoneOverridden.store(ps1AnalogDeadzoneByProperty, std::memory_order_release);
+        ps1AnalogDeadzoneOverrideValue.store(ps1AnalogDeadzone, std::memory_order_relaxed);
+        ps1AnalogInDigitalOverridden.store(ps1AnalogInDigitalByProperty, std::memory_order_release);
+        ps1AnalogInDigitalOverrideValue.store(ps1AnalogInDigital, std::memory_order_relaxed);
+        ::ares::PlayStation::configureDualShock(ps1AnalogSensitivity, ps1AnalogDeadzone, ps1AnalogInDigital);
+        ps1HybridWaitUs.store(ps1HybridWait, std::memory_order_relaxed);
+        resetPs1InputLatencyState();
+        ::ares::PlayStation::dualShockPollHook.store(ps1InputLatency ? &onPs1PadPoll : nullptr,
+                                                     std::memory_order_release);
+        // Only publish the probe gate (release) after root is loaded and the hook is in place; unload
+        // clears it (release) before root is dropped.
+        ps1InputLatencyLog.store(ps1InputLatency, std::memory_order_release);
         LOGI("PlayStation: synchronous video %s, run-ahead %d frame(s)", ps1SyncVideo ? "on" : "off", ps1RunAhead);
+        LOGI("PlayStation: controller feel sensitivity=%d%% deadzone=%d%% analogInDigital=%s; hybrid wait %d us; input latency log %s",
+             ps1AnalogSensitivity, ps1AnalogDeadzone, ps1AnalogInDigital ? "on" : "off",
+             ps1HybridWait, ps1InputLatency ? "on" : "off");
       }
       if (playStation) loadPs1MemoryCards();
       connectDevices(root);
@@ -5566,6 +5787,52 @@ else if (port->type() == "Keyboard") {
         connectDevices(root);
     }
   }
+  static auto applyPs1ControllerFeel() -> void {
+    const s32 sensitivity = ps1AnalogSensitivityOverridden.load(std::memory_order_relaxed)
+      ? ps1AnalogSensitivityOverrideValue.load(std::memory_order_relaxed)
+      : ps1AnalogSensitivitySetting.load(std::memory_order_relaxed);
+    const s32 deadzone = ps1AnalogDeadzoneOverridden.load(std::memory_order_relaxed)
+      ? ps1AnalogDeadzoneOverrideValue.load(std::memory_order_relaxed)
+      : ps1AnalogDeadzoneSetting.load(std::memory_order_relaxed);
+    const bool analogInDigital = ps1AnalogInDigitalOverridden.load(std::memory_order_relaxed)
+      ? ps1AnalogInDigitalOverrideValue.load(std::memory_order_relaxed)
+      : ps1AnalogInDigitalSetting.load(std::memory_order_relaxed);
+    ::ares::PlayStation::configureDualShock(sensitivity, deadzone, analogInDigital);
+  }
+  auto setPs1ControllerFeel(s32 sensitivityPercent, s32 deadzonePercent, bool analogInDigitalMode) -> void {
+    const s32 sensitivity = std::clamp(sensitivityPercent, 100, 150);
+    const s32 deadzone = std::clamp(deadzonePercent, 0, 30);
+    ps1AnalogSensitivitySetting.store(sensitivity, std::memory_order_relaxed);
+    ps1AnalogDeadzoneSetting.store(deadzone, std::memory_order_relaxed);
+    ps1AnalogInDigitalSetting.store(analogInDigitalMode, std::memory_order_relaxed);
+    applyPs1ControllerFeel();
+    LOGI("PS1 controller feel set: sensitivity=%d%% deadzone=%d%% analogInDigital=%s",
+         sensitivity, deadzone, analogInDigitalMode ? "on" : "off");
+  }
+  auto setPs1AnalogSensitivity(s32 sensitivityPercent) -> void {
+    const s32 sensitivity = std::clamp(sensitivityPercent, 100, 150);
+    ps1AnalogSensitivitySetting.store(sensitivity, std::memory_order_relaxed);
+    applyPs1ControllerFeel();
+    LOGI("PS1 analog sensitivity set to %d%%", sensitivity);
+  }
+  auto setPs1AnalogDeadzone(s32 deadzonePercent) -> void {
+    const s32 deadzone = std::clamp(deadzonePercent, 0, 30);
+    ps1AnalogDeadzoneSetting.store(deadzone, std::memory_order_relaxed);
+    applyPs1ControllerFeel();
+    LOGI("PS1 analog deadzone set to %d%%", deadzone);
+  }
+  auto setPs1AnalogInDigitalMode(bool enabled) -> void {
+    ps1AnalogInDigitalSetting.store(enabled, std::memory_order_relaxed);
+    applyPs1ControllerFeel();
+    LOGI("PS1 analog in digital mode set to %s", enabled ? "on" : "off");
+  }
+  auto getDisplayPreferHighRefreshOverride() -> s32 {
+#if defined(__ANDROID__)
+    return propertyTriState("debug.phobos.display.prefer_high_refresh");
+#else
+    return -1;
+#endif
+  }
   // Runtime analog toggle: flips ps1AnalogMode and re-allocates controller
   // port 1 to swap between DualShock and Digital Gamepad.
   // Returns the NEW ps1AnalogMode value (true = analog ON) so the Kotlin
@@ -5600,11 +5867,20 @@ else if (port->type() == "Keyboard") {
   auto setLoadDiskImageToRam(bool enabled) -> void { /* Deprecated */ }
 
   auto setInput(f32 lx, f32 ly, f32 rx, f32 ry, s32 buttons) -> void {
+      const f32 previousLx = inputState.lx.load(std::memory_order_relaxed);
+      const f32 previousLy = inputState.ly.load(std::memory_order_relaxed);
+      const f32 previousRx = inputState.rx.load(std::memory_order_relaxed);
+      const f32 previousRy = inputState.ry.load(std::memory_order_relaxed);
       inputState.lx = lx;
       inputState.ly = ly;
       inputState.rx = rx;
       inputState.ry = ry;
       u32 previous = (u32)inputState.buttons.exchange(buttons);
+      const bool inputChanged = (u32)buttons != previous || lx != previousLx || ly != previousLy ||
+                                rx != previousRx || ry != previousRy;
+      if (inputChanged && ps1InputLatencyLog.load(std::memory_order_acquire)) {
+          onPs1InputArrived(lx, ly, rx, ry, buttons);
+      }
       u32 rising = (u32)buttons & ~previous;
       if (rising && !isPausedAtomic.load(std::memory_order_relaxed)) {
           s64 now = steadyMs();

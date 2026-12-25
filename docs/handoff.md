@@ -106,7 +106,7 @@ Follow-up to Track A (`6023be73f`, `versionCode 216403`).
   - `ra1_sync1` dipped to `54.7 FPS` (`emits=8,489–43,550/s`, `cbUnderruns+22/+20`): a full 64 MiB JIT-cache wipe whenever look-ahead emitted even one cold block.
   - `ra2_sync1` held `60.0 FPS`, then collapsed to `5.2 FPS` (`AvgFrameTime=149.05 ms`, `avgRunUs=194,042 us`, `emits=58,579/s > blocks=35,033`, `icacheClears=11`, RAM `609 MB`): libco stack return-address use-after-free (allocator released while the saved Run-Ahead stack held a raw JIT return address), plus a pre-emit budget death spiral (overlapping 256-word blocks emitted at every 4-byte offset before checking the 512-instruction yield / forced-sync budget) and a stuck `writeQueue.stalled` across restore.
 
-- **Fix on branch `fix/ps1-runahead-jit-retention` (host-verified, RP6 `versionCode 216405` validation pending; uncommitted for independent cross-family review):**
+- **Fix on branch `fix/ps1-runahead-jit-retention`, reviewed and RP6-validated at `0f60321b1` (`versionCode 216405`; results in the next section):**
   - Deferred code-pool recycle (`inCompiledCode` / `codePoolPinned`): `allocator.release()` never runs while a compiled JIT frame or the Run-Ahead libco stack snapshot is live; `initSectionTables()` keeps `sectionTableData`/`writePagesData` storage stable for suspended frames. `initSectionTables()` and `updateWritePage()` keep every `writePages` entry null while `inCompiledCode || codePoolPinned` and mark `writePagesRebuildPending`; `rebuildWritePages()` restores clean-page inline stores once the pinned compiled frame exits. `resetLifetimeState()` de-duplicates the CPU `unload()`/`power()` lifetime-field resets.
   - Exact per-block look-ahead retention (`beginLookAhead()`/`endLookAhead()`): retains unmodified RAM/BIOS blocks, drops only blocks whose restored RAM/ICache words differ (or all look-ahead emits when `fastBooted`/`ramLimit` changed); `serialization.cpp` clears `ioPoll` and non-busy `writeQueue.stalled` on restore. `endLookAhead(true)` derives `writeQueue.stalled` from the restored queue (a base state stuck `stalled=true` with empty `count|remaining` stays cleared); `endLookAhead(false)` clears non-busy stalled and `icachePoisoned`. The `PhobosRunner.cpp` `LookAheadGuard` now spans the look-ahead `for` loop and restore.
   - Pre-emit budget guard in `Recompiler::emit()` refuses blocks that cannot enter the yield/forced-sync window before `beginFunction()`/`totalEmits`, and `block()` cleans up an empty fresh section.
@@ -114,6 +114,109 @@ Follow-up to Track A (`6023be73f`, `versionCode 216403`).
   - Host tests: `ps1-runahead` 238/238 checks (existing 88 parity checks + exact `4,421,117` B state size + 8 regression groups: unmodified retention, inline-store/SMC modified-RAM drops, deferred recycle across Event::Frame, 256-word NOP-slide budget guard, stuck `writeQueue.stalled` including a stuck base-state restore, real Event::Frame suspended JIT block, and the real Event::Frame suspended same-page SW page-table regression covering `writePages[P] == nullptr`, slow-path invalidation/new instruction and clean-page recovery); `ps1-recompiler` 162/162 checks; desktop `ctest` 11 passed + `sgb-owner-files` skipped (12 total).
   - Clang 23.1.7 ASan+UBSan (`-O1 -g -fsanitize=address,undefined -fno-sanitize=function -fno-sanitize-recover=undefined -fno-omit-frame-pointer -mllvm -asan-stack=0`; `ASAN_OPTIONS=detect_stack_use_after_return=0`): `ps1-runahead` 238/238 and `ps1-recompiler` 162/162, zero ASan/UBSan findings; LSan clean with only the pre-existing 12×128 KiB `MemoryCard` `Memory::Writable` buffer leak suppressed (`leak:ares::PlayStation::MemoryCard::MemoryCard`; `Writable` has no destructor and this branch does not touch it). Reverting the `writePages` guard makes the new regression fail (3 checks), confirming the test detects the bug.
   - Android checks on this uncommitted tree at `adaca5699`: `:app:testModernDebugUnitTest` 838 tests / 0 failures / 0 errors / 0 skipped across 106 suites; `:app:assembleModernRelease` `app-modern-release.apk` 41,415,501 bytes, SHA-256 `dbc68913b090fd9fbb7e407fa32507c85d54a7ee619ab0f2c1ec763007c9fd94`, versionCode `216404`, versionName `2.4.0-693-gadaca5699`, embedded `lib/arm64-v8a/libphobos_android.so` Build ID `7248dbc8017e0dfd3954b680e1c79592343a0613` (NDK 28.2.13676358 / r28c). A post-commit build gets `versionCode 216405`.
+
+## RP6 validation of `0f60321b1` — PS1 Run-Ahead 0/1/2 and display refresh baseline (2026-12-25)
+
+RP6 validation of branch `fix/ps1-runahead-jit-retention` at `0f60321b1` (`versionCode 216405`,
+`versionName 2.4.0-694-g0f60321b1`; APK 41,415,505 bytes, SHA-256
+`1dbb63d80e2afd4520b2bd229a612ff09e4785147f43a62e1f1fb136fa9b4c3d`; embedded
+`lib/arm64-v8a/libphobos_android.so` GNU Build ID
+`7248dbc8017e0dfd3954b680e1c79592343a0613`). Method: fresh app process per pass with
+`debug.phobos.ps1.stats=1`, `debug.phobos.ps1.recompiler=1`, `debug.phobos.ps1.sync_video=1`
+and `debug.phobos.ps1.runahead=0|1|2`; 8 s warmup after loading a heavy in-game state, then
+~20 s measured windows (`Ape Escape` live 3D Spike gameplay save; `Metal Gear Solid` Disc 1
+in-game dock state). All passes: crash buffer empty, zero `FATAL EXCEPTION`/`Fatal signal`/
+`SIGSEGV`/`SIGABRT`/tombstone/ANR, PID unchanged, screenshots crisp and non-corrupted with
+intact HUD; touched properties cleared and save states restored afterwards.
+
+- **Ape Escape 0/1/2:** `59.90 / 55.25 / 37.38` mean FPS (min–max `59.9–59.9 / 54.0–55.9 /
+  36.7–38.1`), `AvgFrameTime 9.63 / 18.15 / 26.82 ms`, `LongestFrame 16.9 / 20.2 / 33.9 ms`,
+  `Over20ms 0 / 2 / 755`, `avgRunUs 9,599 / 18,110 / 26,763`, `avgFrameDelayUs / marginUs
+  4,618/1,581 / 0/1,500 / 0/1,500`. JIT cache stayed retained in every pass: `resets=0`,
+  `icacheClears=0`, `smc=0`, `overflow=0`, `vbaseDrops=0`, emits bounded ~142–168/s (contrast
+  with `216404`: RA1 8,489–43,550/s; RA2 58,579/s, 5.2 FPS collapse). RA1/RA2 miss 60 FPS
+  because the software-GPU Ape Escape view is compute-bound (two/three emulated frames exceed
+  the 16.67 ms budget; resulting `cbUnderruns 609 / 2,162`, ring ~18%, device `xruns=0`). This
+  is a material Run-Ahead limitation on heavy software-GPU scenes, not JIT thrashing.
+- **Metal Gear Solid 0/1/2:** `59.88 / 59.90 / 59.90` mean FPS, `AvgFrameTime 7.69 / 8.73 /
+  11.77 ms`, `LongestFrame 22.7 / 17.2 / 17.8 ms`, `Over20ms 11 / 0 / 0`, `avgRunUs 8,057 /
+  8,682 / 11,787`, RA frame rate `60.0 / 60.0/s`, snapshot serialize/unserialize `289/282` and
+  `267/254 µs`. JIT `resets=0`, `icacheClears=0`, emits bounded ~115/s, `xruns=0`,
+  `cbUnderruns 14 / 0 / 0`. MGS holds 60 FPS at RA1 and RA2 with the JIT cache retained.
+- **Display refresh baseline:** RP6 idle panel is `mActiveModeId=2`, `mActiveSfDisplayMode`
+  refreshRate `120.00001 Hz` (supported modes `60.000004 / 120.00001 Hz`). During every Phobos
+  PS1 pass the runner logged `PhobosDisplay: preferredDisplayModeId=1 (60.000004 Hz) for content
+  60.0 Hz`, and `dumpsys display` confirmed `mActiveModeId=1` / `60.000004 Hz`; SurfaceFlinger
+  latency on the Phobos SurfaceView had SF period `16,666,666 ns` and actual-present deltas mean
+  and median `16.714 ms` (min 16.709, max 16.720, 125/125 intervals within 15.5–17.8 ms). This
+  confirms the old 120 → 60 Hz downshift was active, doubling latch quantization/scanout period.
+
+## PS1 end-to-end input latency and controller feel (Track 2, 2026-12-25, branch `feat/ps1-input-latency-feel`)
+
+Track 2 work on branch `feat/ps1-input-latency-feel` (base `0f60321b1`; uncommitted for
+independent cross-family review; **RP6 validation of the new APK pending post-commit install**):
+
+- **PS1 DualShock controller feel (DuckStation parity, PlayStation-only):**
+  `ares/ps1/peripheral/dualshock` maps each stick axis independently with an optional smooth
+  per-axis deadzone `(|v|-dz)/(1-dz)` and sensitivity (default **133%**, range 100–150%), exact
+  neutral `128`, clean `0..255` clamping and **no circular clamp** (square-gate corners remain
+  reachable; diagonal `(0.707, 0.707)` at 133% reaches ≥247 / ≤8). New PlayStation-only
+  `DualShock` menu items (strictly inside the PlayStation guard, zero leakage to N64/PSP/SNES):
+  `Analog Sensitivity` (100/110/120/125/133/140/150%), `Analog Deadzone`
+  (0/5/10/15/20/25/30%, default 0%) and `Analog in Digital Mode` (default on: with the DualShock
+  in Digital mode, left-stick deflection past the crisp 0.5 processed threshold drives D-pad
+  bits OR'd with physical D-pad with opposite-axis safety; Analog mode keeps pure analog axes
+  with zero ghost D-pad). Settings `ps1_analog_sensitivity`, `ps1_analog_deadzone`,
+  `ps1_analog_in_digital` persist and apply live through JNI without restarting the game. ADB
+  overrides: `debug.phobos.ps1.analog_sensitivity`, `.analog_deadzone`, `.analog_in_digital`
+  (unset/empty keeps the SettingsStore value; active load-time overrides are tracked per field
+  and preserved when another feel control changes live).
+- **Android input micro-latency cleanup:** `GameInputState` hot path no longer allocates per
+  motion event (hotkey axis tokens use reusable primitive `IntArray`s plus previous-token
+  comparison instead of `toSet()`/list boxing, axis digital latch is an `Int` bitmask,
+  `InputBindings.axisFor` indexes a primitive single-bit array), `MainActivity` checks whether
+  a capture is active before allocating its axis reader, and `GameInputState.push()` skips
+  identical `(lx, ly, rx, ry, buttons)` states while `reset()` invalidates the cache and
+  releases active state to neutral; `releaseAllButtons()` clears buttons, sticks and the
+  axis-digital latch unconditionally so focus/pause transitions can't stick. Hardware event →
+  native atomic dispatch is unchanged (no Compose/VSync hop).
+- **High-refresh integer-multiple display mode:** `DisplayRefresh.selectMode` now prefers the
+  highest clean integer multiple of content rate within 0.5% tolerance: it accepts RP6
+  `120.00001 Hz` for `60.0 Hz` and real PS1 NTSC-I `59.940052 Hz` / NTSC-P `59.826098 Hz`
+  (~0.10% / ~0.29% from 2x), rejects PAL-I `50.003429 Hz` / PAL-P `49.764559 Hz` (~17% off
+  120 Hz, never selects 120), breaks same-k ties by closest error then higher refresh/mode id,
+  and falls back to the previous closest-mode behavior. Enabled by default for PlayStation in
+  `EmulatorScreen` and overridable with `debug.phobos.display.prefer_high_refresh=0|1` for paired
+  RP6 A/B. This directly targets the measured 216405 120 → 60 Hz downshift; paired RP6 A/B
+  pending.
+- **Opt-in hybrid pre-run wait and latency telemetry:** `PhobosRunner` adds
+  `debug.phobos.ps1.hybrid_wait_us` (`0..2000`, default 0; sleeps to `target - wait`, then
+  yield/clock-checks the final slice with a deadline check and iteration cap) and
+  `debug.phobos.ps1.input_latency_log` (`0|1`, default 0; records `CLOCK_MONOTONIC` µs at
+  `setInput` change arrival, the next `DualShock::readPad` poll hook, and `video()` present
+  completion after `unlockFrame`, logging per-edge
+  `PS1 InputLatency: seq=… buttons=… axes=… input->poll_us=… input->present_us=…`). Both are off
+  by default; the latency gate uses acquire/release atomics only (no `root` dereference on the
+  UI thread: set true only after PlayStation root load and hook installation, cleared false
+  before root teardown on unload).
+- **Host checks:** new `tests/ps1-controller` (`ps1-controller`, 95 checks: 100/133/150%
+  mapping, 0/15/30% deadzones, neutral 128, clamping, square-corner diagonal, digital-mode
+  stick→D-pad + opposite-axis safety, analog-mode zero ghost D-pad); `ps1-runahead` 238/238,
+  `ps1-recompiler` 162/162; desktop `ctest` 13 tests (12 passed + `sgb-owner-files` skipped by
+  design); Clang 23.1.7 ASan+UBSan (`-O1 -g -fsanitize=address,undefined
+  -fno-sanitize=function -fno-sanitize-recover=undefined -fno-omit-frame-pointer -mllvm
+  -asan-stack=0`, `ASAN_OPTIONS=detect_stack_use_after_return=0`): `ps1-controller` 95/95 and
+  `ps1-runahead` 238/238, zero ASan/UBSan findings, only the pre-existing 12×128 KiB `MemoryCard`
+  `Writable` LSan leak suppressed.
+- **Android checks:** `:app:testLegacyDebugUnitTest` and `:app:testModernDebugUnitTest` each
+  110 suites / 858 tests / 0 failures / 0 errors / 0 skipped (new `Ps1ControllerSettingsTest`,
+  `Ps1ControllerMenuTest`, `GameInputStateTest`, `DisplayRefreshTest`); `:app:assembleModernRelease`
+  `app-modern-release.apk` 41,427,737 bytes, SHA-256
+  `8b011c8735a3bcee3019734acefde5551f509ce3d38ad4a8a42f35be4c8ef729`, versionCode `216405`,
+  versionName `2.4.0-694-g0f60321b1`, embedded `lib/arm64-v8a/libphobos_android.so` GNU Build ID
+  `d99195368d666607cab7707e0278329d0dd11fba`. **RP6 validation pending post-commit APK install:
+  controller feel on-device, paired 60 vs 120 Hz display refresh A/B, hybrid wait, and the
+  end-to-end latency log.**
 
 ## PS1 input/audio latency: AAudio callback, sync present, adaptive frame delay, Run-Ahead (2026-12-25, branch `perf/ps1-input-audio-latency`, committed `6023be73f`)
 
@@ -184,9 +287,11 @@ Reviewed PASS (`bac57ad7-591c-417e-a177-a15e1a3e91b7`, R1+R2) and validated on R
   `app-modern-release.apk` **41,395,201 bytes**, SHA-256
   `97fafd13de4c2517327a62269baaa8d87118dd0185ff6f642ca20ff7421b76a8`, versionCode `216402`,
   versionName `2.4.0-691-g0fc4c4e57`, `libphobos_android.so` BuildID
-  `cca526024dc7f6d2bee6bb2354ffbf7356f671f3`. RP6 validation of this build remains pending.
-- **Limits:** no RP6 latency measurement yet; A/B properties are `debug.phobos.ps1.sync_video=0`
-  and `debug.phobos.ps1.runahead=0|1|2`; Run-Ahead's extra emulated frames plus snapshot cost may
+  `cca526024dc7f6d2bee6bb2354ffbf7356f671f3`. This tree was superseded by the serializer and
+  JIT-retention commits and RP6 `versionCode 216403` / `216404` / `216405` validations above.
+- **Limits:** no device end-to-end input-to-present measurement had been made here (Track 2 adds
+  the opt-in latency log); A/B properties are `debug.phobos.ps1.sync_video=0`,
+  `debug.phobos.ps1.runahead=0|1|2` (and Track 2's feel/display properties above); Run-Ahead's extra emulated frames plus snapshot cost may
   not fit the frame budget in the interpreter at 2 frames (description recommends CPU Recompiler).
   Desktop SDL audio behavior is unchanged apart from the shared lock-free ring/atomic underruns.
 
@@ -289,7 +394,7 @@ no `ares/ps1` change):
   the start of the period to just before its deadline so inputs arriving during the sleep land
   in that frame; desktop build verified at the time. The follow-up
   `perf/ps1-input-audio-latency` branch adds the adaptive jitter margin, warmup interval fix
-  and stats; its RP6 latency A/B remains pending.
+  and stats; validated on RP6 at `versionCode 216403` (see above).
 - **Audio diagnostics and buffer headroom:** `AudioDiag` no longer reads non-atomic
   `audioRingSize` outside `audioMutex`; it logs the atomic snapshot at the post-write phase plus
   the rate control's `avg` smoothed fill (`audioSmoothedFill`). The observed
@@ -298,12 +403,11 @@ no `ares/ps1` change):
   while `trim=-0.022%` corresponds to the controller's smoothed fill ≈26% (target 25%). The
   25% target is a 31.25 ms cushion vs a 16.67 ms 48 kHz frame (one late 60 Hz frame); the
   follow-up branch replaces the AAudio write path/ring/target with a lock-free 64 ms ring at
-  1/3 (~21 ms) and an AAudio callback (RP6 validation pending; the earlier RP6 run above
-  reported 0 audio xruns).
+  1/3 (~21 ms) and an AAudio callback (validated on RP6 at `versionCode 216403`, 0 audio xruns).
 - **Video thread:** `ares::Video::Threaded` adds a non-blocking `Screen` handoff thread
   (`Screen::frame()` swaps buffers and notifies; `Screen::main()` converts and calls
   `platform->video()`); it stays the default for every core, with PlayStation opting into the
-  per-Screen synchronous path on the follow-up branch (RP6 A/B pending).
+  per-Screen synchronous path on the follow-up branch (RP6-validated at `versionCode 216403`).
 - **Boot freeze audit and live RP6 proof:** the static audit found the emulation thread's synchronous
   memory-card `fsync`/`rename`/`directory::create` on scoped storage (now moved to the writer)
   and the disc image's `nall::vfs::cdrom::wait(offset)` path: `loadChd()` preloaded the whole
@@ -452,7 +556,8 @@ translucent once both pixels had alpha `0xff`.
 | Date | Milestone |
 |---|---|
 | 2026-12-25 | RP6 validation of `0fc4c4e57` (`versionCode 216402`): MGS CHD cold boot 0 stalls (was 13.04 s), Konami ~6 s (was ~19 s), 0 audio xruns, 473–499 MB RAM (was 1,158 MB); Ape Escape 0 stalls, 437.6 FPS peak, 462–471 MB |
-| 2026-12-25 | Serializer bulk-copy fast path (`adaca5699`, RP6 `versionCode 216404`): `avgSerializeUs 14,200 -> 266–388 us`, `avgUnserializeUs 9,050 -> 274–456 us` (23.2 ms -> ~0.58 ms, ~40×); exposed four Run-Ahead JIT bugs (full cache wipes, libco JIT stack UAF, pre-emit budget spiral, sticky `writeQueue.stalled`); R2 fix on `fix/ps1-runahead-jit-retention` host-verified (`ps1-runahead` 238, `ps1-recompiler` 162, Clang ASan+UBSan clean, Android 838 tests, APK 41,415,501 bytes SHA-256 `dbc68913b090fd9fbb7e407fa32507c85d54a7ee619ab0f2c1ec763007c9fd94`, Build ID `7248dbc8017e0dfd3954b680e1c79592343a0613`), RP6 `versionCode 216405` validation pending |
+| 2026-12-25 | Track 2 PS1 input latency/controller feel (`feat/ps1-input-latency-feel`, uncommitted on `0f60321b1`): DualShock 133%/0%/analog-in-digital defaults live, allocation-free input path + JNI dedupe, PS1 high-refresh integer-multiple display selection, opt-in hybrid wait/latency log; host `ps1-controller` 95/95, `ps1-runahead` 238/238, `ps1-recompiler` 162/162, ctest 12 passed + 1 skipped, Clang ASan+UBSan clean; Android JVM 858/858 both flavors; APK 41,427,737 bytes SHA-256 `8b011c8735a3bcee3019734acefde5551f509ce3d38ad4a8a42f35be4c8ef729`, Build ID `d99195368d666607cab7707e0278329d0dd11fba`; RP6 post-commit validation pending |
+| 2026-12-25 | Serializer bulk-copy fast path (`adaca5699`, RP6 `versionCode 216404`): `avgSerializeUs 14,200 -> 266–388 us`, `avgUnserializeUs 9,050 -> 274–456 us` (23.2 ms -> ~0.58 ms, ~40×); exposed four Run-Ahead JIT bugs (full cache wipes, libco JIT stack UAF, pre-emit budget spiral, sticky `writeQueue.stalled`); R2 fix on `fix/ps1-runahead-jit-retention` RP6-validated at `0f60321b1` (`versionCode 216405`): Ape Escape 59.90/55.25/37.38 FPS RA0/1/2 (software-GPU compute-bound, JIT resets=0/icacheClears=0), MGS 59.88/59.90/59.90 FPS RA0/1/2 (zero resets/xruns), old 120 → 60 Hz mode downshift measured (SF present 16.714 ms) |
 | 2026-12-25 | PS1 input/audio latency (`6023be73f`, `versionCode 216403`, RP6-validated): AAudio low-latency callback live (`AUDIO_OUTPUT_FLAG_FAST`, `bufferSize=384` / 8.0 ms, `ring avg=25–28%`, `xruns=0`), `sync_video=1` `avgFrameDelayUs=7.4–8.3 ms` `Over20ms=0`; Run-Ahead bottleneck (23.2 ms byte-by-byte snapshot) identified |
 | 2026-12-25 | PS1 Reset System now applies CPU Recompiler (override-safe), PS1 memory-card writes moved to a background writer with sync pause/unload flush, PS1-only pre-run frame delay, AudioDiag race/avg fix, gated >250 ms stall log; desktop build/tests green |
 | 2026-12-24 | PSP Vulkan: fast-mode `Transform` field guard, kept `fog`/`depthRange`, projective `q <= 0` held coordinates; `tests/psp` 686 groups |
@@ -484,7 +589,7 @@ open items:
   (bit-exact software rasterizer and NEON scanout) landed 2026-12-24 and ran on the RP6 in build
   `0fc4c4e57` (see the live validation above); GPU-specific profiling, precision cadence changes
   and Vulkan GPU offload remain open.
-- **PS1 input/audio latency and Run-Ahead (`6023be73f` RP6-validated; serializer `adaca5699` RP6-validated `versionCode 216404`; JIT retention fix host-verified, RP6 `versionCode 216405` validation pending):**
+- **PS1 input/audio latency and Run-Ahead (`6023be73f` RP6-validated; serializer `adaca5699` RP6-validated `versionCode 216404`; JIT retention fix RP6-validated at `0f60321b1` `versionCode 216405`):**
   AAudio low-latency callback (`bufferSize=384` / 8.0 ms, `ring avg=25–28%`, `xruns=0`), PS1 sync
   present and adaptive frame delay (`Over20ms=0`, `avgFrameDelayUs=7.4–8.3 ms`) are validated on
   RP6 (`versionCode 216403`). Serializer bulk-copy cut snapshot cost `23.2 ms -> ~0.58 ms` on RP6
@@ -499,7 +604,22 @@ open items:
   `app-modern-release.apk` 41,415,501 bytes, SHA-256
   `dbc68913b090fd9fbb7e407fa32507c85d54a7ee619ab0f2c1ec763007c9fd94`, Build ID
   `7248dbc8017e0dfd3954b680e1c79592343a0613` on the uncommitted tree (`versionCode 216404`).
-  Next: independent review/commit and RP6 `versionCode 216405` Run-Ahead 0/1/2 retest.
+  RP6 `versionCode 216405` validated Run-Ahead at `0f60321b1` (`Ape Escape` 59.90/55.25/37.38
+  FPS, software-GPU compute-bound; `Metal Gear Solid` 59.88/59.90/59.90 FPS with zero JIT
+  resets/icache clears, zero xruns, `cbUnderruns 14/0/0`) and measured the old 120 → 60 Hz
+  `DisplayRefresh` downshift (SurfaceFlinger present mean 16.714 ms). Next: independent
+  cross-family review of Track 2.
+- **Track 2 — PS1 end-to-end input latency and controller feel (`feat/ps1-input-latency-feel`,
+  uncommitted on `0f60321b1`):** DualShock sensitivity default 133% / deadzone default 0% /
+  analog-in-digital on (PlayStation-only menu, applied live), allocation-free per-event input
+  path with JNI state dedupe, PS1-by-default high-refresh integer-multiple `DisplayRefresh`
+  selection with `debug.phobos.display.prefer_high_refresh=0|1`, and opt-in
+  `debug.phobos.ps1.hybrid_wait_us` / `.input_latency_log` probes. Host: `ps1-controller` 95,
+  `ps1-runahead` 238, `ps1-recompiler` 162, ctest 12 passed + 1 skipped, Clang ASan+UBSan clean;
+  Android JVM 858/858 across 110 suites both flavors; modern release APK 41,427,737 bytes,
+  SHA-256 `8b011c8735a3bcee3019734acefde5551f509ce3d38ad4a8a42f35be4c8ef729`, Build ID
+  `d99195368d666607cab7707e0278329d0dd11fba`. **RP6 post-commit validation pending:**
+  controller feel, paired 60 vs 120 Hz display refresh, hybrid wait and latency log.
 - **N64 ROM-hack bugs, open since 2026-10-03** (found by the boot pass of every game on the
   RP6): *Super Mario 64 B3313 v1.0.2 Hotfix 3* stops at boot — it boots into RAM, then loops at
   PC `0x80246DD8` taking ~210,000 exceptions a second, which reads as an interrupt the game's
@@ -547,7 +667,7 @@ open items:
 - **Host suites:** `tests/allegrex/run-tests.sh` and `tests/psp/run-tests.sh`, plus the `ctest`
   suites under `tests/` (Neo Geo CD, RSP VU/NEON, RSP recompiler, GBC boot ROM, SGB scheduler,
   intro, desktop; `PHOBOS_DESKTOP_TESTS` adds `s3511a-rtc`, `ps1-recompiler`, `ps1-gpu`,
-  `ps1-runahead`, `video-screen` and `vfs-cdrom`). A host suite is never device evidence.
+  `ps1-runahead`, `ps1-controller`, `video-screen` and `vfs-cdrom`). A host suite is never device evidence.
 - **FFmpeg** (the PSP's ATRAC3/MP3/H.264 decoders) is built by `thirdparty/ffmpeg/build.sh`;
   offline, put `ffmpeg-9.0.2.tar.xz` in `.cache/ffmpeg` or build with `-Pphobos.ffmpeg=OFF`
   (Android) / `-DPHOBOS_FFMPEG=OFF` (desktop), which drops the PSP's music and movies.
@@ -560,8 +680,11 @@ open items:
   `debug.phobos.psp.renderer`, `.resolution`, `.gethreads`, `.geoverlap`, `.gpustats`,
   `.slowlog`, `.failcheck`; `debug.phobos.bench.ff`; `debug.phobos.accuracy.{sfc_ppu,gba_px,
   ws_px}`; `debug.phobos.ps1.recompiler`, `.ps1.stats`, `.ps1.gpustats`,
-  `debug.phobos.ps1.sync_video` (`0`/off disables PS1 synchronous presentation; default on) and
-  `debug.phobos.ps1.runahead` (`0|1|2` look-ahead frames). The PSP's fast file I/O is a live
+  `debug.phobos.ps1.sync_video` (`0`/off disables PS1 synchronous presentation; default on),
+  `debug.phobos.ps1.runahead` (`0|1|2` look-ahead frames),
+  `debug.phobos.ps1.analog_sensitivity` (`100..150`), `.analog_deadzone` (`0..30`),
+  `.analog_in_digital` (`0|1`), `.hybrid_wait_us` (`0..2000`) and `.input_latency_log` (`0|1`),
+  plus `debug.phobos.display.prefer_high_refresh` (`0|1`, PS1 default on). The PSP's fast file I/O is a live
   setting (Settings and the pause menu, through JNI), not a property; master reads no
   `debug.phobos.n64.*` properties. The runner's `PHOBOS_GPU_STATS` and `--frame-times` are
   documented in `tools/psp-runner/README.md`.

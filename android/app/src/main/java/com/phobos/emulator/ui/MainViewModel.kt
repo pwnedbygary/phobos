@@ -136,6 +136,7 @@ import com.phobos.emulator.util.N64SaveImportPlan
 import com.phobos.emulator.util.N64SaveKind
 import com.phobos.emulator.util.N64SaveRead
 import com.phobos.emulator.util.N64SaveTransfer
+import com.phobos.emulator.util.Ps1ControllerFeel
 import com.phobos.emulator.util.PspDialogAnswer
 import com.phobos.emulator.util.PspDialogRequest
 import com.phobos.emulator.util.PspDrawingThreads
@@ -550,6 +551,25 @@ class MainViewModel(
             settingsStore.setPs1AnalogMode(newState)
         }
         return newState
+    }
+
+    // PS1 DualShock controller feel: push to native immediately so the next poll sees it,
+    // then persist. Applies live without reloading the game.
+    fun setPs1AnalogSensitivity(percent: Int) {
+        val clamped = Ps1ControllerFeel.clampSensitivity(percent)
+        PhobosCore.setPs1AnalogSensitivity(clamped)
+        viewModelScope.launch(Dispatchers.IO) { settingsStore.setPs1AnalogSensitivity(clamped) }
+    }
+
+    fun setPs1AnalogDeadzone(percent: Int) {
+        val clamped = Ps1ControllerFeel.clampDeadzone(percent)
+        PhobosCore.setPs1AnalogDeadzone(clamped)
+        viewModelScope.launch(Dispatchers.IO) { settingsStore.setPs1AnalogDeadzone(clamped) }
+    }
+
+    fun setPs1AnalogInDigitalMode(enabled: Boolean) {
+        PhobosCore.setPs1AnalogInDigitalMode(enabled)
+        viewModelScope.launch(Dispatchers.IO) { settingsStore.setPs1AnalogInDigitalMode(enabled) }
     }
     fun setOrientationMode(vertical: Boolean) = viewModelScope.launch {
         settingsStore.setOrientationMode(vertical)
@@ -3357,6 +3377,11 @@ class MainViewModel(
             PhobosCore.setZxTapeAuto(currentSettings.zxTapeAuto)
             PhobosCore.setCustomDriverPath(currentSettings.customDriverPath)
             PhobosCore.setPs1AnalogMode(currentSettings.ps1AnalogMode)
+            PhobosCore.setPs1ControllerFeel(
+                currentSettings.ps1AnalogSensitivity,
+                currentSettings.ps1AnalogDeadzone,
+                currentSettings.ps1AnalogInDigitalMode,
+            )
             PhobosCore.setN64ExpansionPak(currentSettings.n64ExpansionPak)
             PhobosCore.setN64DisableVIProcessing(currentSettings.n64DisableVIProcessing)
             PhobosCore.setN64WeaveDeinterlacing(currentSettings.n64WeaveDeinterlacing)

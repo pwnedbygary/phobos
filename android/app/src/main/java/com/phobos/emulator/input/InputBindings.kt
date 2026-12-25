@@ -14,6 +14,8 @@ class InputBindings private constructor(private val source: Map<Int, String>) {
 
     private val keyBits = HashMap<Int, Int>()
     private val axisByBit = HashMap<Int, AxisBinding>()
+    // Single-bit axis bindings also in a primitive index so per-event axisFor() doesn't box bits.
+    private val axisByBitIndex = arrayOfNulls<AxisBinding>(32)
 
     /** Every axis-driven binding, for latching triggers, hats and stick-as-button bits. */
     val axisBindings: List<AxisBinding>
@@ -32,6 +34,9 @@ class InputBindings private constructor(private val source: Map<Int, String>) {
                     val axisBinding = AxisBinding(bit, axis, parts.getOrNull(2) == "1")
                     axes += axisBinding
                     axisByBit[bit] = axisBinding
+                    if (bit != 0 && Integer.bitCount(bit) == 1) {
+                        axisByBitIndex[Integer.numberOfTrailingZeros(bit)] = axisBinding
+                    }
                 }
             }
         }
@@ -41,7 +46,9 @@ class InputBindings private constructor(private val source: Map<Int, String>) {
     /** OR of every core bit bound to [keyCode] (0 when unbound). */
     fun bitsForKey(keyCode: Int): Int = keyBits[keyCode] ?: 0
 
-    fun axisFor(bit: Int): AxisBinding? = axisByBit[bit]
+    fun axisFor(bit: Int): AxisBinding? =
+        if (bit != 0 && Integer.bitCount(bit) == 1) axisByBitIndex[Integer.numberOfTrailingZeros(bit)]
+        else axisByBit[bit]
 
     companion object {
         @Volatile

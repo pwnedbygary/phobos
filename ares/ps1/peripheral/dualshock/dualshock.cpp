@@ -1,3 +1,46 @@
+  static std::atomic<s32> dualShockSensitivitySetting{133};
+  static std::atomic<s32> dualShockDeadzoneSetting{0};
+  static std::atomic<bool> dualShockAnalogInDigitalSetting{true};
+
+  std::atomic<void(*)()> dualShockPollHook{nullptr};
+
+  auto configureDualShock(s32 sensitivityPercent, s32 deadzonePercent, bool analogInDigitalMode) -> void {
+    dualShockSensitivitySetting.store(std::clamp(sensitivityPercent, 100, 150), std::memory_order_relaxed);
+    dualShockDeadzoneSetting.store(std::clamp(deadzonePercent, 0, 30), std::memory_order_relaxed);
+    dualShockAnalogInDigitalSetting.store(analogInDigitalMode, std::memory_order_relaxed);
+  }
+
+  auto dualShockSensitivity() -> s32 {
+    return dualShockSensitivitySetting.load(std::memory_order_relaxed);
+  }
+
+  auto dualShockDeadzone() -> s32 {
+    return dualShockDeadzoneSetting.load(std::memory_order_relaxed);
+  }
+
+  auto dualShockAnalogInDigitalMode() -> bool {
+    return dualShockAnalogInDigitalSetting.load(std::memory_order_relaxed);
+  }
+
+  auto dualShockAxisNormalized(s64 raw, s32 sensitivityPercent, s32 deadzonePercent) -> f64 {
+    f64 value = (f64)raw / 32767.0;
+    value = std::clamp(value, -1.0, 1.0);
+    const f64 deadzone = (f64)std::clamp(deadzonePercent, 0, 30) / 100.0;
+    if(deadzone > 0.0) {
+      const f64 magnitude = std::abs(value);
+      if(magnitude <= deadzone) value = 0.0;
+      else value = std::copysign((magnitude - deadzone) / (1.0 - deadzone), value);
+    }
+    const f64 sensitivity = (f64)std::clamp(sensitivityPercent, 100, 150) / 100.0;
+    return std::clamp(value * sensitivity, -1.0, 1.0);
+  }
+
+  auto dualShockAxisByte(s64 raw, s32 sensitivityPercent, s32 deadzonePercent) -> u8 {
+    const f64 value = dualShockAxisNormalized(raw, sensitivityPercent, deadzonePercent);
+    const s64 byte = (s64)::llround(value * 127.5 + 127.5);
+    return (u8)std::clamp<s64>(byte, 0, 255);
+  }
+
 DualShock::DualShock(Node::Port parent) {
   node = parent->append<Node::Peripheral>("DualShock");
 
@@ -309,6 +352,8 @@ auto DualShock::bus(u8 data) -> u8 {
 }
 
 auto DualShock::readPad() -> std::vector<u8> {
+  if(auto hook = dualShockPollHook.load(std::memory_order_relaxed)) hook();
+
   std::vector<u8> result;
   n8 output;
 
@@ -320,15 +365,40 @@ auto DualShock::readPad() -> std::vector<u8> {
   platform->input(right);
   platform->input(down);
   platform->input(left);
+  platform->input(lx);
+  platform->input(ly);
+
+  const s32 sensitivity = dualShockSensitivitySetting.load(std::memory_order_relaxed);
+  const s32 deadzone = dualShockDeadzoneSetting.load(std::memory_order_relaxed);
+  const bool analogInDigital = dualShockAnalogInDigitalSetting.load(std::memory_order_relaxed);
+  const s64 rawLx = lx->value();
+  const s64 rawLy = ly->value();
+  const f64 normalizedLx = dualShockAxisNormalized(rawLx, sensitivity, deadzone);
+  const f64 normalizedLy = dualShockAxisNormalized(rawLy, sensitivity, deadzone);
+
+  // Digital mode: let the left stick act as the D-pad when enabled (DuckStation's default).
+  // Analog mode never injects D-pad bits from the stick (no ghost D-pad in games like Ape Escape).
+  bool stickUp = false, stickDown = false, stickLeft = false, stickRight = false;
+  if(!analogMode && !configMode && analogInDigital) {
+    constexpr f64 threshold = 0.5;
+    stickUp = normalizedLy <= -threshold;
+    stickDown = normalizedLy >= threshold;
+    stickLeft = normalizedLx <= -threshold;
+    stickRight = normalizedLx >= threshold;
+  }
+  const bool upPressed = up->value() || stickUp;
+  const bool downPressed = down->value() || stickDown;
+  const bool leftPressed = left->value() || stickLeft;
+  const bool rightPressed = right->value() || stickRight;
 
   output.bit(0) = !select->value();
   output.bit(1) = analogMode || configMode ? !l3->value() : 1;
   output.bit(2) = analogMode || configMode ? !r3->value() : 1;
   output.bit(3) = !start->value();
-  output.bit(4) = !(up->value() & !down->value());
-  output.bit(5) = !(right->value() & !left->value());
-  output.bit(6) = !(down->value() & !up->value());
-  output.bit(7) = !(left->value() & !right->value());
+  output.bit(4) = !(upPressed & !downPressed);
+  output.bit(5) = !(rightPressed & !leftPressed);
+  output.bit(6) = !(downPressed & !upPressed);
+  output.bit(7) = !(leftPressed & !rightPressed);
   result.push_back(output);
 
   platform->input(l2);
@@ -352,34 +422,18 @@ auto DualShock::readPad() -> std::vector<u8> {
 
   if(!analogMode && !configMode) return result;
 
-  // LINEAR response mapping (Phobos): replace ares' aggressive response curve
-  // (which saturates ~30% of stick travel and makes small deflections nearly
-  // dead — the "character twitches instead of walking" symptom) with a clean
-  // linear map: full stick deflection -> full 0..255 byte range. This matches
-  // the smooth, immediate analog feel of the N64 core. A tiny deadzone (~3%)
-  // absorbs stick noise at rest only.
-  const double half = 127.5;
-  const double deadzone = 4.0;  // raw units out of ±32767 (~0.012%)
-
-  auto linearize = [&](s64 raw) -> u8 {
-    if(raw > -deadzone && raw < deadzone) return (u8)128;  // centered
-    double v = (double)raw / 32767.0;                      // -1..1
-    if(v < -1.0) v = -1.0;
-    if(v > 1.0) v = 1.0;
-    return (u8)(v * half + half);                          // 0..255
-  };
-
+  // Per-axis response (DuckStation parity): optional smooth deadzone, then sensitivity (default
+  // 133%, so a circular handheld stick reaches full 0..255 travel at ~75% deflection). No circular
+  // clamping keeps the PS1's square-gate corners reachable; every axis is clamped to 0..255.
   platform->input(rx);
   platform->input(ry);
-  u8 bRX = linearize(rx->value());
-  u8 bRY = linearize(ry->value());
+  u8 bRX = dualShockAxisByte(rx->value(), sensitivity, deadzone);
+  u8 bRY = dualShockAxisByte(ry->value(), sensitivity, deadzone);
   result.push_back(bRX);
   result.push_back(bRY);
 
-  platform->input(lx);
-  platform->input(ly);
-  u8 bLX = linearize(lx->value());
-  u8 bLY = linearize(ly->value());
+  u8 bLX = dualShockAxisByte(rawLx, sensitivity, deadzone);
+  u8 bLY = dualShockAxisByte(rawLy, sensitivity, deadzone);
 
   result.push_back(bLX);
   result.push_back(bLY);

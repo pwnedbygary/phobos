@@ -118,6 +118,13 @@ namespace ares {
   auto getRumbleState() -> bool;
   auto setPs1AnalogMode(bool enabled) -> void;
   auto togglePs1AnalogMode() -> bool;
+  // DualShock controller feel (percent values clamped 100..150 / 0..30), applied live at the next poll.
+  auto setPs1ControllerFeel(s32 sensitivityPercent, s32 deadzonePercent, bool analogInDigitalMode) -> void;
+  auto setPs1AnalogSensitivity(s32 sensitivityPercent) -> void;
+  auto setPs1AnalogDeadzone(s32 deadzonePercent) -> void;
+  auto setPs1AnalogInDigitalMode(bool enabled) -> void;
+  // Tri-state debug.phobos.display.prefer_high_refresh override: -1 unset, 0 off, 1 on.
+  auto getDisplayPreferHighRefreshOverride() -> s32;
   auto setStickToDpad(bool enabled) -> void;
   auto setLogLevel(s32 level) -> void;
   auto setRomFd(s32 fd) -> void;

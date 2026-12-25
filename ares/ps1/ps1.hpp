@@ -4,6 +4,7 @@
 #include <ares/ares.hpp>
 #include <span>
 #include <vector>
+#include <atomic>
 #include <nall/hashset.hpp>
 #include <nall/recompiler/generic/generic.hpp>  //the CPU's recompiler is built on it
 #include <component/processor/m68hc05/m68hc05.hpp>
@@ -20,6 +21,19 @@ namespace ares::PlayStation {
 auto enumerate() -> std::vector<string>;
   auto load(Node::System& node, string name) -> bool;
   auto option(string name, string value) -> bool;
+
+  // DualShock controller feel (DuckStation parity defaults): sensitivity 100..150% (133% default),
+  // deadzone 0..30% (0% default), and the left stick acting as the D-pad while the pad is in
+  // Digital mode (on by default). Axis mapping is per-axis with no circular clamp, so square-gate
+  // corners stay reachable; neutral is always exactly 128.
+  auto configureDualShock(s32 sensitivityPercent, s32 deadzonePercent, bool analogInDigitalMode) -> void;
+  auto dualShockSensitivity() -> s32;
+  auto dualShockDeadzone() -> s32;
+  auto dualShockAnalogInDigitalMode() -> bool;
+  auto dualShockAxisNormalized(s64 raw, s32 sensitivityPercent, s32 deadzonePercent) -> f64;
+  auto dualShockAxisByte(s64 raw, s32 sensitivityPercent, s32 deadzonePercent) -> u8;
+  // Optional per-pad-poll hook (Phobos input latency probe); null when not instrumented.
+  extern std::atomic<void(*)()> dualShockPollHook;
 
   enum : bool { Read = 0, Write = 1 };
   enum : u32  { Byte = 1, Half = 2, Word = 4 };

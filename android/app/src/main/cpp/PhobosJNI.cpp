@@ -380,6 +380,31 @@ Java_com_phobos_emulator_PhobosCore_setPs1AnalogMode(JNIEnv* env, jobject, jbool
     ares::setPs1AnalogMode(enabled);
 }
 
+extern "C" JNIEXPORT void JNICALL
+Java_com_phobos_emulator_PhobosCore_setPs1ControllerFeel(JNIEnv* env, jobject, jint sensitivityPercent, jint deadzonePercent, jboolean analogInDigitalMode) {
+    ares::setPs1ControllerFeel((s32)sensitivityPercent, (s32)deadzonePercent, analogInDigitalMode == JNI_TRUE);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_phobos_emulator_PhobosCore_setPs1AnalogSensitivity(JNIEnv* env, jobject, jint sensitivityPercent) {
+    ares::setPs1AnalogSensitivity((s32)sensitivityPercent);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_phobos_emulator_PhobosCore_setPs1AnalogDeadzone(JNIEnv* env, jobject, jint deadzonePercent) {
+    ares::setPs1AnalogDeadzone((s32)deadzonePercent);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_phobos_emulator_PhobosCore_setPs1AnalogInDigitalMode(JNIEnv* env, jobject, jboolean enabled) {
+    ares::setPs1AnalogInDigitalMode(enabled == JNI_TRUE);
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_phobos_emulator_PhobosCore_getDisplayPreferHighRefreshOverride(JNIEnv* env, jobject) {
+    return (jint)ares::getDisplayPreferHighRefreshOverride();
+}
+
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_phobos_emulator_PhobosCore_togglePs1AnalogMode(JNIEnv* env, jobject) {
     return ares::togglePs1AnalogMode() ? JNI_TRUE : JNI_FALSE;

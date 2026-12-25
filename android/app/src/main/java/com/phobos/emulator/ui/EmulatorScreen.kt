@@ -337,7 +337,15 @@ fun EmulatorScreen(viewModel: MainViewModel, systemName: String, romName: String
             val hz = PhobosCore.getRefreshRateHint()
             if (hz > 1.0) {
                 contentHz = hz
-                DisplayRefresh.preferContentRate(activity, hz)
+                // PS1 defaults to the high-refresh integer-multiple path (120 Hz for 60 Hz);
+                // debug.phobos.display.prefer_high_refresh=0|1 overrides for A/B benchmarks.
+                val override = PhobosCore.getDisplayPreferHighRefreshOverride()
+                val preferHighRefresh = when (override) {
+                    0 -> false
+                    1 -> true
+                    else -> systemName == "PlayStation"
+                }
+                DisplayRefresh.preferContentRate(activity, hz, preferHighRefresh)
             }
             delay(200)
         }
