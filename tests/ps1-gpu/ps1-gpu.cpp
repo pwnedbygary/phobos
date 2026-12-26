@@ -5467,6 +5467,243 @@ auto testVulkanForcedInitFailureFallback() -> void {
 
 } //namespace
 
+//---------------------------------------------------------------------------------------------------------------
+//Track 5b: single-target Nx rendering, exact Nx->1x resolve and hi-res filter-state regressions.
+
+auto testVulkanHiResExactResolve() -> void {
+  //The single Nx colour target resolves back to exact canonical 1x VRAM (subpixel 0,0 of every
+  //Nx block matches the canonical word) for all feature scenarios, including Gouraud+dither.
+  for(u32 scale : {2u, 3u, 4u}) {
+    for(u32 kind : {0u, 1u, 2u, 4u}) {
+      setRenderer(true);
+      setPs1Scale(scale);
+      resetGpu();
+      featureScenario(kind);
+      pumpIdle();
+      std::vector<u32> hi;
+      CHECK(gpu.vulkanReadHiResPixels(hi), "%ux kind %u read hi target", scale, kind);
+      gpu.vramSyncToHostIfDirty();
+      const u32 tw = 1024 * scale;
+      if(hi.size() != (size_t)tw * (512 * scale)) continue;
+      u32 mm = 0;
+      s32 fx = -1, fy = -1;
+      for(u32 y = 0; y < 512; y++) for(u32 x = 0; x < 1024; x++) {
+        u32 got = hi[(size_t)(y * scale) * tw + (x * scale)] & 0xffff;
+        u32 want = gpu.vram2D[y][x] & 0xffff;
+        if(got != want) { if(mm == 0) { fx = (s32)x; fy = (s32)y; } mm++; }
+      }
+      CHECK(mm == 0, "%ux kind %u hi-res subpixel(0,0) matches canonical VRAM (%u mismatches, first %d,%d)",
+            scale, kind, mm, fx, fy);
+    }
+  }
+  setPs1Scale(1);
+}
+
+auto testVulkanHiResSingleTargetCounts() -> void {
+  //At N>1 the single target must draw the batch once (no canonical+hi dual rendering) and use the
+  //same render-pass/draw counts as 1x, while every rectangle block stays exact.
+  auto runBatch = [&](u32 scale, u64* drawsOut, u64* passesOut) -> u32 {
+    setRenderer(true);
+    setPs1Scale(scale);
+    resetGpu();
+    clearVram(0x1010);
+    uploadTextureFixture();
+    setDrawArea(0, 0, 1023, 511);
+    setDrawOffset(0, 0);
+    setMaskBits(false, false);
+    setDrawMode(0, 2, false, false, false, false, 0, 0);
+    setTextureWindow(0, 0, 0, 0);
+    gpu.io.texturePaletteX = 0;
+    gpu.io.texturePaletteY = 400;
+    //Consume the initial full upload.
+    submitWords({0x60000000u | colorWord(0, 0, 0), xyWord(0, 0), u32(1) | (u32(1) << 16)});
+    pumpIdle();
+    gpu.vulkanResetStats();
+    for(u32 i = 0; i < 10; i++) {
+      auto flat = benchCaptureRender(0x62);
+      flat.v0 = ares::PlayStation::GPU::Vertex().setColor(0x30 + i * 16, 0x80, 0x40).setPoint(20 + (s32)i * 4, 30);
+      flat.size = ares::PlayStation::GPU::Size().setSize(24, 12);
+      gpu.renderer.queue(flat);
+      auto tex = benchCaptureRender(0x64);
+      tex.v0 = ares::PlayStation::GPU::Vertex().setColor(0x90, 0xc0, 0x60).setPoint(30 + (s32)i * 4, 60)
+        .setTexel(1 + i, 2 + (i % 3));
+      tex.size = ares::PlayStation::GPU::Size().setSize(24, 16);
+      gpu.renderer.queue(tex);
+    }
+    gpu.renderer.synchronize();
+    auto st = gpu.vulkanStats();
+    if(drawsOut) *drawsOut = st.draws;
+    if(passesOut) *passesOut = st.renderPasses;
+    gpu.vramSyncToHostIfDirty();
+    if(scale == 1) return 0;
+    std::vector<u32> hi;
+    if(!gpu.vulkanReadHiResPixels(hi)) return 1;
+    const u32 tw = 1024 * scale;
+    for(u32 y = 0; y < 512; y++) for(u32 x = 0; x < 1024; x++) {
+      u32 want = gpu.vram2D[y][x] & 0xffff;
+      for(u32 sy = 0; sy < scale; sy++) for(u32 sx = 0; sx < scale; sx++)
+        if((hi[(size_t)(y * scale + sy) * tw + (x * scale + sx)] & 0xffff) != want) return 2;
+    }
+    return 0;
+  };
+  u64 d1 = 0, p1 = 0, d2 = 0, p2 = 0, d4 = 0, p4 = 0;
+  CHECK(runBatch(1, &d1, &p1) == 0, "1x single-target batch");
+  CHECK(runBatch(2, &d2, &p2) == 0, "2x block-exact batch");
+  CHECK(runBatch(4, &d4, &p4) == 0, "4x block-exact batch");
+  CHECK(d2 == d1 && d4 == d1, "Nx draws once like 1x (1x=%llu 2x=%llu 4x=%llu)",
+        (unsigned long long)d1, (unsigned long long)d2, (unsigned long long)d4);
+  CHECK(p2 == p1 && p4 == p1, "Nx render passes match 1x (1x=%llu 2x=%llu 4x=%llu)",
+        (unsigned long long)p1, (unsigned long long)p2, (unsigned long long)p4);
+  setPs1Scale(1);
+}
+
+auto testVulkanHiResFilterStateRegression() -> void {
+  //A single-pass hi-res draw (passFilter 0) right after a two-pass draw (passB passFilter 2) must
+  //not reuse stale push constants: the stale filter discarded every non-STP texel (black holes).
+  for(u32 scale : {2u, 4u}) {
+    setRenderer(true);
+    setPs1Scale(scale);
+    resetGpu();
+    clearVram(0);
+    uploadTextureFixture();
+    setDrawArea(0, 0, 1023, 511);
+    setDrawOffset(0, 0);
+    setMaskBits(false, false);
+    setTextureWindow(0, 0, 0, 0);
+    gpu.io.texturePaletteX = 0;
+    gpu.io.texturePaletteY = 400;
+    gpu.io.texturePageBaseX = 0;
+    gpu.io.texturePageBaseY = 0;
+    gpu.io.texturePageBaseY2 = 0;
+    auto texturedRect = [&](u32 command, u32 semi, s32 x, s32 y, u8 u, u8 v) {
+      gpu.io.semiTransparency = semi;
+      gpu.io.textureDepth = 2;
+      auto render = benchCaptureRender(command);
+      render.v0 = ares::PlayStation::GPU::Vertex().setColor(0xff, 0xff, 0xff).setPoint(x, y).setTexel(u, v);
+      render.size = ares::PlayStation::GPU::Size().setSize(16, 16);
+      gpu.renderer.queue(render);
+    };
+    //First: two-pass textured semi-transparent (semi=2) draw -> passB pushes passFilter=2 at Nx.
+    texturedRect(0x66, 2, 40, 40, 1, 0);
+    //Second: single-pass textured raw draw (filter 0) sampling an opaque non-zero fixture texel.
+    texturedRect(0x65, 0, 80, 40, 1, 0);
+    gpu.renderer.synchronize();
+    gpu.vramSyncToHostIfDirty();
+    std::vector<u32> hi;
+    CHECK(gpu.vulkanReadHiResPixels(hi), "%ux filter-state read hi target", scale);
+    const u32 tw = 1024 * scale;
+    if(hi.size() == (size_t)tw * (512 * scale)) {
+      u32 want = gpu.vram2D[48][88] & 0xffff;
+      CHECK(want != 0, "%ux filter-state fixture texel is non-zero (0x%04x)", scale, want);
+      u32 diffs = 0;
+      for(u32 y = 40; y < 56; y++) for(u32 x = 80; x < 96; x++) {
+        u32 pixelWant = gpu.vram2D[y][x] & 0xffff;
+        for(u32 sy = 0; sy < scale; sy++) for(u32 sx = 0; sx < scale; sx++)
+          if((hi[(size_t)(y * scale + sy) * tw + (x * scale + sx)] & 0xffff) != pixelWant) diffs++;
+      }
+      CHECK(diffs == 0, "%ux single-pass hi draw after two-pass draw is not discarded (%u mismatches)",
+            scale, diffs);
+    }
+  }
+  setPs1Scale(1);
+}
+
+auto testVulkanHiResSingleTargetFuzz() -> void {
+  //Deterministic mixed rect/mask/semi/RTT batches: with one Nx target every rectangle block must
+  //equal the canonical 1x word (stale filter/stencil/ordering state would show as black holes).
+  u32 seed = 0x5b1f2026;
+  auto rnd = [&]() -> u32 { seed = seed * 1664525u + 1013904223u; return seed >> 8; };
+  u32 totalMismatch = 0;
+  for(u32 scale : {2u, 4u}) {
+    setRenderer(true);
+    setPs1Scale(scale);
+    for(u32 trial = 0; trial < 6 && totalMismatch == 0; trial++) {
+      resetGpu();
+      clearVram(0);
+      uploadTextureFixture();
+      for(u32 frame = 0; frame < 2 && totalMismatch == 0; frame++) {
+        for(u32 k = 0; k < 20; k++) {
+          bool textured = (rnd() & 2) != 0;
+          bool raw = (rnd() & 1) != 0;
+          bool alpha = (rnd() & 1) != 0;
+          bool dither = (rnd() & 3) == 0;
+          u32 depth = (rnd() & 1) ? 2 : 0;
+          u32 semi = rnd() & 3;
+          u32 pageX = rnd() & 3;
+          if(textured && (rnd() & 3) == 0) depth = 1;
+          gpu.io.semiTransparency = semi;
+          gpu.io.textureDepth = depth;
+          gpu.io.dithering = dither;
+          gpu.io.drawToDisplay = false;
+          gpu.io.texturePageBaseX = pageX * 4;
+          gpu.io.texturePageBaseY = 0;
+          gpu.io.texturePageBaseY2 = 0;
+          gpu.io.texturePageBaseY2Enable = 0;
+          gpu.io.textureFlipX = false;
+          gpu.io.textureFlipY = false;
+          gpu.io.texturePaletteX = (rnd() & 3) * 16;
+          gpu.io.texturePaletteY = 400;
+          gpu.io.textureWindowMaskX = 0;
+          gpu.io.textureWindowMaskY = 0;
+          gpu.io.textureWindowOffsetX = 0;
+          gpu.io.textureWindowOffsetY = 0;
+          gpu.io.forceMaskBit = (rnd() & 3) == 0;
+          gpu.io.checkMaskBit = (rnd() & 3) == 0;
+          gpu.io.drawingAreaOriginX1 = 0;
+          gpu.io.drawingAreaOriginY1 = 0;
+          gpu.io.drawingAreaOriginX2 = 1023;
+          gpu.io.drawingAreaOriginY2 = 511;
+          gpu.io.drawingAreaOffsetX = 0;
+          gpu.io.drawingAreaOffsetY = 0;
+          //Sometimes render into the palette row the textured draws sample (RTT hazard).
+          if((rnd() & 7) == 0) {
+            gpu.io.texturePageBaseX = 48;
+            auto fillPal = benchCaptureRender(0x60);
+            u32 col = (rnd() & 0xf8);
+            fillPal.v0 = ares::PlayStation::GPU::Vertex()
+              .setColor(col, (rnd() & 0xf8), (rnd() & 0xf8)).setPoint(768, 400);
+            fillPal.size = ares::PlayStation::GPU::Size().setSize(8, 1);
+            gpu.renderer.queue(fillPal);
+            gpu.io.texturePageBaseX = pageX * 4;
+          }
+          u32 cmd = 0x60u | (raw ? 1u : 0u) | (alpha ? 2u : 0u) | (textured ? 4u : 0u);
+          auto render = benchCaptureRender(cmd);
+          s32 x = (s32)(rnd() % 900);
+          s32 y = (s32)(rnd() % 400);
+          u32 w = 1 + (rnd() % 100);
+          u32 h = 1 + (rnd() % 100);
+          render.v0 = ares::PlayStation::GPU::Vertex()
+            .setColor(rnd() & 0xf8, rnd() & 0xf8, rnd() & 0xf8).setPoint(x, y);
+          if(textured) render.v0.setTexel(rnd() & 0xff, rnd() & 0xff);
+          render.size = ares::PlayStation::GPU::Size().setSize(w, h);
+          gpu.renderer.queue(render);
+        }
+      }
+      gpu.renderer.synchronize();
+      gpu.vramSyncToHostIfDirty();
+      std::vector<u32> hi;
+      if(!gpu.vulkanReadHiResPixels(hi)) { CHECK(false, "single-target fuzz read hi"); continue; }
+      const u32 tw = 1024 * scale;
+      u32 mm = 0;
+      s32 fx = -1, fy = -1;
+      for(u32 y = 0; y < 512; y++) for(u32 x = 0; x < 1024; x++) {
+        u32 want = gpu.vram2D[y][x] & 0xffff;
+        for(u32 sy = 0; sy < scale; sy++) for(u32 sx = 0; sx < scale; sx++)
+          if((hi[(size_t)(y * scale + sy) * tw + (x * scale + sx)] & 0xffff) != want) {
+            if(mm == 0) { fx = (s32)x; fy = (s32)y; }
+            mm++;
+          }
+      }
+      if(mm) {
+        totalMismatch += mm;
+        std::printf("  FUZZ %ux trial %u mismatches %u first (%d,%d)\n", scale, trial, mm, fx, fy);
+      }
+    }
+  }
+  CHECK(totalMismatch == 0, "single-target Nx fuzz matches canonical VRAM (%u mismatches)", totalMismatch);
+  setPs1Scale(1);
+}
+
 int main(int argc, char** argv) {
   for(int index = 1; index < argc; index++) {
     if(!std::strcmp(argv[index], "--dump")) dumpMode = true;
@@ -5523,6 +5760,10 @@ int main(int argc, char** argv) {
     testVulkanHardwareParitySuite();
     testVulkanCopySourceWraparound();
     testVulkanHiResTemporalRenderToTexture();
+    testVulkanHiResExactResolve();
+    testVulkanHiResSingleTargetCounts();
+    testVulkanHiResFilterStateRegression();
+    testVulkanHiResSingleTargetFuzz();
     testVulkanScanoutParity();
     testVulkanSaveStateCrossLoad();
     testVulkanRunAheadFallback();

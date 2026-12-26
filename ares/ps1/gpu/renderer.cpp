@@ -1393,6 +1393,26 @@ auto GPU::Renderer::synchronize() -> void {
   synchronize(workSequence.load(std::memory_order_acquire));
 }
 
+auto GPU::Renderer::synchronizePending() -> void {
+  //Wait for the worker to finish recording queued ops into the open batch, without flushing it:
+  //the caller (direct presentation) records the batch and present pass into one submission itself.
+  if constexpr(Accuracy::GPU::Threaded) {
+    u32 target = workSequence.load(std::memory_order_acquire);
+    static constexpr u32 SpinLimit = 128;
+    for(u32 spins = 0; spins < SpinLimit; spins++) {
+      if(completedAtLeast(completedSequence.load(std::memory_order_acquire), target)) return;
+      spinloop();
+    }
+    waiters.fetch_add(1, std::memory_order_seq_cst);
+    while(true) {
+      u32 current = completedSequence.load(std::memory_order_seq_cst);
+      if(completedAtLeast(current, target)) break;
+      completedSequence.wait(current, std::memory_order_seq_cst);
+    }
+    waiters.fetch_sub(1, std::memory_order_release);
+  }
+}
+
 auto GPU::Renderer::synchronizeCompleted(u32 target) -> void {
   if constexpr(Accuracy::GPU::Threaded) {
     static constexpr u32 SpinLimit = 128;

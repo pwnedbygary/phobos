@@ -2,8 +2,10 @@
 //Renders directly into the RGBA8 colour attachment (5-bit RGB stored as c5/31, alpha = PS1 mask
 //bit). Textures and CLUTs are fetched from the authoritative 16-bit raw VRAM image; no software
 //texture cache or per-pixel cache-tag loop is involved. Colour/UV use the exact PS1 fixed-point
-//planes and 1x scanline coverage rules for software-identical 1x output; the hi-res path uses the
-//hardware rasterizer's subpixel geometry directly.
+//planes and 1x scanline coverage rules for 1x output; at N>1 the hardware rasterizer picks the
+//subpixel geometry while the fixed-point planes are evaluated at the 1x pixel plus a subpixel
+//interpolation term, so subpixel (0,0) of every Nx block is bit-identical to the canonical 1x
+//result (letting one Nx target resolve back to exact 1x VRAM).
 layout(set = 0, binding = 0) uniform usampler2D rawImage;
 
 layout(push_constant) uniform DrawPush {
@@ -27,6 +29,8 @@ layout(location = 8) flat in ivec4 vTex2;
 layout(location = 9) flat in ivec4 vPart0;
 layout(location = 10) flat in ivec4 vPart1;
 layout(location = 11) flat in ivec4 vPart2;
+layout(location = 12) flat in ivec4 vTri0;
+layout(location = 13) flat in ivec2 vTri1;
 
 #ifdef PS1_DUAL_SOURCE
 layout(location = 0, index = 0) out vec4 outColor;
@@ -72,6 +76,13 @@ S64 addS64(S64 a, S64 b) {
   return S64(a.hi + b.hi + carry, lo);
 }
 
+S64 subpixelS64(int deltaX, int deltaY, int subX, int subY, int scale) {
+  //Subpixel interpolation term only (zero at subpixel 0,0 so the 1x canonical result is exact).
+  if(subX == 0 && subY == 0) return S64(0, 0u);
+  int value = int(floor((float(deltaX) * float(subX) + float(deltaY) * float(subY)) / float(scale)));
+  return S64(value < 0 ? -1 : 0, uint(value));
+}
+
 int arshift64(S64 value, int shift) {
   uint lo = (value.lo >> uint(shift)) | (uint(value.hi) << uint(32 - shift));
   return int(lo);
@@ -94,10 +105,32 @@ bool partCovers(int rawX, int rawY, int rowPacked, int leftX0, int leftStep, int
   return rawX >= xs && rawX < xe;
 }
 
+float edgeFn(float ax, float ay, float bx, float by, float px, float py) {
+  return (bx - ax) * (py - ay) - (by - ay) * (px - ax);
+}
+
+bool topLeft(float ax, float ay, float bx, float by, float e) {
+  if(e > 0.0) return true;
+  if(e < 0.0) return false;
+  float dx = bx - ax, dy = by - ay;
+  return dy < 0.0 || (dy == 0.0 && dx > 0.0);
+}
+
+bool insideHiTriangle(float px, float py, float x0, float y0, float x1, float y1, float x2, float y2) {
+  float area = edgeFn(x0, y0, x1, y1, x2, y2);
+  if(area == 0.0) return false;
+  if(area < 0.0) {
+    float tx = x1, ty = y1;
+    x1 = x2; y1 = y2;
+    x2 = tx; y2 = ty;
+  }
+  float e0 = edgeFn(x0, y0, x1, y1, px, py);
+  float e1 = edgeFn(x1, y1, x2, y2, px, py);
+  float e2 = edgeFn(x2, y2, x0, y0, px, py);
+  return topLeft(x0, y0, x1, y1, e0) && topLeft(x1, y1, x2, y2, e1) && topLeft(x2, y2, x0, y0, e2);
+}
+
 int decode5(float value) {
-  //Hardware UNORM8 blend results are decoded with a 0.2 offset into the 5-bit level space: this
-  //maps both the rounded integer levels and the odd-average/sub-quarter ranges of the PS1 hardware
-  //blend formulas back to the exact PS1 5-bit channel value.
   return clamp(int(floor(value * 31.0 + 0.2)), 0, 31);
 }
 
@@ -106,6 +139,11 @@ void main() {
   int pixY = int(floor(gl_FragCoord.y));
   bool hi = pc.hiMode != 0u;
   int scale = int(max(pc.targetScale, 1u));
+  //1x VRAM pixel coordinates: at N>1 each PS1 pixel owns a scale x scale block of the target.
+  int rawX = pixX / scale;
+  int rawY = pixY / scale;
+  int subX = pixX - rawX * scale;
+  int subY = pixY - rawY * scale;
 
   uint flags = uint(vState.x);
   int flatColor = vState.y;
@@ -115,20 +153,35 @@ void main() {
   int offsetX = vColorBase.w;
   int offsetY = vColorDelta2.z;
 
-  //Exact 1x PS1 scanline coverage. The hardware triangle is a conservative superset; this test
+  //Exact 1x PS1 scanline coverage. The 1x hardware triangle is a conservative superset; this test
   //keeps precisely the spans the software PS1 rasterizer produces. Hi-res geometry uses the
   //hardware rasterizer's true N-times edges instead.
-  if(!hi && (flags & (F_RECT | F_FILL | F_COPY)) == 0u) {
-    int rawX = pixX - offsetX;
-    int rawY = pixY - offsetY;
-    bool covered = partCovers(rawX, rawY, vPart0.x, vPart0.y, vPart0.z, vPart0.w, vPart1.x) ||
-                   partCovers(rawX, rawY, vPart1.y, vPart1.z, vPart1.w, vPart2.x, vPart2.y);
-    if(!covered) discard;
+  if((flags & (F_RECT | F_FILL | F_COPY)) == 0u) {
+    if(!hi) {
+      int checkX = rawX - offsetX;
+      int checkY = rawY - offsetY;
+      bool covered = partCovers(checkX, checkY, vPart0.x, vPart0.y, vPart0.z, vPart0.w, vPart1.x) ||
+                     partCovers(checkX, checkY, vPart1.y, vPart1.z, vPart1.w, vPart2.x, vPart2.y);
+      if(!covered) discard;
+    } else if(subX == 0 && subY == 0) {
+      //Subpixel (0,0) follows the exact PS1 scanline coverage so resolving it down to 1x VRAM is exact.
+      int checkX = rawX - offsetX;
+      int checkY = rawY - offsetY;
+      bool covered = partCovers(checkX, checkY, vPart0.x, vPart0.y, vPart0.z, vPart0.w, vPart1.x) ||
+                     partCovers(checkX, checkY, vPart1.y, vPart1.z, vPart1.w, vPart2.x, vPart2.y);
+      if(!covered) discard;
+    } else {
+      //Other subpixels use the true N-times triangle edges for crisp Nx geometry.
+      float s = float(scale);
+      float x0 = float(vTri0.x + offsetX) * s, y0 = float(vTri0.y + offsetY) * s;
+      float x1 = float(vTri0.z + offsetX) * s, y1 = float(vTri0.w + offsetY) * s;
+      float x2 = float(vTri1.x + offsetX) * s, y2 = float(vTri1.y + offsetY) * s;
+      if(!insideHiTriangle(float(pixX) + 0.5, float(pixY) + 0.5, x0, y0, x1, y1, x2, y2)) discard;
+    }
   }
 
   if((flags & F_INTERLACE) != 0u) {
-    int parityRow = hi ? (pixY / scale) : pixY;
-    if((parityRow & 1) == (vTex2.y & 1)) discard;
+    if((rawY & 1) == (vTex2.y & 1)) discard;
   }
 
   if((flags & F_FILL) != 0u) {
@@ -141,10 +194,8 @@ void main() {
   }
 
   if((flags & F_COPY) != 0u) {
-    int offX = hi ? (pixX - baseX) / scale : (pixX - baseX);
-    int offY = hi ? (pixY - baseY) / scale : (pixY - baseY);
-    int sx = (vUvBase.x + offX) & 1023;
-    int sy = (vUvBase.y + offY) & 511;
+    int sx = (vUvBase.x + rawX - baseX) & 1023;
+    int sy = (vUvBase.y + rawY - baseY) & 511;
     uint word = texelFetch(rawImage, ivec2(sx, sy), 0).r & 0xffffu;
     bool sourceMask = ((word >> 15u) & 1u) != 0u;
     bool maskBit = sourceMask || ((flags & F_FORCE) != 0u);
@@ -171,19 +222,23 @@ void main() {
 
   ivec3 rgb8;
   if(shaded) {
-    int shift = hi ? 16 : 12;
     S64 rgb = S64(vColorBase.x < 0 ? -1 : 0, uint(vColorBase.x));
-    rgb = addS64(rgb, mulS64(vColorDelta.x, pixX - baseX));
-    rgb = addS64(rgb, mulS64(vColorDelta.y, pixY - baseY));
+    rgb = addS64(rgb, mulS64(vColorDelta.x, rawX - baseX));
+    rgb = addS64(rgb, mulS64(vColorDelta.y, rawY - baseY));
     S64 gg = S64(vColorBase.y < 0 ? -1 : 0, uint(vColorBase.y));
-    gg = addS64(gg, mulS64(vColorDelta.z, pixX - baseX));
-    gg = addS64(gg, mulS64(vColorDelta.w, pixY - baseY));
+    gg = addS64(gg, mulS64(vColorDelta.z, rawX - baseX));
+    gg = addS64(gg, mulS64(vColorDelta.w, rawY - baseY));
     S64 bb = S64(vColorBase.z < 0 ? -1 : 0, uint(vColorBase.z));
-    bb = addS64(bb, mulS64(vColorDelta2.x, pixX - baseX));
-    bb = addS64(bb, mulS64(vColorDelta2.y, pixY - baseY));
-    rgb8 = ivec3(clamp8(arshift64(rgb, shift)),
-                 clamp8(arshift64(gg, shift)),
-                 clamp8(arshift64(bb, shift)));
+    bb = addS64(bb, mulS64(vColorDelta2.x, rawX - baseX));
+    bb = addS64(bb, mulS64(vColorDelta2.y, rawY - baseY));
+    if(hi) {
+      rgb = addS64(rgb, subpixelS64(vColorDelta.x, vColorDelta.y, subX, subY, scale));
+      gg = addS64(gg, subpixelS64(vColorDelta.z, vColorDelta.w, subX, subY, scale));
+      bb = addS64(bb, subpixelS64(vColorDelta2.x, vColorDelta2.y, subX, subY, scale));
+    }
+    rgb8 = ivec3(clamp8(arshift64(rgb, 12)),
+                 clamp8(arshift64(gg, 12)),
+                 clamp8(arshift64(bb, 12)));
   } else {
     rgb8 = ivec3(flatColor & 0xff, (flatColor >> 8) & 0xff, (flatColor >> 16) & 0xff);
   }
@@ -193,24 +248,18 @@ void main() {
   ivec3 color8 = rgb8;
 
   if(textured) {
-    int u;
-    int v;
-    if(hi && rect) {
-      int sourceOffsetX = (pixX - baseX) / scale;
-      int sourceOffsetY = (pixY - baseY) / scale;
-      u = vUvBase.x + sourceOffsetX * vUvBase.z;
-      v = vUvBase.y + sourceOffsetY * vUvDelta.x;
-    } else {
-      int shift = hi ? 16 : 12;
-      S64 uu = S64(vUvBase.x < 0 ? -1 : 0, uint(vUvBase.x));
-      uu = addS64(uu, mulS64(vUvBase.z, pixX - baseX));
-      uu = addS64(uu, mulS64(vUvBase.w, pixY - baseY));
-      S64 vv = S64(vUvBase.y < 0 ? -1 : 0, uint(vUvBase.y));
-      vv = addS64(vv, mulS64(vUvDelta.x, pixX - baseX));
-      vv = addS64(vv, mulS64(vUvDelta.y, pixY - baseY));
-      u = arshift64(uu, shift);
-      v = arshift64(vv, shift);
+    S64 uu = S64(vUvBase.x < 0 ? -1 : 0, uint(vUvBase.x));
+    uu = addS64(uu, mulS64(vUvBase.z, rawX - baseX));
+    uu = addS64(uu, mulS64(vUvBase.w, rawY - baseY));
+    S64 vv = S64(vUvBase.y < 0 ? -1 : 0, uint(vUvBase.y));
+    vv = addS64(vv, mulS64(vUvDelta.x, rawX - baseX));
+    vv = addS64(vv, mulS64(vUvDelta.y, rawY - baseY));
+    if(hi && !rect) {
+      uu = addS64(uu, subpixelS64(vUvBase.z, vUvBase.w, subX, subY, scale));
+      vv = addS64(vv, subpixelS64(vUvDelta.x, vUvDelta.y, subX, subY, scale));
     }
+    int u = arshift64(uu, 12);
+    int v = arshift64(vv, 12);
 
     int pageX = vTex0.x;
     int pageY = vTex0.y;
@@ -278,9 +327,7 @@ void main() {
   }
 
   if((flags & F_DITHER) != 0u) {
-    int dy = hi ? (pixY / scale) : pixY;
-    int dx = hi ? (pixX / scale) : pixX;
-    int d = ditherTable[(dy & 3) * 4 + (dx & 3)];
+    int d = ditherTable[(rawY & 3) * 4 + (rawX & 3)];
     color8 = ivec3(clamp8(color8.r + d), clamp8(color8.g + d), clamp8(color8.b + d));
   }
 

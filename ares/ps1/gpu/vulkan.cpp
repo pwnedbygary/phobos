@@ -7,9 +7,8 @@
 //  * vramRawImage: R16_UINT authoritative 1x 16-bit VRAM image for texture/CLUT sampling, 24bpp
 //    FMV scanout, CPU readbacks, save states and Software switches. GPU-written pages are resolved
 //    lazily from the colour target only on genuine render-to-texture overlaps, readbacks or saves.
-//  * At internalScale>1 a 1x canonical colour mirror is rendered alongside the N-times primary
-//    target so canonical 1x VRAM and save-state wire semantics stay identical to Software while
-//    the N-times target keeps true subpixel triangle edges.
+//  * At internalScale>1 the single colour target is N-times and keeps true subpixel triangle edges;
+//    subpixel (0,0) of every Nx block is exact canonical 1x, so resolving down to rawImage is exact.
 //
 //The renderer has its own VK_NO_PROTOTYPES function table and lifecycle (nothing through volk or
 //another core's globals), mirroring the PSP core's proven loader/device/swapchain handling.
@@ -31,8 +30,9 @@ struct HwVertex {
   s32 part0[4];
   s32 part1[4];
   s32 part2[4];
+  s32 tri[6];   //raw 1x triangle vertices (v0,v1,v2) for Nx subpixel coverage
 };
-static_assert(sizeof(HwVertex) == 200);
+static_assert(sizeof(HwVertex) == 224);
 
 struct HwDrawPush {
   u32 targetScale = 1;
@@ -165,8 +165,7 @@ enum HwStencilKind : u8 {
 };
 
 struct HwDraw {
-  u32 canonicalFirst = 0, canonicalCount = 0;
-  u32 hiFirst = 0, hiCount = 0;
+  u32 first = 0, count = 0;
   s32 scissor[4]{};   // 1x pixel rectangle [x0,x1) x [y0,y1)
   s32 bbox[4]{};      // 1x clipped write bounding box [x0,x1) x [y0,y1)
   HwTileMask texPages{};  // 16x8-pixel VRAM tiles read as textures / copy source
@@ -209,9 +208,7 @@ struct GPUVulkan {
     bool open = false;
     Slot* slot = nullptr;
     std::vector<HwVertex> vertices;
-    std::vector<HwVertex> hiVertices;
     std::vector<HwDraw> draws;
-    bool activePlus = false;
   };
 
   GPU& gpu;
@@ -249,20 +246,13 @@ struct GPUVulkan {
   VkImage rawImage = VK_NULL_HANDLE;
   VkDeviceMemory rawMemory = VK_NULL_HANDLE;
   VkImageView rawView = VK_NULL_HANDLE;
-  VkImage colorImage = VK_NULL_HANDLE;        //primary (N-times, or canonical at N=1)
+  VkImage colorImage = VK_NULL_HANDLE;        //single colour target (N-times; 1x at N=1)
   VkDeviceMemory colorMemory = VK_NULL_HANDLE;
   VkImageView colorView = VK_NULL_HANDLE;
-  VkImage canonicalImage = VK_NULL_HANDLE;    //N>1 canonical 1x mirror (equals colorImage at N=1)
-  VkDeviceMemory canonicalMemory = VK_NULL_HANDLE;
-  VkImageView canonicalView = VK_NULL_HANDLE;
-  bool canonicalIsPrimary = true;
   u32 colorWidth = 1024, colorHeight = 512;
-  VkImage stencilCanonicalImage = VK_NULL_HANDLE;
-  VkDeviceMemory stencilCanonicalMemory = VK_NULL_HANDLE;
-  VkImageView stencilCanonicalView = VK_NULL_HANDLE;
-  VkImage stencilHiImage = VK_NULL_HANDLE;
-  VkDeviceMemory stencilHiMemory = VK_NULL_HANDLE;
-  VkImageView stencilHiView = VK_NULL_HANDLE;
+  VkImage stencilImage = VK_NULL_HANDLE;
+  VkDeviceMemory stencilMemory = VK_NULL_HANDLE;
+  VkImageView stencilView = VK_NULL_HANDLE;
   VkFormat dsFormat = VK_FORMAT_UNDEFINED;
 
   //Render passes / framebuffers / pipelines.
@@ -270,12 +260,9 @@ struct GPUVulkan {
   VkRenderPass unpackPass = VK_NULL_HANDLE;
   VkRenderPass resolvePass = VK_NULL_HANDLE;
   VkRenderPass stencilPass = VK_NULL_HANDLE;
-  VkFramebuffer fbDrawCanonical = VK_NULL_HANDLE;
-  VkFramebuffer fbDrawHi = VK_NULL_HANDLE;
-  VkFramebuffer fbUnpackCanonical = VK_NULL_HANDLE;
-  VkFramebuffer fbUnpackHi = VK_NULL_HANDLE;
-  VkFramebuffer fbStencilCanonical = VK_NULL_HANDLE;
-  VkFramebuffer fbStencilHi = VK_NULL_HANDLE;
+  VkFramebuffer fbDraw = VK_NULL_HANDLE;
+  VkFramebuffer fbUnpack = VK_NULL_HANDLE;
+  VkFramebuffer fbStencil = VK_NULL_HANDLE;
   VkFramebuffer fbResolve = VK_NULL_HANDLE;
   VkDescriptorSetLayout drawSetLayout = VK_NULL_HANDLE;
   VkDescriptorSetLayout unpackSetLayout = VK_NULL_HANDLE;
@@ -287,11 +274,9 @@ struct GPUVulkan {
   VkDescriptorPool descriptorPool = VK_NULL_HANDLE;
   VkDescriptorSet drawSet = VK_NULL_HANDLE;
   VkDescriptorSet unpackSet = VK_NULL_HANDLE;
-  VkDescriptorSet unpackComputeSetCanonical = VK_NULL_HANDLE;
-  VkDescriptorSet unpackComputeSetHi = VK_NULL_HANDLE;
+  VkDescriptorSet unpackComputeSet = VK_NULL_HANDLE;
   VkDescriptorSet resolveSet = VK_NULL_HANDLE;
-  VkDescriptorSet stencilSetCanonical = VK_NULL_HANDLE;
-  VkDescriptorSet stencilSetHi = VK_NULL_HANDLE;
+  VkDescriptorSet stencilSet = VK_NULL_HANDLE;
   VkDescriptorSet scanSet = VK_NULL_HANDLE;
   VkDescriptorSet presentSet = VK_NULL_HANDLE;
   VkPipelineLayout drawLayout = VK_NULL_HANDLE;
@@ -322,8 +307,7 @@ struct GPUVulkan {
   bool allCpuDirty = true;
   bool forceFullUpload = true;
   std::atomic<bool> gpuVramDirty{false};
-  bool stencilValidCanonical = false;
-  bool stencilValidHi = false;
+  bool stencilValid = false;
   bool cpuCachesAuthoritative = true;
   bool hostStateNeedsReset = false;
 
@@ -335,6 +319,8 @@ struct GPUVulkan {
     u64 hostSyncs = 0, hostSyncNs = 0, hostSyncBytes = 0;
     u64 fullUploads = 0, rowUploads = 0, uploadBytes = 0;
     u64 alphaFlushes = 0, swFallbacks = 0, tryExecNs = 0;
+    u64 recordNs = 0, submitNs = 0, presentSubmitNs = 0, syncWaitNs = 0;
+    u64 scanoutSkip = 0, presentSkip = 0;
     std::chrono::steady_clock::time_point windowStart;
   } stats;
 
@@ -400,6 +386,8 @@ struct GPUVulkan {
     u32 hiOutWidth = 0, hiOutHeight = 0;
   } scanParams;
   HwScanParams lastScanParams;
+  HwScanParams lastPresentParams;
+  bool presentPending = true;
   struct HwPresentParams {
     u32 srcX = 0, srcY = 0, srcWidth = 0, srcHeight = 0;
     u32 dstX = 0, dstY = 0, dstWidth = 0, dstHeight = 0;
@@ -416,6 +404,7 @@ struct GPUVulkan {
     VkImageView scanView = VK_NULL_HANDLE;
     VkFramebuffer scanFramebuffer = VK_NULL_HANDLE;
     Buffer staging;
+    Buffer vertices;
     bool inFlight = false;
   };
   static constexpr u32 PresentFrames = 2;
@@ -491,6 +480,7 @@ struct GPUVulkan {
   auto canAppendLocked(u64 incomingVertices) -> bool;
   auto maybeFlushForCapacityLocked(u64 incomingVertices) -> bool;
   auto flushLocked() -> bool;
+  auto recordBatchLocked(VkCommandBuffer command, Buffer& vertexBuffer, Buffer& stagingBuffer) -> bool;
   auto waitSlotLocked(Slot& slot) -> bool;
   auto waitAllSubmittedLocked() -> bool;
   auto flushPendingActiveLocked() -> bool;
@@ -499,8 +489,6 @@ struct GPUVulkan {
 
   //Dirty pages / host sync.
   auto markWriteRect(s32 x, s32 y, u32 width, u32 height, bool markRows) -> void;
-  auto markWriteRowsOnly(s32 x, s32 y, u32 width, u32 height) -> void;
-  auto markDirtyRowsFromBBox(s32 x0, s32 y0, s32 x1, s32 y1) -> void;
   auto pageMaskForRect(s32 x, s32 y, u32 width, u32 height) const -> HwTileMask;
   auto pageMaskForRows(const std::array<u64, 8>& rows) const -> HwTileMask;
   auto pageRectFromMask(const HwTileMask& mask, s32& x0, s32& y0, s32& x1, s32& y1) const -> bool;
@@ -509,7 +497,7 @@ struct GPUVulkan {
   auto hostDirtyRowsAny() const -> bool;
   auto recordResolvePagesLocked(VkCommandBuffer command, const HwTileMask& pages) -> bool;
   auto recordResolveAllLocked(VkCommandBuffer command) -> bool;
-  auto recordStencilSyncLocked(VkCommandBuffer command, bool hiTarget) -> bool;
+  auto recordStencilSyncLocked(VkCommandBuffer command) -> bool;
   auto recordHostUploadLocked(VkCommandBuffer command, Buffer& staging, bool& unpackedAny) -> bool;
   auto readbackRowsLocked(const std::array<u64, 8>& rowMask, bool countSync) -> bool;
   auto readbackAllLocked(bool countSync) -> bool;
@@ -569,6 +557,21 @@ struct GPUVulkan {
   }
 };
 
+static auto sameScanParams(const GPUVulkan::HwScanParams& a, const GPUVulkan::HwScanParams& b) -> bool {
+  if(!a.valid || !b.valid) return false;
+  return a.depth == b.depth && a.dotclock == b.dotclock && a.rangeY1 == b.rangeY1 && a.rangeY2 == b.rangeY2 &&
+         a.interlace == b.interlace && a.interleaved == b.interleaved && a.pal == b.pal &&
+         a.disabled == b.disabled && a.rangeX1 == b.rangeX1 && a.rangeX2 == b.rangeX2 &&
+         a.divider == b.divider && a.startX == b.startX && a.startY == b.startY &&
+         a.field == b.field && a.displayField == b.displayField && a.viewWidth == b.viewWidth &&
+         a.viewHeight == b.viewHeight && a.viewportX == b.viewportX && a.viewportY == b.viewportY &&
+         a.activeWidth == b.activeWidth && a.activeHeight == b.activeHeight &&
+         a.activeX1 == b.activeX1 && a.activeX2 == b.activeX2 && a.activeY1 == b.activeY1 &&
+         a.activeY2 == b.activeY2 && a.viewX1 == b.viewX1 && a.viewX2 == b.viewX2 &&
+         a.viewY1 == b.viewY1 && a.viewY2 == b.viewY2 && a.hiScale == b.hiScale &&
+         a.hiOutWidth == b.hiOutWidth && a.hiOutHeight == b.hiOutHeight;
+}
+
 //-------------------------------------------------------------------------------------------------------------------
 //Backend lifecycle and memory.
 
@@ -624,32 +627,42 @@ auto GPUVulkan::maybeReportStatsLocked() -> void {
   __android_log_print(ANDROID_LOG_INFO, "PhobosCore",
     "PS1 VK stats: submits=%llu passes=%llu draws=%llu barriers=%llu fenceWaitUs=%llu presentWaitUs=%llu acquireUs=%llu "
     "hostSyncs=%llu hostSyncUs=%llu fullUploads=%llu rowUploads=%llu uploadKB=%llu alphaFlushes=%llu "
-    "swFallbacks=%llu tryExecUs=%llu",
+    "swFallbacks=%llu tryExecUs=%llu recordUs=%llu submitUs=%llu presentSubmitUs=%llu syncWaitUs=%llu scanoutSkip=%llu presentSkip=%llu",
     (unsigned long long)stats.submits, (unsigned long long)stats.passes,
     (unsigned long long)stats.draws, (unsigned long long)stats.barriers,
     (unsigned long long)fenceWaitUs, (unsigned long long)presentWaitUs, (unsigned long long)acquireUs,
     (unsigned long long)stats.hostSyncs, (unsigned long long)hostSyncUs,
     (unsigned long long)stats.fullUploads, (unsigned long long)stats.rowUploads,
     (unsigned long long)uploadKB, (unsigned long long)stats.alphaFlushes,
-    (unsigned long long)stats.swFallbacks, (unsigned long long)tryExecUs);
+    (unsigned long long)stats.swFallbacks, (unsigned long long)tryExecUs,
+    (unsigned long long)(stats.recordNs / 1000), (unsigned long long)(stats.submitNs / 1000),
+    (unsigned long long)(stats.presentSubmitNs / 1000), (unsigned long long)(stats.syncWaitNs / 1000),
+    (unsigned long long)stats.scanoutSkip, (unsigned long long)stats.presentSkip);
   #else
   std::fprintf(stderr,
     "PHOBOS_PS1_VK_STATS: submits=%llu passes=%llu draws=%llu barriers=%llu fenceWaitUs=%llu presentWaitUs=%llu "
     "acquireUs=%llu hostSyncs=%llu hostSyncUs=%llu fullUploads=%llu rowUploads=%llu uploadKB=%llu "
-    "alphaFlushes=%llu swFallbacks=%llu tryExecUs=%llu\n",
+    "alphaFlushes=%llu swFallbacks=%llu tryExecUs=%llu recordUs=%llu submitUs=%llu presentSubmitUs=%llu "
+    "syncWaitUs=%llu scanoutSkip=%llu presentSkip=%llu\n",
     (unsigned long long)stats.submits, (unsigned long long)stats.passes,
     (unsigned long long)stats.draws, (unsigned long long)stats.barriers,
     (unsigned long long)fenceWaitUs, (unsigned long long)presentWaitUs, (unsigned long long)acquireUs,
     (unsigned long long)stats.hostSyncs, (unsigned long long)hostSyncUs,
     (unsigned long long)stats.fullUploads, (unsigned long long)stats.rowUploads,
     (unsigned long long)uploadKB, (unsigned long long)stats.alphaFlushes,
-    (unsigned long long)stats.swFallbacks, (unsigned long long)tryExecUs);
+    (unsigned long long)stats.swFallbacks, (unsigned long long)tryExecUs,
+    (unsigned long long)(stats.recordNs / 1000), (unsigned long long)(stats.submitNs / 1000),
+    (unsigned long long)(stats.presentSubmitNs / 1000), (unsigned long long)(stats.syncWaitNs / 1000),
+    (unsigned long long)stats.scanoutSkip, (unsigned long long)stats.presentSkip);
   #endif
   stats.submits = stats.passes = stats.draws = stats.barriers = 0;
   stats.fenceWaitNs = stats.presentWaitNs = stats.acquireNs = 0;
   stats.hostSyncs = stats.hostSyncNs = stats.hostSyncBytes = 0;
   stats.fullUploads = stats.rowUploads = stats.uploadBytes = 0;
   stats.alphaFlushes = stats.swFallbacks = stats.tryExecNs = 0;
+  stats.recordNs = stats.submitNs = stats.presentSubmitNs = stats.syncWaitNs = 0;
+  stats.scanoutSkip = 0;
+  stats.presentSkip = 0;
 }
 
 auto GPUVulkan::createBuffer(VkDeviceSize size, VkBufferUsageFlags usage, bool hostVisible, bool hostCoherent,
@@ -783,27 +796,18 @@ auto GPUVulkan::destroyFramebuffer(VkFramebuffer& fb) -> void {
 
 auto GPUVulkan::destroyTargets() -> void {
   if(!device) return;
-  destroyFramebuffer(fbDrawCanonical);
-  destroyFramebuffer(fbDrawHi);
-  destroyFramebuffer(fbUnpackCanonical);
-  destroyFramebuffer(fbUnpackHi);
-  destroyFramebuffer(fbStencilCanonical);
-  destroyFramebuffer(fbStencilHi);
-  destroyImage(stencilHiImage, stencilHiMemory, stencilHiView);
-  destroyImage(stencilCanonicalImage, stencilCanonicalMemory, stencilCanonicalView);
-  if(!canonicalIsPrimary) destroyImage(canonicalImage, canonicalMemory, canonicalView);
-  else { canonicalImage = VK_NULL_HANDLE; canonicalMemory = VK_NULL_HANDLE; canonicalView = VK_NULL_HANDLE; }
+  destroyFramebuffer(fbDraw);
+  destroyFramebuffer(fbUnpack);
+  destroyFramebuffer(fbStencil);
+  destroyImage(stencilImage, stencilMemory, stencilView);
   destroyImage(colorImage, colorMemory, colorView);
-  canonicalIsPrimary = true;
   colorWidth = 1024;
   colorHeight = 512;
 }
 
 auto GPUVulkan::updateImageDescriptors() -> void {
   if(!device || !descriptorPool) return;
-  VkImageView cView = canonicalView ? canonicalView : VK_NULL_HANDLE;
-  VkImageView pView = colorView ? colorView : VK_NULL_HANDLE;
-  VkImageView hView = (internalScale > 1 && colorView) ? colorView : cView;
+  VkImageView cView = colorView ? colorView : VK_NULL_HANDLE;
   auto writeImage = [&](VkDescriptorSet set, u32 binding, VkImageView view) {
     if(!set || !view) return;
     VkDescriptorImageInfo info{nearestSampler, view, VK_IMAGE_LAYOUT_GENERAL};
@@ -816,34 +820,28 @@ auto GPUVulkan::updateImageDescriptors() -> void {
     vk.vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
   };
   writeImage(resolveSet, 0, cView);
-  writeImage(stencilSetCanonical, 0, cView);
-  writeImage(stencilSetHi, 0, hView);
+  writeImage(stencilSet, 0, cView);
   if(computeUnpackSupported && rawView) {
-    auto writeCompute = [&](VkDescriptorSet set, VkImageView view) {
-      if(!set || !view) return;
-      VkDescriptorImageInfo rawInfo{nearestSampler, rawView, VK_IMAGE_LAYOUT_GENERAL};
-      VkDescriptorImageInfo outInfo{nullptr, view, VK_IMAGE_LAYOUT_GENERAL};
-      VkWriteDescriptorSet writes[2]{};
-      writes[0] = made<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
-      writes[0].dstSet = set;
-      writes[0].dstBinding = 0;
-      writes[0].descriptorCount = 1;
-      writes[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-      writes[0].pImageInfo = &rawInfo;
-      writes[1] = made<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
-      writes[1].dstSet = set;
-      writes[1].dstBinding = 1;
-      writes[1].descriptorCount = 1;
-      writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-      writes[1].pImageInfo = &outInfo;
-      vk.vkUpdateDescriptorSets(device, 2, writes, 0, nullptr);
-    };
-    writeCompute(unpackComputeSetCanonical, cView);
-    writeCompute(unpackComputeSetHi, hView);
+    VkDescriptorImageInfo rawInfo{nearestSampler, rawView, VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorImageInfo outInfo{nullptr, cView, VK_IMAGE_LAYOUT_GENERAL};
+    VkWriteDescriptorSet writes[2]{};
+    writes[0] = made<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
+    writes[0].dstSet = unpackComputeSet;
+    writes[0].dstBinding = 0;
+    writes[0].descriptorCount = 1;
+    writes[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    writes[0].pImageInfo = &rawInfo;
+    writes[1] = made<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
+    writes[1].dstSet = unpackComputeSet;
+    writes[1].dstBinding = 1;
+    writes[1].descriptorCount = 1;
+    writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    writes[1].pImageInfo = &outInfo;
+    vk.vkUpdateDescriptorSets(device, 2, writes, 0, nullptr);
   }
   if(scanSet && rawView) {
     VkDescriptorImageInfo rawInfo{nearestSampler, rawView, VK_IMAGE_LAYOUT_GENERAL};
-    VkDescriptorImageInfo colInfo{nearestSampler, pView, VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorImageInfo colInfo{nearestSampler, cView, VK_IMAGE_LAYOUT_GENERAL};
     VkWriteDescriptorSet writes[2]{};
     writes[0] = made<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
     writes[0].dstSet = scanSet;
@@ -859,8 +857,8 @@ auto GPUVulkan::updateImageDescriptors() -> void {
     writes[1].pImageInfo = &colInfo;
     vk.vkUpdateDescriptorSets(device, 2, writes, 0, nullptr);
   }
-  if(presentSet && rawView && pView) {
-    VkDescriptorImageInfo colInfo{nearestSampler, pView, VK_IMAGE_LAYOUT_GENERAL};
+  if(presentSet && rawView && cView) {
+    VkDescriptorImageInfo colInfo{nearestSampler, cView, VK_IMAGE_LAYOUT_GENERAL};
     VkDescriptorImageInfo rawInfo{nearestSampler, rawView, VK_IMAGE_LAYOUT_GENERAL};
     VkWriteDescriptorSet writes[2]{};
     writes[0] = made<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
@@ -892,50 +890,22 @@ auto GPUVulkan::createTargets(u32 scale, bool initial) -> bool {
     destroyTargets();
     return false;
   }
-  if(scale == 1) {
-    canonicalImage = colorImage;
-    canonicalMemory = colorMemory;
-    canonicalView = colorView;
-    canonicalIsPrimary = true;
-  } else {
-    canonicalIsPrimary = false;
-    if(!createImage(canonicalImage, canonicalMemory, canonicalView, VK_FORMAT_R8G8B8A8_UNORM, colorUsage, 1024u, 512u,
-                    VK_IMAGE_ASPECT_COLOR_BIT)) {
-      destroyTargets();
-      return false;
-    }
-  }
   const VkImageUsageFlags stencilUsage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
-  if(!createImage(stencilCanonicalImage, stencilCanonicalMemory, stencilCanonicalView, dsFormat, stencilUsage,
-                  1024u, 512u, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) {
+  if(!createImage(stencilImage, stencilMemory, stencilView, dsFormat, stencilUsage, colorWidth, colorHeight,
+                  VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) {
     destroyTargets();
     return false;
   }
-  if(scale > 1) {
-    if(!createImage(stencilHiImage, stencilHiMemory, stencilHiView, dsFormat, stencilUsage, colorWidth, colorHeight,
-                    VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) {
-      destroyTargets();
-      return false;
-    }
-  }
-  VkImageView views[2] = {canonicalView, stencilCanonicalView};
-  if(!createFramebuffer(drawPass, fbDrawCanonical, views, 2, 1024u, 512u)) { destroyTargets(); return false; }
-  VkImageView unpackView[1] = {canonicalView};
-  if(!createFramebuffer(unpackPass, fbUnpackCanonical, unpackView, 1, 1024u, 512u)) { destroyTargets(); return false; }
-  VkImageView stencilView[1] = {stencilCanonicalView};
-  if(!createFramebuffer(stencilPass, fbStencilCanonical, stencilView, 1, 1024u, 512u)) { destroyTargets(); return false; }
-  if(scale > 1) {
-    VkImageView hiViews[2] = {colorView, stencilHiView};
-    if(!createFramebuffer(drawPass, fbDrawHi, hiViews, 2, colorWidth, colorHeight)) { destroyTargets(); return false; }
-    VkImageView hiUnpack[1] = {colorView};
-    if(!createFramebuffer(unpackPass, fbUnpackHi, hiUnpack, 1, colorWidth, colorHeight)) { destroyTargets(); return false; }
-    VkImageView hiStencil[1] = {stencilHiView};
-    if(!createFramebuffer(stencilPass, fbStencilHi, hiStencil, 1, colorWidth, colorHeight)) { destroyTargets(); return false; }
-  }
+  VkImageView drawViews[2] = {colorView, stencilView};
+  if(!createFramebuffer(drawPass, fbDraw, drawViews, 2, colorWidth, colorHeight)) { destroyTargets(); return false; }
+  VkImageView unpackViews[1] = {colorView};
+  if(!createFramebuffer(unpackPass, fbUnpack, unpackViews, 1, colorWidth, colorHeight)) { destroyTargets(); return false; }
+  VkImageView stencilViews[1] = {stencilView};
+  if(!createFramebuffer(stencilPass, fbStencil, stencilViews, 1, colorWidth, colorHeight)) { destroyTargets(); return false; }
   internalScale = scale;
   updateImageDescriptors();
-  //Initialise the newly created images to a known zero state (layout GENERAL for colour/raw;
-  //DEPTH_STENCIL_ATTACHMENT_OPTIMAL for stencil) and make them ready for render passes.
+  //Initialise the newly created colour target to a known zero state (layout GENERAL for colour/raw;
+  //DEPTH_STENCIL_ATTACHMENT_OPTIMAL for stencil) and make it ready for render passes.
   if(!transferCommand) return true;
   if(vk.vkResetCommandBuffer(transferCommand, 0) != VK_SUCCESS) { destroyTargets(); return false; }
   auto begin = made<VkCommandBufferBeginInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
@@ -944,39 +914,22 @@ auto GPUVulkan::createTargets(u32 scale, bool initial) -> bool {
   VkClearColorValue clearZero{};
   VkImageSubresourceRange colorRange{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
   {
-    VkImageMemoryBarrier barriers[2]{};
-    u32 count = 0;
-    barriers[count++] = VkImageMemoryBarrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0,
+    VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0,
       VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
       VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, colorImage, colorRange};
-    if(!canonicalIsPrimary) {
-      barriers[count++] = VkImageMemoryBarrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0,
-        VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
-        VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, canonicalImage, colorRange};
-    }
     cmdPipelineBarrier(transferCommand, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
-                       0, nullptr, 0, nullptr, count, barriers);
+                       0, nullptr, 0, nullptr, 1, &barrier);
   }
   vk.vkCmdClearColorImage(transferCommand, colorImage, VK_IMAGE_LAYOUT_GENERAL, &clearZero, 1, &colorRange);
-  if(!canonicalIsPrimary)
-    vk.vkCmdClearColorImage(transferCommand, canonicalImage, VK_IMAGE_LAYOUT_GENERAL, &clearZero, 1, &colorRange);
   {
     VkImageSubresourceRange stencilRange{VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, 1};
-    VkImageMemoryBarrier barriers[2]{};
-    u32 count = 0;
-    barriers[count++] = VkImageMemoryBarrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0,
+    VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0,
       VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
       VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-      VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, stencilCanonicalImage, stencilRange};
-    if(stencilHiImage) {
-      barriers[count++] = VkImageMemoryBarrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0,
-        VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-        VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, stencilHiImage, stencilRange};
-    }
+      VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, stencilImage, stencilRange};
     cmdPipelineBarrier(transferCommand, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                        VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, 0,
-                       0, nullptr, 0, nullptr, count, barriers);
+                       0, nullptr, 0, nullptr, 1, &barrier);
   }
   {
     const VkAccessFlags dstAccess = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
@@ -998,8 +951,9 @@ auto GPUVulkan::createTargets(u32 scale, bool initial) -> bool {
     return false;
   }
   vk.vkResetFences(device, 1, &transferFence);
-  stencilValidCanonical = false;
-  stencilValidHi = false;
+  stencilValid = false;
+  lastPresentParams.valid = false;
+  presentPending = true;
   (void)initial;
   return true;
 }
@@ -1018,7 +972,7 @@ auto GPUVulkan::createRenderPasses() -> bool {
     attachment.finalLayout = finalLayout;
     VkAttachmentReference ref{};
     ref.attachment = 0;
-    ref.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    ref.layout = initialLayout;
     VkSubpassDescription subpass{};
     subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
     subpass.colorAttachmentCount = 1;
@@ -1178,6 +1132,7 @@ auto GPUVulkan::createDescriptorLayoutsAndSets() -> bool {
   auto drawRange = pushRange(VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(HwDrawPush));
   auto unpackRange = pushRange(VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(HwUnpackPush));
   auto unpackComputeRange = pushRange(VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(HwUnpackPush));
+  VkPushConstantRange resolveRange{VK_SHADER_STAGE_FRAGMENT_BIT, 0, 4};
   VkPushConstantRange scanRange{VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(GPUScanPush)};
   VkPushConstantRange presentRange{VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(GPUPresentPush)};
   auto makePipelineLayout = [&](VkDescriptorSetLayout setLayout, bool hasPush, const VkPushConstantRange* range,
@@ -1191,7 +1146,7 @@ auto GPUVulkan::createDescriptorLayoutsAndSets() -> bool {
   };
   if(!makePipelineLayout(drawSetLayout, true, &drawRange, drawLayout) ||
      !makePipelineLayout(unpackSetLayout, true, &unpackRange, unpackLayout) ||
-     !makePipelineLayout(resolveSetLayout, false, nullptr, resolveLayout) ||
+     !makePipelineLayout(resolveSetLayout, true, &resolveRange, resolveLayout) ||
      !makePipelineLayout(stencilSetLayout, false, nullptr, stencilLayout) ||
      !makePipelineLayout(scanSetLayout, true, &scanRange, scanLayout) ||
      !makePipelineLayout(presentSetLayout, true, &presentRange, presentLayout)) return false;
@@ -1222,12 +1177,10 @@ auto GPUVulkan::createDescriptorLayoutsAndSets() -> bool {
     return vk.vkAllocateDescriptorSets(device, &info, &set) == VK_SUCCESS;
   };
   if(!allocOne(drawSetLayout, drawSet) || !allocOne(unpackSetLayout, unpackSet) ||
-     !allocOne(resolveSetLayout, resolveSet) || !allocOne(stencilSetLayout, stencilSetCanonical) ||
-     !allocOne(stencilSetLayout, stencilSetHi) || !allocOne(scanSetLayout, scanSet) ||
-     !allocOne(presentSetLayout, presentSet)) return false;
+     !allocOne(resolveSetLayout, resolveSet) || !allocOne(stencilSetLayout, stencilSet) ||
+     !allocOne(scanSetLayout, scanSet) || !allocOne(presentSetLayout, presentSet)) return false;
   if(computeUnpackSupported) {
-    if(!allocOne(unpackComputeSetLayout, unpackComputeSetCanonical) ||
-       !allocOne(unpackComputeSetLayout, unpackComputeSetHi)) return false;
+    if(!allocOne(unpackComputeSetLayout, unpackComputeSet)) return false;
   }
   return true;
 }
@@ -1286,7 +1239,7 @@ auto GPUVulkan::createPipelines() -> bool {
     binding.binding = 0;
     binding.stride = sizeof(HwVertex);
     binding.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
-    VkVertexInputAttributeDescription attributes[13]{};
+    VkVertexInputAttributeDescription attributes[15]{};
     attributes[0] = {0, 0, VK_FORMAT_R32G32_SFLOAT, (u32)offsetof(HwVertex, pos)};
     const VkFormat int4 = VK_FORMAT_R32G32B32A32_SINT;
     attributes[1] = {1, 0, int4, (u32)offsetof(HwVertex, state)};
@@ -1301,10 +1254,12 @@ auto GPUVulkan::createPipelines() -> bool {
     attributes[10] = {10, 0, int4, (u32)offsetof(HwVertex, part0)};
     attributes[11] = {11, 0, int4, (u32)offsetof(HwVertex, part1)};
     attributes[12] = {12, 0, int4, (u32)offsetof(HwVertex, part2)};
+    attributes[13] = {13, 0, int4, (u32)offsetof(HwVertex, tri)};
+    attributes[14] = {14, 0, VK_FORMAT_R32G32_SINT, (u32)offsetof(HwVertex, tri[4])};
     auto input = made<VkPipelineVertexInputStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO);
     input.vertexBindingDescriptionCount = 1;
     input.pVertexBindingDescriptions = &binding;
-    input.vertexAttributeDescriptionCount = 13;
+    input.vertexAttributeDescriptionCount = 15;
     input.pVertexAttributeDescriptions = attributes;
 
     auto assembly = made<VkPipelineInputAssemblyStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO);
@@ -1826,7 +1781,7 @@ auto GPUVulkan::create(void* getInstanceProcAddr, std::string& errorOut) -> bool
   cpuDirtyRows.fill(0);
   gpuDirtyRows.fill(0);
   gpuDirtyPages.fill(0);
-  stencilValidCanonical = stencilValidHi = false;
+  stencilValid = false;
   gpuVramDirty.store(false, std::memory_order_release);
   cpuCachesAuthoritative = true;
   errorOut.clear();
@@ -1918,8 +1873,8 @@ auto GPUVulkan::destroy() -> void {
   swapImages.clear();
   retiredAcquireSemaphores.clear();
   active = {};
-  drawSet = unpackSet = resolveSet = stencilSetCanonical = stencilSetHi = scanSet = presentSet = VK_NULL_HANDLE;
-  unpackComputeSetCanonical = unpackComputeSetHi = VK_NULL_HANDLE;
+  drawSet = unpackSet = resolveSet = stencilSet = scanSet = presentSet = VK_NULL_HANDLE;
+  unpackComputeSet = VK_NULL_HANDLE;
   for(u32 index = 0; index < PresentFrames; index++) presentFrames[index] = {};
   scanPipeline = VK_NULL_HANDLE;
   scanResourcesReady = false;
@@ -1979,7 +1934,7 @@ auto GPUVulkan::selfCheck() -> bool {
   gpuDirtyRows.fill(0);
   gpuDirtyPages.fill(0);
   gpuVramDirty.store(false, std::memory_order_release);
-  stencilValidCanonical = stencilValidHi = false;
+  stencilValid = false;
   active = {};
   return ok;
 }
@@ -2012,16 +1967,6 @@ static alwaysinline auto ps1Delta(const GPU::Vertex& a, const GPU::Vertex& b, co
   s64 x = s64(b.y - c.y) * d[0] + s64(c.y - a.y) * d[1] + s64(a.y - b.y) * d[2];
   s64 y = s64(c.x - b.x) * d[0] + s64(a.x - c.x) * d[1] + s64(b.x - a.x) * d[2];
   return {(s32)((x << shift) / area), (s32)((y << shift) / area)};
-}
-
-static alwaysinline auto ps1DeltaScaled(const GPU::Vertex& a, const GPU::Vertex& b, const GPU::Vertex& c,
-                                        const s32 d[3], s32 areaScaled, s32 scale, int shift) -> GPU::Delta {
-  s64 ax = s64(a.x) * scale, ay = s64(a.y) * scale;
-  s64 bx = s64(b.x) * scale, by = s64(b.y) * scale;
-  s64 cx = s64(c.x) * scale, cy = s64(c.y) * scale;
-  s64 x = (by - cy) * d[0] + (cy - ay) * d[1] + (ay - by) * d[2];
-  s64 y = (cx - bx) * d[0] + (ax - cx) * d[1] + (bx - ax) * d[2];
-  return {(s32)((x << shift) / areaScaled), (s32)((y << shift) / areaScaled)};
 }
 
 struct PsEdge {
@@ -2260,33 +2205,21 @@ auto GPUVulkan::makeTriangleAttrs(HwVertex& out, const GPU::Render& render, cons
   GPU::Vertex g0 = v0, g1 = v1, g2 = v2;
   if(area < 0) { std::swap(g1, g2); area = -area; }
   s32 scaleI = hiMode ? (s32)scale : 1;
-  s32 areaScaled = area * scaleI * scaleI;
-  int shift = hiMode ? 16 : 12;
+  int shift = 12;
   GPU::Delta dr{}, dg{}, db{}, du{}, dv{};
   if(shade) {
     s32 r[3] = {g0.r, g1.r, g2.r};
     s32 g[3] = {g0.g, g1.g, g2.g};
     s32 b[3] = {g0.b, g1.b, g2.b};
-    if(hiMode) {
-      dr = ps1DeltaScaled(g0, g1, g2, r, areaScaled, scaleI, 16);
-      dg = ps1DeltaScaled(g0, g1, g2, g, areaScaled, scaleI, 16);
-      db = ps1DeltaScaled(g0, g1, g2, b, areaScaled, scaleI, 16);
-    } else {
-      dr = ps1Delta(g0, g1, g2, r, area, 12);
-      dg = ps1Delta(g0, g1, g2, g, area, 12);
-      db = ps1Delta(g0, g1, g2, b, area, 12);
-    }
+    dr = ps1Delta(g0, g1, g2, r, area, 12);
+    dg = ps1Delta(g0, g1, g2, g, area, 12);
+    db = ps1Delta(g0, g1, g2, b, area, 12);
   }
   if(textured) {
     s32 u[3] = {g0.u, g1.u, g2.u};
     s32 v[3] = {g0.v, g1.v, g2.v};
-    if(hiMode) {
-      du = ps1DeltaScaled(g0, g1, g2, u, areaScaled, scaleI, 16);
-      dv = ps1DeltaScaled(g0, g1, g2, v, areaScaled, scaleI, 16);
-    } else {
-      du = ps1Delta(g0, g1, g2, u, area, 12);
-      dv = ps1Delta(g0, g1, g2, v, area, 12);
-    }
+    du = ps1Delta(g0, g1, g2, u, area, 12);
+    dv = ps1Delta(g0, g1, g2, v, area, 12);
   }
   GPU::Vertex xs0 = v0, xs1 = v1, xs2 = v2;
   if(xs1.y < xs0.y) std::swap(xs0, xs1);
@@ -2299,14 +2232,8 @@ auto GPUVulkan::makeTriangleAttrs(HwVertex& out, const GPU::Render& render, cons
 
   s32 offsetX = ps1I11((s32)render.drawingAreaOffsetX);
   s32 offsetY = ps1I11((s32)render.drawingAreaOffsetY);
-  s32 baseX, baseY;
-  if(hiMode) {
-    baseX = (xs0.x + offsetX) * scaleI;
-    baseY = (xs0.y + offsetY) * scaleI;
-  } else {
-    baseX = ps1I11(xs0.x + offsetX);
-    baseY = ps1I11(xs0.y + offsetY);
-  }
+  s32 baseX = ps1I11(xs0.x + offsetX);
+  s32 baseY = ps1I11(xs0.y + offsetY);
   s32 rBase = 0, gBase = 0, bBase = 0;
   s64 half = 1ll << (shift - 1);
   if(shade) {
@@ -2345,14 +2272,14 @@ auto GPUVulkan::makeTriangleAttrs(HwVertex& out, const GPU::Render& render, cons
   base.colorBase[0] = rBase;
   base.colorBase[1] = gBase;
   base.colorBase[2] = bBase;
-  base.colorBase[3] = hiMode ? 0 : offsetX;
+  base.colorBase[3] = offsetX;
   base.colorDelta[0] = dr.x;
   base.colorDelta[1] = dr.y;
   base.colorDelta[2] = dg.x;
   base.colorDelta[3] = dg.y;
   base.colorDelta2[0] = db.x;
   base.colorDelta2[1] = db.y;
-  base.colorDelta2[2] = hiMode ? 0 : offsetY;
+  base.colorDelta2[2] = offsetY;
   base.colorDelta2[3] = 0;
   base.uvBase[0] = uBase;
   base.uvBase[1] = vBase;
@@ -2374,6 +2301,9 @@ auto GPUVulkan::makeTriangleAttrs(HwVertex& out, const GPU::Render& render, cons
   base.tex2[1] = render.interlacedRendering ? (s32)render.activeLineLSB : 0;
   base.tex2[2] = 0;
   base.tex2[3] = 0;
+  base.tri[0] = v0.x; base.tri[1] = v0.y;
+  base.tri[2] = v1.x; base.tri[3] = v1.y;
+  base.tri[4] = v2.x; base.tri[5] = v2.y;
 
   if(wantParts) {
     s32 partCount = 0;
@@ -2467,15 +2397,16 @@ auto GPUVulkan::appendTriangle(HwDraw&, const GPU::Render& render, const GPU::Ve
   double ax, ay, bx, by, cx, cy;
   bool hiMode = hiGeometry;
   if(!makeTriangleAttrs(attrs, render, a, b, c, textured, shade, raw, alpha, forceMask, semi, depth, hiMode,
-                        internalScale, !hiGeometry, ax, ay, bx, by, cx, cy)) return;
+                        internalScale, true, ax, ay, bx, by, cx, cy)) return;
   double pts[3][2] = {{ax, ay}, {bx, by}, {cx, cy}};
-  auto& stream = hiMode ? active.hiVertices : active.vertices;
-  if(!hiMode) expandTrianglePoints(pts, 3.0);
+  //Conservative hardware triangle superset; draw.frag enforces exact PS1 coverage at 1x and at
+  //hi-res subpixel (0,0), and true N-times triangle edges at the other hi-res subpixels.
+  expandTrianglePoints(pts, hiMode ? 3.0 * (double)internalScale + 1.0 : 3.0);
   for(u32 i = 0; i < 3; i++) {
     HwVertex v = attrs;
     v.pos[0] = (f32)pts[i][0];
     v.pos[1] = (f32)pts[i][1];
-    stream.push_back(v);
+    active.vertices.push_back(v);
   }
 }
 
@@ -2486,15 +2417,14 @@ auto GPUVulkan::appendRect(HwDraw&, const GPU::Render& render, bool, bool textur
   s32 offsetY = ps1I11((s32)render.drawingAreaOffsetY);
   bool hiMode = hiGeometry;
   s32 scale = hiMode ? (s32)internalScale : 1;
-  s32 areaX1 = hiMode ? (s32)render.drawingAreaOriginX1 * scale : (s32)render.drawingAreaOriginX1;
-  s32 areaY1 = hiMode ? (s32)render.drawingAreaOriginY1 * scale : (s32)render.drawingAreaOriginY1;
-  s32 areaX2 = hiMode ? ((s32)render.drawingAreaOriginX2 + 1) * scale : (s32)render.drawingAreaOriginX2 + 1;
-  s32 areaY2 = hiMode ? ((s32)render.drawingAreaOriginY2 + 1) * scale : (s32)render.drawingAreaOriginY2 + 1;
-  auto wrap = [&](s32 v) -> s32 { return hiMode ? v : ps1I11(v); };
-  s32 x0 = hiMode ? (s32)(render.v0.x + offsetX) * scale : wrap(render.v0.x + offsetX);
-  s32 y0 = hiMode ? (s32)(render.v0.y + offsetY) * scale : wrap(render.v0.y + offsetY);
-  s32 sizeW = hiMode ? (s32)render.size.w * scale : (s32)render.size.w;
-  s32 sizeH = hiMode ? (s32)render.size.h * scale : (s32)render.size.h;
+  s32 areaX1 = (s32)render.drawingAreaOriginX1;
+  s32 areaY1 = (s32)render.drawingAreaOriginY1;
+  s32 areaX2 = (s32)render.drawingAreaOriginX2 + 1;
+  s32 areaY2 = (s32)render.drawingAreaOriginY2 + 1;
+  s32 x0 = ps1I11((s32)render.v0.x + offsetX);
+  s32 y0 = ps1I11((s32)render.v0.y + offsetY);
+  s32 sizeW = (s32)render.size.w;
+  s32 sizeH = (s32)render.size.h;
   if(render.size.w == 0 || render.size.h == 0) return;
   s32 x1 = x0 + sizeW, y1 = y0 + sizeH;
   if(x1 <= areaX1 || y1 <= areaY1) return;
@@ -2509,13 +2439,8 @@ auto GPUVulkan::appendRect(HwDraw&, const GPU::Render& render, bool, bool textur
   if(textured) {
     if(render.textureFlipX) { u = render.v0.u | 1; uinc = -1; }
     if(render.textureFlipY) vinc = -1;
-    if(hiMode) {
-      u += ((xStart - x0) / scale) * uinc;
-      v += ((yStart - y0) / scale) * vinc;
-    } else {
-      u += (xStart - x0) * uinc;
-      v += (yStart - y0) * vinc;
-    }
+    u += (xStart - x0) * uinc;
+    v += (yStart - y0) * vinc;
   }
   u32 errorMask = textured ? ((!render.textureFlipX && (render.v0.u & 1)) ? (depth < 2 ? 0x07u : 0x03u) : 0u) : 0u;
   u32 flags = HwFlagRect;
@@ -2536,21 +2461,12 @@ auto GPUVulkan::appendRect(HwDraw&, const GPU::Render& render, bool, bool textur
   attrs.colorBase[3] = 0;
   attrs.colorDelta2[2] = 0;
   if(textured) {
-    if(hiMode) {
-      attrs.state[2] = xStart;
-      attrs.state[3] = yStart;
-      attrs.uvBase[0] = u;
-      attrs.uvBase[1] = v;
-      attrs.uvBase[2] = uinc;
-      attrs.uvDelta[0] = vinc;
-    } else {
-      attrs.uvBase[0] = (s32)(s64((u32)u & 0xffu) << 12);
-      attrs.uvBase[1] = (s32)(s64((u32)v & 0xffu) << 12);
-      attrs.uvBase[2] = uinc << 12;
-      attrs.uvBase[3] = 0;
-      attrs.uvDelta[0] = 0;
-      attrs.uvDelta[1] = vinc << 12;
-    }
+    attrs.uvBase[0] = (s32)(s64((u32)u & 0xffu) << 12);
+    attrs.uvBase[1] = (s32)(s64((u32)v & 0xffu) << 12);
+    attrs.uvBase[2] = uinc << 12;
+    attrs.uvBase[3] = 0;
+    attrs.uvDelta[0] = 0;
+    attrs.uvDelta[1] = vinc << 12;
   }
   attrs.tex0[0] = (s32)render.texturePageBaseX;
   attrs.tex0[1] = (s32)render.texturePageBaseY;
@@ -2562,18 +2478,17 @@ auto GPUVulkan::appendRect(HwDraw&, const GPU::Render& render, bool, bool textur
   attrs.tex1[3] = render.texelOffsetY;
   attrs.tex2[0] = (s32)errorMask;
   attrs.tex2[1] = render.interlacedRendering ? (s32)render.activeLineLSB : 0;
-  auto& stream = hiMode ? active.hiVertices : active.vertices;
   const HwDraw unusedDraw{};
-  appendQuad(unusedDraw, stream, attrs, (f32)xStart, (f32)yStart, (f32)xEnd, (f32)yEnd, 0, 0);
+  appendQuad(unusedDraw, active.vertices, attrs, (f32)(xStart * scale), (f32)(yStart * scale),
+             (f32)(xEnd * scale), (f32)(yEnd * scale), 0, 0);
 }
 
 auto GPUVulkan::appendPrimitiveDraws(const GPU::Render& render, u32 command) -> bool {
-  u32 canonicalFirst = (u32)active.vertices.size();
-  u32 hiFirst = (u32)active.hiVertices.size();
+  u32 first = (u32)active.vertices.size();
   HwDraw draw{};
   HwDraw draw2{};
   bool splitQuad = false;
-  u32 cCount0 = 0, cCount1 = 0, hCount0 = 0, hCount1 = 0;
+  u32 count0 = 0, count1 = 0;
   s32 offsetX = ps1I11((s32)render.drawingAreaOffsetX);
   s32 offsetY = ps1I11((s32)render.drawingAreaOffsetY);
   s32 areaX1 = (s32)render.drawingAreaOriginX1;
@@ -2605,33 +2520,17 @@ auto GPUVulkan::appendPrimitiveDraws(const GPU::Render& render, u32 command) -> 
     if(!quad) {
       u32 c0 = (u32)active.vertices.size();
       appendTriangle(draw, render, render.v0, render.v1, render.v2, false, textured, shade, raw, alpha,
-                     forceMask, checkMask, semi, render.textureDepth, false, false);
-      cCount0 = (u32)active.vertices.size() - c0;
-      if(hiWanted) {
-        u32 h0 = (u32)active.hiVertices.size();
-        appendTriangle(draw, render, render.v0, render.v1, render.v2, false, textured, shade, raw, alpha,
-                       forceMask, checkMask, semi, render.textureDepth, false, true);
-        hCount0 = (u32)active.hiVertices.size() - h0;
-      }
+                     forceMask, checkMask, semi, render.textureDepth, false, hiWanted);
+      count0 = (u32)active.vertices.size() - c0;
     } else {
       u32 c0 = (u32)active.vertices.size();
       appendTriangle(draw, render, render.v0, render.v1, render.v2, false, textured, shade, raw, alpha,
-                     forceMask, checkMask, semi, render.textureDepth, false, false);
-      cCount0 = (u32)active.vertices.size() - c0;
+                     forceMask, checkMask, semi, render.textureDepth, false, hiWanted);
+      count0 = (u32)active.vertices.size() - c0;
       u32 c1 = (u32)active.vertices.size();
       appendTriangle(draw, render, render.v1, render.v2, render.v3, false, textured, shade, raw, alpha,
-                     forceMask, checkMask, semi, render.textureDepth, false, false);
-      cCount1 = (u32)active.vertices.size() - c1;
-      if(hiWanted) {
-        u32 h0 = (u32)active.hiVertices.size();
-        appendTriangle(draw, render, render.v0, render.v1, render.v2, false, textured, shade, raw, alpha,
-                       forceMask, checkMask, semi, render.textureDepth, false, true);
-        hCount0 = (u32)active.hiVertices.size() - h0;
-        u32 h1 = (u32)active.hiVertices.size();
-        appendTriangle(draw, render, render.v1, render.v2, render.v3, false, textured, shade, raw, alpha,
-                       forceMask, checkMask, semi, render.textureDepth, false, true);
-        hCount1 = (u32)active.hiVertices.size() - h1;
-      }
+                     forceMask, checkMask, semi, render.textureDepth, false, hiWanted);
+      count1 = (u32)active.vertices.size() - c1;
     }
     //Bounding box of screen vertices clipped to the draw area / canvas.
     s32 minX = 0x40000000, maxX = -0x40000000, minY = 0x40000000, maxY = -0x40000000;
@@ -2659,10 +2558,9 @@ auto GPUVulkan::appendPrimitiveDraws(const GPU::Render& render, u32 command) -> 
     draw.texFlags = textured ? 1u : 0u;
     if(textured) draw.texPages = computeTexPages(render, textured, render.textureDepth, true, false);
     appendRect(draw, render, false, textured, false, raw, alpha, forceMask, checkMask, semi, render.textureDepth,
-               false);
-    if(hiWanted)
-      appendRect(draw, render, false, textured, false, raw, alpha, forceMask, checkMask, semi,
-                 render.textureDepth, true);
+               hiWanted);
+    u32 c0 = (u32)active.vertices.size() - first;
+    count0 = c0;
     s32 x0 = ps1I11(render.v0.x + offsetX), y0 = ps1I11(render.v0.y + offsetY);
     s32 x1 = x0 + (s32)render.size.w, y1 = y0 + (s32)render.size.h;
     s32 bx0 = std::max(draw.scissor[0], x0);
@@ -2748,50 +2646,40 @@ auto GPUVulkan::appendPrimitiveDraws(const GPU::Render& render, u32 command) -> 
       v.tex2[1] = render.interlacedRendering ? (s32)render.activeLineLSB : 0;
       return v;
     };
+    s32 scale = hiWanted ? (s32)internalScale : 1;
     s32 minX = 0x40000000, maxX = -0x40000000, minY = 0x40000000, maxY = -0x40000000;
     for(const auto& p : points) {
       HwVertex attrs = makeLineAttrs(p);
-      appendQuad(draw, active.vertices, attrs, (f32)p.x, (f32)p.y, (f32)(p.x + 1), (f32)(p.y + 1), 0, 0);
+      appendQuad(draw, active.vertices, attrs, (f32)(p.x * scale), (f32)(p.y * scale),
+                 (f32)((p.x + 1) * scale), (f32)((p.y + 1) * scale), 0, 0);
       minX = std::min(minX, p.x); maxX = std::max(maxX, p.x + 1);
       minY = std::min(minY, p.y); maxY = std::max(maxY, p.y + 1);
-      if(hiWanted) {
-        s32 scale = (s32)internalScale;
-        appendQuad(draw, active.hiVertices, attrs, (f32)(p.x * scale), (f32)(p.y * scale),
-                   (f32)((p.x + 1) * scale), (f32)((p.y + 1) * scale), 0, 0);
-      }
     }
     draw.bbox[0] = std::clamp(minX, draw.scissor[0], draw.scissor[2]);
     draw.bbox[1] = std::clamp(minY, draw.scissor[1], draw.scissor[3]);
     draw.bbox[2] = std::clamp(maxX, draw.scissor[0], draw.scissor[2]);
     draw.bbox[3] = std::clamp(maxY, draw.scissor[1], draw.scissor[3]);
     if(draw.bbox[0] >= draw.bbox[2] || draw.bbox[1] >= draw.bbox[3]) return true;
+    count0 = (u32)active.vertices.size() - first;
   } else {
     return false;
   }
 
   if(command >= 0x20 && command <= 0x3f && (command & 8u)) {
     draw2 = draw;
-    draw.canonicalFirst = canonicalFirst;
-    draw.canonicalCount = cCount0;
-    draw.hiFirst = hiFirst;
-    draw.hiCount = hCount0;
-    draw2.canonicalFirst = canonicalFirst + cCount0;
-    draw2.canonicalCount = cCount1;
-    draw2.hiFirst = hiFirst + hCount0;
-    draw2.hiCount = hCount1;
+    draw.first = first;
+    draw.count = count0;
+    draw2.first = first + count0;
+    draw2.count = count1;
     splitQuad = true;
   } else {
-    draw.canonicalFirst = canonicalFirst;
-    draw.canonicalCount = (u32)active.vertices.size() - canonicalFirst;
-    draw.hiFirst = hiFirst;
-    draw.hiCount = (u32)active.hiVertices.size() - hiFirst;
+    draw.first = first;
+    draw.count = (u32)active.vertices.size() - first;
   }
-  if(draw.canonicalCount == 0 && draw.hiCount == 0) {
-    if(!splitQuad) return true;
-  } else active.draws.push_back(draw);
-  if(splitQuad && (draw2.canonicalCount != 0 || draw2.hiCount != 0)) active.draws.push_back(draw2);
-  if(splitQuad && draw.canonicalCount == 0 && draw.hiCount == 0 && draw2.canonicalCount == 0 && draw2.hiCount == 0)
-    return true;
+  if(draw.count == 0 && !splitQuad) return true;
+  if(draw.count == 0 && splitQuad) { /* still push draw2 below */ }
+  if(draw.count || splitQuad) active.draws.push_back(draw);
+  if(splitQuad && draw2.count) active.draws.push_back(draw2);
   return true;
 }
 
@@ -2816,7 +2704,7 @@ auto GPUVulkan::ensureSlotLocked() -> bool {
 auto GPUVulkan::maybeFlushForCapacityLocked(u64 incomingVertices) -> bool {
   if(!active.open) return true;
   u64 limit = VertexBytes / sizeof(HwVertex);
-  u64 current = (u64)active.vertices.size() + (u64)active.hiVertices.size();
+  u64 current = (u64)active.vertices.size();
   if(current + incomingVertices >= (limit * 3) / 4 || active.draws.size() >= 4096) {
     return flushLocked();
   }
@@ -3027,22 +2915,6 @@ auto GPUVulkan::markWriteRect(s32 x, s32 y, u32 width, u32 height, bool markRows
   if(any) gpuVramDirty.store(true, std::memory_order_release);
 }
 
-auto GPUVulkan::markWriteRowsOnly(s32 x, s32 y, u32 width, u32 height) -> void {
-  if(!width || !height) return;
-  auto rows = dirtyRowsForRect(x, y, width, height);
-  bool any = false;
-  for(u32 i = 0; i < 8; i++) {
-    gpuDirtyRows[i] |= rows[i];
-    any |= gpuDirtyRows[i] != 0;
-  }
-  if(any || dirtyPagesAny()) gpuVramDirty.store(true, std::memory_order_release);
-}
-
-auto GPUVulkan::markDirtyRowsFromBBox(s32 x0, s32 y0, s32 x1, s32 y1) -> void {
-  if(x0 >= x1 || y0 >= y1) return;
-  markWriteRect(x0, y0, (u32)(x1 - x0), (u32)(y1 - y0), true);
-}
-
 auto GPUVulkan::recordResolvePagesLocked(VkCommandBuffer command, const HwTileMask& pages) -> bool {
   s32 rx0, ry0, rx1, ry1;
   if(!pageRectFromMask(pages, rx0, ry0, rx1, ry1)) return true;
@@ -3058,6 +2930,8 @@ auto GPUVulkan::recordResolvePagesLocked(VkCommandBuffer command, const HwTileMa
   vk.vkCmdSetScissor(command, 0, 1, &scissor);
   vk.vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, resolvePipeline);
   vk.vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, resolveLayout, 0, 1, &resolveSet, 0, nullptr);
+  u32 scale = internalScale > 1 ? internalScale : 1u;
+  vk.vkCmdPushConstants(command, resolveLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(scale), &scale);
   vk.vkCmdDraw(command, 3, 1, 0, 0);
   vk.vkCmdEndRenderPass(command);
   for(u32 i = 0; i < 64; i++) gpuDirtyPages[i] &= ~pages[i];
@@ -3070,12 +2944,10 @@ auto GPUVulkan::recordResolveAllLocked(VkCommandBuffer command) -> bool {
   return recordResolvePagesLocked(command, pages);
 }
 
-auto GPUVulkan::recordStencilSyncLocked(VkCommandBuffer command, bool hiTarget) -> bool {
-  VkFramebuffer fb = hiTarget ? fbStencilHi : fbStencilCanonical;
-  VkDescriptorSet set = hiTarget ? stencilSetHi : stencilSetCanonical;
-  u32 width = hiTarget ? colorWidth : 1024u;
-  u32 height = hiTarget ? colorHeight : 512u;
-  if(!fb || !set) return false;
+auto GPUVulkan::recordStencilSyncLocked(VkCommandBuffer command) -> bool {
+  if(!fbStencil || !stencilSet) return false;
+  u32 width = colorWidth;
+  u32 height = colorHeight;
   emitBarrier(command, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
               VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
               VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
@@ -3083,7 +2955,7 @@ auto GPUVulkan::recordStencilSyncLocked(VkCommandBuffer command, bool hiTarget) 
               VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
   auto passInfo = made<VkRenderPassBeginInfo>(VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO);
   passInfo.renderPass = stencilPass;
-  passInfo.framebuffer = fb;
+  passInfo.framebuffer = fbStencil;
   passInfo.renderArea = {{0, 0}, {width, height}};
   VkClearValue stencilClear{};
   passInfo.clearValueCount = 1;
@@ -3095,7 +2967,7 @@ auto GPUVulkan::recordStencilSyncLocked(VkCommandBuffer command, bool hiTarget) 
   vk.vkCmdSetViewport(command, 0, 1, &viewport);
   vk.vkCmdSetScissor(command, 0, 1, &scissor);
   vk.vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, stencilPipeline);
-  vk.vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, stencilLayout, 0, 1, &set, 0, nullptr);
+  vk.vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, stencilLayout, 0, 1, &stencilSet, 0, nullptr);
   vk.vkCmdDraw(command, 3, 1, 0, 0);
   vk.vkCmdEndRenderPass(command);
   emitBarrier(command, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
@@ -3109,6 +2981,7 @@ auto GPUVulkan::recordHostUploadLocked(VkCommandBuffer command, Buffer& staging,
   unpackedAny = false;
   bool haveDirty = allCpuDirty || hostDirtyRowsAny();
   if(!haveDirty) return true;
+  presentPending = true;
   if(!staging.mapped || staging.size < RawBytes) return false;
 
   struct Run { u32 start, end; };
@@ -3139,8 +3012,13 @@ auto GPUVulkan::recordHostUploadLocked(VkCommandBuffer command, Buffer& staging,
     stageOffset += bytes;
   }
   flushBuffer(staging, 0, stageOffset);
-  emitBarrier(command, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-              VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+  emitBarrier(command,
+              VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
+              VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+              VK_PIPELINE_STAGE_TRANSFER_BIT,
+              VK_ACCESS_HOST_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
+              VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+              VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
   for(auto& s : staged) {
     VkBufferImageCopy copy{};
     copy.bufferOffset = s.bufferOffset;
@@ -3154,46 +3032,7 @@ auto GPUVulkan::recordHostUploadLocked(VkCommandBuffer command, Buffer& staging,
   stats.uploadBytes += stageOffset;
   if(allCpuDirty) stats.fullUploads++;
   else stats.rowUploads += (u32)runs.size();
-  if(computeUnpackSupported && unpackComputePipeline) {
-    //rawImage was written by the transfer copy both this shader samples; colour targets may also
-    //have pending colour-attachment writes from earlier slots that unpack.comp overwrites.
-    emitBarrier(command,
-                VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
-    if(allCpuDirty) {
-      allCpuDirty = false;
-      cpuDirtyRows.fill(0);
-    } else {
-      for(auto run : runs) {
-        for(u32 row = run.start; row < run.end; row++) cpuDirtyRows[row >> 6] &= ~(1ull << (row & 63));
-      }
-    }
-    bool hiWanted = internalScale > 1 && unpackComputeSetHi;
-    vk.vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, unpackComputePipeline);
-    for(auto run : runs) {
-      u32 rows = run.end - run.start;
-      vk.vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, unpackComputeLayout, 0, 1,
-                                 &unpackComputeSetCanonical, 0, nullptr);
-      HwUnpackPush push{1u, run.start, rows, 1024u};
-      vk.vkCmdPushConstants(command, unpackComputeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
-      vk.vkCmdDispatch(command, (1024u + 15u) / 16u, (rows + 15u) / 16u, 1);
-      if(hiWanted) {
-        u32 scale = internalScale;
-        u32 y0 = run.start * scale, rowsHi = rows * scale;
-        vk.vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, unpackComputeLayout, 0, 1,
-                                   &unpackComputeSetHi, 0, nullptr);
-        HwUnpackPush hiPush{scale, y0, rowsHi, colorWidth};
-        vk.vkCmdPushConstants(command, unpackComputeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(hiPush), &hiPush);
-        vk.vkCmdDispatch(command, (colorWidth + 15u) / 16u, (rowsHi + 15u) / 16u, 1);
-      }
-    }
-    unpackedAny = true;
-    return true;
-  }
-  emitBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-              VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+  const u32 scale = internalScale > 1 ? internalScale : 1u;
   if(allCpuDirty) {
     allCpuDirty = false;
     cpuDirtyRows.fill(0);
@@ -3202,48 +3041,48 @@ auto GPUVulkan::recordHostUploadLocked(VkCommandBuffer command, Buffer& staging,
       for(u32 row = run.start; row < run.end; row++) cpuDirtyRows[row >> 6] &= ~(1ull << (row & 63));
     }
   }
-  bool hiWanted = internalScale > 1 && fbUnpackHi != VK_NULL_HANDLE;
+  if(computeUnpackSupported && unpackComputePipeline) {
+    //rawImage was written by the transfer copy both this shader samples; the colour target may also
+    //have pending colour-attachment writes from earlier slots that unpack.comp overwrites.
+    emitBarrier(command,
+                VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    vk.vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, unpackComputePipeline);
+    vk.vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, unpackComputeLayout, 0, 1,
+                               &unpackComputeSet, 0, nullptr);
+    for(auto run : runs) {
+      u32 rows = run.end - run.start;
+      u32 y0 = run.start * scale, rowsHi = rows * scale;
+      HwUnpackPush push{scale, y0, rowsHi, colorWidth};
+      vk.vkCmdPushConstants(command, unpackComputeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+      vk.vkCmdDispatch(command, (colorWidth + 15u) / 16u, (rowsHi + 15u) / 16u, 1);
+    }
+    unpackedAny = true;
+    return true;
+  }
+  emitBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+              VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
   for(auto run : runs) {
-    //Canonical 1x unpack.
-    {
-      auto passInfo = made<VkRenderPassBeginInfo>(VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO);
-      passInfo.renderPass = unpackPass;
-      passInfo.framebuffer = fbUnpackCanonical;
-      passInfo.renderArea = {{0, (s32)run.start}, {1024u, run.end - run.start}};
-      vk.vkCmdBeginRenderPass(command, &passInfo, VK_SUBPASS_CONTENTS_INLINE);
-      stats.passes++;
-      VkViewport viewport{0.0f, 0.0f, 1024.0f, 512.0f, 0.0f, 1.0f};
-      VkRect2D scissor{{0, (s32)run.start}, {1024u, run.end - run.start}};
-      vk.vkCmdSetViewport(command, 0, 1, &viewport);
-      vk.vkCmdSetScissor(command, 0, 1, &scissor);
-      vk.vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, unpackPipeline);
-      vk.vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, unpackLayout, 0, 1, &unpackSet, 0, nullptr);
-      HwUnpackPush push{1u, 0u};
-      vk.vkCmdPushConstants(command, unpackLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push), &push);
-      vk.vkCmdDraw(command, 3, 1, 0, 0);
-      vk.vkCmdEndRenderPass(command);
-    }
-    if(hiWanted) {
-      u32 scale = internalScale;
-      u32 y0 = run.start * scale;
-      u32 h = (run.end - run.start) * scale;
-      auto passInfo = made<VkRenderPassBeginInfo>(VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO);
-      passInfo.renderPass = unpackPass;
-      passInfo.framebuffer = fbUnpackHi;
-      passInfo.renderArea = {{0, (s32)y0}, {colorWidth, h}};
-      vk.vkCmdBeginRenderPass(command, &passInfo, VK_SUBPASS_CONTENTS_INLINE);
-      stats.passes++;
-      VkViewport viewport{0.0f, 0.0f, (f32)colorWidth, (f32)colorHeight, 0.0f, 1.0f};
-      VkRect2D scissor{{0, (s32)y0}, {colorWidth, h}};
-      vk.vkCmdSetViewport(command, 0, 1, &viewport);
-      vk.vkCmdSetScissor(command, 0, 1, &scissor);
-      vk.vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, unpackPipeline);
-      vk.vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, unpackLayout, 0, 1, &unpackSet, 0, nullptr);
-      HwUnpackPush push{scale, 0u};
-      vk.vkCmdPushConstants(command, unpackLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push), &push);
-      vk.vkCmdDraw(command, 3, 1, 0, 0);
-      vk.vkCmdEndRenderPass(command);
-    }
+    u32 y0 = run.start * scale;
+    u32 rowsHi = (run.end - run.start) * scale;
+    auto passInfo = made<VkRenderPassBeginInfo>(VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO);
+    passInfo.renderPass = unpackPass;
+    passInfo.framebuffer = fbUnpack;
+    passInfo.renderArea = {{0, (s32)y0}, {colorWidth, rowsHi}};
+    vk.vkCmdBeginRenderPass(command, &passInfo, VK_SUBPASS_CONTENTS_INLINE);
+    stats.passes++;
+    VkViewport viewport{0.0f, 0.0f, (f32)colorWidth, (f32)colorHeight, 0.0f, 1.0f};
+    VkRect2D scissor{{0, (s32)y0}, {colorWidth, rowsHi}};
+    vk.vkCmdSetViewport(command, 0, 1, &viewport);
+    vk.vkCmdSetScissor(command, 0, 1, &scissor);
+    vk.vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, unpackPipeline);
+    vk.vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, unpackLayout, 0, 1, &unpackSet, 0, nullptr);
+    HwUnpackPush push{scale, 0u, 0u, colorWidth};
+    vk.vkCmdPushConstants(command, unpackLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push), &push);
+    vk.vkCmdDraw(command, 3, 1, 0, 0);
+    vk.vkCmdEndRenderPass(command);
   }
   unpackedAny = true;
   return true;
@@ -3265,9 +3104,8 @@ auto GPUVulkan::appendCopyOpLocked(s32 sourceX, s32 sourceY, s32 targetX, s32 ta
   draw.texPages = pageMaskForRect(sourceX, sourceY, width, height);
   u32 srcX = ((u32)sourceX) & 1023u, srcY = ((u32)sourceY) & 511u;
   u32 dstX = ((u32)targetX) & 1023u, dstY = ((u32)targetY) & 511u;
-  u32 canonicalFirst = (u32)active.vertices.size();
-  u32 hiFirst = (u32)active.hiVertices.size();
-  bool hiWanted = internalScale > 1 && colorImage != VK_NULL_HANDLE;
+  u32 first = (u32)active.vertices.size();
+  s32 scale = internalScale > 1 ? (s32)internalScale : 1;
   auto emitSubrect = [&](u32 destX, u32 destY, u32 w, u32 h, u32 srcStartX, u32 srcStartY) {
     u32 flags = HwFlagRect | HwFlagCopy | (forceMask ? HwFlagForce : 0u);
     HwVertex attrs{};
@@ -3276,15 +3114,8 @@ auto GPUVulkan::appendCopyOpLocked(s32 sourceX, s32 sourceY, s32 targetX, s32 ta
     attrs.state[3] = (s32)destY;
     attrs.uvBase[0] = (s32)srcStartX;
     attrs.uvBase[1] = (s32)srcStartY;
-    appendQuad(draw, active.vertices, attrs, (f32)destX, (f32)destY, (f32)(destX + w), (f32)(destY + h), 0, 0);
-    if(hiWanted) {
-      u32 scale = internalScale;
-      HwVertex hiAttrs = attrs;
-      hiAttrs.state[2] = (s32)(destX * scale);
-      hiAttrs.state[3] = (s32)(destY * scale);
-      appendQuad(draw, active.hiVertices, hiAttrs, (f32)(destX * scale), (f32)(destY * scale),
-                 (f32)((destX + w) * scale), (f32)((destY + h) * scale), 0, 0);
-    }
+    appendQuad(draw, active.vertices, attrs, (f32)(destX * scale), (f32)(destY * scale),
+               (f32)((destX + w) * scale), (f32)((destY + h) * scale), 0, 0);
   };
   //Split wrapped destination into at most 4 axis-aligned subrects.
   u32 xParts[2][3] = {}; u32 xCount = 0;
@@ -3315,10 +3146,8 @@ auto GPUVulkan::appendCopyOpLocked(s32 sourceX, s32 sourceY, s32 targetX, s32 ta
     }
   }
   if(xCount == 0 || yCount == 0) return true;
-  draw.canonicalFirst = canonicalFirst;
-  draw.canonicalCount = (u32)active.vertices.size() - canonicalFirst;
-  draw.hiFirst = hiFirst;
-  draw.hiCount = (u32)active.hiVertices.size() - hiFirst;
+  draw.first = first;
+  draw.count = (u32)active.vertices.size() - first;
   draw.bbox[0] = minX; draw.bbox[1] = minY; draw.bbox[2] = maxX; draw.bbox[3] = maxY;
   active.draws.push_back(draw);
   gpuVramDirty.store(true, std::memory_order_release);
@@ -3340,9 +3169,8 @@ auto GPUVulkan::appendFillOpLocked(s32 x, s32 y, u32 width, u32 height, u32 colo
   u32 r5 = color & 31u, g5 = (color >> 5) & 31u, b5 = (color >> 10) & 31u;
   u32 r8 = (r5 << 3) | (r5 >> 2), g8 = (g5 << 3) | (g5 >> 2), b8 = (b5 << 3) | (b5 >> 2);
   u32 flags = HwFlagRect | HwFlagFill | (restricted ? HwFlagInterlace : 0u);
-  u32 canonicalFirst = (u32)active.vertices.size();
-  u32 hiFirst = (u32)active.hiVertices.size();
-  bool hiWanted = internalScale > 1 && colorImage != VK_NULL_HANDLE;
+  u32 first = (u32)active.vertices.size();
+  s32 scale = internalScale > 1 ? (s32)internalScale : 1;
   u32 x0 = ((u32)x) & 1023u, y0 = ((u32)y) & 511u;
   u32 firstW = std::min(width, 1024u - x0);
   u32 firstH = std::min(height, 512u - y0);
@@ -3351,32 +3179,26 @@ auto GPUVulkan::appendFillOpLocked(s32 x, s32 y, u32 width, u32 height, u32 colo
     attrs.state[0] = (s32)flags;
     attrs.state[1] = (s32)r8 | ((s32)g8 << 8) | ((s32)b8 << 16);
     attrs.tex2[1] = restricted ? (s32)(parity ? 1 : 0) : 0;
-    appendQuad(draw, active.vertices, attrs, (f32)destX, (f32)destY, (f32)(destX + w), (f32)(destY + h), 0, 0);
-    if(hiWanted) {
-      u32 scale = internalScale;
-      appendQuad(draw, active.hiVertices, attrs, (f32)(destX * scale), (f32)(destY * scale),
-                 (f32)((destX + w) * scale), (f32)((destY + h) * scale), 0, 0);
-    }
+    appendQuad(draw, active.vertices, attrs, (f32)(destX * scale), (f32)(destY * scale),
+               (f32)((destX + w) * scale), (f32)((destY + h) * scale), 0, 0);
   };
   if(firstW && firstH) emitSub(x0, y0, firstW, firstH);
   if(width > firstW && firstH) emitSub(0, y0, width - firstW, firstH);
   if(firstW && height > firstH) emitSub(x0, 0, firstW, height - firstH);
   if(width > firstW && height > firstH) emitSub(0, 0, width - firstW, height - firstH);
-  draw.canonicalFirst = canonicalFirst;
-  draw.canonicalCount = (u32)active.vertices.size() - canonicalFirst;
-  draw.hiFirst = hiFirst;
-  draw.hiCount = (u32)active.hiVertices.size() - hiFirst;
+  draw.first = first;
+  draw.count = (u32)active.vertices.size() - first;
   draw.bbox[0] = 0; draw.bbox[1] = 0; draw.bbox[2] = 1024; draw.bbox[3] = 512;
   draw.rawColor = color;
   active.draws.push_back(draw);
   gpuVramDirty.store(true, std::memory_order_release);
-  stencilValidCanonical = stencilValidHi = false;
+  stencilValid = false;
   cpuCachesAuthoritative = false;
   return true;
 }
 
 auto GPUVulkan::activeVerticesEstimateLocked() const -> u64 {
-  return (u64)active.vertices.size() + (u64)active.hiVertices.size();
+  return (u64)active.vertices.size();
 }
 
 auto GPUVulkan::waitSlotLocked(Slot& slot) -> bool {
@@ -3408,51 +3230,23 @@ auto GPUVulkan::flushPendingActiveLocked() -> bool {
   return flushLocked();
 }
 
-auto GPUVulkan::flushLocked() -> bool {
-  if(!active.open) return true;
-  auto* slotPtr = active.slot;
-  bool haveDraws = !active.draws.empty();
-  bool haveUploads = allCpuDirty || hostDirtyRowsAny();
-  if(!haveDraws && !haveUploads) {
-    active = {};
-    return true;
-  }
-  if(lost.load() || failed) {
-    active = {};
-    return false;
-  }
-  if(!slotPtr) { active = {}; return false; }
-  auto& slot = *slotPtr;
-  if(slot.busy && !waitSlotLocked(slot)) { active = {}; return false; }
-
-  VkDeviceSize canonicalBytes = (VkDeviceSize)active.vertices.size() * sizeof(HwVertex);
-  VkDeviceSize hiOffset = alignUp(canonicalBytes, 64);
-  VkDeviceSize hiBytes = (VkDeviceSize)active.hiVertices.size() * sizeof(HwVertex);
-  if(hiOffset + hiBytes > slot.vertices.size) {
+auto GPUVulkan::recordBatchLocked(VkCommandBuffer command, Buffer& vertexBuffer, Buffer& stagingBuffer) -> bool {
+  presentPending = true;
+  VkDeviceSize verticesBytes = (VkDeviceSize)active.vertices.size() * sizeof(HwVertex);
+  if(verticesBytes > vertexBuffer.size) {
     pendingNotice = "the Vulkan renderer's vertex buffer is full";
-    active = {};
     return false;
   }
-  if(canonicalBytes) std::memcpy(slot.vertices.mapped, active.vertices.data(), (size_t)canonicalBytes);
-  if(hiBytes) std::memcpy(slot.vertices.mapped + hiOffset, active.hiVertices.data(), (size_t)hiBytes);
-  if(canonicalBytes || hiBytes) flushBuffer(slot.vertices, 0, hiOffset + hiBytes);
-
-  if(vk.vkResetCommandBuffer(slot.command, 0) != VK_SUCCESS) { failDevice(false); active = {}; return false; }
-  auto begin = made<VkCommandBufferBeginInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
-  begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-  if(vk.vkBeginCommandBuffer(slot.command, &begin) != VK_SUCCESS) { failDevice(false); active = {}; return false; }
-  VkCommandBuffer command = slot.command;
+  if(verticesBytes) {
+    if(!vertexBuffer.mapped) return false;
+    std::memcpy(vertexBuffer.mapped, active.vertices.data(), (size_t)verticesBytes);
+    flushBuffer(vertexBuffer, 0, verticesBytes);
+  }
 
   bool unpackedAny = false;
-  if(!recordHostUploadLocked(command, slot.upload, unpackedAny)) {
-    vk.vkEndCommandBuffer(command);
-    failDevice(false);
-    active = {};
-    return false;
-  }
+  if(!recordHostUploadLocked(command, stagingBuffer, unpackedAny)) return false;
 
   bool drawPassOpen = false;
-  bool drawTargetHi = false;
   bool drawSetBound = false;
   VkPipeline lastPipeline = VK_NULL_HANDLE;
   u32 lastPushKey = ~0u;
@@ -3463,30 +3257,24 @@ auto GPUVulkan::flushLocked() -> bool {
     if(drawPassOpen) {
       vk.vkCmdEndRenderPass(command);
       drawPassOpen = false;
-      drawTargetHi = false;
       drawSetBound = false;
       lastPipeline = VK_NULL_HANDLE;
       lastPushKey = ~0u;
       lastScissorValid = false;
     }
   };
-  auto beginDrawPass = [&](bool hiTarget) -> bool {
-    if(drawPassOpen && drawTargetHi == hiTarget) return true;
-    if(drawPassOpen) endDrawPass();
-    VkFramebuffer fb = hiTarget ? fbDrawHi : fbDrawCanonical;
-    if(!fb) return false;
-    u32 width = hiTarget ? colorWidth : 1024u;
-    u32 height = hiTarget ? colorHeight : 512u;
+  auto beginDrawPass = [&]() -> bool {
+    if(drawPassOpen) return true;
+    if(!fbDraw) return false;
     auto passInfo = made<VkRenderPassBeginInfo>(VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO);
     passInfo.renderPass = drawPass;
-    passInfo.framebuffer = fb;
-    passInfo.renderArea = {{0, 0}, {width, height}};
+    passInfo.framebuffer = fbDraw;
+    passInfo.renderArea = {{0, 0}, {colorWidth, colorHeight}};
     vk.vkCmdBeginRenderPass(command, &passInfo, VK_SUBPASS_CONTENTS_INLINE);
     stats.passes++;
-    VkViewport viewport{0.0f, 0.0f, (f32)width, (f32)height, 0.0f, 1.0f};
+    VkViewport viewport{0.0f, 0.0f, (f32)colorWidth, (f32)colorHeight, 0.0f, 1.0f};
     vk.vkCmdSetViewport(command, 0, 1, &viewport);
     drawPassOpen = true;
-    drawTargetHi = hiTarget;
     drawSetBound = false;
     lastPipeline = VK_NULL_HANDLE;
     lastPushKey = ~0u;
@@ -3548,19 +3336,17 @@ auto GPUVulkan::flushLocked() -> bool {
       }
     }
   };
-  auto computeScissor = [&](const HwDraw& d, bool hiTarget, VkRect2D& out) -> bool {
-    s32 scale = hiTarget ? (s32)internalScale : 1;
-    s32 canvasW = 1024 * scale, canvasH = 512 * scale;
-    s32 sx0 = std::clamp(d.scissor[0] * scale, 0, canvasW);
-    s32 sy0 = std::clamp(d.scissor[1] * scale, 0, canvasH);
-    s32 sx1 = std::clamp(d.scissor[2] * scale, 0, canvasW);
-    s32 sy1 = std::clamp(d.scissor[3] * scale, 0, canvasH);
+  const s32 scale = (s32)(internalScale > 1 ? internalScale : 1u);
+  auto computeScissor = [&](const HwDraw& d, VkRect2D& out) -> bool {
+    s32 sx0 = std::clamp(d.scissor[0] * scale, 0, (s32)colorWidth);
+    s32 sy0 = std::clamp(d.scissor[1] * scale, 0, (s32)colorHeight);
+    s32 sx1 = std::clamp(d.scissor[2] * scale, 0, (s32)colorWidth);
+    s32 sy1 = std::clamp(d.scissor[3] * scale, 0, (s32)colorHeight);
     if(sx0 >= sx1 || sy0 >= sy1) return false;
     out = {{sx0, sy0}, {(u32)(sx1 - sx0), (u32)(sy1 - sy0)}};
     return true;
   };
-  auto runPass = [&](u32 first, u32 count, bool hiTarget, const PassSpec& spec, const VkRect2D& scissor) {
-    s32 scale = hiTarget ? (s32)internalScale : 1;
+  auto runPass = [&](u32 first, u32 count, const PassSpec& spec, const VkRect2D& scissor) {
     if(!drawSetBound) {
       vk.vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, drawLayout, 0, 1, &drawSet, 0, nullptr);
       drawSetBound = true;
@@ -3584,14 +3370,14 @@ auto GPUVulkan::flushLocked() -> bool {
       vk.vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
       lastPipeline = pipeline;
     }
-    u32 pushKey = (u32(scale) << 8u) | (hiTarget ? 2u : 0u) | (spec.filter & 3u);
+    u32 pushKey = (u32(scale) << 8u) | (spec.filter & 3u);
     if(pushKey != lastPushKey) {
       HwDrawPush push{};
       push.targetScale = (u32)scale;
-      push.hiMode = hiTarget ? 1u : 0u;
+      push.hiMode = internalScale > 1 ? 1u : 0u;
       push.passFilter = spec.filter;
-      push.canvasW = (f32)(1024 * scale);
-      push.canvasH = (f32)(512 * scale);
+      push.canvasW = (f32)colorWidth;
+      push.canvasH = (f32)colorHeight;
       vk.vkCmdPushConstants(command, drawLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
                             sizeof(push), &push);
       lastPushKey = pushKey;
@@ -3608,99 +3394,22 @@ auto GPUVulkan::flushLocked() -> bool {
   } pending;
   auto flushPending = [&]() {
     if(!pending.active) return;
-    if(drawPassOpen) runPass(pending.first, pending.count, drawTargetHi, pending.spec, pending.scissor);
+    if(drawPassOpen) runPass(pending.first, pending.count, pending.spec, pending.scissor);
     pending.active = false;
   };
 
-  bool haveHiTarget = internalScale > 1 && fbDrawHi != VK_NULL_HANDLE;
-  u32 hiNext = 0;
-  auto flushHiUpTo = [&](u32 endIndex) -> bool {
-    if(!haveHiTarget) { hiNext = endIndex; return true; }
-    if(hiNext >= endIndex) return true;
-    flushPending();
-    endDrawPass();
-    bool anyInRange = false;
-    for(u32 idx = hiNext; idx < endIndex; idx++) {
-      if(active.draws[idx].hiCount) { anyInRange = true; break; }
-    }
-    if(anyInRange) {
-      VkDeviceSize hiOffsetBind = hiOffset;
-      vk.vkCmdBindVertexBuffers(command, 0, 1, &slot.vertices.buffer, &hiOffsetBind);
-      for(u32 idx = hiNext; idx < endIndex; idx++) {
-        const auto& d = active.draws[idx];
-        if(!d.hiCount) continue;
-        VkRect2D scissor{};
-        if(!computeScissor(d, true, scissor)) continue;
-        PassSpec passA{}, passB{};
-        bool twoPass = false;
-        choosePasses(d, passA, passB, twoPass);
-        if(d.checkMask && !d.fill && !stencilValidHi) {
-          flushPending();
-          endDrawPass();
-          if(!recordStencilSyncLocked(command, true)) return false;
-          stencilValidHi = true;
-        }
-        if(!beginDrawPass(true)) return false;
-        if(twoPass) {
-          flushPending();
-          runPass(d.hiFirst, d.hiCount, true, passA, scissor);
-          runPass(d.hiFirst, d.hiCount, true, passB, scissor);
-        } else {
-          if(pending.active && pending.spec.blend == passA.blend && pending.spec.stencil == passA.stencil &&
-             pending.spec.filter == passA.filter && pending.spec.dual == passA.dual &&
-             pending.scissor.offset.x == scissor.offset.x && pending.scissor.offset.y == scissor.offset.y &&
-             pending.scissor.extent.width == scissor.extent.width &&
-             pending.scissor.extent.height == scissor.extent.height &&
-             d.hiFirst == pending.first + pending.count) {
-            pending.count += d.hiCount;
-          } else {
-            flushPending();
-            pending = {true, d.hiFirst, d.hiCount, passA, scissor};
-          }
-        }
-        if(d.fill || !d.checkMask) stencilValidHi = false;
-      }
-      flushPending();
-      endDrawPass();
-    }
-    hiNext = endIndex;
-    //Restore the canonical vertex stream binding for any later canonical draws.
-    VkDeviceSize canonicalOffset = 0;
-    vk.vkCmdBindVertexBuffers(command, 0, 1, &slot.vertices.buffer, &canonicalOffset);
-    return true;
-  };
-  //Before a canonical resolve updates raw VRAM, execute only pending hi-res draws whose texture
-  //or copy sampling aliases dirty canonical tiles. Untextured (and untouching textured) hi draws
-  //can safely stay batched with the next hi-res chunk, preserving draw order and avoiding an
-  //extra render pass at every resolve boundary.
-  auto flushHiBeforeResolve = [&](u32 limitIndex) -> bool {
-    if(!haveHiTarget || hiNext >= limitIndex) return true;
-    u32 lastNeeded = hiNext;
-    bool any = false;
-    for(u32 idx = hiNext; idx < limitIndex; idx++) {
-      const auto& d = active.draws[idx];
-      if(!d.hiCount || !(d.textured || d.copy)) continue;
-      bool overlap = false;
-      for(u32 i = 0; i < 64; i++) {
-        if(d.texPages[i] & gpuDirtyPages[i]) { overlap = true; break; }
-      }
-      if(overlap) { any = true; lastNeeded = idx + 1; }
-    }
-    if(!any) return true;
-    return flushHiUpTo(lastNeeded);
-  };
-
-  if(haveDraws) {
-    VkDeviceSize canonicalOffset = 0;
-    vk.vkCmdBindVertexBuffers(command, 0, 1, &slot.vertices.buffer, &canonicalOffset);
+  if(!active.draws.empty()) {
+    VkDeviceSize vertexOffset = 0;
+    vk.vkCmdBindVertexBuffers(command, 0, 1, &vertexBuffer.buffer, &vertexOffset);
     for(u32 di = 0; di < active.draws.size(); di++) {
       const auto& d = active.draws[di];
-      if(!d.canonicalCount) continue;
+      if(!d.count) continue;
       VkRect2D scissor{};
-      if(!computeScissor(d, false, scissor)) continue;
+      if(!computeScissor(d, scissor)) continue;
       PassSpec passA{}, passB{};
       bool twoPass = false;
       choosePasses(d, passA, passB, twoPass);
+      //Textured/copy draws sample rawImage; resolve any GPU-dirty pages they touch first.
       if(d.textured || d.copy) {
         HwTileMask overlap{};
         bool any = false;
@@ -3711,113 +3420,81 @@ auto GPUVulkan::flushLocked() -> bool {
         if(any) {
           flushPending();
           endDrawPass();
-          if(!flushHiBeforeResolve(di)) { vk.vkEndCommandBuffer(command); active = {}; return false; }
-          if(!recordResolveAllLocked(command)) { vk.vkEndCommandBuffer(command); active = {}; return false; }
-          if(lost.load() || failed) { vk.vkEndCommandBuffer(command); active = {}; return false; }
+          if(!recordResolveAllLocked(command)) return false;
+          if(lost.load() || failed) return false;
         }
       }
-      if(d.checkMask && !d.fill && !stencilValidCanonical) {
+      if(d.checkMask && !d.fill && !stencilValid) {
         flushPending();
         endDrawPass();
-        if(dirtyPagesAny()) {
-          if(!flushHiBeforeResolve(di)) { vk.vkEndCommandBuffer(command); active = {}; return false; }
-          if(!recordResolveAllLocked(command)) { vk.vkEndCommandBuffer(command); active = {}; return false; }
-          if(lost.load() || failed) { vk.vkEndCommandBuffer(command); active = {}; return false; }
-        }
-        if(!recordStencilSyncLocked(command, false)) { vk.vkEndCommandBuffer(command); active = {}; return false; }
-        stencilValidCanonical = true;
+        if(!recordStencilSyncLocked(command)) return false;
+        stencilValid = true;
       }
-      bool rawFastCopy = d.copy && !d.forceMask && !d.checkMask;
-      if(rawFastCopy) {
-        flushPending();
-        endDrawPass();
-        //The direct copy mutates raw VRAM immediately; pending hi draws must sample the old raw
-        //state before it runs.
-        if(!flushHiUpTo(di)) { vk.vkEndCommandBuffer(command); active = {}; return false; }
-        //Direct R16_UINT raw->raw image copy keeps index/palette VRAM bit-exact without a resolve.
-        emitBarrier(command,
-                    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
-                    VK_PIPELINE_STAGE_TRANSFER_BIT,
-                    VK_PIPELINE_STAGE_TRANSFER_BIT,
-                    VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
-                    VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
-        u32 srcX = d.copySrcX, srcY = d.copySrcY, dstX = d.copyDstX, dstY = d.copyDstY;
-        u32 remW = d.copyWidth, remH = d.copyHeight;
-        u32 curSrcX = srcX, curSrcY = srcY, curDstX = dstX, curDstY = dstY;
-        //Split on both source and destination wraparound boundaries. A single VkImageCopy region must
-        //stay inside 0..1023 x 0..511 for both the source and destination image offsets.
-        while(remH) {
-          u32 h = std::min({remH, 512u - curSrcY, 512u - curDstY});
-          u32 srcRow = curSrcY, dstRow = curDstY;
-          u32 remX = remW, sx = curSrcX, dx = curDstX;
-          while(remX) {
-            u32 w = std::min({remX, 1024u - sx, 1024u - dx});
-            if(w) {
-              VkImageCopy region{};
-              region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-              region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-              region.srcOffset = {(s32)sx, (s32)srcRow, 0};
-              region.dstOffset = {(s32)dx, (s32)dstRow, 0};
-              region.extent = {w, h, 1};
-              vk.vkCmdCopyImage(command, rawImage, VK_IMAGE_LAYOUT_GENERAL, rawImage,
-                                VK_IMAGE_LAYOUT_GENERAL, 1, &region);
-            }
-            remX -= w;
-            sx = (sx + w) & 1023u;
-            dx = (dx + w) & 1023u;
-          }
-          remH -= h;
-          curSrcY = (curSrcY + h) & 511u;
-          curDstY = (curDstY + h) & 511u;
-          remW = d.copyWidth;
-          curSrcX = srcX;
-          curDstX = dstX;
-        }
-        emitBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-                    VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT);
-      }
-      if(!beginDrawPass(false)) { vk.vkEndCommandBuffer(command); active = {}; return false; }
+      if(!beginDrawPass()) return false;
       if(twoPass) {
         flushPending();
-        runPass(d.canonicalFirst, d.canonicalCount, false, passA, scissor);
-        runPass(d.canonicalFirst, d.canonicalCount, false, passB, scissor);
-      } else if(rawFastCopy) {
-        flushPending();
-        runPass(d.canonicalFirst, d.canonicalCount, false, passA, scissor);
+        runPass(d.first, d.count, passA, scissor);
+        runPass(d.first, d.count, passB, scissor);
       } else {
         if(pending.active && pending.spec.blend == passA.blend && pending.spec.stencil == passA.stencil &&
            pending.spec.filter == passA.filter && pending.spec.dual == passA.dual &&
            pending.scissor.offset.x == scissor.offset.x && pending.scissor.offset.y == scissor.offset.y &&
            pending.scissor.extent.width == scissor.extent.width &&
            pending.scissor.extent.height == scissor.extent.height &&
-           d.canonicalFirst == pending.first + pending.count) {
-          pending.count += d.canonicalCount;
+           d.first == pending.first + pending.count) {
+          pending.count += d.count;
         } else {
           flushPending();
-          pending = {true, d.canonicalFirst, d.canonicalCount, passA, scissor};
+          pending = {true, d.first, d.count, passA, scissor};
         }
       }
       if(d.fill) {
         markWriteRect((s32)d.copyDstX, (s32)d.copyDstY, d.copyWidth, d.copyHeight, true);
       } else if(d.copy) {
-        if(rawFastCopy) markWriteRowsOnly((s32)d.copyDstX, (s32)d.copyDstY, d.copyWidth, d.copyHeight);
-        else markWriteRect((s32)d.copyDstX, (s32)d.copyDstY, d.copyWidth, d.copyHeight, true);
+        markWriteRect((s32)d.copyDstX, (s32)d.copyDstY, d.copyWidth, d.copyHeight, true);
       } else if(d.bbox[0] < d.bbox[2] && d.bbox[1] < d.bbox[3]) {
         markWriteRect(d.bbox[0], d.bbox[1], (u32)(d.bbox[2] - d.bbox[0]),
                       (u32)(d.bbox[3] - d.bbox[1]), true);
       }
-      if(d.fill || !d.checkMask) stencilValidCanonical = false;
+      if(d.fill || !d.checkMask) stencilValid = false;
     }
     flushPending();
     endDrawPass();
-    //Remaining hi-res draws run without a final resolve: the canonical hazard checks above already
-    //gave each chunk the raw VRAM state corresponding to the canonical draws that preceded it.
-    if(haveHiTarget && !flushHiUpTo((u32)active.draws.size())) {
-      vk.vkEndCommandBuffer(command);
-      active = {};
-      return false;
-    }
+  }
+  return true;
+}
+
+auto GPUVulkan::flushLocked() -> bool {
+  if(!active.open) return true;
+  auto* slotPtr = active.slot;
+  bool haveDraws = !active.draws.empty();
+  bool haveUploads = allCpuDirty || hostDirtyRowsAny();
+  if(!haveDraws && !haveUploads) {
+    active = {};
+    return true;
+  }
+  if(lost.load() || failed) {
+    active = {};
+    return false;
+  }
+  if(!slotPtr) { active = {}; return false; }
+  auto& slot = *slotPtr;
+  if(slot.busy && !waitSlotLocked(slot)) { active = {}; return false; }
+
+  if(vk.vkResetCommandBuffer(slot.command, 0) != VK_SUCCESS) { failDevice(false); active = {}; return false; }
+  auto begin = made<VkCommandBufferBeginInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
+  begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+  if(vk.vkBeginCommandBuffer(slot.command, &begin) != VK_SUCCESS) { failDevice(false); active = {}; return false; }
+  VkCommandBuffer command = slot.command;
+
+  auto recordStart = statsTimeStart();
+  bool recorded = recordBatchLocked(command, slot.vertices, slot.upload);
+  statsAddTime(stats.recordNs, recordStart);
+  if(!recorded) {
+    vk.vkEndCommandBuffer(command);
+    failDevice(false);
+    active = {};
+    return false;
   }
 
   if(vk.vkEndCommandBuffer(command) != VK_SUCCESS) {
@@ -3829,16 +3506,16 @@ auto GPUVulkan::flushLocked() -> bool {
   auto submit = made<VkSubmitInfo>(VK_STRUCTURE_TYPE_SUBMIT_INFO);
   submit.commandBufferCount = 1;
   submit.pCommandBuffers = &command;
-  if(vk.vkQueueSubmit(queue, 1, &submit, slot.fence) != VK_SUCCESS) {
+  auto submitStart = statsTimeStart();
+  VkResult submitResult = vk.vkQueueSubmit(queue, 1, &submit, slot.fence);
+  statsAddTime(stats.submitNs, submitStart);
+  if(submitResult != VK_SUCCESS) {
     failDevice(true, "the Vulkan queue rejected a draw batch");
     active = {};
     return false;
   }
   stats.submits++;
   slot.busy = true;
-  active.vertices.clear();
-  active.hiVertices.clear();
-  active.draws.clear();
   active = {};
   {
     u32 completed = gpu.renderer.completedSequence.load(std::memory_order_acquire);
@@ -3983,16 +3660,18 @@ auto GPUVulkan::materialiseCachesLocked() -> void {
 }
 
 auto GPUVulkan::noteHostWriteLocked() -> void {
+  presentPending = true;
   allCpuDirty = true;
   forceFullUpload = true;
   gpuDirtyRows.fill(0);
   gpuDirtyPages.fill(0);
   gpuVramDirty.store(false, std::memory_order_release);
-  stencilValidCanonical = stencilValidHi = false;
+  stencilValid = false;
 }
 
 auto GPUVulkan::markHostWriteLockedRect(s32 x, s32 y, u32 width, u32 height) -> void {
   if(!width || !height) return;
+  presentPending = true;
   auto rows = dirtyRowsForRect(x, y, width, height);
   for(u32 i = 0; i < 8; i++) {
     cpuDirtyRows[i] |= rows[i];
@@ -4000,7 +3679,7 @@ auto GPUVulkan::markHostWriteLockedRect(s32 x, s32 y, u32 width, u32 height) -> 
   }
   bool remaining = dirtyRowsAny() || dirtyPagesAny();
   gpuVramDirty.store(remaining, std::memory_order_release);
-  stencilValidCanonical = stencilValidHi = false;
+  stencilValid = false;
 }
 
 auto GPUVulkan::prepareForSoftware() -> void {
@@ -4021,12 +3700,14 @@ auto GPUVulkan::prepareForSoftware() -> void {
   gpuDirtyRows.fill(0);
   gpuDirtyPages.fill(0);
   gpuVramDirty.store(false, std::memory_order_release);
-  stencilValidCanonical = stencilValidHi = false;
+  stencilValid = false;
   hiResOwned.fill(0);
+  presentPending = true;
 }
 
 auto GPUVulkan::noteSoftwareRender() -> void {
   std::lock_guard lock(backendMutex);
+  presentPending = true;
   cpuCachesAuthoritative = true;
   allCpuDirty = true;
   forceFullUpload = true;
@@ -4034,12 +3715,13 @@ auto GPUVulkan::noteSoftwareRender() -> void {
   gpuDirtyRows.fill(0);
   gpuDirtyPages.fill(0);
   gpuVramDirty.store(false, std::memory_order_release);
-  stencilValidCanonical = stencilValidHi = false;
+  stencilValid = false;
   hiResOwned.fill(0);
 }
 
 auto GPUVulkan::resetFromCpu() -> void {
   std::lock_guard lock(backendMutex);
+  presentPending = true;
   if(device && !lost.load()) {
     vk.vkQueueWaitIdle(queue);
     for(auto& slot : slots) { slot.busy = false; }
@@ -4052,12 +3734,14 @@ auto GPUVulkan::resetFromCpu() -> void {
   gpuDirtyRows.fill(0);
   gpuDirtyPages.fill(0);
   gpuVramDirty.store(false, std::memory_order_release);
-  stencilValidCanonical = stencilValidHi = false;
+  stencilValid = false;
   cpuCachesAuthoritative = true;
   completedBlend.clear();
   hiResOwned.fill(0);
   scanParams.valid = false;
   lastScanParams.valid = false;
+  lastPresentParams.valid = false;
+  presentPending = true;
   lastShotValid.store(false, std::memory_order_release);
   lastShotPixels.clear();
   waitAllPresentFrames();
@@ -4181,7 +3865,8 @@ auto GPUVulkan::ensureScanResources() -> bool {
     if(vk.vkAllocateCommandBuffers(device, &allocateBuffer, &frame.command) != VK_SUCCESS ||
        vk.vkCreateFence(device, &fenceInfo, nullptr, &frame.fence) != VK_SUCCESS ||
        vk.vkCreateSemaphore(device, &semaphoreInfo, nullptr, &frame.acquire) != VK_SUCCESS ||
-       vk.vkCreateSemaphore(device, &semaphoreInfo, nullptr, &frame.rendered) != VK_SUCCESS) {
+       vk.vkCreateSemaphore(device, &semaphoreInfo, nullptr, &frame.rendered) != VK_SUCCESS ||
+       !createBuffer(VertexBytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, true, true, frame.vertices)) {
       scanUnsupported = true;
       return false;
     }
@@ -4545,7 +4230,7 @@ auto GPUVulkan::renderPresentOffscreen(u32 width, u32 height, std::vector<u32>& 
   if(!ensureScanResources()) return false;
   VkRenderPass pass = VK_NULL_HANDLE;
   VkPipeline pipeline = VK_NULL_HANDLE;
-  if(!createPresentPipeline(VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, pass, pipeline))
+  if(!createPresentPipeline(VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_LAYOUT_GENERAL, pass, pipeline))
     return false;
   VkImage image = VK_NULL_HANDLE;
   VkDeviceMemory memory = VK_NULL_HANDLE;
@@ -4606,13 +4291,13 @@ auto GPUVulkan::renderPresentOffscreen(u32 width, u32 height, std::vector<u32>& 
     vk.vkCmdPushConstants(frame.command, presentLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push), &push);
     vk.vkCmdDraw(frame.command, 3, 1, 0, 0);
     vk.vkCmdEndRenderPass(frame.command);
-    emitBarrier(frame.command, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+    emitBarrier(frame.command, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_MEMORY_WRITE_BIT,
                 VK_ACCESS_TRANSFER_READ_BIT);
     VkBufferImageCopy copy{};
     copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     copy.imageExtent = {width, height, 1};
-    vk.vkCmdCopyImageToBuffer(frame.command, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+    vk.vkCmdCopyImageToBuffer(frame.command, image, VK_IMAGE_LAYOUT_GENERAL,
                               readback.buffer, 1, &copy);
   }
   if(!ok) {
@@ -4819,6 +4504,8 @@ auto GPUVulkan::window(void* next) -> void {
   surfaceFailed.store(false, std::memory_order_release);
   presentingActive.store(false, std::memory_order_release);
   lastShotValid.store(false, std::memory_order_release);
+  lastPresentParams.valid = false;
+  presentPending = true;
 }
 
 auto GPUVulkan::waitPresentFrame(u32 index) -> bool {
@@ -4984,6 +4671,8 @@ auto GPUVulkan::destroySwapchain() -> void {
   if(presentPass) { vk.vkDestroyRenderPass(device, presentPass, nullptr); presentPass = VK_NULL_HANDLE; }
   swapImageCount = 0;
   presentingActive.store(false, std::memory_order_release);
+  lastPresentParams.valid = false;
+  presentPending = true;
 }
 
 auto GPUVulkan::destroySurface() -> void {
@@ -5212,11 +4901,22 @@ auto GPUVulkan::presentScan(const HwScanParams& params) -> bool {
   std::lock_guard lock(backendMutex);
   if(!canPresent()) return false;
   if(!ensureScanResources()) return false;
-  if(active.open && !flushLocked()) { presentingActive.store(false, std::memory_order_release); return false; }
+  const bool pendingBatch = active.open && (!active.draws.empty() || allCpuDirty || hostDirtyRowsAny());
+  if(presentingActive.load(std::memory_order_acquire) && !presentPending && !pendingSwapRebuild.load() &&
+     sameScanParams(params, lastPresentParams) && !pendingBatch) {
+    //No new draw, upload or display state since the last present: keep the current swapchain image.
+    stats.scanoutSkip++;
+    stats.presentSkip++;
+    return true;
+  }
+  lastPresentParams.valid = false;
   const u32 slotIndex = presentFrameIndex;
   if(!waitPresentFrame(slotIndex)) { presentingActive.store(false, std::memory_order_release); return false; }
   auto& frame = presentFrames[slotIndex];
-  if(!frame.command || !frame.staging.mapped) { presentingActive.store(false, std::memory_order_release); return false; }
+  if(!frame.command || !frame.staging.mapped || !frame.vertices.mapped) {
+    presentingActive.store(false, std::memory_order_release);
+    return false;
+  }
   u32 imageIndex = 0;
   if(!acquireImage(frame.acquire, imageIndex)) {
     presentingActive.store(false, std::memory_order_release);
@@ -5226,6 +4926,8 @@ auto GPUVulkan::presentScan(const HwScanParams& params) -> bool {
   const bool savedAllCpuDirty = allCpuDirty;
   const auto savedGpuDirtyRows = gpuDirtyRows;
   const auto savedGpuDirtyPages = gpuDirtyPages;
+  const bool savedStencilValid = stencilValid;
+  const bool savedGpuVramDirty = gpuVramDirty.load(std::memory_order_acquire);
   bool recording = false;
   auto abortPresent = [&]() -> bool {
     if(recording) {
@@ -5238,6 +4940,8 @@ auto GPUVulkan::presentScan(const HwScanParams& params) -> bool {
     cpuDirtyRows = savedCpuDirtyRows;
     gpuDirtyRows = savedGpuDirtyRows;
     gpuDirtyPages = savedGpuDirtyPages;
+    stencilValid = savedStencilValid;
+    gpuVramDirty.store(savedGpuVramDirty, std::memory_order_release);
     presentingActive.store(false, std::memory_order_release);
     return false;
   };
@@ -5247,8 +4951,16 @@ auto GPUVulkan::presentScan(const HwScanParams& params) -> bool {
   begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
   if(vk.vkBeginCommandBuffer(frame.command, &begin) != VK_SUCCESS) return abortPresent();
   recording = true;
-  bool unpacked = false;
-  if(!recordHostUploadLocked(frame.command, frame.staging, unpacked)) return abortPresent();
+  auto recordStart = statsTimeStart();
+  const bool haveDraws = active.open && !active.draws.empty();
+  const bool haveUploads = allCpuDirty || hostDirtyRowsAny();
+  if(haveDraws || (active.open && haveUploads)) {
+    //Record the pending draw batch and the present pass into one command buffer and one submit.
+    if(!recordBatchLocked(frame.command, frame.vertices, frame.staging)) return abortPresent();
+  } else {
+    bool unpacked = false;
+    if(!recordHostUploadLocked(frame.command, frame.staging, unpacked)) return abortPresent();
+  }
   if(params.depth == 1 && dirtyPagesAny()) {
     if(!recordResolveAllLocked(frame.command)) return abortPresent();
   }
@@ -5278,6 +4990,7 @@ auto GPUVulkan::presentScan(const HwScanParams& params) -> bool {
   vk.vkCmdEndRenderPass(frame.command);
   if(vk.vkEndCommandBuffer(frame.command) != VK_SUCCESS) return abortPresent();
   recording = false;
+  statsAddTime(stats.recordNs, recordStart);
   auto submit = made<VkSubmitInfo>(VK_STRUCTURE_TYPE_SUBMIT_INFO);
   VkPipelineStageFlags waitStages[] = {VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT};
   submit.waitSemaphoreCount = 1;
@@ -5288,11 +5001,23 @@ auto GPUVulkan::presentScan(const HwScanParams& params) -> bool {
   submit.signalSemaphoreCount = 1;
   submit.pSignalSemaphores = &frame.rendered;
   vk.vkResetFences(device, 1, &frame.fence);
-  if(vk.vkQueueSubmit(queue, 1, &submit, frame.fence) != VK_SUCCESS) {
+  auto submitStart = statsTimeStart();
+  VkResult submitResult = vk.vkQueueSubmit(queue, 1, &submit, frame.fence);
+  if(submitResult != VK_SUCCESS) {
+    statsAddTime(stats.presentSubmitNs, submitStart);
     failDevice(true, "the Vulkan queue rejected a present");
     return abortPresent();
   }
   frame.inFlight = true;
+  //The submission owns the recorded batch now: commit it even if presentation errors below.
+  if(active.open) {
+    active = {};
+    u32 completed = gpu.renderer.completedSequence.load(std::memory_order_acquire);
+    if(s32(completed - gpu.renderer.flushedSequence.load(std::memory_order_acquire)) > 0) {
+      gpu.renderer.flushedSequence.store(completed, std::memory_order_release);
+      gpu.renderer.flushedSequence.notify_all();
+    }
+  }
   auto presentInfo = made<VkPresentInfoKHR>(VK_STRUCTURE_TYPE_PRESENT_INFO_KHR);
   presentInfo.waitSemaphoreCount = 1;
   presentInfo.pWaitSemaphores = &frame.rendered;
@@ -5300,6 +5025,7 @@ auto GPUVulkan::presentScan(const HwScanParams& params) -> bool {
   presentInfo.pSwapchains = &swapchain;
   presentInfo.pImageIndices = &imageIndex;
   VkResult presentResult = vk.vkQueuePresentKHR(queue, &presentInfo);
+  statsAddTime(stats.presentSubmitNs, submitStart);
   if(presentResult == VK_ERROR_DEVICE_LOST) {
     failDevice(true, "the Vulkan device was lost: the software renderer draws from now on");
     return false;
@@ -5325,6 +5051,9 @@ auto GPUVulkan::presentScan(const HwScanParams& params) -> bool {
     presentingActive.store(false, std::memory_order_release);
     return false;
   }
+  stats.scanoutSkip++;
+  presentPending = false;
+  lastPresentParams = params;
   latestPresentFrame = slotIndex;
   presentFrameIndex = slotIndex ^ 1u;
   lastScanParams = params;
@@ -5358,6 +5087,7 @@ auto GPUVulkan::destroyPresentResourcesOnly() -> void {
     if(frame.scanImage) { vk.vkDestroyImage(device, frame.scanImage, nullptr); frame.scanImage = VK_NULL_HANDLE; }
     if(frame.scanMemory) { vk.vkFreeMemory(device, frame.scanMemory, nullptr); frame.scanMemory = VK_NULL_HANDLE; }
     if(frame.staging.buffer) destroyBuffer(frame.staging);
+    if(frame.vertices.buffer) destroyBuffer(frame.vertices);
     frame = {};
   }
   if(device) {
@@ -5394,6 +5124,8 @@ auto GPUVulkan::failDevice(bool deviceLost, const char* notice) -> void {
   internalScale = 1;
   hiResOwned.fill(0);
   active = {};
+  presentPending = true;
+  lastPresentParams.valid = false;
   destroySurface();
 }
 
@@ -5451,7 +5183,7 @@ auto GPUVulkan::setInternalResolution(u32 scale) -> bool {
   gpuDirtyRows.fill(0);
   gpuDirtyPages.fill(0);
   gpuVramDirty.store(false, std::memory_order_release);
-  stencilValidCanonical = stencilValidHi = false;
+  stencilValid = false;
   destroyTargets();
   if(!createTargets(desired, false)) {
     pendingNotice = "the Vulkan renderer's high-resolution target couldn't be allocated: staying at 1x";
@@ -5466,7 +5198,7 @@ auto GPUVulkan::setInternalResolution(u32 scale) -> bool {
   gpuDirtyRows.fill(0);
   gpuDirtyPages.fill(0);
   gpuVramDirty.store(false, std::memory_order_release);
-  stencilValidCanonical = stencilValidHi = false;
+  stencilValid = false;
   return true;
 }
 
@@ -5581,6 +5313,12 @@ auto GPU::vulkanStats() const -> VulkanStats {
   out.alphaFlushes = v->stats.alphaFlushes;
   out.swFallbacks = v->stats.swFallbacks;
   out.tryExecUs = v->stats.tryExecNs / 1000;
+  out.recordUs = v->stats.recordNs / 1000;
+  out.submitUs = v->stats.submitNs / 1000;
+  out.presentSubmitUs = v->stats.presentSubmitNs / 1000;
+  out.syncWaitUs = v->stats.syncWaitNs / 1000;
+  out.scanoutSkip = v->stats.scanoutSkip;
+  out.presentSkip = v->stats.presentSkip;
   return out;
 }
 
@@ -5593,6 +5331,9 @@ auto GPU::vulkanResetStats() -> void {
   vulkan->stats.hostSyncs = vulkan->stats.hostSyncNs = vulkan->stats.hostSyncBytes = 0;
   vulkan->stats.fullUploads = vulkan->stats.rowUploads = vulkan->stats.uploadBytes = 0;
   vulkan->stats.alphaFlushes = vulkan->stats.swFallbacks = vulkan->stats.tryExecNs = 0;
+  vulkan->stats.recordNs = vulkan->stats.submitNs = vulkan->stats.presentSubmitNs = vulkan->stats.syncWaitNs = 0;
+  vulkan->stats.scanoutSkip = 0;
+  vulkan->stats.presentSkip = 0;
   vulkan->stats.windowStart = std::chrono::steady_clock::now();
 }
 
@@ -5648,6 +5389,8 @@ auto GPU::vulkanRunAhead(u32 frames) -> void {
     vulkan->cpuCachesAuthoritative = true;
     vulkan->hiResOwned.fill(0);
     vulkan->presentingActive = false;
+    vulkan->presentPending = true;
+    vulkan->lastPresentParams.valid = false;
     if(vulkan->desiredScale > 1) vulkan->setInternalResolution(vulkan->desiredScale);
   }
   if(!wasSuspended && nowSuspended) {
@@ -5689,7 +5432,7 @@ auto GPU::vulkanCaptureCachesBeforeReset() -> void {
   vulkan->gpuDirtyPages.fill(0);
   vulkan->cpuDirtyRows.fill(0);
   vulkan->gpuVramDirty.store(false, std::memory_order_release);
-  vulkan->stencilValidCanonical = vulkan->stencilValidHi = false;
+  vulkan->stencilValid = false;
 }
 
 auto GPU::vulkanBeforeSerialize() -> void {
@@ -5716,9 +5459,11 @@ auto GPU::vulkanAfterRestore() -> void {
   vulkan->gpuDirtyRows.fill(0);
   vulkan->gpuDirtyPages.fill(0);
   vulkan->gpuVramDirty.store(false, std::memory_order_release);
-  vulkan->stencilValidCanonical = vulkan->stencilValidHi = false;
+  vulkan->stencilValid = false;
   vulkan->cpuCachesAuthoritative = true;
   vulkan->hiResOwned.fill(0);
+  vulkan->presentPending = true;
+  vulkan->lastPresentParams.valid = false;
 }
 
 auto GPU::vulkanPrepareFillStart(s32 x, s32 y, u32 width, u32 height) -> void {
@@ -6078,6 +5823,13 @@ auto GPU::vulkanCaptureFail() -> void {}
 
 auto GPU::vulkanCanPresent() const -> bool {
   return vulkan && vulkan->canPresent();
+}
+
+auto GPU::vulkanPresentSynchronize() -> void {
+  if(!vulkan) return;
+  auto start = vulkan->statsTimeStart();
+  renderer.synchronizePending();
+  vulkan->statsAddTime(vulkan->stats.syncWaitNs, start);
 }
 
 auto GPU::vulkanPresentScanoutFrame() -> bool {

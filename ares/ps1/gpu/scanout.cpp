@@ -77,8 +77,9 @@ alwaysinline auto GPU::Scanout::readRGB24(u32 sourceX) -> u32 {
 auto GPU::Scanout::queue() -> void {
   self.refreshed = true;
 
-  self.renderer.synchronize();
   const bool directPresent = self.vulkan && !self.pixelAccuracySetting->value() && self.vulkanCanPresent();
+  if(directPresent) self.vulkanPresentSynchronize();
+  else self.renderer.synchronize();
   if(directPresent) {
     compactEligible = false;
     compactDivider = 0;

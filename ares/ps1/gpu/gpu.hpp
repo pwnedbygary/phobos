@@ -19,6 +19,12 @@ struct VulkanStats {
   u64 alphaFlushes = 0;
   u64 swFallbacks = 0;
   u64 tryExecUs = 0;
+  u64 recordUs = 0;
+  u64 submitUs = 0;
+  u64 presentSubmitUs = 0;
+  u64 syncWaitUs = 0;
+  u64 scanoutSkip = 0;
+  u64 presentSkip = 0;
 };
 
 struct VulkanPresentGeometry {
@@ -119,6 +125,7 @@ struct GPU : Thread, Memory::Interface {
   auto vulkanTestRecordFailureCount() const -> u32;
   auto vulkanCanPresent() const -> bool;
   auto vulkanPresentScanoutFrame() -> bool;
+  auto vulkanPresentSynchronize() -> void;
   auto vulkanRenderScanoutOffscreen() -> bool;
   auto vulkanClearScanout(u32 rawColor) -> bool;
   auto vulkanReadScanoutPixels(std::vector<u32>& pixels) -> bool;
@@ -605,6 +612,7 @@ struct GPU : Thread, Memory::Interface {
     auto queue(Render& render) -> u32;
     auto synchronize() -> void;
     auto synchronize(u32 target) -> void;
+    auto synchronizePending() -> void;
     auto synchronizeCompleted(u32 target) -> void;
     auto requestFlush(u32 target) -> void;
     auto main(uintptr_t) -> void;

@@ -16,6 +16,8 @@ layout(location = 9) in ivec4 aTex2;
 layout(location = 10) in ivec4 aPart0;
 layout(location = 11) in ivec4 aPart1;
 layout(location = 12) in ivec4 aPart2;
+layout(location = 13) in ivec4 aTri0;
+layout(location = 14) in ivec2 aTri1;
 
 layout(push_constant) uniform DrawPush {
   uint targetScale;
@@ -38,6 +40,8 @@ layout(location = 8) flat out ivec4 vTex2;
 layout(location = 9) flat out ivec4 vPart0;
 layout(location = 10) flat out ivec4 vPart1;
 layout(location = 11) flat out ivec4 vPart2;
+layout(location = 12) flat out ivec4 vTri0;
+layout(location = 13) flat out ivec2 vTri1;
 
 void main() {
   gl_Position = vec4(aPos.x / pc.canvasW * 2.0 - 1.0,
@@ -55,4 +59,6 @@ void main() {
   vPart0 = aPart0;
   vPart1 = aPart1;
   vPart2 = aPart2;
+  vTri0 = aTri0;
+  vTri1 = aTri1;
 }
