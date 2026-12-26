@@ -1,6 +1,7 @@
 # Phobos performance audit — current
 
-**Reconciled 2026-12-24 against master `091c3d82a`.** This document carries the measurement
+**Reconciled 2026-12-26 against master `091c3d82a` plus branch `feat/ps1-gpu-vulkan` at
+`a75a4f1f9` (`versionCode 216411`).** This document carries the measurement
 methodology, the accuracy-vs-speed defaults Phobos inherits, the N64 performance history in
 summary, and the open performance items. The superseded September 2026 drafts ("no speedup
 established", the pre-measurement investigation backlog, the per-day follow-up essays) are
@@ -591,9 +592,9 @@ input→present median 15.6/10.6 ms RA0/1, PS1-only pause menu verified).
 
 ### 2026-12-25 Track 4a: Android unbuffered input, off-path touch haptics, dual-motor rumble and analog fallback
 
-Branch `feat/ps1-gpu-vulkan` (base `14a1a82f6ef0d8979c316398360cefd591f3d8b0`; uncommitted for
-independent review). Host build/test and APK-build evidence only; the RP6 was not touched (secure
-lockscreen), so on-device latency/feel/rumble routing is still unverified.
+Branch `feat/ps1-gpu-vulkan` (base `14a1a82f6ef0d8979c316398360cefd591f3d8b0`; committed as
+`6035eb57d97febb07c4718c39ab875f95988125e`, device-validated on RP6 in `216409`–`216411`).
+Host build/test and APK-build evidence below.
 
 - **Unbuffered input dispatch:** the emulator screen now requests unbuffered dispatch on API 30+
   with only `@InputSourceClass` bits (`SOURCE_CLASS_JOYSTICK | SOURCE_CLASS_POINTER |
@@ -602,8 +603,8 @@ lockscreen), so on-device latency/feel/rumble routing is still unverified.
   per `ACTION_DOWN`/`ACTION_MOVE` touch events through `MainActivity.dispatchTouchEvent` only
   while emulation is active. Pure helpers (`UnbufferedInputDispatch.Controller`,
   `isTouchSource`) are JVM-tested, including the exact mask and touch-only guard. On RP6 this
-  removes Android's up-to-8.3–16.7 ms VSync batching on sticks/touch; device latency measurement
-  is pending unlock.
+  removes Android's up-to-8.3–16.7 ms VSync batching on sticks/touch; commit `6035eb57d`
+  shipped in the device-validated `216409`–`216411` builds.
 - **Off-path touch haptics:** `TouchControlsOverlay` keeps `sink.publish(engine)` →
   `GameInputState` → JNI synchronous and first in the pointer loop. `TouchHaptics.press/hold`
   now coalesce triggers onto a dedicated `HandlerThread` (rate limit on the pointer thread,
@@ -652,24 +653,25 @@ lockscreen), so on-device latency/feel/rumble routing is still unverified.
   versionName `2.4.0-697-g14a1a82f6`, embedded `lib/arm64-v8a/libphobos_android.so` 21,659,360
   bytes, SHA-256 `92e7326ff3826468be40fd0fc1d71a24e226a90071af7b05329764ff0cc2b058`, GNU Build ID
   `5ed07d7e4b7c0c66b653b84f1ffba3c19a95e4c0`; no Gradle/Kotlin daemon left.
-- **Limits:** no RP6 measurement yet for unbuffered-dispatch latency, sustained rumble feel,
-  gamepad vs handheld motor routing, or analog-trigger/right-stick behavior; host tests and APK
-  build are not device evidence.
+- **Limits:** host tests alone cannot prove vibrator motor routing or subjective sustained-rumble/
+  trigger feel; Track 4a's commit `6035eb57d` was device-validated on RP6 in `216409`–`216411`.
 
-### 2026-12-26 Track 5 + 5b: hardware triangle/color-attachment Vulkan PS1 renderer and RP6 216410 fixes
+### 2026-12-26 Track 5 + 5b: hardware triangle/color-attachment Vulkan PS1 renderer and RP6 `216410`→`216411` validation
 
-Branch `feat/ps1-gpu-vulkan` (Track 5 base `6035eb57d97febb07c4718c39ab875f95988125e`, committed as
-`80568b77a`; Track 5b uncommitted on `80568b77a` for independent review). Defaults remain
-**Software (exact) / 1x**; Track 5b was host-checked only (no device/adb run).
+Branch `feat/ps1-gpu-vulkan` (Track 5 base `6035eb57d97febb07c4718c39ab875f95988125e`, committed
+as `80568b77a`; Track 5b fixes in commit `a75a4f1f9c448c100e1db0bab7a7129e2d57d3d3`,
+`versionCode 216411`). Defaults remain **Software (exact) / 1x** (optional Vulkan stays opt-in);
+the RP6 `216411` validation below is live device evidence.
 
-- **RP6 Adreno 740 `216410` live validation (pre-Track-5b):** Vulkan paced 1x/2x/4x jumped from
-  30–32 FPS (160–175 Over20ms, ~2,850 cbUnderruns) to **locked 59.89 FPS with 0 Over20ms, 0
-  cbUnderruns, 0 SF gaps, MAILBOX 5 images 1440x1080, Turnip Adreno 740, 0 crashes/fallbacks**;
-  Software 1x (59.885 FPS / 8.412 ms) and CPU interpreter (`recompiler=off`, 59.880 FPS / 10.440
-  ms) had zero regression; Vulkan 1x 4:3 output matched Software pixel-for-pixel at 1440x1080
-  (mean abs diff 2.54/255, coverage 94.3% vs 95.0%); Vulkan 1x input latency fell 3.38× from
-  65.32 ms to **19.34 ms** (4x 20.89 ms, SW RA1 15.91 ms). It exposed two defects, both fixed in
-  Track 5b:
+- **RP6 Adreno 740 `216409` → `216410` baseline:** `216409` (SSBO-span Vulkan) ran paced ~30–32
+  FPS with 160–175 Over20ms and ~2,850 callback underruns, uncapped FF 41.13/37.45/37.33 FPS at
+  1x/2x/4x, and Vulkan 1x input latency 65.32 ms. `216410` (Track 5) brought paced 1x/2x/4x to
+  locked 59.885/59.890/59.890 FPS (11.667/12.228/12.951 ms, 0 Over20ms, 0 cbUnderruns, 0 SF gaps,
+  MAILBOX 5 images 1440x1080, Turnip Adreno 740, 0 crashes/fallbacks), fixed the 1x 4:3 strip
+  regression (matches Software 1440x1080, diff 2.54/255), kept Software 1x (59.885 FPS / 8.412 ms)
+  and CPU interpreter (`recompiler=off`, 59.880 FPS / 10.440 ms) at zero regression, and cut
+  Vulkan 1x input latency 3.38× from 65.32 ms to **19.34 ms** (4x 20.89 ms, SW RA1 15.91 ms).
+  It exposed the two defects below, both fixed in Track 5b.
   - **Defect #1 (2x/4x visual black holes):** 42–47% of frame pixels missing as shifting
     full-width/rectangular black holes, identical at 2x and 4x and shifting with game content.
     Root cause: `runPass()` push-key `(scale << 8) | (hiTarget ? 2 : 0) | (spec.filter & 3)`;
@@ -751,22 +753,61 @@ Branch `feat/ps1-gpu-vulkan` (Track 5 base `6035eb57d97febb07c4718c39ab875f95988
   `MemoryCard` `Writable` leak plus RADV driver allocations (3×128 B `ps1-gpu`, 6×128 B
   `ps1-runahead`); temp ASan build removed before Gradle. Android JVM both flavors: **114 suites /
   882 tests / 0 failures / 0 errors / 0 skipped** each; `:app:assembleModernRelease --no-daemon`
-  (NDK 28.2.13676358): `app-modern-release.apk` **41,549,797 bytes**, SHA-256
-  `1b51aa9aadcdfa577b19997ae69abc6efa9575077ad9062f29ac96c805888b62`, versionCode `216410`,
-  versionName `2.4.0-699-g80568b77a`; embedded `lib/arm64-v8a/libphobos_android.so` **21,700,256
+  (NDK 28.2.13676358, BUILD SUCCESSFUL in 33 s): `app-modern-release.apk` **41,549,793 bytes**,
+  SHA-256 `a468079b8cec9b071e84ae0e7bccd4e6d2f1e3f13d9e5ec9da7748ac379899dd`, versionCode `216411`,
+  versionName `2.4.0-700-ga75a4f1f9`; embedded `lib/arm64-v8a/libphobos_android.so` **21,700,256
   bytes**, SHA-256 `e906b752950ddaa78501c283d943a18af406ef1d4abfd3197e73b14b03489029`, GNU Build ID
   `bee2369fb5b7508f1f23210f7b3bf61c447c8f23`; no Gradle/Kotlin daemon left.
-- **Limits:** Track 5b is host-validated only (no adb/device run); host RADV timings are not device
-  evidence. The next RP6 validation must confirm 2x/4x visual exactness, the new `vk_stats`
-  breakdown (`recordUs`/`submitUs`/`presentSubmitUs`/`syncWaitUs`/`scanoutSkip`), draws/passes
-  reduction and input latency. Hardware-mode analytical timing/cache-tag semantics intentionally
-  differ from Software.
+- **RP6 Adreno 740 `216411` live validation (Track 5b):** installed in place (`adb install -r`,
+  data preserved) on the RP6 (`kalama`, Turnip Adreno 740), display locked at **120.00001 Hz**
+  (`mActiveModeId=2`, 0 samples at 60 Hz in all 14 measured passes/probes); every Vulkan pass
+  self-attested `PlayStation: renderer Vulkan` and `GPU renderer Vulkan active`, every Software
+  pass `GPU renderer Software`. Swapchain identically `presentMode=MAILBOX`, `images=5`,
+  `extent=1440x1080`, `format=37` (`VK_FORMAT_R8G8B8A8_UNORM`). CPU interpreter passes ran with
+  `recompiler=off` and self-attested `PlayStation: CPU recompiler disabled`.
+  - **Paced steady MGS dock (`sync_video=1`, RA=0, 120 Hz, 15 s measured):** Software 1x
+    **59.885 FPS / 8.158 ms** (0 Over20ms, 0 underruns); Vulkan 1x/2x/4x **59.900 / 59.890 /
+    59.870 FPS** (**10.150 / 11.027 / 11.495 ms**, **0 Over20ms**, **0 cbUnderruns**), SF mean
+    **16.70–16.77 ms** with 0 long gaps, GPU 2%/4%/7% at 615 MHz. `vk_stats` per 1 s window: at
+    2x/4x `draws/s` halved **1,508–1,520 → 757–760** (1x flat **754.9 → 753.2**), `passes/s` dropped
+    **124.6–124.7 → 92.2–92.4** (1x flat **92.4 → 92.33**); **`submits=0`**, **`fenceWaitUs=0`**,
+    `syncWaitUs` **~16 us/s** (15.1–16.8 us/s), `presentSubmitUs` 213.5/278.2/267.8 ms/s, `recordUs`
+    4.87/4.89/4.95 ms/s.
+  - **Uncapped FF (`bench.ff=1`, `sync_video=0`, RA=0, 10 s measured):** Software 1x **267.28
+    FPS / 3.762 ms** (zero regression vs 266.97 in `216409`); Vulkan 1x/2x/4x **144.00 / 143.94 /
+    146.83 FPS** (**7.096 / 6.974 / 6.854 ms**), **+6% / +13% / +11%** vs `216410`, **3.50x /
+    3.84x / 3.93x** vs `216409` SSBO Vulkan.
+  - **CPU interpreter (`recompiler=off`, Software 1x):** paced **59.886 FPS / 10.122 ms** (0
+    Over20ms, 0 underruns); FF **145.119 FPS / 6.886 ms** (zero regression vs `216410` 59.88 /
+    10.44 ms and 144.03 / 6.96 ms).
+  - **End-to-end input latency (`input_latency_log=1`, 120 Hz, 30 edges, 0 dropped):** per-edge
+    `present_us - poll_us` (`n=30`): Vulkan 1x RA=0 **8.92 ms** median (`9.52 ms` mean), Vulkan
+    4x RA=0 **10.82 ms** median (`9.95 ms` mean), matched Software 1x RA=0 **7.34 ms** median
+    (`8.22 ms` mean), Software 1x RA=1 **11.28 ms** median (`10.59 ms` mean). Reported
+    `present_ms` / `poll_ms` medians: Vulkan 1x RA=0 **19.75 / 11.48 ms** (+1.58 ms per-edge
+    median vs Software RA=0; 3.3x down from `216409`'s 65.32 ms), Vulkan 4x RA=0 **17.29 / 6.43
+    ms**, matched Software RA=0 **16.21 / 8.23 ms**, Software RA=1 **16.68 / 6.05 ms** (press-edge
+    15.35 ms, min 4.11 ms).
+  - **Visual verification (2x/4x black-hole defect completely fixed):** full 1440x1080 4:3 frame
+    at 1x/2x/4x with **0 black rows**, uniform coverage **0.943–0.944** (thr>12) / **0.890–0.892**
+    (thr>16) vs Software 0.950 / 0.913; all 8 multi-frame recaptures (`t1..t4` at 2x and 4x) clean
+    with **0 black rows**; monotonic sharpness 1x < 2x < 4x (wall-crop `gx`: 1.93 → 2.39 → 2.58,
+    `gy`: 2.57 → 3.36 → 3.75, Laplacian variance 276 → 339 → 384).
+  - **Stability and integrity:** **0 crashes, 0 ANRs, 0 tombstones, 0 device losses, 0 unexpected
+    Software fallbacks, 0 Vulkan errors**; **15/15 PS1 + 5/5 GB save states byte-identical**;
+    all touched `debug.phobos.*` properties restored; optional Vulkan remains opt-in (default
+    Software (exact) / 1x).
+- **Limits:** RP6 validation covers the *Metal Gear Solid* dock scene at 120 Hz (paced 1x/2x/4x,
+  uncapped FF, CPU interpreter, input-latency probes and 2x/4x recaptures), not every PS1 title.
+  Optional Vulkan remains opt-in (default **Software (exact) / 1x**); hardware-mode analytical
+  timing/cache-tag semantics intentionally differ from Software, and accurate per-dot scanout
+  stays CPU.
 
 ### 2026-12-25 Task 64 Tier 2 Phase 2b: 2x–4x dual-resolution Vulkan PS1 GPU and PS1-only UI
 
-Branch `feat/ps1-gpu-vulkan` (base `37bab9bb04404e0606858deeb914abb73e21a947`; uncommitted for
-independent review). Defaults remain **Software / 1x** pending RP6 Adreno validation (RP6 on its
-secure lockscreen; untouched).
+Branch `feat/ps1-gpu-vulkan` (base `37bab9bb04404e0606858deeb914abb73e21a947`); later committed
+and superseded in the Track 5/5b progression. Defaults remain **Software / 1x** (later
+RP6-validated in the `216410` → `216411` progression).
 
 - **Dual-resolution architecture (`ares/ps1/gpu/vulkan.cpp`, `renderer.cpp`,
   `shaders/{hires,prepare}.{vert,frag}`, `scan.frag`, `present.frag`):** canonical 1× 1024×512
@@ -835,15 +876,15 @@ secure lockscreen; untouched).
   `1c58b3ddac67cc2cc23fe63bde85d8013ae3a81760c681c931928ca8eba1428f`, versionCode `216407`,
   versionName `2.4.0-696-g37bab9bb0`, embedded `lib/arm64-v8a/libphobos_android.so` 21,659,168
   bytes SHA-256 `2d37b778667765339b0e226524fa1c2d836db729cf9972e12b7185731b03fddb` GNU Build ID
-  `60b2b251931fcf7e01fc375d3d1df318e7e6a51f` (no Gradle daemon left). **Limits:** no device FPS/
-  thermal/visual claim yet; RP6 Adreno validation of Vulkan 1×–4× and live switching awaits user
-  unlock; accurate per-dot scanout stays CPU.
+  `60b2b251931fcf7e01fc375d3d1df318e7e6a51f` (no Gradle daemon left). **Limits:** default stays
+  Software/1×; Vulkan 1×–4× and live switching were later RP6-validated in the Track 5/5b
+  progression (`216410` → `216411`); accurate per-dot scanout stays CPU.
 
 ### 2026-12-25 Task 64 Tier 2 Phase 2a: opt-in 1x byte-exact Vulkan PS1 GPU and direct Android swapchain
 
-Branch `feat/ps1-gpu-vulkan` (base `0df5e2214`; uncommitted for independent review, R2 fixes).
-Default renderer remains **Software** until RP6 Adreno validation (Phase 2b landed above; RP6 on
-secure lockscreen; untouched).
+Branch `feat/ps1-gpu-vulkan` (base `0df5e2214`; R2 fixes, later committed as `37bab9bb0` and
+superseded by Phase 2b/Track 5/5b, RP6-validated at `216411`). Default renderer remains
+**Software**.
 
 - **Backend (`ares/ps1/gpu/vulkan.cpp`):** isolated `ares::PlayStation::GPUVulkan` with its own
   `VK_NO_PROTOTYPES` dynamic loader/instance/device/queue (no volk/parallel-RDP/PSP collisions).
@@ -928,9 +969,10 @@ secure lockscreen; untouched).
   versionName `2.4.0-695-g0df5e2214`, embedded `lib/arm64-v8a/libphobos_android.so` 21,576,624
   bytes, SHA-256 `5f3ffa14516e47e8c0dc59eb9266bfdb44e7f3c697d527159d4fc129549797f2`, GNU Build
   ID `1e3d7b59ff085d64c695d5157568a43fba4a6041`; no Gradle daemon left.
-- **Limits:** 1× exact only (no upscaling/enhanced shader yet), accurate per-dot scanout stays
-  CPU, default Software; RP6 Adreno 740 visual/FPS/latency validation awaits user unlock;
-  Phase 2b (1x–4x dual-resolution scaling + PS1-only UI/settings) landed in the entry above.
+- **Limits:** 1× exact only in the original entry, accurate per-dot scanout stays CPU, default
+  Software; RP6 Adreno 740 visual/FPS/latency validation was later completed in the Track 5/5b
+  progression (`216410` → `216411`), covering Phase 2b's 1×–4× scaling and PS1-only UI/settings
+  above.
 
 ### 2026-12-24 Task 64: PS1 GPU Tier 1a and Tier 1b
 
