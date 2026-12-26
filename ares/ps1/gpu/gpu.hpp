@@ -2,6 +2,32 @@
 
 struct GPUVulkan;
 
+struct VulkanStats {
+  u64 submits = 0;
+  u64 renderPasses = 0;
+  u64 draws = 0;
+  u64 barriers = 0;
+  u64 fenceWaitUs = 0;
+  u64 presentWaitUs = 0;
+  u64 acquireUs = 0;
+  u64 hostSyncs = 0;
+  u64 hostSyncUs = 0;
+  u64 hostSyncKB = 0;
+  u64 fullUploads = 0;
+  u64 rowUploads = 0;
+  u64 uploadKB = 0;
+  u64 alphaFlushes = 0;
+  u64 swFallbacks = 0;
+  u64 tryExecUs = 0;
+};
+
+struct VulkanPresentGeometry {
+  u32 srcX = 0, srcY = 0, srcWidth = 0, srcHeight = 0;
+  u32 dstX = 0, dstY = 0, dstWidth = 0, dstHeight = 0;
+  u32 extentWidth = 0, extentHeight = 0;
+  u32 stretch = 0;
+};
+
 struct GPU : Thread, Memory::Interface {
   Node::Object node;
   Node::Video::Screen screen;
@@ -71,15 +97,23 @@ struct GPU : Thread, Memory::Interface {
   auto vulkanCaptureHiSpan(u32 flags, s32 x, s32 y, s32 width, s32 drx, s32 dgx, s32 dbx,
                            s32 dux, s32 dvx, s32 rPoint, s32 gPoint, s32 bPoint, s32 uPoint, s32 vPoint) -> void;
   auto vulkanCaptureFail() -> void;
+  auto vulkanVramCopy(u16 sourceX, u16 sourceY, u16 targetX, u16 targetY, u16 width, u16 height) -> bool;
   auto vulkanRunAhead(u32 frames) -> void;
   auto vulkanFlushWorker() -> void;
+  auto vulkanHasOpenBatch() -> bool;
   auto vramSyncToHostIfDirty() -> void;
   auto vulkanCaptureCachesBeforeReset() -> void;
   auto vulkanBeforeSerialize() -> void;
   auto vulkanAfterRestore() -> void;
-  auto vulkanPrepareFillStart() -> void;
+  auto vulkanPrepareFillStart(s32 x, s32 y, u32 width, u32 height) -> void;
   auto vulkanFillFinished() -> void;
   auto vulkanCollectBlend(u32 sequence) -> u32;
+  auto vulkanStats() const -> VulkanStats;
+  auto vulkanResetStats() -> void;
+  auto vulkanWaitAllSubmitted() -> void;
+  auto vulkanPresentGeometry(u32 extentWidth, u32 extentHeight) const -> VulkanPresentGeometry;
+  auto vulkanDualSrcBlendActive() const -> bool;
+  auto vulkanPresentOffscreenPixels(std::vector<u32>& pixels, u32 extentWidth, u32 extentHeight) const -> bool;
   auto vulkanSimulateDeviceLost() -> void;
   auto vulkanSimulateRecordFailure() -> void;
   auto vulkanTestRecordFailureCount() const -> u32;
@@ -107,6 +141,7 @@ struct GPU : Thread, Memory::Interface {
   auto vramSyncToHost() -> void;
   auto vramSyncToHostLocked() -> void;
   auto vramHostPrepareWrite() -> void;
+  auto vramHostPrepareWrite(s32 x, s32 y, u32 width, u32 height) -> bool;
   auto vramHostModified() -> void;
   auto vramHostModifiedRect(s32 x, s32 y, u32 width, u32 height) -> void;
   auto vulkanMaterialiseCachesLocked() -> void;
@@ -214,6 +249,7 @@ struct GPU : Thread, Memory::Interface {
       n16 py;
       u16 row[1024] = {};
       bool pendingHalf = false;
+      bool vulkanSynced = false;
     } copy;
 
     //GP0(e1): draw mode
@@ -569,6 +605,8 @@ struct GPU : Thread, Memory::Interface {
     auto queue(Render& render) -> u32;
     auto synchronize() -> void;
     auto synchronize(u32 target) -> void;
+    auto synchronizeCompleted(u32 target) -> void;
+    auto requestFlush(u32 target) -> void;
     auto main(uintptr_t) -> void;
     auto kill() -> void;
     auto power(bool resetStats = false) -> void;
@@ -578,6 +616,8 @@ struct GPU : Thread, Memory::Interface {
     std::atomic<u32> workSequence = 0;
     std::atomic<u32> completedSequence = 0;
     std::atomic<u32> flushedSequence = 0;
+    std::atomic<u32> flushRequest = 0;
+    std::atomic<u32> wakeCounter = 0;
     std::atomic<u32> waiters = 0;
     std::atomic<bool> sleeping = false;
     u32 textureCycles = 0;

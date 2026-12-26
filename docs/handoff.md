@@ -139,6 +139,117 @@ evidence.
   verification is pending device unlock; host tests cannot prove vibrator motor routing or
   end-to-end frame latency on the RP6.
 
+## Track 5: hardware triangle and color-attachment Vulkan PS1 renderer (2026-12-25, R2 2026-12-26, branch `feat/ps1-gpu-vulkan`)
+
+Base `6035eb57d97febb07c4718c39ab875f95988125e`; uncommitted for independent review. This replaces
+the Track 4b CPU-span/SSBO draw architecture with a true hardware triangle and color-attachment
+Vulkan renderer. Defaults remain **Software (exact) / 1x**; no commit, push or device/adb run was
+performed in this change.
+
+- **Hardware draw path (`ares/ps1/gpu/vulkan.cpp`, `shaders/*`):** `Software (exact)` is untouched
+  and remains the 63/63 software-golden reference backend. Vulkan draw batches bypass
+  `render.execute()`/`hi.execute()`, CPU spans, span buffers and per-pixel cache-tag loops, using
+  batched vertex-buffer `VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST` draws with packed per-vertex state
+  and scissor clipping. Shaders are `draw.vert`/`draw.frag` plus the `-DPS1_DUAL_SOURCE` variant,
+  `resolve`, `unpack` (vertex/fragment and compute), `stencil`, `scan` and `present`: **14 SPIR-V
+  modules**, glslang 16.7.0 and `spirv-val` Vulkan 1.0 clean. Dead Track 4b `cache`, `prepare` and
+  `hires` shaders were removed.
+- **VRAM authority and synchronization:** `vramColorImage` (`RGBA8_UNORM`, `1024*N x 512*N`) stores
+  `c5/31` RGB with the mask bit in alpha; `vramRawImage` (`R16_UINT`, `1024x512`) is authoritative
+  for 4/8/15bpp texture/CLUT sampling, 24bpp FMV, GP0 C0h readback, save states and Software
+  switching. Lazy dirty tracking uses 16x8-pixel tiles; resolves run only for genuine
+  render-to-texture overlap, readback, save/software sync or stencil dependency. At N>1 the primary
+  target is Nx with a separate 1x canonical mirror (at N=1 canonical aliases the primary target) so
+  canonical VRAM/save-state bytes stay exact. Host/software-resume uploads use row-granular
+  transfers and a compute unpack path.
+- **1x exactness and hardware blending:** the 1x path emits a conservative expanded hardware
+  triangle superset and evaluates the exact PS1 scanline-part coverage and fixed-point color/UV
+  planes in `draw.frag` (64-bit arithmetic emulated with `imulExtended`); quadrilaterals stay two
+  ordered draws where pixel order matters. The Nx path uses true hardware Nx geometry without the
+  1x coverage test. All four PS1 semi modes use hardware color blend: dual-source single-pass for
+  modes 0/1/3 where supported (`ONE_MINUS_SRC1_COLOR`/`SRC1_COLOR` and additive), two-pass for
+  mode 2 or non-dual fallback; the mask bit is carried through separate alpha factors and
+  check-mask uses a lazily synchronized stencil mask. Non-overlapping copy ops use a raw-direct
+  `vkCmdCopyImage` path; overlapping copies keep the exact CPU reference path. Fill keeps the CPU
+  `stepFill` path for golden timing and appends the GPU fill op. Timing uses O(1) analytical
+  estimates (`min(bboxArea*2, ...)` texture cycles and `bboxArea/2+1` blended pixels for alpha
+  textured draws).
+- **Recovered Track 4b infrastructure:** 4:3 1x present geometry, swapchain log and opt-in
+  `debug.phobos.ps1.vk_stats=1` counters, two-slot `PresentFrame` MAILBOX presentation,
+  `ANativeWindow` ownership and lost-safe swapchain cleanup, `VK_NO_PROTOTYPES` loader, direct
+  present sampling the color target (15bpp) or raw image (24bpp), headless scanout image for
+  tests/screenshots, Run-Ahead automatic Software gate, PS1 pause-menu Renderer/Internal Resolution
+  settings and save-state wire format. Hardware mode intentionally does not simulate Software
+  texture/CLUT cache tags; switching to Software materialises/invalidate caches explicitly.
+- **Zero-regression baseline paths:** the Software GPU hot path checks `rendererVulkanActive()`
+  before any Vulkan lock/atomic work, and `ares/ps1/cpu/` has zero edits. Host software benchmark
+  (200 x ~198.5k-pixel draws) matches the pre-Track-5 baseline within run-to-run variance:
+  `triangle<12>` 4bpp **192.29 ms** (baseline ~192 ms), 8bpp **193.34 ms**, 15bpp **177.54 ms**,
+  `triangle<6>` 4bpp 188.31 ms, `triangle<8>` shade **51.80 ms** (baseline ~52 ms), dither
+  68.57 ms, mixed Software 1x **1.44 ms/frame** (baseline ~1.54 ms). `ps1-runahead` 238/238 in both
+  modes and at Vulkan 1x/2x/4x with exact `4,421,117` B captured / `4,421,658` B full snapshot sizes;
+  interpreter (`Recompiler=false`) serialize/unserialize timings: 1-frame **272.5/110.7 us**,
+  2-frame **285.5/113.3 us** (JIT 1-frame 273.7/110.8 us, 2-frame 270.7/112.8 us; Vulkan 1x/2x/4x
+  interpreter 202-276 us serialize / 115-126 us unserialize and JIT 256-302 us / 114-138 us).
+- **R2 independent-review fixes (2026-12-26):** raw fast-copy `vkCmdCopyImage` regions now split on
+  both source and destination wraparound boundaries (`min(rem, 1024-srcX, 1024-dstX)` and the same
+  for 512-row y), with source/destination wrap regression cases; dual-source blend pipelines are
+  created only from the dual fragment shader when `dualSrcBlend` is supported, and a clean
+  `PHOBOS_PS1_VK_NO_DUAL_SRC=1` fresh-load hook/regression verifies the two-pass non-dual fallback
+  under validation; `present.frag` weaves every interlaced field row directly from VRAM (no black
+  inactive-field scanlines; offscreen present regression covers 1x/2x 480i both fields); 2x/4x
+  presentation now uses the same 4:3 DAR fit/pillarbox as 1x (verified for 1920x1080 and
+  1440x1080); Nx temporal render-to-texture now flushes hi-res draw chunks at canonical RTT hazard
+  boundaries only when pending hi draws alias dirty tiles before a resolve, preserving draw order
+  (2x/4x A->sample->B->sample regression verifies Q keeps A while R sees B in both canonical and
+  hi-res targets); compute unpack adds `COLOR_ATTACHMENT_OUTPUT/WRITE -> COMPUTE/SHADER_WRITE`
+  synchronization; Software `renderer.cpp` hot path is unchanged (worker 64-op drain cap and no
+  flush-request atomics unless `rendererVulkanActive()`); dead `stencilCanonicalDummy` removed and
+  GP0 C0h only marks `vulkanSynced` on successful targeted readback. All desktop targets, tests,
+  validation, benchmarks, ASan and the final Android APK were rebuilt after the last source edit.
+- **Verification (host):** `ps1-gpu` **Software 5,310/5,310** with all **63/63 baseline goldens
+  byte-exact**; `ps1-gpu --vulkan` **6,810/6,810** with the expanded hardware parity/hazard suite
+  (flat/Gouraud triangles/quads/dither, adjacent-triangle zero-seam, oversized discard, all four
+  semi modes with mixed stp/opaque/transparent/0x0000 texels and mask force/check preservation,
+  4/8/15bpp textures with windows/flips/raw/modulated, lines/polylines/clip/offset, fill/copy/A0
+  wraparound/C0h readback/GPU-drawn and self-overlapping copy, render-to-texture auto-resolve,
+  2 KiB row upload, present 4:3 geometry, scanout parity, save-state byte-identical wire and
+  textured VRAM cross-load, Run-Ahead fallback, device-loss and record-failure rollback, canonical
+  2x/3x/4x parity). Hardware-mode runs skip Software-cache/timing golden hashes by design; the
+  hardware suite checks VRAM parity and hardware hazard semantics directly, plus R2 copy-wrap,
+  no-dual 2-pass fallback, 480i present weave/geometry, and 2x/4x temporal RTT regression tests.
+  Full `ps1-gpu --vulkan` under active `VK_LAYER_KHRONOS_validation`:
+  **0 validation errors**. `cmake --build build/linux-x64` and `ctest` **13 tests (12 passed,
+  `sgb-owner-files` skipped)**. Host mixed-scene benchmark (RX 9070 XT RADV, 20 frames, 2,000
+  triangles + semi rects + alpha rects + mid-frame 1-row upload): Software 1x **1.44 ms/frame
+  (692 FPS)**; Vulkan 1x **0.89 ms/frame (1,125 FPS)** with **2 submits, 6 render passes,
+  2 barriers and 2 KiB upload per frame** (0 host readbacks, 0 full uploads, 0 swFallbacks);
+  Vulkan 2x **1.25 ms/frame (799 FPS)**, 2 submits, 8 passes and 2 barriers/frame; Vulkan 4x
+  **1.51 ms/frame (662 FPS)**, 2 submits, 8 passes and 2 barriers/frame. GPU-completed triangle
+  microbenchmarks: `triangle<12>` 4/8/15bpp **0.54/1.53/1.37 ms** vs Software
+  192.29/193.34/177.54 ms; `triangle<6>` 4bpp 1.16 ms vs 188.31 ms; `triangle<8>` shade
+  **0.81 ms** vs 51.80 ms; dither 0.80 ms vs 68.57 ms.
+- **Sanitizers and Android:** Clang 23.1.7 ASan+UBSan (`-O1 -g -fsanitize=address,undefined
+  -fno-sanitize=function -fno-sanitize-recover=undefined -fno-omit-frame-pointer
+  -mllvm -asan-stack=0`, thirdparty C runtime/libco kept `-O1 -g`) passed `ps1-gpu` Software
+  5,310/5,310 and Vulkan 6,810/6,810 and `ps1-runahead` 238/238 Software/Vulkan, with zero
+  ASan/UBSan findings (the R1 run caught and fixed a null-reference UB in the self-check rect
+  path). LSan reports only the pre-existing 12 x 128 KiB `MemoryCard` buffer and 3 x 128 B
+  (`ps1-gpu` Vulkan, including the fresh no-dual device) / 6 x 128 B (`ps1-runahead` Vulkan)
+  RADV driver allocations with no Phobos frame; the temporary ASan build was removed before
+  Android builds. Android JVM tests both flavors: **114 suites / 882 tests / 0 failures /
+  0 errors / 0 skipped**; `:app:assembleModernRelease --no-daemon`: `app-modern-release.apk`
+  **41,547,749 bytes**, SHA-256
+  `dd9b518509d062b00acbcfc047d838776f862599b3d8ef1e20498ff9ba99bf09`, versionCode `216409`,
+  versionName `2.4.0-698-g6035eb57d`; embedded `lib/arm64-v8a/libphobos_android.so` **21,686,592
+  bytes**, SHA-256 `1744c19bc2ea02b7d8f64a4e6988d2ecd8e5af78ef7fc4b4a58c45d7a6212ed1`, GNU Build ID
+  `e2be0dea2d55bac77be67593dfa2259e2e4b2bd4`; no Gradle/Kotlin daemon left.
+- **Limits:** no RP6/device validation of Track 5 (no adb/push was run); host RADV timings are not
+  device evidence. Hardware-mode analytical timing/cache-tag semantics are intentionally not
+  byte-identical to the Software reference, and the mixed host benchmark contains genuine
+  render-to-texture overlap that requires 6 passes/frame at 1x and 8 passes/frame at 2x/4x while
+  staying within single-digit passes/submits/barriers per frame.
+
 ## Task 64 Tier 2 Phase 2b — 2x–4x dual-resolution Vulkan PS1 GPU and PS1-only renderer/resolution UI (2026-12-25, branch `feat/ps1-gpu-vulkan`)
 
 Base `37bab9bb04404e0606858deeb914abb73e21a947` (Phase 2a); uncommitted for independent review.
@@ -863,6 +974,7 @@ translucent once both pixels had alpha `0xff`.
 
 | Date | Milestone |
 |---|---|
+| 2026-12-26 | Track 5 R2 hardware Vulkan PS1 renderer (`feat/ps1-gpu-vulkan`, uncommitted on `6035eb57d`): fixed source+destination wraparound raw copy splitting, dual-source pipeline creation/2-pass fallback (`PHOBOS_PS1_VK_NO_DUAL_SRC=1` test), 480i `present.frag` field weave, Nx temporal RTT hi-res chunk flushing, compute-unpack color-attachment barrier, Software `renderer.cpp` hot-path gating and C0 readback success tracking; Software 5,310/5,310 with 63/63 goldens, Vulkan 6,810/6,810, 0 validation errors; host mixed bench Vulkan 0.89/1.25/1.51 ms vs Software 1.44 ms (1x/2x/4x; 2 submits/2 barriers, 6/8/8 passes, 2 KiB upload/frame); Clang ASan+UBSan clean (known LSan only); Android JVM 114 suites/882 tests each flavor; final APK 41,547,749 bytes SHA-256 `dd9b518509d062b00acbcfc047d838776f862599b3d8ef1e20498ff9ba99bf09` Build ID `e2be0dea2d55bac77be67593dfa2259e2e4b2bd4`; all desktop binaries/APK postdate final source edit; RP6 post-Track-5 validation pending |
 | 2026-12-25 | Track 4a Android input/rumble (`feat/ps1-gpu-vulkan`, uncommitted on `14a1a82f6`, R2 review fixes): API 30+ unbuffered dispatch with `0x13` class-only mask + clean clear, API 26–29 touch-only per-event dispatch with attached-window guard; touch haptics on coalesced background HandlerThread with synchronous JNI push first; packed strong/weak rumble at 60 Hz sustained `repeat=0` waveform with API 31+ gamepad `VibratorManager` dual/single routing (per-motor restarts), handheld fallback and immediate cancel; analog-only L2/R2 fallback (0.35/0.25 hysteresis, OR-safe with keys, respects consumed hotkey modifier) and RX/RY right-stick/axis-binding fallback, zero per-event allocations; desktop build + ctest 13, desktop tests 220, `ps1-controller` 95/95, `ps1-runahead` 238/238 both modes, `ps1-recompiler` 162/162, `ps1-gpu` 5,310 Software / 6,695 Vulkan 0 failed; Android JVM 114 suites / 882 tests each flavor, APK 41,533,481 bytes SHA-256 `a1258d5f44cd6abb4d4eb9723b86a36cde7709a88ebd5f613cee8d9f3efaa7d5` Build ID `5ed07d7e4b7c0c66b653b84f1ffba3c19a95e4c0`; RP6 validation pending unlock |
 | 2026-12-25 | RP6 validation of `0fc4c4e57` (`versionCode 216402`): MGS CHD cold boot 0 stalls (was 13.04 s), Konami ~6 s (was ~19 s), 0 audio xruns, 473–499 MB RAM (was 1,158 MB); Ape Escape 0 stalls, 437.6 FPS peak, 462–471 MB |
 | 2026-12-25 | Track 3 PS1 Vulkan Phase 2b (`feat/ps1-gpu-vulkan`, uncommitted on `37bab9bb0`): 2×–4× dual-resolution N× storage-image target with 64×32 tile ownership, prepare/invalidation for uploads/fills/copies, true N× 16.16 fixed-point rasterization (`hires`/`prepare` shaders), N× 15bpp scanout compositing + canonical 24bpp, dynamic scan extent/shot at N×, live scale and Software↔Vulkan switching with Android window handoff, PS1-only Renderer/Internal Resolution settings (`Software`/`Vulkan`, 1×–4×) and ADB overrides; 63/63 goldens byte-exact at 1×, `ps1-gpu` 6,695/6,695 Vulkan (5,310 Software), 0 Vulkan validation errors, `ps1-runahead` 238/238 both modes and at 2×/4× with exact `4,421,117` B state, Clang ASan+UBSan clean (known LSan only), Android JVM 864/864 each flavor, APK 41,522,097 bytes SHA-256 `1c58b3ddac67cc2cc23fe63bde85d8013ae3a81760c681c931928ca8eba1428f` Build ID `60b2b251931fcf7e01fc375d3d1df318e7e6a51f`; RP6 Adreno validation awaits user unlock | 2026-12-25 |
@@ -904,9 +1016,17 @@ open items:
   238/238 in both modes with exact `4,421,117`/`4,421,658` B save states; default remains
   Software. **Phase 2b** (2026-12-25, same branch) adds 2×–4× dual-resolution upscaling and the
   PS1-only Renderer/Internal Resolution pause-menu settings with live switching; host tests,
-  validation and Android builds pass. **Next:** RP6 Adreno 740 validation (pending device
-  unlock), plus any host/device profiling before changing `Thread::synchronize` cadence or
-  exposing Vulkan as default.
+  validation and Android builds pass. **Track 5** (2026-12-25, same branch) replaces the
+  CPU-span/SSBO Vulkan backend with a true hardware triangle + RGBA8/R16 color-attachment
+  renderer (lazy tile resolves, exact 1x coverage/fixed-point shading, hardware dual-source and
+  two-pass semi blending, stencil mask, compute unpack, direct 15/24bpp present); `Software
+  (exact)` remains untouched and default. R2 (2026-12-26) closes all clean-context review
+  findings (source/destination copy wrap, non-dual fallback, 480i present weave, Nx temporal RTT
+  hazard ordering, compute barrier, Software hot-path gating); host `ps1-gpu` 5,310/5,310 Software
+  with 63/63 goldens and 6,810/6,810 Vulkan, 0 validation errors; host mixed bench
+  0.89/1.25/1.51 ms/frame at 1x/2x/4x vs 1.44 ms Software. **Next:** RP6 Adreno 740 validation of
+  Track 5 (frame pacing, 1x/2x/4x visuals, input latency, vk_stats), plus any host/device profiling
+  before exposing Vulkan as default.
 - **PS1 input/audio latency and Run-Ahead (`6023be73f` RP6-validated; serializer `adaca5699` RP6-validated `versionCode 216404`; JIT retention fix RP6-validated at `0f60321b1` `versionCode 216405`):**
   AAudio low-latency callback (`bufferSize=384` / 8.0 ms, `ring avg=25–28%`, `xruns=0`), PS1 sync
   present and adaptive frame delay (`Over20ms=0`, `avgFrameDelayUs=7.4–8.3 ms`) are validated on

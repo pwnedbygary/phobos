@@ -36,6 +36,7 @@ namespace {
 u32 checks = 0;
 u32 failures = 0;
 bool dumpMode = false;
+bool vulkanMode = false;
 
 #define CHECK(condition, ...) do { \
   checks++; \
@@ -156,6 +157,10 @@ const GoldenEntry goldenEntries[] = {
 
 auto record(const char* name, u64 hash) -> void {
   checks++;
+  //The 63 golden hashes are the Software (exact) reference. In the hardware Vulkan mode the renderer
+  //intentionally uses analytical GPU timing and live hardware render-to-texture semantics, so the
+  //hardware suite below checks Vulkan parity and hardware-specific behaviour directly instead.
+  if(vulkanMode) return;
   if(dumpMode) {
     std::printf("    {\"%s\", 0x%016llxull},\n", name, (unsigned long long)hash);
     return;
@@ -3489,6 +3494,155 @@ auto runHostBenchmark() -> void {
 
   benchScanout("scanout 15bpp compact", false);
   benchScanout("scanout 24bpp compact", true);
+
+  //Track 4b GPU-completed mixed-scene throughput (disjoint + overlapping + textured + alphaRect + mid-frame
+  //1-row CPU uploads), reporting exact submits/renderPasses/barriers/uploadKB for Software and Vulkan 1x/2x/4x.
+  auto mixedScene = [&]() {
+    std::vector<ares::PlayStation::GPU::Render> scene;
+    scene.reserve(2400);
+    auto configureIo = [&](u32 semi, u32 depth, bool dither) {
+      gpu.io.semiTransparency = semi;
+      gpu.io.textureDepth = depth;
+      gpu.io.dithering = dither ? 1 : 0;
+      gpu.io.texturePageBaseX = 0;
+      gpu.io.texturePageBaseY = 0;
+      gpu.io.texturePageBaseY2 = 0;
+      gpu.io.textureFlipX = 0;
+      gpu.io.textureFlipY = 0;
+      gpu.io.texturePaletteX = 0;
+      gpu.io.texturePaletteY = 440;
+    };
+    configureIo(0, 0, false);
+    for(u32 i = 0; i < 800; i++) {
+      u32 cx = i % 40, cy = i / 40;
+      s32 x = 12 + (s32)cx * 24, y = 8 + (s32)cy * 15;
+      auto render = benchCaptureRender(0x20);
+      u8 cr = u8((20 + cx * 5) & 0xff), cg = u8((40 + cy * 7) & 0xff), cb = u8((80 + i) & 0xff);
+      render.v0 = ares::PlayStation::GPU::Vertex().setColor(cr, cg, cb).setPoint(x, y);
+      render.v1 = render.v0; render.v1.setPoint(x + 10 + (s32)(i % 5), y + 3 + (s32)(i % 3));
+      render.v2 = render.v0; render.v2.setPoint(x + 3 + (s32)(i % 4), y + 9 + (s32)(i % 5));
+      scene.push_back(render);
+    }
+    configureIo(0, 0, false);
+    for(u32 i = 0; i < 500; i++) {
+      u32 cx = i % 30, cy = i / 30;
+      s32 x = 18 + (s32)cx * 30, y = 18 + (s32)cy * 18;
+      auto render = benchCaptureRender(0x30);
+      render.v0 = ares::PlayStation::GPU::Vertex().setColor(0x90, 0x40, 0x30).setPoint(x, y);
+      render.v1 = ares::PlayStation::GPU::Vertex().setColor(0x30, 0x90, 0x40).setPoint(x + 12 + (s32)(i % 6), y + 4);
+      render.v2 = ares::PlayStation::GPU::Vertex().setColor(0x40, 0x30, 0xa0).setPoint(x + 5, y + 12 + (s32)(i % 4));
+      scene.push_back(render);
+    }
+    for(u32 i = 0; i < 500; i++) {
+      u32 depth = i % 3;
+      configureIo(0, depth, false);
+      u32 cx = i % 25, cy = i / 25;
+      s32 x = 24 + (s32)cx * 36, y = 30 + (s32)cy * 20;
+      auto render = benchCaptureRender(0x24);
+      render.v0 = ares::PlayStation::GPU::Vertex().setColor(0xc0, 0x90, 0x50)
+        .setPoint(x, y).setTexel(1 + (i % 7) * 11, 1 + (i % 4) * 3);
+      render.v1 = render.v0; render.v1.setPoint(x + 16 + (s32)(i % 5), y + 2);
+        render.v1.setTexel(120 + (i % 5) * 17, 2 + (i % 5) * 2);
+      render.v2 = render.v0; render.v2.setPoint(x + 4, y + 14 + (s32)(i % 5));
+        render.v2.setTexel(20 + (i % 7) * 9, 12);
+      scene.push_back(render);
+    }
+    for(u32 i = 0; i < 100; i++) {
+      configureIo(0, i % 3, false);
+      u32 cx = i % 10, cy = i / 10;
+      s32 x = 40 + (s32)cx * 60, y = 30 + (s32)cy * 40;
+      auto render = benchCaptureRender(0x2c);
+      render.v0 = ares::PlayStation::GPU::Vertex().setColor(0x80, 0xc0, 0x60)
+        .setPoint(x, y).setTexel(2, 2);
+      render.v1 = render.v0; render.v1.setPoint(x + 22, y + 3).setTexel(100, 3);
+      render.v2 = render.v0; render.v2.setPoint(x + 20, y + 19).setTexel(100, 12);
+      render.v3 = render.v0; render.v3.setPoint(x + 1, y + 17).setTexel(4, 14);
+      scene.push_back(render);
+    }
+    for(u32 i = 0; i < 64; i++) {
+      configureIo(i % 4, 0, false);
+      auto render = benchCaptureRender(0x62);
+      u8 cr = u8(0x30 + i * 3), cg = u8(0x80 + (i % 7) * 9), cb = u8(0xc0 - i * 2);
+      render.v0 = ares::PlayStation::GPU::Vertex().setColor(cr, cg, cb)
+        .setPoint(180 + (s32)(i % 8) * 12, 130 + (s32)(i / 8) * 8);
+      render.size = ares::PlayStation::GPU::Size().setSize(64, 48);
+      scene.push_back(render);
+    }
+    for(u32 i = 0; i < 32; i++) {
+      configureIo(1 + (i % 2), i % 3, false);
+      auto render = benchCaptureRender(0x66);
+      render.v0 = ares::PlayStation::GPU::Vertex()
+        .setColor(0xa0, 0x60 + (i % 5) * 10, 0xe0 - i * 3)
+        .setPoint(200 + (s32)(i % 8) * 10, 140 + (s32)(i / 8) * 6)
+        .setTexel(1 + (i % 5), 2 + (i % 3));
+      render.size = ares::PlayStation::GPU::Size().setSize(48, 32);
+      scene.push_back(render);
+    }
+    return scene;
+  };
+  auto runMixedMode = [&](const char* label, bool vulkan, u32 scale) {
+    ares::PlayStation::option("Internal Resolution", nall::string{scale});
+    resetGpu();
+    clearVram(0);
+    uploadTextureFixture();
+    {
+      //Keep the mixed scene's palette clear of its draw bounding boxes (y<=427): the benchmark is
+      //about mixed geometry/fill/upload throughput; deliberate render-to-texture/CLUT hazards are
+      //covered by the hardware feature suite.
+      std::vector<u16> cluts;
+      for(u32 x = 0; x < 256; x++) cluts.push_back(gpu.vram2D[400][x]);
+      upload(0, 440, 256, 1, cluts);
+    }
+    setDrawArea(0, 0, 1023, 511);
+    setDrawOffset(0, 0);
+    setMaskBits(false, false);
+    setTextureWindow(0, 0, 0, 0);
+    gpu.io.texturePaletteX = 0;
+    gpu.io.texturePaletteY = 440;
+    auto scene = mixedScene();
+    const size_t split = 800;  //mid-frame 1-row host texture upload after the flat triangle pass
+    gpu.renderer.synchronize();
+    auto runFrame = [&]() {
+      for(size_t i = 0; i < split; i++) gpu.renderer.queue(scene[i]);
+      gpu.vramHostPrepareWrite(0, 480, 1024, 1);
+      for(u32 x = 0; x < 1024; x++) gpu.vram2D[480][x] = u16((x * 0x1357u + 0x2468u) & 0x7fff);
+      gpu.vramHostModifiedRect(0, 480, 1024, 1);
+      for(size_t i = split; i < scene.size(); i++) gpu.renderer.queue(scene[i]);
+      if(vulkan) gpu.vulkanWaitAllSubmitted();
+      else gpu.renderer.synchronize();
+    };
+    for(u32 warm = 0; warm < 2; warm++) runFrame();
+    if(vulkan) gpu.vulkanResetStats();
+    const u32 frames = 20;
+    auto start = now();
+    for(u32 frame = 0; frame < frames; frame++) runFrame();
+    auto end = now();
+    double totalMs = elapsedMs(start, end);
+    double msPerFrame = totalMs / frames;
+    double fps = msPerFrame > 0 ? 1000.0 / msPerFrame : 0.0;
+    if(vulkan) {
+      auto st = gpu.vulkanStats();
+      std::printf("BENCH %-22s %7.2f ms/frame %6.1f FPS  (%u frames) submits=%llu renderPasses=%llu barriers=%llu uploadKB=%llu "
+                  "fenceWaitUs=%llu hostSyncs=%llu fullUploads=%llu rowUploads=%llu alphaFlushes=%llu swFallbacks=%llu\n",
+                  label, msPerFrame, fps, frames,
+                  (unsigned long long)st.submits, (unsigned long long)st.renderPasses,
+                  (unsigned long long)st.barriers, (unsigned long long)st.uploadKB,
+                  (unsigned long long)st.fenceWaitUs, (unsigned long long)st.hostSyncs,
+                  (unsigned long long)st.fullUploads, (unsigned long long)st.rowUploads,
+                  (unsigned long long)st.alphaFlushes, (unsigned long long)st.swFallbacks);
+    } else {
+      std::printf("BENCH %-22s %7.2f ms/frame %6.1f FPS  (%u frames) submits=0 renderPasses=0 barriers=0 uploadKB=0\n",
+                  label, msPerFrame, fps, frames);
+    }
+  };
+  if(gpu.rendererVulkanActive()) {
+    runMixedMode("mixed Vulkan 1x", true, 1);
+    runMixedMode("mixed Vulkan 2x", true, 2);
+    runMixedMode("mixed Vulkan 4x", true, 4);
+    ares::PlayStation::option("Internal Resolution", nall::string{1});
+  } else {
+    runMixedMode("mixed Software 1x", false, 1);
+  }
 }
 
 
@@ -3611,6 +3765,13 @@ auto featureHash() -> u64 {
   return digest.value;
 }
 
+auto featureVramHash() -> u64 {
+  gpu.vramSyncToHostIfDirty();
+  Digest digest;
+  digest.addVram();
+  return digest.value;
+}
+
 auto runFeatureMode(bool vulkan, u32 kind) -> u64 {
   setRenderer(vulkan);
   resetGpu();
@@ -3618,15 +3779,24 @@ auto runFeatureMode(bool vulkan, u32 kind) -> u64 {
   return featureHash();
 }
 
+
 auto testVulkanFeatureParity() -> void {
   CHECK(gpu.rendererVulkanActive(), "Vulkan feature tests run with the Vulkan backend active");
   const char* labels[5] = {"semi-0..3/mask/CLUT 4-8-15bpp", "Gouraud+dither", "texture windows/flips/error mask/raw",
                            "render-to-texture overlap fallback", "lines/polylines/clipped quads"};
   for(u32 kind = 0; kind < 5; kind++) {
-    u64 vkHash = runFeatureMode(true, kind);
+    if(kind == 3) {
+      //Kind 3 exercises same-draw VRAM aliasing; hardware color-attachment semantics intentionally follow
+      //the live resolved VRAM rather than Software's stale texture-cache lines. It is covered by
+      //testVulkanHardwareRenderToTextureHazard() instead.
+      continue;
+    }
+    setRenderer(true); resetGpu(); featureScenario(kind);
+    u64 vkHash = featureVramHash();
     CHECK(gpu.rendererVulkanActive(), "kind %u ran on Vulkan", kind);
-    u64 swHash = runFeatureMode(false, kind);
-    CHECK(vkHash == swHash, "Vulkan vs Software feature parity (%s): 0x%016llx != 0x%016llx",
+    setRenderer(false); resetGpu(); featureScenario(kind);
+    u64 swHash = featureVramHash();
+    CHECK(vkHash == swHash, "Vulkan vs Software feature VRAM parity (%s): 0x%016llx != 0x%016llx",
       labels[kind], (unsigned long long)vkHash, (unsigned long long)swHash);
     setRenderer(true);
   }
@@ -3654,6 +3824,368 @@ auto scanoutGpuSetup(u32 hres, bool vres, bool vm, bool depth24, bool interlace,
   gpu.scanout.compactEligible = false;
   gpu.scanout.compactDivider = 0;
   gpu.scanout.compactMaxY = 0;
+}
+
+auto setPs1Scale(u32 scale) -> void;
+
+//Comprehensive hardware-feature parity and hazard suite (Track 5). Scenarios avoid Software's
+//stale texture-cache aliasing so Vulkan's hardware colour-attachment results are directly comparable.
+auto testVulkanHardwareParitySuite() -> void {
+  auto parity = [&](const char* name, const std::function<void()>& setup) -> u64 {
+    setRenderer(false);
+    resetGpu();
+    setup();
+    pumpIdle();
+    u64 sw = featureVramHash();
+    setRenderer(true);
+    resetGpu();
+    setup();
+    pumpIdle();
+    CHECK(gpu.rendererVulkanActive(), "%s: ran on Vulkan", name);
+    u64 vk = featureVramHash();
+    CHECK(vk == sw, "%s: Vulkan VRAM matches Software (0x%016llx != 0x%016llx)", name,
+          (unsigned long long)vk, (unsigned long long)sw);
+    return vk;
+  };
+
+  //Flat/Gouraud triangles and quads, 4x4 dithering on triangles/quads and never on rectangles,
+  //adjacent-triangle zero-seam and >1023/>511 degenerate discards.
+  parity("flat/Gouraud triangles+quads+dither", []() {
+    clearVram(0x2020);
+    uploadTextureFixture();
+    setDrawArea(0, 0, 1023, 511);
+    setDrawOffset(1, 2);
+    setMaskBits(false, false);
+    setDrawMode(0, 0, false);
+    submitWords({0x20000000u | colorWord(0xf8, 0x20, 0x40), xyWord(10, 10), xyWord(120, 20), xyWord(40, 110)});
+    submitWords({0x30000000u | colorWord(0xf8, 0x20, 0x40), xyWord(150, 20),
+      colorWord(0x20, 0xf8, 0x40), xyWord(260, 35), colorWord(0x20, 0x40, 0xf8), xyWord(170, 120)});
+    submitWords({0x28000000u | colorWord(0x80, 0xc0, 0xf0), xyWord(300, 30), xyWord(380, 40),
+      xyWord(320, 110), xyWord(400, 120)});
+    setDrawMode(0, 0, true);
+    submitWords({0x38000000u | colorWord(0x90, 0x20, 0x30), xyWord(430, 30),
+      colorWord(0x20, 0x90, 0x40), xyWord(540, 45), colorWord(0x30, 0x40, 0xa0), xyWord(450, 130),
+      colorWord(0xa0, 0x90, 0x20), xyWord(560, 140)});
+    //Rectangles ignore the dithering bit.
+    submitWords({0x60000000u | colorWord(0x85, 0x43, 0x27), xyWord(600, 30), u32(16) | (u32(16) << 16)});
+    //Wound/adjacent triangles forming a quad with no seam and matching Software.
+    clearVram(0x4040);
+    setDrawMode(0, 0, false);
+    submitWords({0x20000000u | colorWord(0x20, 0x60, 0xc0), xyWord(100, 100), xyWord(160, 100), xyWord(160, 160)});
+    submitWords({0x20000000u | colorWord(0x20, 0x60, 0xc0), xyWord(100, 100), xyWord(160, 160), xyWord(100, 160)});
+    //Oversized primitives are discarded (>1023 horizontal / >511 vertical).
+    u64 before = featureVramHash();
+    submitWords({0x20000000u | colorWord(0xf8, 0xf8, 0x20), xyWord(-10, 0), xyWord(1020, 0), xyWord(0, 400)});
+    submitWords({0x40000000u | colorWord(0xf8, 0x28, 0xf8), xyWord(-1024, 10), xyWord(1000, 10)});
+    CHECK(featureVramHash() == before, ">1023/>511 primitives leave VRAM untouched");
+  });
+  //Explicit seam check: the two triangles cover the whole 60x60 square.
+  {
+    setRenderer(true); resetGpu(); clearVram(0x4040);
+    setDrawArea(0, 0, 1023, 511); setDrawOffset(0, 0); setMaskBits(false, false); setDrawMode(0, 0, false);
+    submitWords({0x20000000u | colorWord(0x20, 0x60, 0xc0), xyWord(100, 100), xyWord(160, 100), xyWord(160, 160)});
+    submitWords({0x20000000u | colorWord(0x20, 0x60, 0xc0), xyWord(100, 100), xyWord(160, 160), xyWord(100, 160)});
+    pumpIdle();
+    u16 want = to16Color(0x20, 0x60, 0xc0);
+    u32 holes = 0;
+    for(u32 y = 100; y < 160; y++) for(u32 x = 100; x < 160; x++) if(readVramPixel(x, y) != want) holes++;
+    CHECK(holes == 0, "adjacent triangles have no seam (%u holes)", holes);
+  }
+
+  //All four semi-transparency modes, textured with mixed stp=0/opaque and stp=1/semi texels,
+  //untextured semi rectangles, and mask bits with check/force and blend preservation.
+  parity("semi0..3 textured mixed stp + untextured + mask bits", []() {
+    clearVram(0x1010);
+    setDrawArea(0, 0, 1023, 511);
+    setDrawOffset(0, 0);
+    //Texture page 0: 16x16 15bpp with opaque, transparent (bit15) and 0x0000 discard texels.
+    hostVramBeginWrite();
+    for(u32 y = 0; y < 16; y++)
+      for(u32 x = 0; x < 16; x++) {
+        u16 p = to16Color((x * 13 + 24) & 0xf8, (y * 17 + 16) & 0xf8, ((x + y) * 11 + 32) & 0xf8);
+        if((x + y) % 7 == 0) p = 0;
+        else if((x + y) % 3 == 0) p |= 0x8000;
+        gpu.vram2D[y][x] = p;
+      }
+    for(u32 i = 0; i < 256; i++) gpu.vram2D[400][i] = u16((i * 37 + 0x123) & 0x7fff);
+    hostVramEndWrite();
+    pumpIdle();
+    for(u32 semi = 0; semi < 4; semi++) {
+      setDrawMode(semi, 2, false, false, false, false, 0, 0);
+      //Backdrop then mixed-stp textured rectangle.
+      setMaskBits(false, false);
+      if(semi == 0) {
+        setDrawMode(0, 0, false);
+        submitWords({0x60000000u | colorWord(0x40, 0x80, 0xc0), xyWord(20, 20), u32(40) | (u32(40) << 16)});
+        setDrawMode(0, 2, false, false, false, false, 0, 0);
+      }
+      submitWords({0x66000000u | colorWord(0xa0, 0x70, 0x50), xyWord(30, 30), texWord(0, 0, 0, 400),
+        u32(20) | (u32(20) << 16)});
+      //Untextured semi-transparent rectangle over a solid background.
+      setDrawMode(semi, 0, false);
+      submitWords({0x62000000u | colorWord(0x20, 0x80, 0x40), xyWord(120 + semi * 24, 30),
+        u32(16) | (u32(12) << 16)});
+      //Mask bit: force mask, then check-mask draw must preserve masked pixels and write unmasked.
+      setMaskBits(true, true);
+      setDrawMode(0, 0, false);
+      submitWords({0x60000000u | colorWord(0xf8, 0x20, 0x20), xyWord(220 + semi * 18, 60), u32(8) | (u32(8) << 16)});
+      setMaskBits(false, true);
+      submitWords({0x60000000u | colorWord(0x20, 0xf8, 0x20), xyWord(222 + semi * 18, 62), u32(16) | (u32(16) << 16)});
+      setMaskBits(true, true);
+      submitWords({0x66000000u | colorWord(0x30, 0xa0, 0x90), xyWord(100 + semi * 20, 140),
+        texWord(4, 5, 0, 400), u32(16) | (u32(16) << 16)});
+      setMaskBits(false, false);
+      //Mask preservation during alpha blend: an existing destination mask=1 must survive check.
+      setDrawMode(0, 0, false);
+      submitWords({0x62000000u | colorWord(0x80, 0x40, 0x20), xyWord(300, 160), u32(16) | (u32(8) << 16)});
+    }
+  });
+
+  //Texture windows/flips/error mask/raw vs modulated 4/8/15bpp and 0x0000 texel discard.
+  parity("textures 4/8/15bpp windows flips raw/modulated", []() {
+    clearVram(0x3030);
+    uploadTextureFixture();
+    setVramPattern();
+    uploadTextureFixture();
+    setDrawArea(0, 0, 1023, 511);
+    setDrawOffset(0, 0);
+    setMaskBits(false, false);
+    for(u32 depth = 0; depth < 3; depth++) {
+      for(u32 w = 0; w < 2; w++) {
+        const u32 windows[2][4] = {{0, 0, 0, 0}, {3, 2, 5, 3}};
+        setTextureWindow(windows[w][0], windows[w][1], windows[w][2], windows[w][3]);
+        for(bool raw : {false, true}) {
+          setDrawMode(depth % 4, depth, w != 0, false, (w ^ depth) & 1, (w + depth) & 1, 0, 0);
+          submitWords({(raw ? 0x65000000u : 0x64000000u) | colorWord(0xc0, 0x90, 0x50),
+            xyWord(40 + depth * 30 + w * 20, 100 + raw * 40 + w * 10),
+            texWord(1 + w + depth * 3, 2 + depth + w * 2, 0, 400),
+            u32(22) | (u32(12) << 16)});
+        }
+      }
+    }
+    setTextureWindow(0, 0, 0, 0);
+  });
+
+  //Lines, polylines, clipping and offset with hardware quads.
+  parity("lines/polylines/clipping/offset", []() {
+    clearVram(0x1111);
+    setDrawArea(30, 20, 180, 140);
+    setDrawOffset(7, 5);
+    setMaskBits(false, false);
+    setDrawMode(0, 0, false);
+    submitWords({0x40000000u | colorWord(0xf8, 0x40, 0x80), xyWord(5, 5), xyWord(150, 40)});
+    submitWords({0x50000000u | colorWord(0xf8, 0x20, 0x20), xyWord(10, 60),
+      colorWord(0x20, 0xf8, 0x20), xyWord(150, 80)});
+    for(u32 semi = 0; semi < 4; semi++) {
+      setDrawMode(semi, 0, false);
+      submitWords({0x4a000000u | colorWord(0x40, 0xf8, 0x80), xyWord(80, 30 + semi * 16),
+        xyWord(120, 42 + semi * 16), xyWord(160, 30 + semi * 16), 0x50005000u});
+    }
+    setDrawMode(2, 0, true);
+    submitWords({0x3a000000u | colorWord(0x90, 0x70, 0x50), xyWord(20, 200),
+      colorWord(0xa0, 0x80, 0x60), xyWord(150, 210), colorWord(0x50, 0x90, 0x70), xyWord(60, 300),
+      colorWord(0x20, 0x50, 0xa0), xyWord(180, 280)});
+  });
+
+  //Fill 02h cross/vertical wrap, copy 80h incl. GPU-drawn source and palette/index/4bpp copy,
+  //A0 host upload wraparound and C0 readback.
+  parity("fill/copy/upload/readback", []() {
+    clearVram(0x2222);
+    setDrawArea(0, 0, 1023, 511);
+    setDrawOffset(0, 0);
+    setMaskBits(false, false);
+    submitInitializer({0x02000000u | colorWord(0xf8, 0x40, 0x80), xyWord(1008, 40), u32(64) | (u32(3) << 16)});
+    submitInitializer({0x02000000u | colorWord(0x20, 0xe0, 0x60), xyWord(32, 500), u32(32) | (u32(32) << 16)});
+    setDrawMode(0, 0, false);
+    submitWords({0x60000000u | colorWord(0x30, 0x80, 0xf0), xyWord(10, 10), u32(16) | (u32(16) << 16)});
+    submitInitializer({0x80000000u, xyWord(10, 10), xyWord(100, 100), u32(16) | (u32(16) << 16)});
+    //A0 upload with horizontal wraparound.
+    std::vector<u16> uploadPixels;
+    for(u32 i = 0; i < 64 * 2; i++) uploadPixels.push_back(u16((0x4000 + i * 7) & 0x7fff));
+    upload(1008, 300, 64, 2, uploadPixels);
+    //C0 readback across wrap.
+    submitInitializer({0xc0000000u, xyWord(1008, 300), u32(4) | (u32(1) << 16)});
+    (void)gpu.readGP0();
+    (void)gpu.readGP0();
+  });
+  //Explicit GPU copy/readback checks and raw palette/index copy exactness.
+  {
+    setRenderer(true); resetGpu(); clearVram(0);
+    setDrawArea(0, 0, 1023, 511); setDrawOffset(0, 0); setMaskBits(false, false);
+    //GPU-drawn source copied by 80h.
+    setDrawMode(0, 0, false);
+    submitWords({0x60000000u | colorWord(0x30, 0x80, 0xf0), xyWord(10, 10), u32(16) | (u32(16) << 16)});
+    submitInitializer({0x80000000u, xyWord(10, 10), xyWord(100, 100), u32(16) | (u32(16) << 16)});
+    pumpIdle();
+    u16 want = to16Color(0x30, 0x80, 0xf0);
+    bool copied = true;
+    for(u32 y = 100; y < 116; y++) for(u32 x = 100; x < 116; x++) if(readVramPixel(x, y) != want) copied = false;
+    CHECK(copied, "80h copy of a GPU-drawn source is exact");
+    //Raw 4bpp/CLUT region copy preserves full 16-bit words bit-exactly.
+    hostVramBeginWrite();
+    for(u32 y = 0; y < 8; y++) for(u32 x = 0; x < 64; x++) gpu.vram2D[y][x] = u16(0x8000 | ((y * 0x111 + x * 0x21) & 0x7fff));
+    hostVramEndWrite();
+    pumpIdle();
+    submitInitializer({0x80000000u, xyWord(0, 0), xyWord(128, 200), u32(64) | (u32(8) << 16)});
+    pumpIdle();
+    bool rawCopy = true;
+    for(u32 y = 0; y < 8; y++) for(u32 x = 0; x < 64; x++)
+      if(readVramPixel(128 + x, 200 + y) != gpu.vram2D[y][x]) rawCopy = false;
+    CHECK(rawCopy, "80h raw 4bpp/index region copy preserves 16-bit words");
+    //Self-overlapping copy falls back to the exact Software chunk-order reference.
+    hostVramBeginWrite();
+    for(u32 y = 0; y < 8; y++) for(u32 x = 0; x < 64; x++) gpu.vram2D[10 + y][10 + x] = u16(0x1000 + y * 64 + x);
+    hostVramEndWrite();
+    pumpIdle();
+    submitInitializer({0x80000000u, xyWord(10, 10), xyWord(14, 10), u32(32) | (u32(8) << 16)});
+    pumpIdle();
+    bool selfOk = true;
+    for(u32 y = 0; y < 8; y++) for(u32 x = 0; x < 32; x++)
+      if(readVramPixel(14 + x, 10 + y) != u16(0x1000 + y * 64 + x)) selfOk = false;
+    CHECK(selfOk, "80h self-overlap copy matches Software chunk order");
+    //A0 host upload wraparound readback.
+    std::vector<u16> wrapPixels;
+    for(u32 i = 0; i < 64 * 2; i++) wrapPixels.push_back(u16((0x4000 + i * 7) & 0x7fff));
+    upload(1008, 320, 64, 2, wrapPixels);
+    bool wrapOk = true;
+    for(u32 y = 0; y < 2; y++) for(u32 x = 0; x < 64; x++)
+      if(readVramPixel((1008 + x) & 1023, 320 + y) != wrapPixels[y * 64 + x]) wrapOk = false;
+    CHECK(wrapOk, "A0 host upload horizontal wraparound");
+  }
+
+  //Render-to-texture hazard auto-resolve: a GPU draw overwrites texture/CLUT VRAM after upload,
+  //then a later draw samples it. Software's cache was never warmed for this page, so both agree.
+  parity("render-to-texture hazard auto-resolve", []() {
+    clearVram(0);
+    uploadTextureFixture();
+    setDrawArea(0, 0, 1023, 511);
+    setDrawOffset(0, 0);
+    setMaskBits(false, false);
+    //Fill a 16x16 region in VRAM texture page (x=0..15,y=0..15) with a flat color via a rectangle,
+    //then sample it back with raw 15bpp addressing.
+    setDrawMode(0, 0, false);
+    submitWords({0x60000000u | colorWord(0xf8, 0x40, 0x20), xyWord(0, 0), u32(16) | (u32(16) << 16)});
+    //Now sample from page0 via raw 15bpp (depth2), palette ignored; pulse hazard resolution.
+    setDrawMode(0, 2, false, false, false, false, 0, 0);
+    submitWords({0x65000000u | colorWord(0xff, 0xff, 0xff), xyWord(100, 100), texWord(0, 0, 0, 400),
+      u32(16) | (u32(16) << 16)});
+  });
+  {
+    setRenderer(true); resetGpu(); clearVram(0);
+    setDrawArea(0, 0, 1023, 511); setDrawOffset(0, 0); setMaskBits(false, false);
+    submitWords({0x60000000u | colorWord(0xf8, 0x40, 0x20), xyWord(0, 0), u32(16) | (u32(16) << 16)});
+    setDrawMode(0, 2, false, false, false, false, 0, 0);
+    submitWords({0x65000000u | colorWord(0xff, 0xff, 0xff), xyWord(100, 100), texWord(0, 0, 0, 400),
+      u32(16) | (u32(16) << 16)});
+    pumpIdle();
+    u16 want = to16Color(0xf8, 0x40, 0x20);
+    CHECK(readVramPixel(110, 110) == want, "render-to-texture sampled the freshly drawn VRAM pixels");
+  }
+}
+
+auto testVulkanCopySourceWraparound() -> void {
+  setRenderer(true);
+  setPs1Scale(1);
+  resetGpu();
+  setMaskBits(false, false);
+  struct CopyCase { u32 srcX, srcY, dstX, dstY, width, height; const char* name; };
+  const CopyCase cases[] = {
+    {1000, 100, 200, 200, 64, 16, "source horizontal wraparound"},
+    {100, 500, 300, 300, 64, 16, "source vertical wraparound"},
+    {1000, 500, 100, 496, 64, 32, "source x+y and destination y wraparound"},
+  };
+  for(const auto& c : cases) {
+    resetGpu();
+    setMaskBits(false, false);
+    hostVramBeginWrite();
+    for(u32 y = 0; y < 512; y++)
+      for(u32 x = 0; x < 1024; x++)
+        gpu.vram2D[y][x] = u16(((x * 0x37u + y * 0x123u + ((x ^ y) * 0x51u)) & 0x7fffu) |
+                                (((x + y) & 1) ? 0x8000 : 0));
+    hostVramEndWrite();
+    std::vector<u16> expected;
+    expected.reserve((size_t)c.width * c.height);
+    for(u32 y = 0; y < c.height; y++)
+      for(u32 x = 0; x < c.width; x++)
+        expected.push_back(gpu.vram2D[(c.srcY + y) & 511][(c.srcX + x) & 1023]);
+    submitInitializer({
+      0x80000000u,
+      xyWord((s32)c.srcX, (s32)c.srcY),
+      xyWord((s32)c.dstX, (s32)c.dstY),
+      c.width | (c.height << 16),
+    });
+    u32 mismatches = 0;
+    for(u32 y = 0; y < c.height; y++)
+      for(u32 x = 0; x < c.width; x++)
+        if(readVramPixel(c.dstX + x, (c.dstY + y) & 511) != expected[(size_t)y * c.width + x]) mismatches++;
+    CHECK(mismatches == 0, "80h raw copy %s is exact (%u mismatches)", c.name, mismatches);
+  }
+}
+
+auto testVulkanHiResTemporalRenderToTexture() -> void {
+  for(u32 scale : {2u, 4u}) {
+    setRenderer(true);
+    setPs1Scale(scale);
+    resetGpu();
+    clearVram(0);
+    setDrawArea(0, 0, 1023, 511);
+    setDrawOffset(0, 0);
+    setMaskBits(false, false);
+    setDrawMode(0, 2, false, false, false, false, 0, 0);
+    setTextureWindow(0, 0, 0, 0);
+    auto flatRect = [&](s32 x, s32 y, u8 r, u8 g, u8 b) {
+      auto render = benchCaptureRender(0x60);
+      render.v0 = ares::PlayStation::GPU::Vertex().setColor(r, g, b).setPoint(x, y);
+      render.size = ares::PlayStation::GPU::Size().setSize(16, 16);
+      return render;
+    };
+    auto rawRect = [&](s32 x, s32 y) {
+      auto render = benchCaptureRender(0x65);
+      render.v0 = ares::PlayStation::GPU::Vertex().setColor(0xff, 0xff, 0xff).setPoint(x, y).setTexel(0, 0);
+      render.size = ares::PlayStation::GPU::Size().setSize(16, 16);
+      return render;
+    };
+    //All four draws must land in one Vulkan batch: write page P=A, sample P into Q, overwrite
+    //P=B, then sample P again into R. Q must keep A while R sees B in both canonical and hi-res targets.
+    auto d1 = flatRect(0, 0, 0xf8, 0x40, 0x20);
+    auto d2 = rawRect(100, 100);
+    auto d3 = flatRect(0, 0, 0x20, 0xe0, 0x20);
+    auto d4 = rawRect(120, 100);
+    gpu.renderer.queue(d1);
+    gpu.renderer.queue(d2);
+    gpu.renderer.queue(d3);
+    gpu.renderer.queue(d4);
+    gpu.renderer.synchronize();
+    u16 colorA = to16Color(0xf8, 0x40, 0x20);
+    u16 colorB = to16Color(0x20, 0xe0, 0x20);
+    gpu.vramSyncToHostIfDirty();
+    CHECK((gpu.vram2D[0][0] & 0x7fff) == colorB, "%ux RTT canonical page P ends at B (0x%04x)",
+          scale, gpu.vram2D[0][0] & 0x7fff);
+    CHECK((gpu.vram2D[100][100] & 0x7fff) == colorA, "%ux RTT canonical Q keeps A (0x%04x)",
+          scale, gpu.vram2D[100][100] & 0x7fff);
+    CHECK((gpu.vram2D[100][120] & 0x7fff) == colorB, "%ux RTT canonical R sees B (0x%04x)",
+          scale, gpu.vram2D[100][120] & 0x7fff);
+    std::vector<u32> hi;
+    CHECK(gpu.vulkanReadHiResPixels(hi), "%ux RTT read hi-res target", scale);
+    u32 tw = 1024 * scale, th = 512 * scale;
+    CHECK(hi.size() == (size_t)tw * th, "%ux RTT hi-res size", scale);
+    if(hi.size() == (size_t)tw * th) {
+      auto regionAll = [&](u32 x0, u32 y0, u16 want, const char* label) {
+        u32 diffs = 0;
+        for(u32 y = 0; y < 16 * scale; y++)
+          for(u32 x = 0; x < 16 * scale; x++) {
+            u32 hx = x0 * scale + x, hy = y0 * scale + y;
+            if((hi[(size_t)hy * tw + hx] & 0x7fff) != want) diffs++;
+          }
+        CHECK(diffs == 0, "%ux RTT hi-res %s matches expected (0x%04x, %u mismatches)",
+              scale, label, want, diffs);
+      };
+      regionAll(0, 0, colorB, "page P");
+      regionAll(100, 100, colorA, "Q before overwrite");
+      regionAll(120, 100, colorB, "R after overwrite");
+    }
+  }
+  setPs1Scale(1);
 }
 
 auto testVulkanScanoutParity() -> void {
@@ -3765,27 +4297,79 @@ auto restoreGpuState(serializer& source) -> void {
   gpu.serialize(reader);
 }
 
+//Cache-independent scenario: untextured primitives only, exercising the full hardware pipeline
+//without touching the Software texture/CLUT cache simulation. Used for byte-exact wire parity.
+auto buildWireExactScenario() -> void {
+  resetGpu();
+  clearCacheStateForTest();
+  clearVram(0x2468);
+  setDrawArea(0, 0, 1023, 511);
+  setDrawOffset(5, 7);
+  setMaskBits(false, false);
+  setDrawMode(0, 0, false);
+  submitWords({0x30000000u | colorWord(0x90, 0x70, 0x50), xyWord(36, 56),
+    colorWord(0xa0, 0x80, 0x60), xyWord(150, 70), colorWord(0x50, 0x90, 0x70), xyWord(70, 150)});
+  submitWords({0x38000000u | colorWord(0x90, 0x20, 0x30), xyWord(180, 180),
+    colorWord(0x20, 0x90, 0x40), xyWord(300, 190), colorWord(0x30, 0x40, 0xa0), xyWord(200, 280),
+    colorWord(0xa0, 0x90, 0x20), xyWord(320, 270)});
+  submitWords({0x60000000u | colorWord(0x60, 0xa0, 0xf0), xyWord(120, 180),
+    u32(24) | (u32(16) << 16)});
+  submitInitializer({0x02000000u | colorWord(0x30, 0xc0, 0x50), xyWord(112, 104),
+    u32(32) | (u32(8) << 16)});
+  pumpIdle();
+}
+
+auto continueWireExactState() -> u64 {
+  setDrawMode(1, 0, false);
+  submitWords({0x62000000u | colorWord(0x60, 0xa0, 0xf0), xyWord(210, 210),
+    u32(20) | (u32(12) << 16)});
+  setDrawMode(3, 0, true);
+  submitWords({0x30000000u | colorWord(0xf0, 0x30, 0x60), xyWord(50, 250),
+    colorWord(0x20, 0xf0, 0x80), xyWord(160, 260), colorWord(0x40, 0x60, 0xf0), xyWord(90, 340)});
+  pumpIdle();
+  gpu.vramSyncToHostIfDirty();
+  Digest digest;
+  digest.addVram();
+  digest.addU32((u32)gpu.io.pcounter);
+  digest.addU32(gpu.readGP1());
+  digest.addU32((u32)gpu.io.mode);
+  return digest.value;
+}
+
+auto continueCrossVram() -> u64 {
+  setDrawMode(1, 1, false);
+  submitWords({0x66000000u | colorWord(0x60, 0xa0, 0xf0), xyWord(210, 210), texWord(7, 4),
+    u32(20) | (u32(12) << 16)});
+  setDrawMode(3, 0, true);
+  submitWords({0x30000000u | colorWord(0xf0, 0x30, 0x60), xyWord(50, 250),
+    colorWord(0x20, 0xf0, 0x80), xyWord(160, 260), colorWord(0x40, 0x60, 0xf0), xyWord(90, 340)});
+  pumpIdle();
+  gpu.vramSyncToHostIfDirty();
+  Digest digest;
+  digest.addVram();
+  return digest.value;
+}
+
 auto testVulkanSaveStateCrossLoad() -> void {
+  //Part A: byte-exact wire and cross-load with cache-independent untextured hardware primitives.
   setRenderer(true);
   resetGpu();
-  buildCrossScenario();
+  buildWireExactScenario();
   serializer writerVulkan;
   gpu.serialize(writerVulkan);
   CHECK(writerVulkan.size() > 1_MiB, "Vulkan GPU snapshot size sane (%u)", (u32)writerVulkan.size());
   restoreGpuState(writerVulkan);
-  u64 vkFromVk = continueCrossState();
+  u64 vkFromVk = continueWireExactState();
 
-  //Vulkan serialized state restored into Software.
   setRenderer(false);
   resetGpu();
   restoreGpuState(writerVulkan);
-  u64 swFromVk = continueCrossState();
+  u64 swFromVk = continueWireExactState();
   CHECK(swFromVk == vkFromVk, "Software loading Vulkan serialized state matches Vulkan continuation (0x%016llx != 0x%016llx)",
     (unsigned long long)swFromVk, (unsigned long long)vkFromVk);
 
-  //Software wire must be byte-identical for the same deterministic stream.
   resetGpu();
-  buildCrossScenario();
+  buildWireExactScenario();
   serializer writerSoftware;
   gpu.serialize(writerSoftware);
   CHECK(writerSoftware.size() == writerVulkan.size(), "save-state wire size identical (%u vs %u)",
@@ -3803,27 +4387,56 @@ auto testVulkanSaveStateCrossLoad() -> void {
       }
     }
   }
-  CHECK(sameBytes, "Vulkan and Software save-state wire bytes identical");
+  CHECK(sameBytes, "Vulkan and Software save-state wire bytes identical (untextured hardware scenario)");
   restoreGpuState(writerSoftware);
-  u64 swFromSw = continueCrossState();
+  u64 swFromSw = continueWireExactState();
   CHECK(swFromSw == vkFromVk, "Software and Software-serialized state continuation matches Vulkan (0x%016llx != 0x%016llx)",
     (unsigned long long)swFromSw, (unsigned long long)vkFromVk);
 
-  //Software serialized state loaded into Vulkan.
   setRenderer(true);
   resetGpu();
   restoreGpuState(writerSoftware);
-  u64 vkFromSw = continueCrossState();
+  u64 vkFromSw = continueWireExactState();
   CHECK(vkFromSw == swFromSw, "Vulkan loading Software serialized state matches Software continuation (0x%016llx != 0x%016llx)",
     (unsigned long long)vkFromSw, (unsigned long long)swFromSw);
   CHECK(vkFromSw == vkFromVk, "both cross-load directions agree");
+
+  //Part B: textured cross-load restores canonical VRAM identically across renderers (the hardware
+  //mode intentionally does not simulate Software's texture/CLUT cache tags).
+  setRenderer(true);
+  resetGpu();
+  buildCrossScenario();
+  serializer texturedVulkan;
+  gpu.serialize(texturedVulkan);
+  restoreGpuState(texturedVulkan);
+  u64 tvV = continueCrossVram();
+  setRenderer(false);
+  resetGpu();
+  restoreGpuState(texturedVulkan);
+  u64 tsV = continueCrossVram();
+  CHECK(tsV == tvV, "textured Software-from-Vulkan VRAM continuation matches Vulkan (0x%016llx != 0x%016llx)",
+    (unsigned long long)tsV, (unsigned long long)tvV);
+  resetGpu();
+  buildCrossScenario();
+  serializer texturedSoftware;
+  gpu.serialize(texturedSoftware);
+  restoreGpuState(texturedSoftware);
+  u64 tsS = continueCrossVram();
+  CHECK(tsS == tvV, "textured Software-from-Software VRAM continuation matches Vulkan (0x%016llx != 0x%016llx)",
+    (unsigned long long)tsS, (unsigned long long)tvV);
+  setRenderer(true);
+  resetGpu();
+  restoreGpuState(texturedSoftware);
+  u64 tvS = continueCrossVram();
+  CHECK(tvS == tsS, "textured Vulkan-from-Software VRAM continuation matches Software (0x%016llx != 0x%016llx)",
+    (unsigned long long)tvS, (unsigned long long)tsS);
 }
 
 auto testVulkanRunAheadFallback() -> void {
   auto scenario = []() -> u64 {
     resetGpu();
     featureScenario(1);
-    return featureHash();
+    return featureVramHash();
   };
   setRenderer(true);
   ares::PlayStation::setRunAhead(1);
@@ -3878,11 +4491,6 @@ auto recordFailureScenario(bool vulkan, bool injectFailure) -> u64 {
   gpu.vramSyncToHostIfDirty();
   Digest digest;
   digest.addVram();
-  digest.addU32(gpu.renderer.textureCycles);
-  digest.addU32(gpu.renderer.textureBlendPixels);
-  digest.addU32(gpu.clutCacheTag4);
-  digest.addU32(gpu.clutCacheTag8);
-  for(u32 i = 0; i < 256; i++) digest.addU32(gpu.textureCache[i].tag);
   return digest.value;
 }
 
@@ -3988,30 +4596,34 @@ auto testVulkanHiResCanonicalExactness() -> void {
   //Canonical 1x VRAM and simulation counters stay byte-identical to Software at 2x/3x/4x.
   for(u32 scale : {2u, 3u, 4u}) {
     setPs1Scale(scale);
-    for(u32 kind = 0; kind < 5; kind++) {
-      u64 sw = runFeatureMode(false, kind);
+    for(u32 kind : {0u, 1u, 2u, 4u}) {
+      setRenderer(false);
+      setPs1Scale(1);
+      resetGpu();
+      featureScenario(kind);
+      u64 sw = featureVramHash();
       setRenderer(true);
       setPs1Scale(scale);
       resetGpu();
       featureScenario(kind);
-      u64 vk = featureHash();
+      u64 vk = featureVramHash();
       CHECK(gpu.vulkanInternalScale() == scale, "scale %u effective", scale);
-      CHECK(vk == sw, "canonical parity at %ux kind %u: 0x%016llx != 0x%016llx", scale, kind,
+      CHECK(vk == sw, "canonical VRAM parity at %ux kind %u: 0x%016llx != 0x%016llx", scale, kind,
             (unsigned long long)vk, (unsigned long long)sw);
     }
   }
-  //Save-state wire format parity at 2x/4x and ownership cleared on restore.
+  //Save-state wire format parity at 2x/4x and ownership cleared on restore (cache-independent scenario).
   for(u32 scale : {2u, 4u}) {
     setRenderer(false);
     setPs1Scale(1);
     resetGpu();
-    buildCrossScenario();
+    buildWireExactScenario();
     serializer software;
     gpu.serialize(software);
     setRenderer(true);
     setPs1Scale(scale);
     resetGpu();
-    buildCrossScenario();
+    buildWireExactScenario();
     CHECK(gpu.vulkanHiResOwnedAny(), "scale %u drew into high-resolution tiles", scale);
     serializer vulkan;
     gpu.serialize(vulkan);
@@ -4432,6 +5044,397 @@ auto testVulkanHiResR2Regressions() -> void {
   setPs1Scale(1);
 }
 
+//---------------------------------------------------------------------------------------------------------------
+//Track 4b host tests: 1x present geometry, row-granular uploads/readbacks, batched alphaRect counters and
+//hazard-tracked unified-pass barriers.
+
+auto testVulkanPresentAspect1x() -> void {
+  setRenderer(true);
+  setPs1Scale(1);
+  resetGpu();
+  gpu.screen->setOverscan(false);
+  scanoutGpuSetup(1, false, false, false, false, false, 0);
+  gpu.screen->setOverscan(false);
+  auto g = gpu.vulkanPresentGeometry(1920, 1080);
+  CHECK(g.srcWidth == 2560 && g.srcHeight == 448, "1x source region is the 2560x448 scan canvas (%u x %u)",
+        g.srcWidth, g.srcHeight);
+  CHECK(g.dstWidth == 1440 && g.dstHeight == 1080 && g.dstX == 240 && g.dstY == 0,
+        "1x 1920x1080 presents 1440x1080 at (240,0), got %ux%u at (%u,%u)",
+        g.dstWidth, g.dstHeight, g.dstX, g.dstY);
+  CHECK((u64)g.dstWidth * 3 == (u64)g.dstHeight * 4, "1x 1920x1080 viewport is 4:3");
+  CHECK(!(g.dstWidth <= 1450 && g.dstHeight <= 300), "1x is not a squashed strip");
+  auto g2 = gpu.vulkanPresentGeometry(1440, 1080);
+  CHECK(g2.dstWidth == 1440 && g2.dstHeight == 1080 && g2.dstX == 0 && g2.dstY == 0,
+        "1x 1440x1080 fills the 4:3 extent, got %ux%u at (%u,%u)",
+        g2.dstWidth, g2.dstHeight, g2.dstX, g2.dstY);
+  //2x and 4x must keep the same 4:3 presentation rectangle (no 16:9 stretch).
+  for(u32 scale : {2u, 4u}) {
+    setPs1Scale(scale);
+    scanoutGpuSetup(1, false, false, false, false, false, 0);
+    gpu.screen->setOverscan(false);
+    auto hiWide = gpu.vulkanPresentGeometry(1920, 1080);
+    CHECK(hiWide.stretch == 0 && hiWide.dstWidth == 1440 && hiWide.dstHeight == 1080 &&
+          hiWide.dstX == 240 && hiWide.dstY == 0,
+          "%ux 1920x1080 presents 4:3 1440x1080 at (240,0), got %ux%u at (%u,%u) stretch=%u",
+          scale, hiWide.dstWidth, hiWide.dstHeight, hiWide.dstX, hiWide.dstY, hiWide.stretch);
+    auto hi43 = gpu.vulkanPresentGeometry(1440, 1080);
+    CHECK(hi43.stretch == 0 && hi43.dstWidth == 1440 && hi43.dstHeight == 1080 &&
+          hi43.dstX == 0 && hi43.dstY == 0,
+          "%ux 1440x1080 fills the 4:3 extent, got %ux%u at (%u,%u)",
+          scale, hi43.dstWidth, hi43.dstHeight, hi43.dstX, hi43.dstY);
+  }
+
+  //480i present.frag regression: both fields must weave every output scanline from VRAM with no
+  //black inactive-field lines (a fresh swapchain image has no previous field to retain).
+  setPs1Scale(1);
+  scanoutGpuSetup(0, true, false, false, true, false, 4);
+  gpu.screen->setOverscan(true);
+  hostVramBeginWrite();
+  for(u32 row = 0; row < 512; row++) {
+    u16 word = u16((0x0410u + row * 0x0d1u) & 0x7fff);
+    for(u32 x = 0; x < 1024; x++) gpu.vram2D[row][x] = word;
+  }
+  hostVramEndWrite();
+  auto expand5 = [](u32 v) -> u32 { return (v << 3) | (v >> 2); };
+  auto expectedRgb = [&](u32 row) -> u32 {
+    u16 word = gpu.vram2D[row & 511][0] & 0x7fff;
+    u32 r = expand5(word & 31u), g = expand5((word >> 5u) & 31u), b = expand5((word >> 10u) & 31u);
+    return r | (g << 8) | (b << 16);
+  };
+  for(u32 field = 0; field < 2; field++) {
+    gpu.io.field = field;
+    gpu.io.displayField = field;
+    std::vector<u32> pixels;
+    CHECK(gpu.vulkanPresentOffscreenPixels(pixels, 640, 480), "480i field %u present render", field);
+    CHECK(pixels.size() == 640u * 480u, "480i field %u present size", field);
+    u32 blackRows = 0, mismatches = 0;
+    if(pixels.size() == 640u * 480u) {
+      for(u32 y = 0; y < 480; y++) {
+        u32 got = pixels[(size_t)y * 640 + 320];
+        if((got & 0xffffffu) == 0) blackRows++;
+        if((got & 0xffffffu) != expectedRgb(4 + y)) mismatches++;
+      }
+    }
+    CHECK(blackRows == 0, "480i field %u has no black scanlines (%u black rows)", field, blackRows);
+    CHECK(mismatches == 0, "480i field %u weaves source rows exactly (%u mismatches)", field, mismatches);
+  }
+  //2x interlaced present also has no black inactive-field scanlines.
+  setPs1Scale(2);
+  scanoutGpuSetup(0, true, false, false, true, false, 4);
+  gpu.screen->setOverscan(true);
+  hostVramBeginWrite();
+  for(u32 row = 0; row < 512; row++) {
+    u16 word = u16((0x0820u + row * 0x0c1u) & 0x7fff);
+    for(u32 x = 0; x < 1024; x++) gpu.vram2D[row][x] = word;
+  }
+  hostVramEndWrite();
+  for(u32 field = 0; field < 2; field++) {
+    gpu.io.field = field;
+    gpu.io.displayField = field;
+    std::vector<u32> pixels;
+    CHECK(gpu.vulkanPresentOffscreenPixels(pixels, 640, 480), "2x 480i field %u present render", field);
+    u32 blackRows = 0;
+    if(pixels.size() == 640u * 480u) {
+      for(u32 y = 0; y < 480; y++) {
+        if((pixels[(size_t)y * 640 + 320] & 0xffffffu) == 0) blackRows++;
+      }
+    }
+    CHECK(pixels.size() == 640u * 480u && blackRows == 0,
+          "2x 480i field %u has no black scanlines (%u black rows)", field, blackRows);
+  }
+  setPs1Scale(1);
+  gpu.screen->setOverscan(true);
+}
+
+auto testVulkanRowUploadTargeted() -> void {
+  setRenderer(true);
+  setPs1Scale(1);
+  resetGpu();
+  clearVram(0);
+  uploadTextureFixture();
+  setDrawArea(0, 0, 1023, 511);
+  setDrawOffset(0, 0);
+  setMaskBits(false, false);
+  setDrawMode(0, 0, false);
+  //Consume the initial full upload and leave GPU-dirty rows 100..115.
+  submitWords({0x60000000u | colorWord(0xf8, 0x40, 0x80), xyWord(40, 100), u32(16) | (u32(16) << 16)});
+  pumpIdle();
+  gpu.vulkanResetStats();
+
+  //Disjoint 1-row host upload: zero GPU wait, zero readback, exactly one 4 KiB row uploaded.
+  gpu.vramHostPrepareWrite(400, 300, 16, 1);
+  auto st = gpu.vulkanStats();
+  CHECK(st.hostSyncs == 0 && st.hostSyncKB == 0, "disjoint 1-row prepare does no GPU readback (%llu, %llu KB)",
+        (unsigned long long)st.hostSyncs, (unsigned long long)st.hostSyncKB);
+  CHECK(st.fullUploads == 0 && st.rowUploads == 0 && st.uploadKB == 0, "disjoint prepare uploads nothing yet");
+  const u16 uploaded = to16Color(0xf8, 0x20, 0x20);
+  for(u32 x = 0; x < 16; x++) gpu.vram2D[300][400 + x] = uploaded;
+  gpu.vramHostModifiedRect(400, 300, 16, 1);
+  //A 15bpp textured rectangle samples the uploaded row from GPU device VRAM.
+  setDrawMode(0, 2, false, false, false, false, 6, 1);  //pageBaseX=384, pageBaseY=256
+  submitWords({0x65000000u | colorWord(0xff, 0xff, 0xff), xyWord(60, 60), texWord(16, 44),
+               u32(16) | (u32(1) << 16)});
+  pumpIdle();
+  st = gpu.vulkanStats();
+  CHECK(st.fullUploads == 0, "1-row upload is not a full upload (%llu)", (unsigned long long)st.fullUploads);
+  CHECK(st.rowUploads == 1, "1-row upload issues exactly one row upload (%llu)", (unsigned long long)st.rowUploads);
+  CHECK(st.uploadKB == 2, "1-row upload is 2 KiB, not 1 MiB (%llu KB)", (unsigned long long)st.uploadKB);
+  CHECK(st.hostSyncs == 0, "disjoint upload frame performs no GPU readback (%llu)", (unsigned long long)st.hostSyncs);
+  CHECK(readVramPixel(60, 60) == uploaded, "GPU samples the uploaded row byte-exactly");
+
+  //Fresh GPU-dirty rows 120..135, then a 1-row host write overlapping only row 120.
+  submitWords({0x60000000u | colorWord(0xf8, 0x40, 0x80), xyWord(40, 120), u32(16) | (u32(16) << 16)});
+  pumpIdle();
+  const u16 drawn = to16Color(0xf8, 0x40, 0x80);
+  gpu.vulkanResetStats();
+  gpu.vramHostPrepareWrite(500, 120, 4, 1);
+  st = gpu.vulkanStats();
+  CHECK(st.hostSyncs == 1, "overlapping prepare performs one coalesced row readback (%llu)",
+        (unsigned long long)st.hostSyncs);
+  CHECK(st.hostSyncKB == 2, "overlapping prepare reads back only the intersecting 2 KiB row (%llu KB)",
+        (unsigned long long)st.hostSyncKB);
+  CHECK(gpu.vram2D[120][40] == drawn, "targeted readback preserves the GPU-drawn pixel in row 120");
+  CHECK(gpu.vram2D[121][40] == 0, "non-intersecting GPU-dirty row 121 is not read back yet");
+  const u16 replacement = to16Color(0x20, 0xf8, 0x40);
+  for(u32 x = 0; x < 4; x++) gpu.vram2D[120][500 + x] = replacement;
+  gpu.vramHostModifiedRect(500, 120, 4, 1);
+  gpu.vulkanResetStats();
+  setDrawMode(0, 2, false, false, false, false, 7, 0);  //pageBaseX=448, pageBaseY=0
+  submitWords({0x65000000u | colorWord(0xff, 0xff, 0xff), xyWord(80, 70), texWord(52, 120),
+               u32(4) | (u32(1) << 16)});
+  pumpIdle();
+  st = gpu.vulkanStats();
+  CHECK(st.fullUploads == 0 && st.rowUploads == 1 && st.uploadKB == 2,
+        "overlapping 1-row write uploads only its row (%llu full, %llu rows, %llu KB)",
+        (unsigned long long)st.fullUploads, (unsigned long long)st.rowUploads, (unsigned long long)st.uploadKB);
+  CHECK(readVramPixel(80, 70) == replacement, "GPU sees the targeted overlapping row upload");
+  CHECK(readVramPixel(40, 121) == drawn, "other GPU-dirty rows remain byte-exact after targeted sync");
+  setPs1Scale(1);
+}
+
+auto testVulkanBatchedAlphaRect() -> void {
+  auto runBatch = [&](bool vulkan) -> std::pair<u64, u32> {
+    setRenderer(vulkan);
+    setPs1Scale(1);
+    resetGpu();
+    clearVram(0);
+    uploadTextureFixture();
+    setDrawArea(0, 0, 1023, 511);
+    setDrawOffset(0, 0);
+    setMaskBits(false, false);
+    setDrawMode(3, 0, false, false, false, false, 0, 0);
+    setTextureWindow(0, 0, 0, 0);
+    gpu.io.texturePaletteX = 0;
+    gpu.io.texturePaletteY = 400;
+    gpu.renderer.textureBlendPixels = 0;
+    gpu.renderer.textureCycles = 0;
+    std::vector<u32> sequences;
+    for(u32 i = 0; i < 12; i++) {
+      auto render = benchCaptureRender(0x66);
+      render.v0 = ares::PlayStation::GPU::Vertex()
+        .setColor(0x80 + i * 5, 0x60, 0xc0 - i * 4)
+        .setPoint(40 + (i % 4) * 7, 80 + (i / 4) * 5)
+        .setTexel(1 + (i % 5), 2 + (i % 3));
+      render.size = ares::PlayStation::GPU::Size().setSize(20, 12);
+      sequences.push_back(gpu.renderer.queue(render));
+    }
+    gpu.renderer.synchronize();
+    if(vulkan) {
+      for(u32 sequence : sequences) gpu.renderer.textureBlendPixels += gpu.vulkanCollectBlend(sequence);
+    }
+    gpu.vramSyncToHostIfDirty();
+    Digest digest;
+    digest.addVram();
+    return {digest.value, gpu.renderer.textureBlendPixels};
+  };
+  auto sw = runBatch(false);
+  auto vk = runBatch(true);
+  CHECK(vk.first == sw.first, "batched alphaRect VRAM matches Software (0x%016llx != 0x%016llx)",
+        (unsigned long long)vk.first, (unsigned long long)sw.first);
+  CHECK(vk.second > 0, "Vulkan analytical blended-pixel estimate is nonzero (%u)", vk.second);
+  CHECK(gpu.renderer.textureCycles > 0, "Vulkan analytical texture-cycle estimate is nonzero");
+
+  //Counters batch into one submission/render pass with zero per-alphaRect flushes.
+  setRenderer(true);
+  setPs1Scale(1);
+  resetGpu();
+  clearVram(0);
+  uploadTextureFixture();
+  setDrawArea(0, 0, 1023, 511);
+  setDrawOffset(0, 0);
+  setMaskBits(false, false);
+  setDrawMode(3, 0, false, false, false, false, 0, 0);
+  setTextureWindow(0, 0, 0, 0);
+  gpu.io.texturePaletteX = 0;
+  gpu.io.texturePaletteY = 400;
+  submitWords({0x60000000u | colorWord(0, 0, 0), xyWord(900, 500), u32(1) | (u32(1) << 16)});
+  pumpIdle();
+  gpu.vulkanResetStats();
+  for(u32 i = 0; i < 12; i++) {
+    auto render = benchCaptureRender(0x66);
+    render.v0 = ares::PlayStation::GPU::Vertex()
+      .setColor(0x80 + i * 5, 0x60, 0xc0 - i * 4)
+      .setPoint(40 + (i % 4) * 7, 80 + (i / 4) * 5)
+      .setTexel(1 + (i % 5), 2 + (i % 3));
+    render.size = ares::PlayStation::GPU::Size().setSize(20, 12);
+    gpu.renderer.queue(render);
+  }
+  gpu.renderer.synchronize();
+  auto st = gpu.vulkanStats();
+  CHECK(st.submits == 1, "12 batched alphaRects submit once (%llu)", (unsigned long long)st.submits);
+  CHECK(st.renderPasses == 1, "12 batched alphaRects use one render pass (%llu)", (unsigned long long)st.renderPasses);
+  CHECK(st.alphaFlushes == 0, "alphaRect counter array did not fill/flush (%llu)", (unsigned long long)st.alphaFlushes);
+  setPs1Scale(1);
+}
+
+auto testVulkanHazardBarriersAndUnifiedPass() -> void {
+  auto makeFlat = [&](s32 x, s32 y, u32 r, u32 g, u32 b) -> ares::PlayStation::GPU::Render {
+    auto render = benchCaptureRender(0x60);
+    render.v0 = ares::PlayStation::GPU::Vertex().setColor(r, g, b).setPoint(x, y);
+    render.size = ares::PlayStation::GPU::Size().setSize(8, 8);
+    return render;
+  };
+  setRenderer(true);
+  setPs1Scale(1);
+  resetGpu();
+  clearVram(0);
+  setDrawArea(0, 0, 1023, 511);
+  setDrawOffset(0, 0);
+  setMaskBits(false, false);
+  setDrawMode(0, 0, false);
+  //Consume the initial upload so the measured batch only holds draws.
+  submitWords({0x60000000u | colorWord(1, 2, 3), xyWord(0, 0), u32(1) | (u32(1) << 16)});
+  pumpIdle();
+  gpu.vulkanResetStats();
+  for(u32 i = 0; i < 16; i++) {
+    auto render = makeFlat((s32)((i % 8) * 96 + 8), (s32)((i / 8) * 64 + 8), 0x40 + i * 8, 0x80, 0xc0);
+    gpu.renderer.queue(render);
+  }
+  gpu.renderer.synchronize();
+  auto st = gpu.vulkanStats();
+  CHECK(st.submits == 1, "disjoint primitives batch into one submit (%llu)", (unsigned long long)st.submits);
+  CHECK(st.renderPasses == 1, "disjoint primitives use one render pass (%llu)", (unsigned long long)st.renderPasses);
+  CHECK(st.barriers == 0, "disjoint primitives need no explicit barriers (%llu)",
+        (unsigned long long)st.barriers);
+
+  //Overlapping primitives must still order exactly and emit hazards.
+  auto overlappingDigest = [&](bool vulkan) -> u64 {
+    setRenderer(vulkan);
+    setPs1Scale(1);
+    resetGpu();
+    clearVram(0);
+    setDrawArea(0, 0, 1023, 511);
+    setDrawOffset(0, 0);
+    setMaskBits(false, false);
+    setDrawMode(0, 0, false);
+    for(u32 i = 0; i < 8; i++) {
+      auto render = makeFlat(40 + (s32)i * 2, 60 + (s32)i * 2, 0x20 + i * 24, 0x90 - i * 8, 0xf0 - i * 12);
+      gpu.renderer.queue(render);
+    }
+    gpu.renderer.synchronize();
+    return fnvVram();
+  };
+  u64 swOverlap = overlappingDigest(false);
+  u64 vkOverlap = overlappingDigest(true);
+  CHECK(vkOverlap == swOverlap, "overlapping draws stay byte-exact under hazard barriers (0x%016llx != 0x%016llx)",
+        (unsigned long long)vkOverlap, (unsigned long long)swOverlap);
+
+  //Mixed 1x and 2x ops in one frame stay exact and share one unified render pass.
+  auto mixedDigest = [&](bool vulkan, u32 scale, u64* barriersOut = nullptr) -> u64 {
+    setRenderer(vulkan);
+    setPs1Scale(scale);
+    resetGpu();
+    clearVram(0);
+    uploadTextureFixture();
+    setDrawArea(0, 0, 1023, 511);
+    setDrawOffset(0, 0);
+    setMaskBits(false, false);
+    setDrawMode(0, 0, true, false, false, false, 0, 0);
+    setTextureWindow(0, 0, 0, 0);
+    gpu.io.texturePaletteX = 0;
+    gpu.io.texturePaletteY = 400;
+    //Consume the initial full upload.
+    submitWords({0x60000000u | colorWord(0, 0, 0), xyWord(0, 0), u32(1) | (u32(1) << 16)});
+    pumpIdle();
+    if(vulkan) gpu.vulkanResetStats();
+    for(u32 i = 0; i < 6; i++) {
+      auto textured = benchCaptureRender(0x64);
+      textured.v0 = ares::PlayStation::GPU::Vertex()
+        .setColor(0x90, 0xc0, 0x60)
+        .setPoint(60 + (s32)i * 6, 90 + (s32)i * 4)
+        .setTexel(1 + i, 2 + (i % 3));
+      textured.size = ares::PlayStation::GPU::Size().setSize(24, 16);
+      gpu.renderer.queue(textured);
+      auto flat = makeFlat(70 + (s32)i * 5, 110 + (s32)i * 3, 0x40 + i * 20, 0x80, 0xc0);
+      gpu.renderer.queue(flat);
+    }
+    gpu.renderer.synchronize();
+    if(vulkan) {
+      auto st = gpu.vulkanStats();
+      CHECK(st.renderPasses <= 3, "mixed 1x/%ux ops use at most 3 passes (%llu)", scale,
+            (unsigned long long)st.renderPasses);
+      CHECK(st.submits == 1, "mixed 1x/%ux ops submit once (%llu)", scale, (unsigned long long)st.submits);
+      if(barriersOut) *barriersOut = st.barriers;
+    }
+    gpu.vramSyncToHostIfDirty();
+    Digest digest;
+    digest.addVram();
+    return digest.value;
+  };
+  u64 swMixed = mixedDigest(false, 1);
+  u64 vkMixed2 = mixedDigest(true, 2);
+  CHECK(vkMixed2 == swMixed, "mixed textured/flat batch at 2x matches Software canonical state (0x%016llx != 0x%016llx)",
+        (unsigned long long)vkMixed2, (unsigned long long)swMixed);
+  u64 vkMixed4 = mixedDigest(true, 4);
+  CHECK(vkMixed4 == swMixed, "mixed textured/flat batch at 4x matches Software canonical state (0x%016llx != 0x%016llx)",
+        (unsigned long long)vkMixed4, (unsigned long long)swMixed);
+  setPs1Scale(1);
+}
+
+auto testVulkanNoDualSrcBlendFallback() -> void {
+  setenv("PHOBOS_PS1_VK_NO_DUAL_SRC", "1", 1);
+  ares::PlayStation::option("Renderer", "Vulkan");
+  ares::PlayStation::option("Renderer Check", "Pass");
+  ares::PlayStation::random.entropy(ares::Random::Entropy::None);
+  ares::Node::Object root = std::make_shared<ares::Core::Object>("ps1-gpu-nodual");
+  gpu.load(root);
+  resetGpu();
+  CHECK(gpu.rendererVulkanActive(), "no-dual-source test runs on Vulkan");
+  CHECK(!gpu.vulkanDualSrcBlendActive(), "dual-source blend is disabled for the fallback test");
+  auto scenario = []() {
+    clearVram(0x1010);
+    uploadTextureFixture();
+    setDrawArea(0, 0, 1023, 511);
+    setDrawOffset(0, 0);
+    setMaskBits(false, false);
+    setTextureWindow(0, 0, 0, 0);
+    for(u32 semi = 0; semi < 4; semi++) {
+      setDrawMode(semi, 0, false);
+      submitWords({0x66000000u | colorWord(0xa0, 0x70, 0x50), xyWord(30 + (s32)semi * 28, 30),
+        texWord(0, 0, 0, 400), u32(16) | (u32(16) << 16)});
+      setDrawMode(semi, 0, false);
+      submitWords({0x62000000u | colorWord(0x40, 0x90, 0xc0), xyWord(140 + (s32)semi * 20, 50),
+        u32(16) | (u32(12) << 16)});
+    }
+  };
+  setRenderer(false);
+  resetGpu();
+  scenario();
+  u64 sw = featureVramHash();
+  setRenderer(true);
+  resetGpu();
+  CHECK(gpu.rendererVulkanActive() && !gpu.vulkanDualSrcBlendActive(),
+        "no-dual-source return to Vulkan keeps the fallback pipelines");
+  scenario();
+  u64 vk = featureVramHash();
+  CHECK(vk == sw, "non-dual-source 2-pass semi fallback matches Software VRAM (0x%016llx != 0x%016llx)",
+        (unsigned long long)vk, (unsigned long long)sw);
+  gpu.unload();
+  root.reset();
+  unsetenv("PHOBOS_PS1_VK_NO_DUAL_SRC");
+  ares::PlayStation::option("Renderer", "Vulkan");
+}
+
 auto testVulkanForcedInitFailureFallback() -> void {
   ares::PlayStation::option("Renderer", "Vulkan");
   ares::PlayStation::option("Renderer Check", "Fail");
@@ -4476,12 +5479,15 @@ int main(int argc, char** argv) {
   for(int index = 1; index < argc; index++) {
     if(!std::strcmp(argv[index], "--vulkan")) useVulkan = true;
   }
+  vulkanMode = useVulkan;
   if(useVulkan) ares::PlayStation::option("Renderer", "Vulkan");
   ares::PlayStation::random.entropy(ares::Random::Entropy::None);
   ares::Node::Object root = std::make_shared<ares::Core::Object>("ps1-gpu-test");
   gpu.load(root);
   if(gpu.screen) gpu.screen->quit(); //stop the video thread: the harness reads the raw frame buffers
 
+  const bool benchOnly = std::getenv("PHOBOS_PS1_BENCH_ONLY") && *std::getenv("PHOBOS_PS1_BENCH_ONLY");
+  if(!benchOnly) {
   testUpload();
   testVramCopy();
   testVramRead();
@@ -4512,8 +5518,11 @@ int main(int argc, char** argv) {
   testTier1bRasterizerDifferential();
   testScanoutWrapAndExpand();
 
-  if(useVulkan) {
+  if(useVulkan && !benchOnly) {
     testVulkanFeatureParity();
+    testVulkanHardwareParitySuite();
+    testVulkanCopySourceWraparound();
+    testVulkanHiResTemporalRenderToTexture();
     testVulkanScanoutParity();
     testVulkanSaveStateCrossLoad();
     testVulkanRunAheadFallback();
@@ -4525,14 +5534,20 @@ int main(int argc, char** argv) {
     testVulkanHiResTexturedSemiMask();
     testVulkanHiRes24bppAndLiveSwitch();
     testVulkanHiResR2Regressions();
+    testVulkanPresentAspect1x();
+    testVulkanRowUploadTargeted();
+    testVulkanBatchedAlphaRect();
+    testVulkanHazardBarriersAndUnifiedPass();
     testVulkanDeviceLostFallback();
   }
 
+  }
   gpu.unload();
   root.reset();
 
   //Forced start-up check failure fallback is checked with a fresh load (Vulkan-mode runs), then state restored.
-  if(useVulkan) {
+  if(useVulkan && !benchOnly) {
+    testVulkanNoDualSrcBlendFallback();
     testVulkanForcedInitFailureFallback();
     ares::PlayStation::option("Renderer", "Vulkan");
     ares::PlayStation::option("Renderer Check", "Pass");

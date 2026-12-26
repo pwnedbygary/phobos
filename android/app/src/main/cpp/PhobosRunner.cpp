@@ -5002,6 +5002,12 @@ else if (port->type() == "Keyboard") {
         // A subsequent PlayStation load must not inherit a prior run's stats environment.
         unsetenv("PHOBOS_PS1_GPU_STATS");
       }
+      if(__system_property_get("debug.phobos.ps1.vk_stats", setting) > 0 && setting[0] && setting[0] != '0') {
+        setenv("PHOBOS_PS1_VK_STATS", "1", 1);
+        LOGI("PS1: the Vulkan renderer's 1-second statistics on (debug.phobos.ps1.vk_stats)");
+      } else {
+        unsetenv("PHOBOS_PS1_VK_STATS");
+      }
       #endif
       success = ::ares::PlayStation::load(root, getRegion("[Sony] PlayStation (NTSC-U)", "[Sony] PlayStation (NTSC-J)", "[Sony] PlayStation (PAL)"));
     } else if (identifiedSystem == "PlayStation Portable") {

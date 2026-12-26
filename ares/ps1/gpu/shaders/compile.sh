@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
-#Builds shaders.hpp, the PS1 Vulkan renderer's precompiled shaders (Task 64 Tier 2 Phase 2a), from the GLSL beside
-#this script. shaders.hpp is kept in the repository so building Phobos needs no shader compiler; it records the
-#sources' SHA-256 (which --check compares) and with glslangValidator present --check recompiles them and compares
-#byte for byte. Compiles with Vulkan 1.0 target (core Vulkan, no optional extensions) and is validated by
+#Builds shaders.hpp, the PS1 Vulkan renderer's precompiled shaders (hardware colour-attachment renderer), from the
+#GLSL beside this script. shaders.hpp is kept in the repository so building Phobos needs no shader compiler; it
+#records the sources' SHA-256 (which --check compares) and with glslangValidator present --check recompiles them and
+#compares byte for byte. Compiles with Vulkan 1.0 target (core Vulkan, no optional extensions) and is validated by
 #.github/scripts/check-ps1-shaders.sh with spirv-val.
 #usage: compile.sh            (needs glslangValidator)
 #       compile.sh --check
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 OUT=$HERE/shaders.hpp
-ALL="draw.vert draw.frag hires.vert hires.frag prepare.vert prepare.frag cache.vert cache.frag scan.vert scan.frag present.vert present.frag compile.sh"
+STAGES="draw.vert draw.frag resolve.vert resolve.frag unpack.vert unpack.frag unpack.comp stencil.vert stencil.frag scan.vert scan.frag present.vert present.frag"
+ALL="$STAGES compile.sh"
 
 sha256() {
   if command -v sha256sum > /dev/null; then sha256sum | cut -d' ' -f1; else shasum -a 256 | cut -d' ' -f1; fi
@@ -20,13 +21,16 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/ps1-shaders.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 
 compileAll() {
-  for stage in draw.vert draw.frag hires.vert hires.frag prepare.vert prepare.frag cache.vert cache.frag scan.vert scan.frag present.vert present.frag; do
+  for stage in $STAGES; do
     { echo '#version 450'; cat "$HERE/$stage"; } > "$work/$stage"
   done
-  for stage in draw.vert draw.frag hires.vert hires.frag prepare.vert prepare.frag cache.vert cache.frag scan.vert scan.frag present.vert present.frag; do
+  { echo '#version 450'; echo '#define PS1_DUAL_SOURCE 1'; cat "$HERE/draw.frag"; } > "$work/draw_dual.frag"
+  for stage in $STAGES; do
     glslangValidator -V --target-env vulkan1.0 -o "$work/$stage.spv" "$work/$stage" > "$work/log" 2>&1 ||
       { cat "$work/log"; exit 1; }
   done
+  glslangValidator -V --target-env vulkan1.0 -o "$work/draw_dual.frag.spv" "$work/draw_dual.frag" > "$work/log" 2>&1 ||
+    { cat "$work/log"; exit 1; }
 }
 
 words() {
@@ -45,17 +49,21 @@ header() {
   echo
   echo "static const u32 drawFragmentSPIRV[] = {"; words "$work/draw.frag.spv"; echo "};"
   echo
-  echo "static const u32 hiresVertexSPIRV[] = {"; words "$work/hires.vert.spv"; echo "};"
+  echo "static const u32 drawDualFragmentSPIRV[] = {"; words "$work/draw_dual.frag.spv"; echo "};"
   echo
-  echo "static const u32 hiresFragmentSPIRV[] = {"; words "$work/hires.frag.spv"; echo "};"
+  echo "static const u32 resolveVertexSPIRV[] = {"; words "$work/resolve.vert.spv"; echo "};"
   echo
-  echo "static const u32 prepareVertexSPIRV[] = {"; words "$work/prepare.vert.spv"; echo "};"
+  echo "static const u32 resolveFragmentSPIRV[] = {"; words "$work/resolve.frag.spv"; echo "};"
   echo
-  echo "static const u32 prepareFragmentSPIRV[] = {"; words "$work/prepare.frag.spv"; echo "};"
+  echo "static const u32 unpackVertexSPIRV[] = {"; words "$work/unpack.vert.spv"; echo "};"
   echo
-  echo "static const u32 cacheVertexSPIRV[] = {"; words "$work/cache.vert.spv"; echo "};"
+  echo "static const u32 unpackFragmentSPIRV[] = {"; words "$work/unpack.frag.spv"; echo "};"
   echo
-  echo "static const u32 cacheFragmentSPIRV[] = {"; words "$work/cache.frag.spv"; echo "};"
+  echo "static const u32 unpackComputeSPIRV[] = {"; words "$work/unpack.comp.spv"; echo "};"
+  echo
+  echo "static const u32 stencilVertexSPIRV[] = {"; words "$work/stencil.vert.spv"; echo "};"
+  echo
+  echo "static const u32 stencilFragmentSPIRV[] = {"; words "$work/stencil.frag.spv"; echo "};"
   echo
   echo "static const u32 scanVertexSPIRV[] = {"; words "$work/scan.vert.spv"; echo "};"
   echo

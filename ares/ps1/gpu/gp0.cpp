@@ -5,7 +5,7 @@ auto GPU::readGP0() -> u32 {
   if(io.mode == Mode::CopyFromVRAM) {
     renderer.synchronize();
     vram.mutex.lock();
-    if(gpu.vulkan) vramSyncToHostLocked();
+    if(gpu.vulkan && !io.copy.vulkanSynced) vramSyncToHostLocked();
 
     auto isOdd = (io.copy.width * io.copy.height) & 1;
     auto lastLine = io.copy.py == io.copy.height - 1;
@@ -102,7 +102,9 @@ auto GPU::finishPendingRender() -> void {
   if(!pendingTextureTiming) return;
   std::chrono::steady_clock::time_point started;
   if(unlikely(stats.enabled)) started = std::chrono::steady_clock::now();
-  renderer.synchronize(pendingTextureSequence);
+  //Only the CPU-side cache simulation result is needed for the timing counter; blend pixel counts for textured
+  //alpha rectangles are collected below and flush the open batch only when their exact GPU counter is required.
+  renderer.synchronizeCompleted(pendingTextureSequence);
   if(gpu.vulkan) renderer.textureBlendPixels += vulkanCollectBlend(pendingTextureSequence);
   if(unlikely(stats.enabled)) {
     auto finished = std::chrono::steady_clock::now();
@@ -319,7 +321,6 @@ auto GPU::executeGP0(u32 value, bool isThread) -> void {
     u32 cost = drawCycles(render);
     if(render.command == 0x02 && render.size.w && render.size.h) {
       renderer.synchronize();
-      if(gpu.vulkan) vulkanPrepareFillStart();
       fill = {};
       fill.active = true;
       fill.restricted = render.interlacedRendering;
@@ -330,6 +331,7 @@ auto GPU::executeGP0(u32 value, bool isThread) -> void {
       fill.height = render.size.h;
       fill.color = render.v0.to16();
       fill.clocks = max(1u, cost);
+      if(gpu.vulkan) vulkanPrepareFillStart(fill.x, fill.y, fill.width, fill.height);
     } else {
       bool textured = (render.command & 4) && ((render.command >= 0x20 && render.command <= 0x3f)
                                                  || (render.command >= 0x60 && render.command <= 0x7f));
@@ -654,9 +656,6 @@ auto GPU::executeGP0(u32 value, bool isThread) -> void {
   //copy rectangle (VRAM to VRAM)
   if(command >= 0x80 && command <= 0x9f) {
     if(queue.write(value) < 4) return;
-    renderer.synchronize();
-    if(gpu.vulkan) vramHostPrepareWrite();
-    invalidateTextureCache();
     u16 sourceX = queue.data[1].bit( 0,15);
     u16 sourceY = queue.data[1].bit(16,31);
     u16 targetX = queue.data[2].bit( 0,15);
@@ -665,6 +664,16 @@ auto GPU::executeGP0(u32 value, bool isThread) -> void {
     u16 height  = queue.data[3].bit(16,31) & 0x1ff;
     if(!width ) width  = 1024;
     if(!height) height =  512;
+    renderer.synchronize();
+    invalidateTextureCache();
+    if(gpu.vulkan && rendererVulkanActive() && vulkanVramCopy(sourceX, sourceY, targetX, targetY, width, height)) {
+      io.pcounter += (u32)((50.0 + 21.0 * height) * (53'693'175.0 / 33'868'800.0) + width * height * (2.172 - 21.0 * (53'693'175.0 / 33'868'800.0) / 256.0));
+      return queue.reset();
+    }
+    if(gpu.vulkan) {
+      vramHostPrepareWrite(sourceX, sourceY, width, height);
+      vramHostPrepareWrite(targetX, targetY, width, height);
+    }
     io.pcounter += (u32)((50.0 + 21.0 * height) * (53'693'175.0 / 33'868'800.0) + width * height * (2.172 - 21.0 * (53'693'175.0 / 33'868'800.0) / 256.0));
     for(u32 y : range(height)) {
       for(u32 x : range(0, width, 0x80)) {
@@ -690,18 +699,23 @@ auto GPU::executeGP0(u32 value, bool isThread) -> void {
   //copy rectangle (CPU to VRAM)
   if(command >= 0xa0 && command <= 0xbf) {
     if(queue.write(value) < 3) return;
+    s32 x = (queue.data[1].bit( 0,15) & 1023);
+    s32 y = (queue.data[1].bit(16,31) &  511);
+    u32 width  = queue.data[2].bit( 0,15) & 1023;
+    u32 height = queue.data[2].bit(16,31) &  511;
+    if(!width ) width  = 1024;
+    if(!height) height =  512;
     renderer.synchronize();
-    if(gpu.vulkan) vramHostPrepareWrite();
+    if(gpu.vulkan) vramHostPrepareWrite(x, y, width, height);
     invalidateTextureCache();
-    io.copy.x      = (queue.data[1].bit( 0,15) & 1023);
-    io.copy.y      = (queue.data[1].bit(16,31) &  511);
-    io.copy.width  = queue.data[2].bit( 0,15) & 1023;
-    io.copy.height = queue.data[2].bit(16,31) &  511;
-    if(!io.copy.width ) io.copy.width  = 1024;
-    if(!io.copy.height) io.copy.height =  512;
+    io.copy.x      = x;
+    io.copy.y      = y;
+    io.copy.width  = width;
+    io.copy.height = height;
     io.copy.px     = 0;
     io.copy.py     = 0;
     io.copy.pendingHalf = false;
+    io.copy.vulkanSynced = false;
     io.mode        = Mode::CopyToVRAM;
     return queue.reset();
   }
@@ -709,15 +723,20 @@ auto GPU::executeGP0(u32 value, bool isThread) -> void {
   //copy rectangle (VRAM to CPU)
   if(command >= 0xc0 && command <= 0xdf) {
     if(queue.write(value) < 3) return;
+    s32 x = (queue.data[1].bit( 0,15) & 1023);
+    s32 y = (queue.data[1].bit(16,31) &  511);
+    u32 width  = queue.data[2].bit( 0,15) & 1023;
+    u32 height = queue.data[2].bit(16,31) &  511;
+    if(!width ) width  = 1024;
+    if(!height) height =  512;
     renderer.synchronize();
-    if(gpu.vulkan) vramSyncToHost();
+    io.copy.vulkanSynced = false;
+    if(gpu.vulkan) io.copy.vulkanSynced = vramHostPrepareWrite(x, y, width, height);
     invalidateTextureCache();
-    io.copy.x      = (queue.data[1].bit( 0,15) & 1023);
-    io.copy.y      = (queue.data[1].bit(16,31) &  511);
-    io.copy.width  = queue.data[2].bit( 0,15) & 1023;
-    io.copy.height = queue.data[2].bit(16,31) &  511;
-    if(!io.copy.width ) io.copy.width  = 1024;
-    if(!io.copy.height) io.copy.height =  512;
+    io.copy.x      = x;
+    io.copy.y      = y;
+    io.copy.width  = width;
+    io.copy.height = height;
     io.copy.px     = 0;
     io.copy.py     = 0;
     io.mode        = io.copy.width && io.copy.height ? Mode::CopyFromVRAM : Mode::Normal;

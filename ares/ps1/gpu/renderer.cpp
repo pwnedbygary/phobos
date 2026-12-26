@@ -1364,7 +1364,10 @@ auto GPU::Renderer::queue(Render& render) -> u32 {
       do { std::this_thread::yield(); } while(!fifo.write(render));
     }
     u32 sequence = workSequence.fetch_add(1, std::memory_order_seq_cst) + 1;
-    if(sleeping.load(std::memory_order_seq_cst)) workSequence.notify_one();
+    if(sleeping.load(std::memory_order_seq_cst)) {
+      wakeCounter.fetch_add(1, std::memory_order_seq_cst);
+      wakeCounter.notify_one();
+    }
     return sequence;
   } else if constexpr(true) {
     render.execute();
@@ -1373,12 +1376,43 @@ auto GPU::Renderer::queue(Render& render) -> u32 {
   return 0;
 }
 
+auto GPU::Renderer::requestFlush(u32 target) -> void {
+  if constexpr(Accuracy::GPU::Threaded) {
+    u32 current = flushRequest.load(std::memory_order_seq_cst);
+    while(s32(target - current) > 0 &&
+          !flushRequest.compare_exchange_weak(current, target, std::memory_order_seq_cst,
+                                              std::memory_order_seq_cst)) {}
+    if(sleeping.load(std::memory_order_seq_cst)) {
+      wakeCounter.fetch_add(1, std::memory_order_seq_cst);
+      wakeCounter.notify_one();
+    }
+  }
+}
+
 auto GPU::Renderer::synchronize() -> void {
   synchronize(workSequence.load(std::memory_order_acquire));
 }
 
+auto GPU::Renderer::synchronizeCompleted(u32 target) -> void {
+  if constexpr(Accuracy::GPU::Threaded) {
+    static constexpr u32 SpinLimit = 128;
+    for(u32 spins = 0; spins < SpinLimit; spins++) {
+      if(completedAtLeast(completedSequence.load(std::memory_order_acquire), target)) return;
+      spinloop();
+    }
+    waiters.fetch_add(1, std::memory_order_seq_cst);
+    while(true) {
+      u32 current = completedSequence.load(std::memory_order_seq_cst);
+      if(completedAtLeast(current, target)) break;
+      completedSequence.wait(current, std::memory_order_seq_cst);
+    }
+    waiters.fetch_sub(1, std::memory_order_release);
+  }
+}
+
 auto GPU::Renderer::synchronize(u32 target) -> void {
   if constexpr(Accuracy::GPU::Threaded) {
+    if(self.rendererVulkanActive()) requestFlush(target);
     static constexpr u32 SpinLimit = 128;
     const bool statsEnabled = self.stats.enabled;
     std::chrono::steady_clock::time_point started;
@@ -1434,16 +1468,24 @@ auto GPU::Renderer::main(uintptr_t) -> void {
   thread::setName("ps1-gpu-render");
   static constexpr u32 IdleSpinLimit = 128;
   const bool statsEnabled = self.stats.enabled;
+  auto flushPending = [&]() -> bool {
+    if(s32(flushRequest.load(std::memory_order_seq_cst) -
+           flushedSequence.load(std::memory_order_seq_cst)) <= 0) return false;
+    return self.vulkanHasOpenBatch();
+  };
+  auto hasWork = [&]() -> bool {
+    return !fifo.empty() || flushPending();
+  };
   while(true) {
     u32 spins = 0;
-    for(; spins < IdleSpinLimit && fifo.empty(); spins++) spinloop();
+    for(; spins < IdleSpinLimit && !hasWork(); spins++) spinloop();
     if(unlikely(statsEnabled)) self.stats.rendererIdleSpins.fetch_add(spins, std::memory_order_relaxed);
-    while(fifo.empty()) {
-      u32 sequence = workSequence.load(std::memory_order_acquire);
+    while(!hasWork()) {
+      u32 wake = wakeCounter.load(std::memory_order_seq_cst);
       sleeping.store(true, std::memory_order_seq_cst);
-      if(fifo.empty()) {
+      if(!hasWork() && wakeCounter.load(std::memory_order_seq_cst) == wake) {
         if(unlikely(statsEnabled)) self.stats.rendererIdleSleeps.fetch_add(1, std::memory_order_relaxed);
-        workSequence.wait(sequence, std::memory_order_acquire);
+        wakeCounter.wait(wake, std::memory_order_seq_cst);
       }
       sleeping.store(false, std::memory_order_relaxed);
     }
@@ -1451,6 +1493,7 @@ auto GPU::Renderer::main(uintptr_t) -> void {
     u32 processed = 0;
     bool terminate = false;
     do {
+      if(fifo.empty()) break;
       auto render = fifo.await_read();
       if(render.command == 0x100) {
         terminate = true;
@@ -1465,13 +1508,28 @@ auto GPU::Renderer::main(uintptr_t) -> void {
       completedSequence.fetch_add(1, std::memory_order_release);
       std::atomic_thread_fence(std::memory_order_seq_cst);
       if(waiters.load(std::memory_order_relaxed) != 0) completedSequence.notify_all();
-    } while(processed < 64 && !fifo.empty());
+    } while(processed < (self.rendererVulkanActive() ? 4096u : 64u) && !fifo.empty());
     //Recorded GPU work is submitted while the VRAM lock is still held (uploads read the host mirror).
-    self.vulkanFlushWorker();
-    u32 flushed = completedSequence.load(std::memory_order_acquire);
-    self.vram.mutex.unlock();
-    flushedSequence.store(flushed, std::memory_order_release);
-    flushedSequence.notify_all();
+    //Batches stay open across a frame and are only flushed when a synchronizer asks for a target sequence,
+    //when the batch nears capacity, or when the renderer shuts down.
+    bool shouldFlush = terminate ||
+      (fifo.empty() && s32(flushRequest.load(std::memory_order_seq_cst) -
+                           flushedSequence.load(std::memory_order_seq_cst)) > 0);
+    //With no open GPU batch every completed op is already submitted (or was handled synchronously), so
+    //flushedSequence can advance; this also covers commands that fell back to Software without opening a batch.
+    bool flushedNow = !self.vulkan || !self.vulkanHasOpenBatch();
+    if(shouldFlush && self.vulkan) {
+      self.vulkanFlushWorker();
+      flushedNow = !self.vulkanHasOpenBatch();
+    }
+    if(flushedNow) {
+      u32 flushed = completedSequence.load(std::memory_order_acquire);
+      self.vram.mutex.unlock();
+      flushedSequence.store(flushed, std::memory_order_release);
+      flushedSequence.notify_all();
+    } else {
+      self.vram.mutex.unlock();
+    }
     if(terminate) return;
   }
 }
@@ -1497,6 +1555,8 @@ auto GPU::Renderer::power(bool resetStats) -> void {
     workSequence = 0;
     completedSequence = 0;
     flushedSequence = 0;
+    flushRequest = 0;
+    wakeCounter = 0;
     waiters = 0;
     sleeping = false;
     handle = thread::create(std::bind_front(&GPU::Renderer::main, &self.renderer));

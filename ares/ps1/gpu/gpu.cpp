@@ -27,6 +27,7 @@
 #if defined(__ANDROID__)
   #include <vulkan/vulkan_android.h>
   #include <android/native_window.h>
+  #include <android/log.h>
 #endif
 #include "shaders/shaders.hpp"
 

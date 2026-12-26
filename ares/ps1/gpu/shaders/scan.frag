@@ -1,13 +1,9 @@
-//PS1 GPU scanout shader: reproduces the software Scanout::renderLine() full (non-compact) picture into the
-//persistent R32_UINT canvas, one fragment per canvas pixel. At hiScale<=1 it draws the exact 1x canvas (2812x576,
-//fragments outside are discarded, preserving the load-op-loaded previous canvas content). At hiScale>1 it renders
-//the view rectangle at N-times display resolution, compositing high-resolution-owned tiles from the N-times target
-//with canonical 1x VRAM (and always canonical VRAM in 24bpp mode).
-layout(std430, set = 0, binding = 0) readonly buffer Vram {
-  uint vram[];
-};
-
-layout(r32ui, set = 0, binding = 1) readonly uniform uimage2D hiRes;
+//PS1 GPU scanout shader: reproduces the software Scanout::renderLine() full (non-compact)
+//picture into the persistent R32_UINT canvas, one fragment per canvas pixel. 15bpp reads the
+//authoritative RGBA8 colour attachment; 24bpp FMV reads the raw 16-bit VRAM image. At hiScale>1
+//it samples the N-times colour target at the display view's subpixel positions.
+layout(set = 0, binding = 0) uniform usampler2D rawImage;
+layout(set = 0, binding = 1) uniform sampler2D colorImage;
 
 layout(push_constant) uniform ScanPush {
   uint depth;
@@ -39,10 +35,39 @@ layout(push_constant) uniform ScanPush {
 
 layout(location = 0) out uint outColor;
 
+int decode5(float value) {
+  return clamp(int(floor(value * 31.0 + 0.2)), 0, 31);
+}
+
+uint rawWord(int row, int x) {
+  return texelFetch(rawImage, ivec2(x & 1023, row & 511), 0).r & 0xffffu;
+}
+
 uint byteAt(int row, uint offset) {
   offset &= 2047u;
-  uint word = vram[uint(row & 511) * 1024u + (offset >> 1u)] & 0xffffu;
+  uint word = rawWord(row, int((offset >> 1u) & 1023u));
   return (offset & 1u) != 0u ? ((word >> 8u) & 0xffu) : (word & 0xffu);
+}
+
+uint color15(int row, int x) {
+  vec4 c = texelFetch(colorImage, ivec2(x & 1023, row & 511), 0);
+  uint r5 = uint(decode5(c.r));
+  uint g5 = uint(decode5(c.g));
+  uint b5 = uint(decode5(c.b));
+  return r5 | (g5 << 5u) | (b5 << 10u);
+}
+
+uint color15Hi(int row, int x, int subX, int subY, int scale) {
+  ivec2 size = ivec2(textureSize(colorImage, 0));
+  int hx = ((x * scale + subX) % (1024 * scale) + 1024 * scale) % (1024 * scale);
+  int hy = ((row * scale + subY) % (512 * scale) + 512 * scale) % (512 * scale);
+  hx = clamp(hx, 0, size.x - 1);
+  hy = clamp(hy, 0, size.y - 1);
+  vec4 c = texelFetch(colorImage, ivec2(hx, hy), 0);
+  uint r5 = uint(decode5(c.r));
+  uint g5 = uint(decode5(c.g));
+  uint b5 = uint(decode5(c.b));
+  return r5 | (g5 << 5u) | (b5 << 10u);
 }
 
 void main() {
@@ -82,25 +107,22 @@ void main() {
       (pc.interleaved != 0u ? rowIndex * 2 + int(pc.field) : rowIndex);
     sourceRow &= 511;
 
-    uint pixelBytes = pc.depth == 0u ? 2u : 3u;
-    uint sourceX = (pc.displayStartX * 2u + uint(sourcePixel) * pixelBytes) & 2047u;
-
-    uint color;
     if(pc.disabled != 0u) {
-      color = pc.depth == 0u ? (1u << 24) : 0u;
-    } else if(pc.depth == 0u) {
-      uint word = vram[uint(sourceRow) * 1024u + ((sourceX >> 1u) & 1023u)] & 0xffffu;
-      color = (1u << 24) | (word & 0x7fffu);
-    } else {
-      color = byteAt(sourceRow, sourceX)
-            | (byteAt(sourceRow, sourceX + 1u) << 8)
-            | (byteAt(sourceRow, sourceX + 2u) << 16);
+      outColor = pc.depth == 0u ? (1u << 24) : 0u;
+      return;
     }
-    outColor = color;
+    if(pc.depth == 0u) {
+      int vramX = (int(pc.displayStartX) + sourcePixel) & 1023;
+      outColor = (1u << 24) | color15(sourceRow, vramX);
+    } else {
+      uint sourceX = (pc.displayStartX * 2u + uint(sourcePixel) * 3u) & 2047u;
+      outColor = byteAt(sourceRow, sourceX)
+               | (byteAt(sourceRow, sourceX + 1u) << 8)
+               | (byteAt(sourceRow, sourceX + 2u) << 16);
+    }
     return;
   }
 
-  //High-resolution display output: the view rectangle at N-times the PS1 pixel grid.
   int scale = int(pc.hiScale);
   int outW = int(pc.hiOutWidth);
   int outH = int(pc.hiOutHeight);
@@ -123,8 +145,7 @@ void main() {
   float frac = srcReal - float(srcIndex);
   if(frac < 0.0) frac = 0.0;
   int subX = int(floor(frac * float(scale)));
-  if(subX < 0) subX = 0;
-  if(subX >= scale) subX = scale - 1;
+  subX = clamp(subX, 0, scale - 1);
 
   int sourceRow;
   int sourceYSub;
@@ -142,8 +163,7 @@ void main() {
     }
     float fracV = nativeReal - float(nativeRow);
     int sub = int(floor(fracV * float(scale)));
-    if(sub < 0) sub = 0;
-    if(sub >= scale) sub = scale - 1;
+    sub = clamp(sub, 0, scale - 1);
     sourceYSub = sub;
     int rowIndex = signalY - int(pc.rangeY1);
     sourceRow = int(pc.displayStartY) +
@@ -160,8 +180,7 @@ void main() {
     }
     float fracV = lineReal - float(lineIndex);
     int sub = int(floor(fracV * float(scale)));
-    if(sub < 0) sub = 0;
-    if(sub >= scale) sub = scale - 1;
+    sub = clamp(sub, 0, scale - 1);
     sourceYSub = sub;
     int rowIndex = signalY - int(pc.rangeY1);
     sourceRow = int(pc.displayStartY) +
@@ -169,26 +188,13 @@ void main() {
     sourceRow &= 511;
   }
 
-  uint color;
   if(pc.depth == 0u) {
     int vramX = (int(pc.displayStartX) + srcIndex) & 1023;
-    uint tileIndex = uint(((sourceRow >> 5) & 15) * 16 + ((vramX >> 6) & 15));
-    bool owned = ((pc.tileBits[tileIndex >> 5u] >> (tileIndex & 31u)) & 1u) != 0u;
-    if(owned) {
-      int hx = (vramX * scale + subX) % (1024 * scale);
-      int hy = (sourceRow * scale + sourceYSub) % (512 * scale);
-      uint word = imageLoad(hiRes, ivec2(hx, hy)).r & 0xffffu;
-      color = (1u << 24) | (word & 0x7fffu);
-    } else {
-      uint word = vram[uint(sourceRow) * 1024u + uint(vramX)] & 0xffffu;
-      color = (1u << 24) | (word & 0x7fffu);
-    }
+    outColor = (1u << 24) | color15Hi(sourceRow, vramX, subX, sourceYSub, scale);
   } else {
-    //24bpp display modes always scan canonical 1x VRAM directly (zero hi-res/FMV corruption).
     uint sourceX = (pc.displayStartX * 2u + uint(srcIndex) * 3u) & 2047u;
-    color = byteAt(sourceRow, sourceX)
-          | (byteAt(sourceRow, sourceX + 1u) << 8)
-          | (byteAt(sourceRow, sourceX + 2u) << 16);
+    outColor = byteAt(sourceRow, sourceX)
+             | (byteAt(sourceRow, sourceX + 1u) << 8)
+             | (byteAt(sourceRow, sourceX + 2u) << 16);
   }
-  outColor = color;
 }

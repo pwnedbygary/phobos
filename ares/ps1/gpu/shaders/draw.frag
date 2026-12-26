@@ -1,60 +1,51 @@
-//Exact 1x PS1 GPU fragment shader (Task 64 Tier 2 Phase 2a): every fragment computes the same integer math as
-//ares/ps1/gpu/renderer.cpp's software path (span interpolation, 4/8/15bpp texture fetch, texture window/error mask,
-//CLUT cache shadow, Gouraud color, 4x4 ordered dithering, semi-transparency modes 0-3, mask bit). VRAM is an R/W
-//storage buffer of one 32-bit word per 16-bit pixel (low 16 bits valid) so neighbouring pixels never share a word.
-struct Span {
-  int x;
-  int y;
-  int width;
-  int drx, dgx, dbx;
-  int dux, dvx;
-  int rPoint, gPoint, bPoint;
-  int uPoint, vPoint;
-};
-
-layout(std430, set = 0, binding = 0) readonly buffer Spans {
-  Span spans[];
-};
-
-layout(std430, set = 0, binding = 1) buffer Vram {
-  uint vram[];
-};
-
-//Cache shadow matching ares/ps1/gpu/renderer.cpp's textureCache[256] and clutCache[256].
-layout(std430, set = 0, binding = 2) buffer State {
-  uint cacheTags[256];
-  uint cacheData[1024];  //4 x 16-bit words per entry, each in the low 16 bits
-  uint clutData[256];
-};
-
-layout(std430, set = 0, binding = 4) buffer Counters {
-  uint counters[];
-};
+//Hardware PS1 GPU fragment shader (color-attachment renderer).
+//Renders directly into the RGBA8 colour attachment (5-bit RGB stored as c5/31, alpha = PS1 mask
+//bit). Textures and CLUTs are fetched from the authoritative 16-bit raw VRAM image; no software
+//texture cache or per-pixel cache-tag loop is involved. Colour/UV use the exact PS1 fixed-point
+//planes and 1x scanline coverage rules for software-identical 1x output; the hi-res path uses the
+//hardware rasterizer's subpixel geometry directly.
+layout(set = 0, binding = 0) uniform usampler2D rawImage;
 
 layout(push_constant) uniform DrawPush {
-  uint flags;
-  uint dithering;
-  uint semi;
-  uint textureDepth;
-  uint pageBaseX;
-  uint pageBaseY;
-  uint paletteX;
-  uint paletteY;
-  uint texelMaskX;
-  uint texelMaskY;
-  uint texelOffsetX;
-  uint texelOffsetY;
-  uint texelErrorMask;
-  uint flatColor;
-  uint checkMask;
-  uint forceMask;
-  uint counterSlot;
-  uint hiScale;
-  uint metaOffset;
+  uint targetScale;
+  uint hiMode;
+  uint passFilter;
+  uint pad;
+  float canvasW;
+  float canvasH;
 } pc;
 
-layout(location = 0) flat in uint spanIndex;
-layout(location = 0) out vec4 unusedOutput;
+layout(location = 0) flat in ivec4 vState;
+layout(location = 1) flat in ivec4 vColorBase;
+layout(location = 2) flat in ivec4 vColorDelta;
+layout(location = 3) flat in ivec4 vColorDelta2;
+layout(location = 4) flat in ivec4 vUvBase;
+layout(location = 5) flat in ivec4 vUvDelta;
+layout(location = 6) flat in ivec4 vTex0;
+layout(location = 7) flat in ivec4 vTex1;
+layout(location = 8) flat in ivec4 vTex2;
+layout(location = 9) flat in ivec4 vPart0;
+layout(location = 10) flat in ivec4 vPart1;
+layout(location = 11) flat in ivec4 vPart2;
+
+#ifdef PS1_DUAL_SOURCE
+layout(location = 0, index = 0) out vec4 outColor;
+layout(location = 0, index = 1) out vec4 outSrc1;
+#else
+layout(location = 0) out vec4 outColor;
+#endif
+
+const uint F_TEXTURE = 1u << 0u;
+const uint F_RAW = 1u << 1u;
+const uint F_SHADE = 1u << 2u;
+const uint F_DITHER = 1u << 3u;
+const uint F_RECT = 1u << 4u;
+const uint F_ALPHA = 1u << 5u;
+const uint F_FORCE = 1u << 6u;
+const uint F_ERROR = 1u << 11u;
+const uint F_FILL = 1u << 12u;
+const uint F_INTERLACE = 1u << 13u;
+const uint F_COPY = 1u << 14u;
 
 const int ditherTable[16] = int[16](
   -4,  0, -3,  1,
@@ -63,187 +54,245 @@ const int ditherTable[16] = int[16](
    3, -1,  2, -2
 );
 
-uint readVram(int y, int x) {
-  return vram[(uint(y) & 511u) * 1024u + (uint(x) & 1023u)] & 0xffffu;
+struct S64 {
+  int hi;
+  uint lo;
+};
+
+S64 mulS64(int a, int b) {
+  int msb;
+  int lsb;
+  imulExtended(a, b, msb, lsb);
+  return S64(msb, uint(lsb));
 }
 
-void writeVram(int y, int x, uint value) {
-  vram[(uint(y) & 511u) * 1024u + (uint(x) & 1023u)] = value & 0xffffu;
+S64 addS64(S64 a, S64 b) {
+  uint lo = a.lo + b.lo;
+  int carry = int(lo < a.lo);
+  return S64(a.hi + b.hi + carry, lo);
 }
 
-int arshift12(int value) {
-  if(value >= 0) return int(uint(value) >> 12u);
-  return int(~(uint(~value) >> 12u));
+int arshift64(S64 value, int shift) {
+  uint lo = (value.lo >> uint(shift)) | (uint(value.hi) << uint(32 - shift));
+  return int(lo);
 }
 
 int clamp8(int value) {
   return value < 0 ? 0 : (value > 255 ? 255 : value);
 }
 
-int scaleValue(int start, int delta, int offset) {
-  uint value = uint(start) + uint(offset) * uint(delta);
-  return int(value);
+bool partCovers(int rawX, int rawY, int rowPacked, int leftX0, int leftStep, int rightX0, int rightStep) {
+  int lo = (int(uint(rowPacked) << 16u) >> 16);
+  int hi = rowPacked >> 16;
+  if(rawY < lo || rawY >= hi) return false;
+  int dy = rawY - lo;
+  int left = leftX0 + leftStep * dy;
+  int right = rightX0 + rightStep * dy;
+  if(left >= right) return false;
+  int xs = left >> 20;
+  int xe = right >> 20;
+  return rawX >= xs && rawX < xe;
 }
 
-int paletteEntry(uint depth, uint tx, int ty) {
-  uint y = uint(ty);
-  if(depth == 0u) {
-    uint byteX = (tx >> 1u) + (pc.pageBaseX << 1u);
-    uint rowY = y + pc.pageBaseY;
-    uint word;
-    if(rowY >= 512u) {
-      word = 0x7fffu;
-    } else {
-      byteX &= 2047u;
-      uint cacheIndex = ((byteX >> 3u) & 3u) | ((rowY << 2u) & 0xfcu);
-      uint tag = (rowY << 11u) | (byteX & 0x7f8u);
-      if(cacheTags[cacheIndex] == tag) word = cacheData[cacheIndex * 4u + ((byteX >> 1u) & 3u)] & 0xffffu;
-      else word = vram[(rowY & 511u) * 1024u + ((byteX >> 1u) & 1023u)] & 0xffffu;
-    }
-    uint index = (word >> ((byteX & 1u) * 8u) >> ((tx & 1u) * 4u)) & 15u;
-    return int(clutData[index] & 0xffffu);
-  }
-  if(depth == 1u) {
-    uint byteX = tx + (pc.pageBaseX << 1u);
-    uint rowY = y + pc.pageBaseY;
-    uint word;
-    if(rowY >= 512u) {
-      word = 0x7fffu;
-    } else {
-      byteX &= 2047u;
-      uint cacheIndex = ((byteX >> 3u) & 7u) | ((rowY << 3u) & 0xf8u);
-      uint tag = (rowY << 11u) | (byteX & 0x7f8u);
-      if(cacheTags[cacheIndex] == tag) word = cacheData[cacheIndex * 4u + ((byteX >> 1u) & 3u)] & 0xffffu;
-      else word = vram[(rowY & 511u) * 1024u + ((byteX >> 1u) & 1023u)] & 0xffffu;
-    }
-    uint index = (word >> ((byteX & 1u) * 8u)) & 255u;
-    return int(clutData[index] & 0xffffu);
-  }
-  uint byteX = (tx + pc.pageBaseX) << 1u;
-  uint rowY = y + pc.pageBaseY;
-  if(rowY >= 512u) return 0x7fff;
-  byteX &= 2047u;
-  uint cacheIndex = ((byteX >> 3u) & 7u) | ((rowY << 3u) & 0xf8u);
-  uint tag = (rowY << 11u) | (byteX & 0x7f8u);
-  if(cacheTags[cacheIndex] == tag) return int(cacheData[cacheIndex * 4u + ((byteX >> 1u) & 3u)] & 0xffffu);
-  return int(vram[(rowY & 511u) * 1024u + ((byteX >> 1u) & 1023u)] & 0xffffu);
-}
-
-uint fetchTexel(int px, int py) {
-  uint tx = uint(px) & 0xffu;
-  uint ty = ((uint(py) & 0xffu) & pc.texelMaskY) | pc.texelOffsetY;
-  tx &= 0xffu;
-  ty &= 0xffu;
-
-  if((pc.flags & 128u) != 0u) {  //Rectangle: error mask applies
-    if(pc.texelErrorMask != 0u && (tx & pc.texelErrorMask) == 0u) {
-      tx = (tx - 1u) & 0xffu;
-      tx = (tx & pc.texelMaskX | pc.texelOffsetX) & 0xffu;
-      if(pc.textureDepth == 0u && (tx & 8u) == 0u) tx = (tx + 1u) & 0xffu;
-    } else {
-      tx = (tx & pc.texelMaskX | pc.texelOffsetX) & 0xffu;
-    }
-  } else {
-    tx = (tx & pc.texelMaskX | pc.texelOffsetX) & 0xffu;
-  }
-
-  return uint(paletteEntry(pc.textureDepth, tx, int(ty)));
-}
-
-ivec3 from16(uint pixel) {
-  int r = int(pixel & 31u);
-  int g = int((pixel >> 5u) & 31u);
-  int b = int((pixel >> 10u) & 31u);
-  return ivec3(r << 3 | r >> 2, g << 3 | g >> 2, b << 3 | b >> 2);
-}
-
-ivec3 modulate(ivec3 texel, ivec3 color) {
-  return ivec3(min(255, (color.r * (texel.r & 0xf8)) >> 7),
-               min(255, (color.g * (texel.g & 0xf8)) >> 7),
-               min(255, (color.b * (texel.b & 0xf8)) >> 7));
-}
-
-uint to16(ivec3 color) {
-  return uint((color.r >> 3) | ((color.g >> 3) << 5) | ((color.b >> 3) << 10));
-}
-
-uint alphaBlend(uint above, uint below) {
-  above &= 0xffffu;
-  below &= 0xffffu;
-  if(pc.semi == 0u) {
-    below |= 0x8000u;
-    return ((above + below) - ((above ^ below) & 0x0421u)) >> 1u;
-  } else if(pc.semi == 1u) {
-    below &= ~0x8000u;
-    uint sum = above + below;
-    uint carry = (sum - ((above ^ below) & 0x8421u)) & 0x8420u;
-    return (sum - carry) | (carry - (carry >> 5u));
-  } else if(pc.semi == 2u) {
-    below |= 0x8000u;
-    above &= ~0x8000u;
-    uint diff = below - above + 0x108420u;
-    uint borrow = (diff - ((below ^ above) & 0x108420u)) & 0x108420u;
-    return (diff - borrow) & (borrow - (borrow >> 5u));
-  } else {
-    above = ((above >> 2u) & 0x1ce7u) | 0x8000u;
-    below &= ~0x8000u;
-    uint sum = above + below;
-    uint carry = (sum - ((above ^ below) & 0x8421u)) & 0x8420u;
-    return (sum - carry) | (carry - (carry >> 5u));
-  }
+int decode5(float value) {
+  //Hardware UNORM8 blend results are decoded with a 0.2 offset into the 5-bit level space: this
+  //maps both the rounded integer levels and the odd-average/sub-quarter ranges of the PS1 hardware
+  //blend formulas back to the exact PS1 5-bit channel value.
+  return clamp(int(floor(value * 31.0 + 0.2)), 0, 31);
 }
 
 void main() {
-  Span span = spans[spanIndex];
-  int px = int(gl_FragCoord.x);
-  int py = int(gl_FragCoord.y);
-  int offset = px - span.x;
+  int pixX = int(floor(gl_FragCoord.x));
+  int pixY = int(floor(gl_FragCoord.y));
+  bool hi = pc.hiMode != 0u;
+  int scale = int(max(pc.targetScale, 1u));
 
-  ivec3 rgb;
-  if((pc.flags & 8u) != 0u) {  //Shade
-    rgb = ivec3(
-      clamp8(arshift12(scaleValue(span.rPoint, span.drx, offset))),
-      clamp8(arshift12(scaleValue(span.gPoint, span.dgx, offset))),
-      clamp8(arshift12(scaleValue(span.bPoint, span.dbx, offset)))
-    );
+  uint flags = uint(vState.x);
+  int flatColor = vState.y;
+  int baseX = vState.z;
+  int baseY = vState.w;
+
+  int offsetX = vColorBase.w;
+  int offsetY = vColorDelta2.z;
+
+  //Exact 1x PS1 scanline coverage. The hardware triangle is a conservative superset; this test
+  //keeps precisely the spans the software PS1 rasterizer produces. Hi-res geometry uses the
+  //hardware rasterizer's true N-times edges instead.
+  if(!hi && (flags & (F_RECT | F_FILL | F_COPY)) == 0u) {
+    int rawX = pixX - offsetX;
+    int rawY = pixY - offsetY;
+    bool covered = partCovers(rawX, rawY, vPart0.x, vPart0.y, vPart0.z, vPart0.w, vPart1.x) ||
+                   partCovers(rawX, rawY, vPart1.y, vPart1.z, vPart1.w, vPart2.x, vPart2.y);
+    if(!covered) discard;
+  }
+
+  if((flags & F_INTERLACE) != 0u) {
+    int parityRow = hi ? (pixY / scale) : pixY;
+    if((parityRow & 1) == (vTex2.y & 1)) discard;
+  }
+
+  if((flags & F_FILL) != 0u) {
+    ivec3 c5 = ivec3((flatColor >> 0) & 0xff, (flatColor >> 8) & 0xff, (flatColor >> 16) & 0xff) >> 3;
+    outColor = vec4(float(c5.r) / 31.0, float(c5.g) / 31.0, float(c5.b) / 31.0, 0.0);
+#ifdef PS1_DUAL_SOURCE
+    outSrc1 = vec4(0.0);
+#endif
+    return;
+  }
+
+  if((flags & F_COPY) != 0u) {
+    int offX = hi ? (pixX - baseX) / scale : (pixX - baseX);
+    int offY = hi ? (pixY - baseY) / scale : (pixY - baseY);
+    int sx = (vUvBase.x + offX) & 1023;
+    int sy = (vUvBase.y + offY) & 511;
+    uint word = texelFetch(rawImage, ivec2(sx, sy), 0).r & 0xffffu;
+    bool sourceMask = ((word >> 15u) & 1u) != 0u;
+    bool maskBit = sourceMask || ((flags & F_FORCE) != 0u);
+    if(pc.passFilter == 1u && maskBit) discard;
+    if(pc.passFilter == 2u && !maskBit) discard;
+    int r5 = int(word & 31u);
+    int g5 = int((word >> 5u) & 31u);
+    int b5 = int((word >> 10u) & 31u);
+    outColor = vec4(float(r5) / 31.0, float(g5) / 31.0, float(b5) / 31.0, maskBit ? 1.0 : 0.0);
+#ifdef PS1_DUAL_SOURCE
+    outSrc1 = vec4(0.0);
+#endif
+    return;
+  }
+
+  bool textured = (flags & F_TEXTURE) != 0u;
+  bool shaded = (flags & F_SHADE) != 0u;
+  bool raw = (flags & F_RAW) != 0u;
+  bool alpha = (flags & F_ALPHA) != 0u;
+  bool forceMask = (flags & F_FORCE) != 0u;
+  int semi = int((flags >> 7u) & 3u);
+  int depth = int((flags >> 9u) & 3u);
+  bool rect = (flags & F_RECT) != 0u;
+
+  ivec3 rgb8;
+  if(shaded) {
+    int shift = hi ? 16 : 12;
+    S64 rgb = S64(vColorBase.x < 0 ? -1 : 0, uint(vColorBase.x));
+    rgb = addS64(rgb, mulS64(vColorDelta.x, pixX - baseX));
+    rgb = addS64(rgb, mulS64(vColorDelta.y, pixY - baseY));
+    S64 gg = S64(vColorBase.y < 0 ? -1 : 0, uint(vColorBase.y));
+    gg = addS64(gg, mulS64(vColorDelta.z, pixX - baseX));
+    gg = addS64(gg, mulS64(vColorDelta.w, pixY - baseY));
+    S64 bb = S64(vColorBase.z < 0 ? -1 : 0, uint(vColorBase.z));
+    bb = addS64(bb, mulS64(vColorDelta2.x, pixX - baseX));
+    bb = addS64(bb, mulS64(vColorDelta2.y, pixY - baseY));
+    rgb8 = ivec3(clamp8(arshift64(rgb, shift)),
+                 clamp8(arshift64(gg, shift)),
+                 clamp8(arshift64(bb, shift)));
   } else {
-    rgb = ivec3(int(pc.flatColor & 0xffu), int((pc.flatColor >> 8u) & 0xffu), int((pc.flatColor >> 16u) & 0xffu));
+    rgb8 = ivec3(flatColor & 0xff, (flatColor >> 8) & 0xff, (flatColor >> 16) & 0xff);
   }
 
   bool transparent = true;
-  bool maskBit = pc.forceMask != 0u;
-  ivec3 above;
+  bool maskBit = forceMask;
+  ivec3 color8 = rgb8;
 
-  if((pc.flags & 4u) != 0u) {  //Texture
-    int u = arshift12(scaleValue(span.uPoint, span.dux, offset));
-    int v = arshift12(scaleValue(span.vPoint, span.dvx, offset));
-    uint pixel = fetchTexel(u, v);
-    if(pixel == 0u) return;
-    transparent = (pixel >> 15u) != 0u;
-    if(transparent && (pc.flags & 2u) != 0u && (pc.flags & 128u) != 0u) {
-      atomicAdd(counters[pc.counterSlot], 1u);
+  if(textured) {
+    int u;
+    int v;
+    if(hi && rect) {
+      int sourceOffsetX = (pixX - baseX) / scale;
+      int sourceOffsetY = (pixY - baseY) / scale;
+      u = vUvBase.x + sourceOffsetX * vUvBase.z;
+      v = vUvBase.y + sourceOffsetY * vUvDelta.x;
+    } else {
+      int shift = hi ? 16 : 12;
+      S64 uu = S64(vUvBase.x < 0 ? -1 : 0, uint(vUvBase.x));
+      uu = addS64(uu, mulS64(vUvBase.z, pixX - baseX));
+      uu = addS64(uu, mulS64(vUvBase.w, pixY - baseY));
+      S64 vv = S64(vUvBase.y < 0 ? -1 : 0, uint(vUvBase.y));
+      vv = addS64(vv, mulS64(vUvDelta.x, pixX - baseX));
+      vv = addS64(vv, mulS64(vUvDelta.y, pixY - baseY));
+      u = arshift64(uu, shift);
+      v = arshift64(vv, shift);
     }
-    maskBit = maskBit || transparent;
-    ivec3 converted = from16(pixel);
-    if((pc.flags & 1u) != 0u) above = converted;  //Raw
-    else above = modulate(converted, rgb);
+
+    int pageX = vTex0.x;
+    int pageY = vTex0.y;
+    int paletteX = vTex0.z;
+    int paletteY = vTex0.w;
+    int maskX = vTex1.x;
+    int maskY = vTex1.y;
+    int wOffsetX = vTex1.z;
+    int wOffsetY = vTex1.w;
+    int errorMask = vTex2.x;
+
+    int tx = u & 0xff;
+    int ty = ((v & 0xff) & maskY) | wOffsetY;
+    ty &= 0xff;
+    if((flags & F_ERROR) != 0u && errorMask != 0 && (tx & errorMask) == 0) {
+      tx = (tx - 1) & 0xff;
+      tx = (tx & maskX | wOffsetX) & 0xff;
+      if(depth == 0 && (tx & 8) == 0) tx = (tx + 1) & 0xff;
+    } else {
+      tx = (tx & maskX | wOffsetX) & 0xff;
+    }
+
+    uint pixel = 0u;
+    if(depth == 0) {
+      int byteX = ((tx >> 1) + (pageX << 1)) & 2047;
+      int rowY = ty + pageY;
+      uint word = 0x7fffu;
+      if(rowY < 512) word = texelFetch(rawImage, ivec2((byteX >> 1) & 1023, rowY & 511), 0).r & 0xffffu;
+      uint index = (word >> uint((byteX & 1) * 8) >> uint((tx & 1) * 4)) & 15u;
+      pixel = texelFetch(rawImage, ivec2((paletteX + int(index)) & 1023, paletteY & 511), 0).r & 0xffffu;
+    } else if(depth == 1) {
+      int byteX = (tx + (pageX << 1)) & 2047;
+      int rowY = ty + pageY;
+      uint word = 0x7fffu;
+      if(rowY < 512) word = texelFetch(rawImage, ivec2((byteX >> 1) & 1023, rowY & 511), 0).r & 0xffffu;
+      uint index = (word >> uint((byteX & 1) * 8)) & 255u;
+      pixel = texelFetch(rawImage, ivec2((paletteX + int(index)) & 1023, paletteY & 511), 0).r & 0xffffu;
+    } else {
+      int byteX = ((tx + pageX) << 1) & 2047;
+      int rowY = ty + pageY;
+      if(rowY < 512) pixel = texelFetch(rawImage, ivec2((byteX >> 1) & 1023, rowY & 511), 0).r & 0xffffu;
+      else pixel = 0x7fffu;
+    }
+
+    if(pixel == 0u) discard;
+    transparent = (pixel >> 15u) != 0u;
+    if(pc.passFilter == 1u && transparent) discard;
+    if(pc.passFilter == 2u && !transparent) discard;
+    maskBit = forceMask || transparent;
+
+    int r5 = int(pixel & 31u);
+    int g5 = int((pixel >> 5u) & 31u);
+    int b5 = int((pixel >> 10u) & 31u);
+    if(raw) {
+      color8 = ivec3((r5 << 3) | (r5 >> 2), (g5 << 3) | (g5 >> 2), (b5 << 3) | (b5 >> 2));
+    } else {
+      int mr = (rgb8.r * (r5 << 3)) >> 7;
+      int mg = (rgb8.g * (g5 << 3)) >> 7;
+      int mb = (rgb8.b * (b5 << 3)) >> 7;
+      color8 = ivec3(min(255, mr), min(255, mg), min(255, mb));
+    }
   } else {
-    above = rgb;
-    maskBit = pc.forceMask != 0u;
+    transparent = true;
+    maskBit = forceMask;
   }
 
-  if((pc.flags & 16u) != 0u && pc.dithering != 0u) {  //Dither
-    int d = ditherTable[(py & 3) * 4 + (px & 3)];
-    above = ivec3(clamp8(above.r + d), clamp8(above.g + d), clamp8(above.b + d));
+  if((flags & F_DITHER) != 0u) {
+    int dy = hi ? (pixY / scale) : pixY;
+    int dx = hi ? (pixX / scale) : pixX;
+    int d = ditherTable[(dy & 3) * 4 + (dx & 3)];
+    color8 = ivec3(clamp8(color8.r + d), clamp8(color8.g + d), clamp8(color8.b + d));
   }
 
-  uint outputPixel = to16(above);
-  uint inputPixel = readVram(py, px);
-  if((pc.flags & 2u) != 0u) {  //Alpha
-    if(transparent) outputPixel = alphaBlend(outputPixel | 0x8000u, inputPixel);
-  }
-  if((pc.flags & 4u) == 0u) outputPixel &= 0x7fffu;
-  if(pc.checkMask != 0u && (inputPixel & 0x8000u) != 0u) return;
-  outputPixel = (outputPixel & 0xffffu) | (maskBit ? 0x8000u : 0u);
-  writeVram(py, px, outputPixel);
+  ivec3 c5 = color8 >> 3;
+  bool willBlend = alpha && (!textured || transparent);
+  if(willBlend && semi == 3) c5 >>= 2;
+
+  outColor = vec4(float(c5.r) / 31.0, float(c5.g) / 31.0, float(c5.b) / 31.0, maskBit ? 1.0 : 0.0);
+
+#ifdef PS1_DUAL_SOURCE
+  float stp = transparent ? 1.0 : 0.0;
+  float factor = semi == 0 ? 0.5 * stp : stp;
+  outSrc1 = vec4(factor, factor, factor, 1.0);
+#endif
 }
