@@ -1270,17 +1270,6 @@ namespace ares {
         std::chrono::steady_clock::now().time_since_epoch()).count();
   }
 
-  static auto monotonicNowNs() -> u64 {
-#if defined(CLOCK_MONOTONIC)
-    struct timespec ts{};
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
-      return (u64)ts.tv_sec * 1'000'000'000ull + (u64)ts.tv_nsec;
-    }
-#endif
-    return (u64)std::chrono::duration_cast<std::chrono::nanoseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count();
-  }
-
   // Opt-in PS1 end-to-end input latency telemetry (debug.phobos.ps1.input_latency_log=1):
   // timestamps input state arrival at JNI setInput, the next DualShock pad poll, and the frame
   // present completion; logs input->poll_us and input->present_us per input edge. Off by
@@ -2434,29 +2423,6 @@ namespace ares {
                 if (isN64Session()) applyPendingN64Settings();
                 if (localRoot->name() == "PlayStation Portable") applyPendingPspGraphicsSettings();
             if (localRoot->name() == "PlayStation") applyPendingPs1GraphicsSettings();
-                // Steady present deadline for VK_GOOGLE_display_timing: only during normal paced PS1
-                // play (ps1DelayThisFrame excludes fast-forward, slow-motion, load boost, reset and
-                // warm-up); 0 otherwise. The upcoming frame's deadline is frameDeadline + period
-                // because frameDeadline still holds the previous frame's deadline here.
-                u64 presentDeadlineNs = 0;
-                if (ps1Session && ps1DelayThisFrame && !resetRequestedThisFrame) {
-                  double frameRate = refreshRateAtomic.load(std::memory_order_relaxed);
-                  if (frameRate > 0.0) {
-                    auto nextDeadline = frameDeadline +
-                        std::chrono::microseconds((s64)(1000000.0 / frameRate));
-                    auto steadyNow = std::chrono::steady_clock::now();
-                    u64 remainingNs = 0;
-                    if (nextDeadline > steadyNow) {
-                      auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                          nextDeadline - steadyNow).count();
-                      if (ns > 0) remainingNs = (u64)ns;
-                      constexpr u64 maxLookaheadNs = 25'000'000ull;
-                      if (remainingNs > maxLookaheadNs) remainingNs = maxLookaheadNs;
-                    }
-                    presentDeadlineNs = monotonicNowNs() + remainingNs;
-                  }
-                }
-                ::ares::PlayStation::setVulkanPresentDeadlineNs(presentDeadlineNs);
                 const auto runStart = std::chrono::steady_clock::now();
                 if (ps1UseRunAhead) {
                   // Real frame: video suppressed via runAhead(), audio still produced once (the
@@ -5218,9 +5184,9 @@ else if (port->type() == "Keyboard") {
       } else {
         unsetenv("PHOBOS_PS1_VK_STATS");
       }
-      // A/B gate for the VK_GOOGLE_display_timing present path: unset/1 keeps the default steady
-      // frame-deadline timestamp (enabled when the extension is advertised), 0/off/false disables
-      // chaining VkPresentTimesInfoGOOGLE, and 2/raw selects the legacy immediate +0.5 ms timestamp.
+      // A/B gate for the VK_GOOGLE_display_timing present path: unset, 1/on/true and unknown
+      // values keep the default future timestamp (enabled when the extension is advertised);
+      // 0/off/false disables chaining VkPresentTimesInfoGOOGLE (leaves presentInfo.pNext null).
       {
         char timingSetting[PROP_VALUE_MAX] = {};
         if(__system_property_get("debug.phobos.ps1.vk_display_timing", timingSetting) > 0 && timingSetting[0]) {
@@ -5231,12 +5197,10 @@ else if (port->type() == "Keyboard") {
           } else if(!strcmp(timingSetting, "1") || equalsIgnoreCase(timingSetting, "on") ||
                     equalsIgnoreCase(timingSetting, "true")) {
             setenv("PHOBOS_PS1_VK_DISPLAY_TIMING", "1", 1);
-            LOGI("PS1: Vulkan display-timing timestamp on steady deadline (debug.phobos.ps1.vk_display_timing)");
-          } else if(!strcmp(timingSetting, "2") || equalsIgnoreCase(timingSetting, "raw")) {
-            setenv("PHOBOS_PS1_VK_DISPLAY_TIMING", "2", 1);
-            LOGI("PS1: Vulkan display-timing timestamp raw immediate (debug.phobos.ps1.vk_display_timing)");
+            LOGI("PS1: Vulkan display-timing timestamp on (debug.phobos.ps1.vk_display_timing)");
           } else {
             unsetenv("PHOBOS_PS1_VK_DISPLAY_TIMING");
+            LOGI("PS1: Vulkan display-timing timestamp default on (debug.phobos.ps1.vk_display_timing)");
           }
         } else {
           unsetenv("PHOBOS_PS1_VK_DISPLAY_TIMING");

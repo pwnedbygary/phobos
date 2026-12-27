@@ -58,11 +58,12 @@ auto ps1SwapchainIsStale(const Ps1SwapchainStaleInfo& info) -> bool;
 auto ps1SuboptimalSwapchainRebuild(bool stale, u32 rebuilds, u32 limit = 8) -> bool;
 
 //Pure VK_GOOGLE_display_timing present-time policy (shared by the Android presentation path and
-//host tests). Modes: 0 off, 1 steady frame deadline, 2 raw immediate (+0.5 ms).
+//host tests). The timestamp is active unless the env value is 0/off/false (case-insensitive):
+//desiredPresentTime = CLOCK_MONOTONIC now + 0.5 ms, a future time that bypasses Qualcomm's
+//Penguin frame pacer.
 constexpr u64 Ps1DisplayTimingMinLookaheadNs = 500'000ull;
-constexpr u64 Ps1DisplayTimingMaxLookaheadNs = 25'000'000ull;
 auto ps1DisplayTimingModeFromEnv(const char* value) -> u32;
-auto ps1DisplayTimingDesiredPresentTimeNs(u64 nowNs, u64 targetDeadlineNs, u32 mode) -> u64;
+auto ps1DisplayTimingDesiredPresentTimeNs(u64 nowNs, bool enabled) -> u64;
 auto ps1NextDisplayTimingPresentId(u32& current) -> u32;
 
 //Suboptimal-present rebuild policy: a transform-only VK_SUBOPTIMAL_KHR latches transformOnly so
@@ -203,9 +204,6 @@ struct GPU : Thread, Memory::Interface {
   auto vulkanHiResTargetActive() const -> bool;
   auto vulkanFilterTargetActive() const -> bool;
   auto setTextureFiltering(u32 mode, u32 aniso) -> void;
-  //Android VK_GOOGLE_display_timing steady present deadline hint (CLOCK_MONOTONIC ns): 0 = unpaced.
-  auto setVulkanPresentDeadlineNs(u64 deadlineNs) -> void;
-  std::atomic<u64> vulkanPresentDeadlineNs{0};
   auto vulkanMaxInternalScaleForLimits(u32 maxImageDim2D, u32 maxFbWidth, u32 maxFbHeight,
                                         u32 maxViewportWidth, u32 maxViewportHeight) const -> u32;
   auto vulkanSimulateScanExtentFailure() -> void;

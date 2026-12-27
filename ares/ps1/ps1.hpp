@@ -35,9 +35,6 @@ auto enumerate() -> std::vector<string>;
   // PS1 optional display-space texture filtering: mode 0 Nearest, 1 Bilinear, 2 Bilinear (3D only);
   // aniso cap 1/2/4/8/16 (0 means 1/Off). Canonical 1x VRAM/save states are unaffected.
   auto setTextureFiltering(u32 mode, u32 aniso) -> void;
-  // Android VK_GOOGLE_display_timing steady present deadline hint (CLOCK_MONOTONIC ns); 0 clears it
-  // (unpaced/immediate). Ignored by Software and non-Android render paths.
-  auto setVulkanPresentDeadlineNs(u64 deadlineNs) -> void;
   // The host's vkGetInstanceProcAddr (a custom libadrenotools driver on Android included); none for the
   // system loader. Set before power.
   auto vulkanLoader(void* getInstanceProcAddr) -> void;

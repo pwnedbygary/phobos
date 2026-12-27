@@ -7143,44 +7143,23 @@ auto testVulkanFillAfterUploadDisjointRows() -> void {
 }
 
 auto testPs1DisplayTimingPolicy() -> void {
-  //Mode parsing: case-insensitive 0/off/false disables, 2/raw selects legacy immediate,
-  //default/1/on/true and unknown values keep steady frame-deadline mode.
-  CHECK(ps1DisplayTimingModeFromEnv(nullptr) == 1, "display timing unset defaults to steady mode");
-  CHECK(ps1DisplayTimingModeFromEnv("") == 1, "display timing empty defaults to steady mode");
+  //Mode parsing: case-insensitive 0/off/false disables; unset/empty/1/on/true and any other
+  //value keep the default active raw now + 0.5 ms timestamp.
+  CHECK(ps1DisplayTimingModeFromEnv(nullptr) == 1, "display timing unset defaults active");
+  CHECK(ps1DisplayTimingModeFromEnv("") == 1, "display timing empty defaults active");
   CHECK(ps1DisplayTimingModeFromEnv("0") == 0, "display timing 0 disables");
   CHECK(ps1DisplayTimingModeFromEnv("OFF") == 0, "display timing OFF disables");
   CHECK(ps1DisplayTimingModeFromEnv("False") == 0, "display timing False disables");
-  CHECK(ps1DisplayTimingModeFromEnv("1") == 1, "display timing 1 selects steady mode");
-  CHECK(ps1DisplayTimingModeFromEnv("ON") == 1, "display timing ON selects steady mode");
-  CHECK(ps1DisplayTimingModeFromEnv("True") == 1, "display timing True selects steady mode");
-  CHECK(ps1DisplayTimingModeFromEnv("2") == 2, "display timing 2 selects raw mode");
-  CHECK(ps1DisplayTimingModeFromEnv("RAW") == 2, "display timing RAW selects raw mode");
-  CHECK(ps1DisplayTimingModeFromEnv("anything") == 1, "display timing unknown value keeps steady mode");
+  CHECK(ps1DisplayTimingModeFromEnv("1") == 1, "display timing 1 selects active");
+  CHECK(ps1DisplayTimingModeFromEnv("ON") == 1, "display timing ON selects active");
+  CHECK(ps1DisplayTimingModeFromEnv("True") == 1, "display timing True selects active");
+  CHECK(ps1DisplayTimingModeFromEnv("anything") == 1, "display timing unknown value keeps active");
 
   const u64 now = 1'000'000'000'000ull;
-  const u64 minFuture = now + 500'000ull;
-  CHECK(ps1DisplayTimingDesiredPresentTimeNs(now, now + 6'000'000ull, 0) == 0,
-        "display timing mode 0 reports disabled");
-  CHECK(ps1DisplayTimingDesiredPresentTimeNs(now, now + 6'000'000ull, 2) == minFuture,
-        "display timing mode 2 uses raw now + 0.5 ms");
-  CHECK(ps1DisplayTimingDesiredPresentTimeNs(now, 0, 2) == minFuture,
-        "display timing mode 2 ignores the deadline hint");
-  CHECK(ps1DisplayTimingDesiredPresentTimeNs(now, now + 6'000'000ull, 1) == now + 6'000'000ull,
-        "display timing mode 1 honors an in-window deadline (2 VSyncs at 120 Hz)");
-  CHECK(ps1DisplayTimingDesiredPresentTimeNs(now, now + 500'000ull, 1) == minFuture,
-        "display timing mode 1 at minFuture falls back to now + 0.5 ms");
-  CHECK(ps1DisplayTimingDesiredPresentTimeNs(now, now + 200'000ull, 1) == minFuture,
-        "display timing mode 1 near deadline falls back to now + 0.5 ms");
-  CHECK(ps1DisplayTimingDesiredPresentTimeNs(now, now - 3'000'000ull, 1) == minFuture,
-        "display timing mode 1 past deadline falls back to now + 0.5 ms");
-  CHECK(ps1DisplayTimingDesiredPresentTimeNs(now, 0, 1) == minFuture,
-        "display timing mode 1 unpaced deadline falls back to now + 0.5 ms");
-  CHECK(ps1DisplayTimingDesiredPresentTimeNs(now, now + 25'000'000ull, 1) == now + 25'000'000ull,
-        "display timing mode 1 honors the 25 ms boundary");
-  CHECK(ps1DisplayTimingDesiredPresentTimeNs(now, now + 25'000'001ull, 1) == minFuture,
-        "display timing mode 1 beyond 25 ms falls back to now + 0.5 ms");
-  CHECK(ps1DisplayTimingDesiredPresentTimeNs(now, ~0ull, 1) == minFuture,
-        "display timing mode 1 far-future deadline stays safe");
+  CHECK(ps1DisplayTimingDesiredPresentTimeNs(now, false) == 0,
+        "display timing disabled reports 0");
+  CHECK(ps1DisplayTimingDesiredPresentTimeNs(now, true) == now + 500'000ull,
+        "display timing enabled uses raw now + 0.5 ms");
 
   //presentID is a non-zero uint32 counter; it wraps UINT32_MAX to 1, never 0.
   u32 id = 0;

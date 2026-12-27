@@ -28,10 +28,6 @@ auto setTextureFiltering(u32 mode, u32 aniso) -> void {
   gpu.setTextureFiltering(mode, aniso);
 }
 
-auto setVulkanPresentDeadlineNs(u64 deadlineNs) -> void {
-  gpu.setVulkanPresentDeadlineNs(deadlineNs);
-}
-
 auto vulkanLoader(void* getInstanceProcAddr) -> void {
   system.vulkanLoader = getInstanceProcAddr;
 }
