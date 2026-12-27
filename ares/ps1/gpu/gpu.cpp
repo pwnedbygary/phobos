@@ -408,7 +408,12 @@ auto GPU::step(u32 clocks) -> void {
   }
 }
 
+auto GPU::setVulkanPresentDeadlineNs(u64 deadlineNs) -> void {
+  vulkanPresentDeadlineNs.store(deadlineNs, std::memory_order_relaxed);
+}
+
 auto GPU::power(bool reset) -> void {
+  vulkanPresentDeadlineNs.store(0, std::memory_order_relaxed);
   Thread::create(system.gpuFrequency(), std::bind_front(&GPU::main, this));
   screen->power();
   refreshed = false;

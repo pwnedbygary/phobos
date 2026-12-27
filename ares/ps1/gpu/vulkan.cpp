@@ -140,6 +140,44 @@ auto ps1SuboptimalSwapchainRebuild(bool stale, u32 rebuilds, u32 limit) -> bool 
   return stale && rebuilds < limit;
 }
 
+static auto ps1AsciiEqualIgnoreCase(const char* a, const char* b) -> bool {
+  if(!a || !b) return false;
+  while(*a && *b) {
+    char ca = (*a >= 'A' && *a <= 'Z') ? *a + ('a' - 'A') : *a;
+    char cb = (*b >= 'A' && *b <= 'Z') ? *b + ('a' - 'A') : *b;
+    if(ca != cb) return false;
+    a++;
+    b++;
+  }
+  return *a == *b;
+}
+
+auto ps1DisplayTimingModeFromEnv(const char* value) -> u32 {
+  if(!value || !value[0]) return 1;
+  if(!std::strcmp(value, "0") || ps1AsciiEqualIgnoreCase(value, "off") ||
+     ps1AsciiEqualIgnoreCase(value, "false")) return 0;
+  if(!std::strcmp(value, "2") || ps1AsciiEqualIgnoreCase(value, "raw")) return 2;
+  return 1;
+}
+
+auto ps1DisplayTimingDesiredPresentTimeNs(u64 nowNs, u64 targetDeadlineNs, u32 mode) -> u64 {
+  if(mode == 0) return 0;
+  const u64 minFuture = nowNs + Ps1DisplayTimingMinLookaheadNs;
+  if(mode == 2) return minFuture;
+  //Steady deadline mode: honor the paced frame's target only when it is a near-future present.
+  //Past/near deadlines and far-future deadlines (fast-forward, stalls, resets) present immediately.
+  if(targetDeadlineNs > minFuture && targetDeadlineNs - nowNs <= Ps1DisplayTimingMaxLookaheadNs) {
+    return targetDeadlineNs;
+  }
+  return minFuture;
+}
+
+auto ps1NextDisplayTimingPresentId(u32& current) -> u32 {
+  current++;
+  if(current == 0) current = 1;
+  return current;
+}
+
 template<typename T> static auto made(VkStructureType type) -> T {
   T value{};
   value.sType = type;
@@ -462,11 +500,12 @@ struct GPUVulkan {
   u32 timingClutTag4 = ~0u;
   u32 timingClutTag8 = ~0u;
   //Android VK_GOOGLE_display_timing: extension enabled on the device when advertised, and the
-  //future-timestamp present path active unless PHOBOS_PS1_VK_DISPLAY_TIMING=0 (or the Android
-  //debug property) turns it off for an A/B run.
+  //future-timestamp present path active unless PHOBOS_PS1_VK_DISPLAY_TIMING=0/off/false (or the
+  //Android debug property) turns it off for an A/B run. Mode 1 (default) targets the paced frame
+  //deadline; mode 2/raw uses the legacy immediate now + 0.5 ms timestamp.
   bool displayTimingEnabled = false;
-  bool useDisplayTimingTimestamp = false;
-  u64 presentTimingId = 0;
+  u32 displayTimingMode = 0;
+  u32 presentTimingId = 0;
   std::vector<VkSemaphore> retiredAcquireSemaphores;
   std::atomic<bool> pendingSwapRebuild{false};
 
@@ -2148,12 +2187,8 @@ auto GPUVulkan::create(void* getInstanceProcAddr, std::string& errorOut) -> bool
       }
     }
     displayTimingEnabled = advertised && swapchainExtension;
-    bool requested = true;
-    if(const char* env = std::getenv("PHOBOS_PS1_VK_DISPLAY_TIMING"); env && env[0]) {
-      requested = std::strcmp(env, "0") != 0 && std::strcmp(env, "off") != 0 &&
-                  std::strcmp(env, "false") != 0;
-    }
-    useDisplayTimingTimestamp = displayTimingEnabled && requested;
+    u32 requestedMode = ps1DisplayTimingModeFromEnv(std::getenv("PHOBOS_PS1_VK_DISPLAY_TIMING"));
+    displayTimingMode = displayTimingEnabled ? requestedMode : 0;
     if(displayTimingEnabled) {
       enabledDeviceExtensions.push_back(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
     }
@@ -2191,10 +2226,13 @@ auto GPUVulkan::create(void* getInstanceProcAddr, std::string& errorOut) -> bool
   vk.vkGetDeviceQueue(device, family, 0, &queue);
   if(!queue) { errorOut = "no Vulkan queue"; return false; }
   #if defined(__ANDROID__)
-  __android_log_print(ANDROID_LOG_INFO, "PhobosCore",
-    "PS1 Vulkan display timing: VK_GOOGLE_display_timing=%s displayTimingTimestamp=%s",
-    displayTimingEnabled ? "enabled" : "unavailable",
-    useDisplayTimingTimestamp ? "active" : "inactive");
+  {
+    const char* modeName = displayTimingMode == 1 ? "steady" : displayTimingMode == 2 ? "raw" : "off";
+    __android_log_print(ANDROID_LOG_INFO, "PhobosCore",
+      "PS1 Vulkan display timing: VK_GOOGLE_display_timing=%s displayTimingTimestamp=%s mode=%s",
+      displayTimingEnabled ? "enabled" : "unavailable",
+      displayTimingMode ? "active" : "inactive", modeName);
+  }
   #endif
 
   {
@@ -5744,15 +5782,17 @@ auto GPUVulkan::presentScan(const HwScanParams& params) -> bool {
   #if defined(__ANDROID__) && defined(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME)
   VkPresentTimeGOOGLE presentTime{};
   VkPresentTimesInfoGOOGLE presentTimes{};
-  if(displayTimingEnabled && useDisplayTimingTimestamp) {
-    //Request a present 0.5 ms in the future: well past the IPC latency into penguinQueueBuffer,
-    //and 16x smaller than one 8.333 ms 120 Hz VSync period. This gives the display-timing path a
-    //future desiredPresentTime so Qualcomm's Penguin frame pacer skips its 120 Hz queueBuffer sleep.
+  if(displayTimingEnabled && displayTimingMode != 0) {
+    //Steady deadline mode targets the paced frame's absolute present deadline so every frame lands
+    //on a deterministic VSync phase; a past/near/far target falls back to now + 0.5 ms, which is
+    //still a future desiredPresentTime so Qualcomm's Penguin frame pacer skips its 120 Hz
+    //queueBuffer sleep.
     timespec ts{};
     if(clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
       u64 nowNs = (u64)ts.tv_sec * 1000000000ull + (u64)ts.tv_nsec;
-      presentTime.presentID = ++presentTimingId;
-      presentTime.desiredPresentTime = nowNs + 500000ull;
+      u64 targetNs = gpu.vulkanPresentDeadlineNs.load(std::memory_order_relaxed);
+      presentTime.presentID = ps1NextDisplayTimingPresentId(presentTimingId);
+      presentTime.desiredPresentTime = ps1DisplayTimingDesiredPresentTimeNs(nowNs, targetNs, displayTimingMode);
       presentTimes = made<VkPresentTimesInfoGOOGLE>(VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE);
       presentTimes.swapchainCount = 1;
       presentTimes.pTimes = &presentTime;
