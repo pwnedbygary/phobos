@@ -76,6 +76,7 @@ alwaysinline auto GPU::Scanout::readRGB24(u32 sourceX) -> u32 {
 
 auto GPU::Scanout::queue() -> void {
   self.refreshed = true;
+  syncedThisFrame = false;
 
   const bool directPresent = self.vulkan && !self.pixelAccuracySetting->value() && self.vulkanCanPresent();
   if(directPresent) self.vulkanPresentSynchronize();
@@ -145,7 +146,11 @@ auto GPU::Scanout::lineStart() -> void {
     compactEligible = false;
     compactDivider = 0;
     compactMaxY = 0;
-  } else if(self.vulkan) {
+  } else if(self.vulkan && self.rendererVulkanActive() && !syncedThisFrame) {
+    //At most one GPU->host sync per frame for the legitimate CPU scanout path (accurate scanout or
+    //a fallback); never per scanline. The direct-Vulkan path above never reaches this branch.
+    syncedThisFrame = true;
+    self.scanoutSyncCount++;
     self.vramSyncToHostIfDirty();
   }
   accurate = self.pixelAccuracySetting->value();
@@ -525,4 +530,6 @@ auto GPU::Scanout::power() -> void {
   compactEligible = !self.pixelAccuracySetting->value();
   compactDivider = 0;
   compactMaxY = 0;
+  directScanout = false;
+  syncedThisFrame = false;
 }

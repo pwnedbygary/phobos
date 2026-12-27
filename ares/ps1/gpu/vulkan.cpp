@@ -96,6 +96,7 @@ static_assert(sizeof(GPUPresentPush) == 120);
   F(vkDestroyPipelineLayout) F(vkCreateDescriptorPool) F(vkDestroyDescriptorPool) \
   F(vkAllocateDescriptorSets) F(vkFreeDescriptorSets) F(vkResetDescriptorPool) F(vkUpdateDescriptorSets) \
   F(vkCreateGraphicsPipelines) F(vkCreateComputePipelines) F(vkDestroyPipeline) F(vkCreatePipelineCache) F(vkDestroyPipelineCache) \
+  F(vkGetPipelineCacheData) \
   F(vkCreateCommandPool) F(vkDestroyCommandPool) F(vkAllocateCommandBuffers) F(vkFreeCommandBuffers) \
   F(vkResetCommandBuffer) F(vkBeginCommandBuffer) F(vkEndCommandBuffer) F(vkCreateFence) \
   F(vkDestroyFence) F(vkWaitForFences) F(vkResetFences) F(vkQueueSubmit) F(vkCmdPipelineBarrier) \
@@ -125,6 +126,19 @@ struct VulkanFunctions {
   PFN_vkCreateAndroidSurfaceKHR vkCreateAndroidSurfaceKHR = nullptr;
   #endif
 };
+
+auto ps1SwapchainIsStale(const Ps1SwapchainStaleInfo& info) -> bool {
+  if(!info.swapchainValid || !info.surfaceValid) return true;
+  if(!info.capabilitiesValid) return true;
+  if(!info.currentExtentWidth || !info.currentExtentHeight) return true;
+  if(info.currentExtentWidth != info.swapExtentWidth || info.currentExtentHeight != info.swapExtentHeight) return true;
+  if(info.singleUndefinedFormat) return false;
+  return !info.formatMatches;
+}
+
+auto ps1SuboptimalSwapchainRebuild(bool stale, u32 rebuilds, u32 limit) -> bool {
+  return stale && rebuilds < limit;
+}
 
 template<typename T> static auto made(VkStructureType type) -> T {
   T value{};
@@ -232,6 +246,12 @@ struct GPUVulkan {
   std::atomic<bool> suspended{false};
   std::string error;
   std::string pendingNotice;
+  std::mutex noticeMutex;
+  auto setPendingNotice(const char* text) -> void {
+    if(!text || !*text) return;
+    std::lock_guard lock(noticeMutex);
+    pendingNotice = text;
+  }
 
   //Persistent buffers.
   Buffer transfer;      //host-visible raw readback / command staging
@@ -313,7 +333,7 @@ struct GPUVulkan {
 
   //Statistics.
   struct Stats {
-    bool enabled = false;
+    std::atomic<bool> enabled{false};
     u64 submits = 0, passes = 0, barriers = 0, draws = 0;
     u64 fenceWaitNs = 0, presentWaitNs = 0, acquireNs = 0;
     u64 hostSyncs = 0, hostSyncNs = 0, hostSyncBytes = 0;
@@ -321,6 +341,7 @@ struct GPUVulkan {
     u64 alphaFlushes = 0, swFallbacks = 0, tryExecNs = 0;
     u64 recordNs = 0, submitNs = 0, presentSubmitNs = 0, syncWaitNs = 0;
     u64 scanoutSkip = 0, presentSkip = 0;
+    u64 swapRebuilds = 0;
     std::chrono::steady_clock::time_point windowStart;
   } stats;
 
@@ -351,11 +372,22 @@ struct GPUVulkan {
   u32 scanOutWidth = 2812, scanOutHeight = 576;
   VkRenderPass presentPass = VK_NULL_HANDLE;
   VkPipeline presentPipeline = VK_NULL_HANDLE;
+  //Persistent pipeline cache.
+  VkPipelineCache pipelineCache = VK_NULL_HANDLE;
+  std::string pipelineCachePath;
+  u32 pipelineCacheVendor = 0, pipelineCacheDevice = 0, pipelineCacheDriver = 0;
+  u8 pipelineCacheUUID[VK_UUID_SIZE] = {};
+  u64 pipelineCacheLoadedBytes = 0;
+  u64 pipelineCacheSavedBytes = 0;
 
   //Window / swapchain.
   std::atomic<void*> nativeWindow{nullptr};
   std::atomic<bool> presentingActive{false};
   std::atomic<bool> surfaceFailed{false};
+  std::atomic<bool> surfaceOwned{false};
+  u64 windowGeneration = 0;
+  Ps1SuboptimalPolicy suboptimal;
+  u32 presentFailureCount = 0;
   VkSurfaceKHR surface = VK_NULL_HANDLE;
   VkSwapchainKHR swapchain = VK_NULL_HANDLE;
   VkFormat swapFormat = VK_FORMAT_UNDEFINED;
@@ -511,6 +543,9 @@ struct GPUVulkan {
   auto createPresentResources() -> bool;
   auto setInternalResolution(u32 scale) -> bool;
   auto failDevice(bool deviceLost, const char* notice = nullptr) -> void;
+  auto suspendForSurfaceFailure(const char* notice) -> void;
+  auto loadPipelineCacheFile() -> std::vector<u8>;
+  auto savePipelineCache() -> void;
   auto releaseHiResTargetLocked() -> void;
   auto ensureScanExtent(u32 width, u32 height) -> bool;
   auto destroySwapchain() -> void;
@@ -519,7 +554,7 @@ struct GPUVulkan {
   auto makeSurface() -> bool;
   auto makeSwapchain() -> s32;
   auto staleSwapchain() -> bool;
-  auto acquireImage(VkSemaphore semaphore, u32& image) -> bool;
+  auto acquireImage(VkSemaphore& semaphore, u32& image) -> bool;
   auto retireAcquireSemaphoreLocked(VkSemaphore& semaphore) -> bool;
   auto presentScan(const HwScanParams& params) -> bool;
   auto encodeScanPass(VkCommandBuffer command, const HwScanParams& params, VkFramebuffer target) -> void;
@@ -539,7 +574,7 @@ struct GPUVulkan {
   auto waitAllPresentFrames() -> void;
   auto settleForShot() -> void;
   auto shotPixels(std::vector<u32>& pixels, u32& width, u32& height) -> bool;
-  auto window(void* next) -> void;
+  auto window(void* next, u64 generation = 0) -> void;
   auto cmdPipelineBarrier(VkCommandBuffer command, VkPipelineStageFlags srcStage, VkPipelineStageFlags dstStage,
                           VkDependencyFlags flags, u32 memoryBarrierCount,
                           const VkMemoryBarrier* memoryBarriers, u32 bufferMemoryBarrierCount,
@@ -588,7 +623,7 @@ auto GPUVulkan::cmdPipelineBarrier(VkCommandBuffer command, VkPipelineStageFlags
                                    u32 bufferMemoryBarrierCount,
                                    const VkBufferMemoryBarrier* bufferMemoryBarriers, u32 imageMemoryBarrierCount,
                                    const VkImageMemoryBarrier* imageMemoryBarriers) -> void {
-  if(stats.enabled) stats.barriers++;
+  if(stats.enabled.load(std::memory_order_relaxed)) stats.barriers++;
   vk.vkCmdPipelineBarrier(command, srcStage, dstStage, flags, memoryBarrierCount, memoryBarriers,
                           bufferMemoryBarrierCount, bufferMemoryBarriers, imageMemoryBarrierCount,
                           imageMemoryBarriers);
@@ -602,17 +637,17 @@ auto GPUVulkan::emitBarrier(VkCommandBuffer command, VkPipelineStageFlags srcSta
 }
 
 auto GPUVulkan::statsTimeStart() -> std::chrono::steady_clock::time_point {
-  return stats.enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+  return stats.enabled.load(std::memory_order_relaxed) ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 }
 
 auto GPUVulkan::statsAddTime(u64& field, std::chrono::steady_clock::time_point start) -> void {
-  if(!stats.enabled) return;
+  if(!stats.enabled.load(std::memory_order_relaxed)) return;
   field += (u64)std::chrono::duration_cast<std::chrono::nanoseconds>(
     std::chrono::steady_clock::now() - start).count();
 }
 
 auto GPUVulkan::maybeReportStatsLocked() -> void {
-  if(!stats.enabled) return;
+  if(!stats.enabled.load(std::memory_order_relaxed)) return;
   auto now = std::chrono::steady_clock::now();
   auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(now - stats.windowStart).count();
   if(elapsed < 1'000'000'000ll) return;
@@ -627,7 +662,8 @@ auto GPUVulkan::maybeReportStatsLocked() -> void {
   __android_log_print(ANDROID_LOG_INFO, "PhobosCore",
     "PS1 VK stats: submits=%llu passes=%llu draws=%llu barriers=%llu fenceWaitUs=%llu presentWaitUs=%llu acquireUs=%llu "
     "hostSyncs=%llu hostSyncUs=%llu fullUploads=%llu rowUploads=%llu uploadKB=%llu alphaFlushes=%llu "
-    "swFallbacks=%llu tryExecUs=%llu recordUs=%llu submitUs=%llu presentSubmitUs=%llu syncWaitUs=%llu scanoutSkip=%llu presentSkip=%llu",
+    "swFallbacks=%llu tryExecUs=%llu recordUs=%llu submitUs=%llu presentSubmitUs=%llu syncWaitUs=%llu scanoutSkip=%llu "
+    "presentSkip=%llu swapRebuilds=%llu",
     (unsigned long long)stats.submits, (unsigned long long)stats.passes,
     (unsigned long long)stats.draws, (unsigned long long)stats.barriers,
     (unsigned long long)fenceWaitUs, (unsigned long long)presentWaitUs, (unsigned long long)acquireUs,
@@ -637,13 +673,14 @@ auto GPUVulkan::maybeReportStatsLocked() -> void {
     (unsigned long long)stats.swFallbacks, (unsigned long long)tryExecUs,
     (unsigned long long)(stats.recordNs / 1000), (unsigned long long)(stats.submitNs / 1000),
     (unsigned long long)(stats.presentSubmitNs / 1000), (unsigned long long)(stats.syncWaitNs / 1000),
-    (unsigned long long)stats.scanoutSkip, (unsigned long long)stats.presentSkip);
+    (unsigned long long)stats.scanoutSkip, (unsigned long long)stats.presentSkip,
+    (unsigned long long)stats.swapRebuilds);
   #else
   std::fprintf(stderr,
     "PHOBOS_PS1_VK_STATS: submits=%llu passes=%llu draws=%llu barriers=%llu fenceWaitUs=%llu presentWaitUs=%llu "
     "acquireUs=%llu hostSyncs=%llu hostSyncUs=%llu fullUploads=%llu rowUploads=%llu uploadKB=%llu "
     "alphaFlushes=%llu swFallbacks=%llu tryExecUs=%llu recordUs=%llu submitUs=%llu presentSubmitUs=%llu "
-    "syncWaitUs=%llu scanoutSkip=%llu presentSkip=%llu\n",
+    "syncWaitUs=%llu scanoutSkip=%llu presentSkip=%llu swapRebuilds=%llu\n",
     (unsigned long long)stats.submits, (unsigned long long)stats.passes,
     (unsigned long long)stats.draws, (unsigned long long)stats.barriers,
     (unsigned long long)fenceWaitUs, (unsigned long long)presentWaitUs, (unsigned long long)acquireUs,
@@ -653,7 +690,8 @@ auto GPUVulkan::maybeReportStatsLocked() -> void {
     (unsigned long long)stats.swFallbacks, (unsigned long long)tryExecUs,
     (unsigned long long)(stats.recordNs / 1000), (unsigned long long)(stats.submitNs / 1000),
     (unsigned long long)(stats.presentSubmitNs / 1000), (unsigned long long)(stats.syncWaitNs / 1000),
-    (unsigned long long)stats.scanoutSkip, (unsigned long long)stats.presentSkip);
+    (unsigned long long)stats.scanoutSkip, (unsigned long long)stats.presentSkip,
+    (unsigned long long)stats.swapRebuilds);
   #endif
   stats.submits = stats.passes = stats.draws = stats.barriers = 0;
   stats.fenceWaitNs = stats.presentWaitNs = stats.acquireNs = 0;
@@ -663,6 +701,7 @@ auto GPUVulkan::maybeReportStatsLocked() -> void {
   stats.recordNs = stats.submitNs = stats.presentSubmitNs = stats.syncWaitNs = 0;
   stats.scanoutSkip = 0;
   stats.presentSkip = 0;
+  stats.swapRebuilds = 0;
 }
 
 auto GPUVulkan::createBuffer(VkDeviceSize size, VkBufferUsageFlags usage, bool hostVisible, bool hostCoherent,
@@ -1351,7 +1390,7 @@ auto GPUVulkan::createPipelines() -> bool {
     info.layout = layout;
     info.renderPass = pass;
     info.subpass = 0;
-    return vk.vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline) == VK_SUCCESS;
+    return vk.vkCreateGraphicsPipelines(device, pipelineCache, 1, &info, nullptr, &pipeline) == VK_SUCCESS;
   };
 
   for(u32 blend = 0; blend < HwBlendCount; blend++) {
@@ -1433,7 +1472,7 @@ auto GPUVulkan::createPipelines() -> bool {
     info.layout = layout;
     info.renderPass = pass;
     info.subpass = 0;
-    return vk.vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline) == VK_SUCCESS;
+    return vk.vkCreateGraphicsPipelines(device, pipelineCache, 1, &info, nullptr, &pipeline) == VK_SUCCESS;
   };
   if(!makeSimplePipeline(resolveLayout, resolveVert, resolveFrag, resolvePass, true, false, resolvePipeline) ||
      !makeSimplePipeline(unpackLayout, unpackVert, unpackFrag, unpackPass, true, false, unpackPipeline) ||
@@ -1448,7 +1487,7 @@ auto GPUVulkan::createPipelines() -> bool {
     auto info = made<VkComputePipelineCreateInfo>(VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO);
     info.stage = stage;
     info.layout = unpackComputeLayout;
-    if(vk.vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &unpackComputePipeline) != VK_SUCCESS)
+    if(vk.vkCreateComputePipelines(device, pipelineCache, 1, &info, nullptr, &unpackComputePipeline) != VK_SUCCESS)
       return false;
   }
   return true;
@@ -1538,10 +1577,91 @@ auto GPUVulkan::createResources() -> bool {
   return true;
 }
 
+struct PipelineCacheHeader {
+  u32 magic = 0x31565350;  //"PSV1"
+  u32 version = 1;
+  u32 payloadSize = 0;
+  u32 checksum = 0;
+  u32 vendor = 0, device = 0, driver = 0, pointerSize = sizeof(void*);
+  u8 uuid[VK_UUID_SIZE] = {};
+};
+
+static auto pipelineCacheChecksum(const u8* data, size_t size) -> u32 {
+  u32 hash = 2166136261u;
+  for(size_t i = 0; i < size; i++) {
+    hash ^= data[i];
+    hash *= 16777619u;
+  }
+  return hash;
+}
+
+auto GPUVulkan::loadPipelineCacheFile() -> std::vector<u8> {
+  if(pipelineCachePath.empty()) return {};
+  static constexpr u64 MostCacheBytes = 64ull * 1024ull * 1024ull;
+  std::error_code ec;
+  auto path = std::filesystem::path{pipelineCachePath};
+  if(!std::filesystem::exists(path, ec) || ec) return {};
+  auto fileSize = std::filesystem::file_size(path, ec);
+  if(ec || fileSize <= sizeof(PipelineCacheHeader) || fileSize > MostCacheBytes) return {};
+  std::ifstream file(path, std::ios::binary);
+  if(!file) return {};
+  PipelineCacheHeader header{};
+  file.read((char*)&header, sizeof(header));
+  if(!file) return {};
+  if(header.magic != 0x31565350 || header.version != 1 || header.pointerSize != sizeof(void*)) return {};
+  if(header.vendor != pipelineCacheVendor || header.device != pipelineCacheDevice ||
+     header.driver != pipelineCacheDriver || std::memcmp(header.uuid, pipelineCacheUUID, VK_UUID_SIZE) != 0) return {};
+  if(header.payloadSize == 0 || header.payloadSize > MostCacheBytes ||
+     (u64)header.payloadSize + sizeof(header) != fileSize) return {};
+  std::vector<u8> payload(header.payloadSize);
+  file.read((char*)payload.data(), (std::streamsize)payload.size());
+  if(!file || file.gcount() != (std::streamsize)payload.size()) return {};
+  if(pipelineCacheChecksum(payload.data(), payload.size()) != header.checksum) return {};
+  return payload;
+}
+
+auto GPUVulkan::savePipelineCache() -> void {
+  if(pipelineCachePath.empty() || !pipelineCache || !device || lost.load() || !vk.vkGetPipelineCacheData) return;
+  static constexpr u64 MostCacheBytes = 64ull * 1024ull * 1024ull;
+  size_t size = 0;
+  if(vk.vkGetPipelineCacheData(device, pipelineCache, &size, nullptr) != VK_SUCCESS || !size) return;
+  if(size > MostCacheBytes) return;
+  std::vector<u8> payload(size);
+  if(vk.vkGetPipelineCacheData(device, pipelineCache, &size, payload.data()) != VK_SUCCESS || !size) return;
+  payload.resize(size);
+  PipelineCacheHeader header{};
+  header.payloadSize = (u32)payload.size();
+  header.checksum = pipelineCacheChecksum(payload.data(), payload.size());
+  header.vendor = pipelineCacheVendor;
+  header.device = pipelineCacheDevice;
+  header.driver = pipelineCacheDriver;
+  header.pointerSize = sizeof(void*);
+  std::memcpy(header.uuid, pipelineCacheUUID, VK_UUID_SIZE);
+  std::error_code ec;
+  auto path = std::filesystem::path{pipelineCachePath};
+  if(path.has_parent_path()) std::filesystem::create_directories(path.parent_path(), ec);
+  auto temporary = std::filesystem::path{pipelineCachePath + ".new"};
+  {
+    std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
+    if(!file) return;
+    file.write((const char*)&header, sizeof(header));
+    file.write((const char*)payload.data(), (std::streamsize)payload.size());
+    file.close();
+    if(!file) { std::filesystem::remove(temporary, ec); return; }
+  }
+  std::filesystem::rename(temporary, path, ec);
+  if(ec) {
+    std::error_code removeError;
+    std::filesystem::remove(temporary, removeError);
+    return;
+  }
+  pipelineCacheSavedBytes = payload.size();
+}
+
 auto GPUVulkan::create(void* getInstanceProcAddr, std::string& errorOut) -> bool {
-  stats.enabled = false;
+  stats.enabled.store(false, std::memory_order_relaxed);
   if(const char* statSetting = std::getenv("PHOBOS_PS1_VK_STATS")) {
-    stats.enabled = statSetting[0] && statSetting[0] != '0';
+    stats.enabled.store(statSetting[0] && statSetting[0] != '0', std::memory_order_relaxed);
   }
   stats.windowStart = std::chrono::steady_clock::now();
   if(!getInstanceProcAddr) {
@@ -1649,6 +1769,10 @@ auto GPUVulkan::create(void* getInstanceProcAddr, std::string& errorOut) -> bool
   {
     VkPhysicalDeviceProperties props{};
     vk.vkGetPhysicalDeviceProperties(physical, &props);
+    pipelineCacheVendor = props.vendorID;
+    pipelineCacheDevice = props.deviceID;
+    pipelineCacheDriver = props.driverVersion;
+    std::memcpy(pipelineCacheUUID, props.pipelineCacheUUID, VK_UUID_SIZE);
     maxImageDim2D = props.limits.maxImageDimension2D;
     maxFramebufferWidth = props.limits.maxFramebufferWidth;
     maxFramebufferHeight = props.limits.maxFramebufferHeight;
@@ -1733,6 +1857,24 @@ auto GPUVulkan::create(void* getInstanceProcAddr, std::string& errorOut) -> bool
   vk.vkGetDeviceQueue(device, family, 0, &queue);
   if(!queue) { errorOut = "no Vulkan queue"; return false; }
 
+  {
+    auto cached = loadPipelineCacheFile();
+    auto cacheInfo = made<VkPipelineCacheCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO);
+    if(!cached.empty()) {
+      cacheInfo.initialDataSize = cached.size();
+      cacheInfo.pInitialData = cached.data();
+    }
+    if(vk.vkCreatePipelineCache(device, &cacheInfo, nullptr, &pipelineCache) != VK_SUCCESS) {
+      cacheInfo.initialDataSize = 0;
+      cacheInfo.pInitialData = nullptr;
+      if(vk.vkCreatePipelineCache(device, &cacheInfo, nullptr, &pipelineCache) != VK_SUCCESS) {
+        pipelineCache = VK_NULL_HANDLE;
+        cached.clear();
+      }
+    }
+    pipelineCacheLoadedBytes = pipelineCache ? cached.size() : 0;
+  }
+
   auto poolInfo = made<VkCommandPoolCreateInfo>(VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO);
   poolInfo.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
   poolInfo.queueFamilyIndex = family;
@@ -1790,6 +1932,11 @@ auto GPUVulkan::create(void* getInstanceProcAddr, std::string& errorOut) -> bool
 
 auto GPUVulkan::destroy() -> void {
   if(device && vk.vkDeviceWaitIdle) vk.vkDeviceWaitIdle(device);
+  savePipelineCache();
+  if(pipelineCache && device && vk.vkDestroyPipelineCache) {
+    vk.vkDestroyPipelineCache(device, pipelineCache, nullptr);
+    pipelineCache = VK_NULL_HANDLE;
+  }
   for(u32 index = 0; index < Slots && device; index++) {
     auto& slot = slots[index];
     if(slot.busy && slot.fence) vk.vkWaitForFences(device, 1, &slot.fence, VK_TRUE, 1000000000ull);
@@ -1882,6 +2029,13 @@ auto GPUVulkan::destroy() -> void {
   scanOutHeight = 576;
   internalScale = 1;
   hiResOwned = {};
+  pipelineCache = VK_NULL_HANDLE;
+  pipelineCacheLoadedBytes = 0;
+  pipelineCacheSavedBytes = 0;
+  surfaceOwned.store(false, std::memory_order_release);
+  windowGeneration = 0;
+  suboptimal = {};
+  presentFailureCount = 0;
 }
 
 auto GPUVulkan::selfCheck() -> bool {
@@ -3234,7 +3388,7 @@ auto GPUVulkan::recordBatchLocked(VkCommandBuffer command, Buffer& vertexBuffer,
   presentPending = true;
   VkDeviceSize verticesBytes = (VkDeviceSize)active.vertices.size() * sizeof(HwVertex);
   if(verticesBytes > vertexBuffer.size) {
-    pendingNotice = "the Vulkan renderer's vertex buffer is full";
+    setPendingNotice("the Vulkan renderer's vertex buffer is full");
     return false;
   }
   if(verticesBytes) {
@@ -3383,7 +3537,7 @@ auto GPUVulkan::recordBatchLocked(VkCommandBuffer command, Buffer& vertexBuffer,
       lastPushKey = pushKey;
     }
     vk.vkCmdDraw(command, count, 1, first, 0);
-    if(stats.enabled) stats.draws++;
+    if(stats.enabled.load(std::memory_order_relaxed)) stats.draws++;
   };
 
   struct PendingRun {
@@ -3528,6 +3682,35 @@ auto GPUVulkan::flushLocked() -> bool {
   return true;
 }
 
+//Reapplies the in-progress GP0(02h) fill's already-written pixels onto the host VRAM mirror after
+//a GPU->host readback (which carries only pre-fill GPU state while the fill runs). stepFill keeps
+//the host mirror exact on its own; this keeps it exact across save-state/readback syncs.
+static auto applyPartialFillToHost(GPU& gpu, bool force = false) -> void {
+  const auto& fill = gpu.fill;
+  if((!force && !fill.active) || !fill.width || !fill.height) return;
+  const u64 total = (u64)fill.width * fill.height;
+  u64 written = std::min<u64>(fill.written, total);
+  if(!written) return;
+  const u32 fullRows = (u32)(written / fill.width);
+  const u32 rem = (u32)(written % fill.width);
+  const u32 rows = fullRows + (rem ? 1u : 0u);
+  const u16 color = (u16)fill.color;
+  for(u32 y = 0; y < rows; y++) {
+    if(fill.restricted && (((fill.y + y) & 1) == fill.parity)) continue;
+    const u32 count = y < fullRows ? fill.width : rem;
+    if(!count) continue;
+    u16* row = gpu.vram2D[(fill.y + y) & 511];
+    const u32 start = fill.x & 1023;
+    if(start + count <= 1024) {
+      memory::fill<u16>(row + start, count, color);
+    } else {
+      const u32 first = 1024 - start;
+      memory::fill<u16>(row + start, first, color);
+      memory::fill<u16>(row, count - first, color);
+    }
+  }
+}
+
 auto GPUVulkan::readbackRowsLocked(const std::array<u64, 8>& rowMask, bool countSync) -> bool {
   std::array<u64, 8> rowsMask{};
   bool any = false;
@@ -3599,6 +3782,7 @@ auto GPUVulkan::readbackRowsLocked(const std::array<u64, 8>& rowMask, bool count
     remainingRows |= gpuDirtyRows[i] != 0;
   }
   gpuVramDirty.store(remainingRows || dirtyPagesAny(), std::memory_order_release);
+  if(gpu.fill.active) applyPartialFillToHost(gpu);
   if(countSync) {
     stats.hostSyncs++;
     stats.hostSyncBytes += (u64)bytes;
@@ -3643,6 +3827,7 @@ auto GPUVulkan::syncToHostLocked() -> void {
     }
   }
   if(dirtyRowsAny()) readbackAllLocked(true);
+  if(gpu.fill.active) applyPartialFillToHost(gpu);
   bool remaining = dirtyRowsAny() || dirtyPagesAny();
   gpuVramDirty.store(remaining, std::memory_order_release);
 }
@@ -3849,7 +4034,7 @@ auto GPUVulkan::ensureScanResources() -> bool {
     info.layout = scanLayout;
     info.renderPass = scanOutPass;
     info.subpass = 0;
-    if(vk.vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &scanPipeline) != VK_SUCCESS) {
+    if(vk.vkCreateGraphicsPipelines(device, pipelineCache, 1, &info, nullptr, &scanPipeline) != VK_SUCCESS) {
       scanUnsupported = true;
       return false;
     }
@@ -4140,7 +4325,7 @@ auto GPUVulkan::createPresentPipeline(VkFormat format, VkImageLayout finalLayout
   pipelineInfo.layout = presentLayout;
   pipelineInfo.renderPass = pass;
   pipelineInfo.subpass = 0;
-  if(vk.vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &pipeline) != VK_SUCCESS) {
+  if(vk.vkCreateGraphicsPipelines(device, pipelineCache, 1, &pipelineInfo, nullptr, &pipeline) != VK_SUCCESS) {
     vk.vkDestroyRenderPass(device, pass, nullptr);
     pass = VK_NULL_HANDLE;
     pipeline = VK_NULL_HANDLE;
@@ -4483,10 +4668,13 @@ auto GPUVulkan::buildScanParams() -> HwScanParams {
   return p;
 }
 
-auto GPUVulkan::window(void* next) -> void {
+auto GPUVulkan::window(void* next, u64 generation) -> void {
   std::lock_guard lock(backendMutex);
   auto current = nativeWindow.load(std::memory_order_relaxed);
-  if(next == current) {
+  if(next == current && generation == windowGeneration) {
+    //Same logical surface refreshed (surfaceChanged/resize): clear the transform-only latch so a
+    //real extent change is checked again.
+    suboptimal.onWindowChange();
     if(next && surfaceFailed.load(std::memory_order_acquire)) {
       destroySurface();
       surfaceFailed.store(false, std::memory_order_release);
@@ -4501,8 +4689,12 @@ auto GPUVulkan::window(void* next) -> void {
   if(current) ANativeWindow_release((ANativeWindow*)current);
   #endif
   nativeWindow.store(next, std::memory_order_release);
+  windowGeneration = generation;
   surfaceFailed.store(false, std::memory_order_release);
   presentingActive.store(false, std::memory_order_release);
+  suboptimal.onWindowChange();
+  presentFailureCount = 0;
+  pendingSwapRebuild.store(false, std::memory_order_release);
   lastShotValid.store(false, std::memory_order_release);
   lastPresentParams.valid = false;
   presentPending = true;
@@ -4641,6 +4833,7 @@ auto GPUVulkan::makeSurface() -> bool {
     surface = VK_NULL_HANDLE;
     return false;
   }
+  surfaceOwned.store(true, std::memory_order_release);
   return true;
   #else
   return false;
@@ -4667,9 +4860,8 @@ auto GPUVulkan::destroySwapchain() -> void {
     }
     retiredAcquireSemaphores.clear();
   }
-  if(presentPipeline) { vk.vkDestroyPipeline(device, presentPipeline, nullptr); presentPipeline = VK_NULL_HANDLE; }
-  if(presentPass) { vk.vkDestroyRenderPass(device, presentPass, nullptr); presentPass = VK_NULL_HANDLE; }
   swapImageCount = 0;
+  suboptimal.onSwapchainChange();
   presentingActive.store(false, std::memory_order_release);
   lastPresentParams.valid = false;
   presentPending = true;
@@ -4681,6 +4873,7 @@ auto GPUVulkan::destroySurface() -> void {
     vk.vkDestroySurfaceKHR(instance, surface, nullptr);
     surface = VK_NULL_HANDLE;
   }
+  surfaceOwned.store(false, std::memory_order_release);
   presentingActive.store(false, std::memory_order_release);
 }
 
@@ -4757,11 +4950,15 @@ auto GPUVulkan::makeSwapchain() -> s32 {
     return -1;
   }
   swapExtent = extent;
+  const bool formatChanged = swapFormat != chosen.format;
   swapFormat = chosen.format;
   swapPresentMode = mode;
-  if(presentPipeline) { vk.vkDestroyPipeline(device, presentPipeline, nullptr); presentPipeline = VK_NULL_HANDLE; }
-  if(presentPass) { vk.vkDestroyRenderPass(device, presentPass, nullptr); presentPass = VK_NULL_HANDLE; }
-  if(!createPresentPipeline(swapFormat, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, presentPass, presentPipeline)) return -1;
+  suboptimal.onSwapchainChange();
+  if(formatChanged || !presentPass || !presentPipeline) {
+    if(presentPipeline) { vk.vkDestroyPipeline(device, presentPipeline, nullptr); presentPipeline = VK_NULL_HANDLE; }
+    if(presentPass) { vk.vkDestroyRenderPass(device, presentPass, nullptr); presentPass = VK_NULL_HANDLE; }
+    if(!createPresentPipeline(swapFormat, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, presentPass, presentPipeline)) return -1;
+  }
   count = 0;
   vk.vkGetSwapchainImagesKHR(device, swapchain, &count, nullptr);
   std::vector<VkImage> chain(count);
@@ -4787,6 +4984,7 @@ auto GPUVulkan::makeSwapchain() -> s32 {
   }
   swapImageCount = count;
   swapExtent = extent;
+  stats.swapRebuilds++;
   #if defined(__ANDROID__)
   __android_log_print(ANDROID_LOG_INFO, "PhobosCore",
     "PS1 Vulkan swapchain: presentMode=%s images=%u extent=%ux%u format=%d device=%s",
@@ -4805,24 +5003,45 @@ auto GPUVulkan::makeSwapchain() -> s32 {
 
 auto GPUVulkan::staleSwapchain() -> bool {
   #if defined(__ANDROID__)
-  if(!swapchain || !surface) return true;
+  Ps1SwapchainStaleInfo info{};
+  info.swapchainValid = swapchain != VK_NULL_HANDLE;
+  info.surfaceValid = surface != VK_NULL_HANDLE;
+  info.swapExtentWidth = swapExtent.width;
+  info.swapExtentHeight = swapExtent.height;
+  if(!info.swapchainValid || !info.surfaceValid) return true;
   VkSurfaceCapabilitiesKHR capabilities{};
   if(vk.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical, surface, &capabilities) != VK_SUCCESS) return true;
+  info.capabilitiesValid = true;
+  info.currentTransform = capabilities.currentTransform;
+  info.supportedTransforms = capabilities.supportedTransforms;
   VkExtent2D extent = capabilities.currentExtent;
   if(extent.width == 0xffff'ffffu) {
     auto window = (ANativeWindow*)nativeWindow.load(std::memory_order_acquire);
     if(!window) return true;
     extent = {u32(ANativeWindow_getWidth(window)), u32(ANativeWindow_getHeight(window))};
   }
+  info.currentExtentWidth = extent.width;
+  info.currentExtentHeight = extent.height;
+  //Check the extent before querying formats and avoid a heap allocation for the usual small count.
+  if(!extent.width || !extent.height) return true;
   if(extent.width != swapExtent.width || extent.height != swapExtent.height) return true;
   u32 count = 0;
   vk.vkGetPhysicalDeviceSurfaceFormatsKHR(physical, surface, &count, nullptr);
   if(!count) return true;
-  std::vector<VkSurfaceFormatKHR> formats(count);
-  vk.vkGetPhysicalDeviceSurfaceFormatsKHR(physical, surface, &count, formats.data());
-  if(formats.size() == 1 && formats[0].format == VK_FORMAT_UNDEFINED) return false;
-  for(auto& f : formats) if(f.format == swapFormat) return false;
-  return true;
+  VkSurfaceFormatKHR stackFormats[16];
+  std::vector<VkSurfaceFormatKHR> heapFormats;
+  VkSurfaceFormatKHR* formats = stackFormats;
+  if(count > 16) {
+    heapFormats.resize(count);
+    formats = heapFormats.data();
+  }
+  vk.vkGetPhysicalDeviceSurfaceFormatsKHR(physical, surface, &count, formats);
+  if(count == 1 && formats[0].format == VK_FORMAT_UNDEFINED) {
+    info.singleUndefinedFormat = true;
+  } else {
+    for(u32 i = 0; i < count; i++) if(formats[i].format == swapFormat) info.formatMatches = true;
+  }
+  return ps1SwapchainIsStale(info);
   #else
   return false;
   #endif
@@ -4842,7 +5061,7 @@ auto GPUVulkan::retireAcquireSemaphoreLocked(VkSemaphore& semaphore) -> bool {
   return true;
 }
 
-auto GPUVulkan::acquireImage(VkSemaphore semaphore, u32& image) -> bool {
+auto GPUVulkan::acquireImage(VkSemaphore& semaphore, u32& image) -> bool {
   #if defined(__ANDROID__)
   if(!nativeWindow.load(std::memory_order_acquire) || !vk.vkAcquireNextImageKHR || !semaphore) return false;
   for(u32 attempt = 0; attempt < 2; attempt++) {
@@ -4850,8 +5069,8 @@ auto GPUVulkan::acquireImage(VkSemaphore semaphore, u32& image) -> bool {
     if(!surface) {
       if(!makeSurface()) {
         if(attempt == 1) {
-          surfaceFailed.store(true, std::memory_order_release);
-          presentingActive.store(false, std::memory_order_release);
+          suspendForSurfaceFailure("the Vulkan renderer couldn't connect to the window: the software renderer draws instead");
+          return false;
         }
         continue;
       }
@@ -4862,8 +5081,8 @@ auto GPUVulkan::acquireImage(VkSemaphore semaphore, u32& image) -> bool {
       if(outcome < 0) {
         destroySwapchain();
         if(attempt == 1) {
-          surfaceFailed.store(true, std::memory_order_release);
-          presentingActive.store(false, std::memory_order_release);
+          suspendForSurfaceFailure("the Vulkan renderer couldn't create a swapchain: the software renderer draws instead");
+          return false;
         }
         continue;
       }
@@ -4874,20 +5093,30 @@ auto GPUVulkan::acquireImage(VkSemaphore semaphore, u32& image) -> bool {
     statsAddTime(stats.acquireNs, acquireStart);
     if(result == VK_SUCCESS) return true;
     if(result == VK_SUBOPTIMAL_KHR) {
-      if(staleSwapchain()) {
-        destroySwapchain();
-        if(!retireAcquireSemaphoreLocked(semaphore)) return false;
-        continue;
+      if(suboptimal.needsStaleQuery(8)) {
+        bool stale = staleSwapchain();
+        if(suboptimal.observe(stale, 8)) {
+          destroySwapchain();
+          if(!retireAcquireSemaphoreLocked(semaphore)) return false;
+          continue;
+        }
       }
       return true;
     }
-    if(result == VK_ERROR_OUT_OF_DATE_KHR) { destroySwapchain(); continue; }
+    if(result == VK_ERROR_OUT_OF_DATE_KHR) {
+      suboptimal.onOutOfDate();
+      destroySwapchain();
+      continue;
+    }
     if(result == VK_ERROR_SURFACE_LOST_KHR) { destroySurface(); continue; }
     if(result == VK_ERROR_DEVICE_LOST) {
       failDevice(true, "the Vulkan device was lost: the software renderer draws from now on");
       return false;
     }
-    return false;
+    if(attempt == 1) {
+      suspendForSurfaceFailure("the Vulkan swapchain couldn't acquire an image: the software renderer draws instead");
+      return false;
+    }
   }
   return false;
   #else
@@ -5032,23 +5261,38 @@ auto GPUVulkan::presentScan(const HwScanParams& params) -> bool {
   }
   if(presentResult == VK_ERROR_SURFACE_LOST_KHR) {
     retireAcquireSemaphoreLocked(frame.rendered);
-    pendingSwapRebuild.store(true, std::memory_order_release);
-    surfaceFailed.store(true, std::memory_order_release);
+    destroySurface();
     presentingActive.store(false, std::memory_order_release);
     return false;
   }
   if(presentResult == VK_ERROR_OUT_OF_DATE_KHR) {
     retireAcquireSemaphoreLocked(frame.rendered);
+    suboptimal.onOutOfDate();
     pendingSwapRebuild.store(true, std::memory_order_release);
     presentingActive.store(false, std::memory_order_release);
     return false;
   }
-  if(presentResult == VK_SUBOPTIMAL_KHR) {
-    pendingSwapRebuild.store(true, std::memory_order_release);
-  } else if(presentResult != VK_SUCCESS) {
+  if(presentResult == VK_SUCCESS) {
+    suboptimal.onSuccess();
+    presentFailureCount = 0;
+  } else if(presentResult == VK_SUBOPTIMAL_KHR) {
+    //Turnip reports a present as suboptimal for a transform-only mismatch when the swapchain uses
+    //preTransform IDENTITY; that is not a reason to remake the swapchain every frame. Only remake
+    //for a real extent/format change, and bound consecutive suboptimal remakes. A transform-only
+    //result latches suboptimal.transformOnly so later frames skip all surface queries.
+    if(suboptimal.needsStaleQuery(8)) {
+      bool stale = staleSwapchain();
+      if(suboptimal.observe(stale, 8)) pendingSwapRebuild.store(true, std::memory_order_release);
+    }
+  } else {
     retireAcquireSemaphoreLocked(frame.rendered);
-    pendingNotice = "the Vulkan present failed";
     presentingActive.store(false, std::memory_order_release);
+    presentFailureCount++;
+    if(presentFailureCount >= 2) {
+      suspendForSurfaceFailure("the Vulkan present failed: the software renderer draws instead");
+    } else {
+      setPendingNotice("the Vulkan present failed");
+    }
     return false;
   }
   stats.scanoutSkip++;
@@ -5120,13 +5364,27 @@ auto GPUVulkan::failDevice(bool deviceLost, const char* notice) -> void {
   if(deviceLost) lost.store(true, std::memory_order_release);
   failed.store(true, std::memory_order_release);
   presentingActive.store(false, std::memory_order_release);
-  if(notice && *notice) pendingNotice = notice;
+  if(notice && *notice) setPendingNotice(notice);
   internalScale = 1;
   hiResOwned.fill(0);
   active = {};
   presentPending = true;
   lastPresentParams.valid = false;
   destroySurface();
+}
+
+auto GPUVulkan::suspendForSurfaceFailure(const char* notice) -> void {
+  if(lost.load() || failed.load()) return;
+  //A surface that cannot be created or presented on is not left in a silent Vulkan-draw /
+  //CPU-scanout hybrid: bring VRAM to the host once, release the window, then let the software
+  //renderer draw and present it, telling the user.
+  if(gpu.rendererVulkanActive()) prepareForSoftware();
+  waitAllPresentFrames();
+  destroySurface();
+  presentingActive.store(false, std::memory_order_release);
+  suspended.store(true, std::memory_order_release);
+  surfaceFailed.store(false, std::memory_order_release);
+  setPendingNotice(notice);
 }
 
 auto GPUVulkan::releaseHiResTargetLocked() -> void {
@@ -5138,7 +5396,7 @@ auto GPUVulkan::releaseHiResTargetLocked() -> void {
     if(!lost.load() && vk.vkDeviceWaitIdle) vk.vkDeviceWaitIdle(device);
     destroyTargets();
     if(!createTargets(1, false)) {
-      pendingNotice = "the Vulkan renderer couldn't allocate its 1x target";
+      setPendingNotice("the Vulkan renderer couldn't allocate its 1x target");
       failDevice(false);
       return;
     }
@@ -5186,7 +5444,7 @@ auto GPUVulkan::setInternalResolution(u32 scale) -> bool {
   stencilValid = false;
   destroyTargets();
   if(!createTargets(desired, false)) {
-    pendingNotice = "the Vulkan renderer's high-resolution target couldn't be allocated: staying at 1x";
+    setPendingNotice("the Vulkan renderer's high-resolution target couldn't be allocated: staying at 1x");
     desired = 1;
     if(!createTargets(1, false)) { failDevice(false); return false; }
   }
@@ -5208,6 +5466,7 @@ auto GPU::initializeVulkan() -> bool {
   u32 requestedScale = std::clamp<u32>(internalScale, 1, 4);
   std::string failure;
   auto* backend = new GPUVulkan(*this);
+  backend->pipelineCachePath = system.pipelineCache ? (const char*)system.pipelineCache : "";
   if(!backend->create(system.vulkanLoader, failure)) {
     {
       std::string message = "The Vulkan renderer couldn't start (" + failure + "): the software renderer draws instead";
@@ -5253,15 +5512,45 @@ auto GPU::rendererVulkanPresenting() const -> bool {
          !pixelAccuracySetting->value();
 }
 
+auto GPU::rendererVulkanWantsWindow() const -> bool {
+  if(!rendererRequestVulkan) return false;
+  if(system.runAheadFrames > 0) return false;
+  if(pixelAccuracySetting && pixelAccuracySetting->value()) return false;
+  if(vulkan) {
+    if(vulkan->suspended.load(std::memory_order_acquire) || vulkan->lost.load(std::memory_order_acquire) ||
+       vulkan->failed.load(std::memory_order_acquire)) return false;
+    return true;
+  }
+  return !rendererInitTried;
+}
+
+auto GPU::rendererVulkanOwnsWindow() const -> bool {
+  return vulkan && vulkan->surfaceOwned.load(std::memory_order_acquire);
+}
+
+auto GPU::rendererVulkanPollNotice() -> string {
+  if(!vulkan) return {};
+  std::string text;
+  {
+    std::lock_guard lock(vulkan->noticeMutex);
+    text = vulkan->pendingNotice;
+    vulkan->pendingNotice.clear();
+  }
+  return text.empty() ? string{} : string{text.c_str()};
+}
+
 auto GPU::rendererVulkanLost() const -> bool {
   return vulkan && vulkan->lost.load();
 }
 
 auto GPU::rendererVulkanNotice() -> string {
   if(!vulkan) return rendererLastNotice;
-  if(!vulkan->pendingNotice.empty()) {
-    rendererLastNotice = vulkan->pendingNotice.c_str();
-    vulkan->pendingNotice.clear();
+  {
+    std::lock_guard lock(vulkan->noticeMutex);
+    if(!vulkan->pendingNotice.empty()) {
+      rendererLastNotice = vulkan->pendingNotice.c_str();
+      vulkan->pendingNotice.clear();
+    }
   }
   return rendererLastNotice;
 }
@@ -5269,7 +5558,7 @@ auto GPU::rendererVulkanNotice() -> string {
 auto GPU::executeRender(Render& render) -> void {
   if(vulkan && rendererVulkanActive()) {
     if(vulkan->tryExecute(render)) return;
-    if(vulkan->stats.enabled) vulkan->stats.swFallbacks++;
+    if(vulkan->stats.enabled.load(std::memory_order_relaxed)) vulkan->stats.swFallbacks++;
     render.execute();
     vulkan->noteSoftwareRender();
     return;
@@ -5319,13 +5608,14 @@ auto GPU::vulkanStats() const -> VulkanStats {
   out.syncWaitUs = v->stats.syncWaitNs / 1000;
   out.scanoutSkip = v->stats.scanoutSkip;
   out.presentSkip = v->stats.presentSkip;
+  out.swapRebuilds = v->stats.swapRebuilds;
   return out;
 }
 
 auto GPU::vulkanResetStats() -> void {
   if(!vulkan) return;
   std::lock_guard lock(vulkan->backendMutex);
-  vulkan->stats.enabled = true;
+  vulkan->stats.enabled.store(true, std::memory_order_relaxed);
   vulkan->stats.submits = vulkan->stats.passes = vulkan->stats.draws = vulkan->stats.barriers = 0;
   vulkan->stats.fenceWaitNs = vulkan->stats.presentWaitNs = vulkan->stats.acquireNs = 0;
   vulkan->stats.hostSyncs = vulkan->stats.hostSyncNs = vulkan->stats.hostSyncBytes = 0;
@@ -5334,6 +5624,7 @@ auto GPU::vulkanResetStats() -> void {
   vulkan->stats.recordNs = vulkan->stats.submitNs = vulkan->stats.presentSubmitNs = vulkan->stats.syncWaitNs = 0;
   vulkan->stats.scanoutSkip = 0;
   vulkan->stats.presentSkip = 0;
+  vulkan->stats.swapRebuilds = 0;
   vulkan->stats.windowStart = std::chrono::steady_clock::now();
 }
 
@@ -5437,6 +5728,8 @@ auto GPU::vulkanCaptureCachesBeforeReset() -> void {
 
 auto GPU::vulkanBeforeSerialize() -> void {
   if(!vulkan) return;
+  if(vulkan->suspended.load(std::memory_order_acquire)) return;
+  vulkanBeforeSerializeCount++;
   renderer.synchronize();
   vramSyncToHost();
   std::lock_guard lock(vulkan->backendMutex);
@@ -5449,6 +5742,8 @@ auto GPU::vulkanBeforeSerialize() -> void {
 
 auto GPU::vulkanAfterRestore() -> void {
   if(!vulkan) return;
+  if(vulkan->suspended.load(std::memory_order_acquire)) return;
+  vulkanAfterRestoreCount++;
   std::lock_guard lock(vulkan->backendMutex);
   if(vulkan->device && !vulkan->lost.load() && !vulkan->failed) vulkan->vk.vkQueueWaitIdle(vulkan->queue);
   for(auto& slot : vulkan->slots) slot.busy = false;
@@ -5467,33 +5762,53 @@ auto GPU::vulkanAfterRestore() -> void {
 }
 
 auto GPU::vulkanPrepareFillStart(s32 x, s32 y, u32 width, u32 height) -> void {
-  if(!vulkan) return;
-  vramHostPrepareWrite(x, y, width, height);
+  //The fill rect overwrites every pixel it touches (ignores mask/drawing area) and the GPU fill op is
+  //recorded in command order on completion, so no pre-fill GPU->CPU readback is needed. Any host
+  //read/save-state sync while the fill is in progress reapplies the partial fill progress instead.
+  (void)vulkan; (void)x; (void)y; (void)width; (void)height;
 }
 
 auto GPU::vulkanFillFinished() -> void {
   if(!vulkan) return;
   bool complete = fill.width && fill.height && fill.written == (u64)fill.width * fill.height;
+  if(!complete) {
+    //Fill cancelled mid-way (GP1 reset/abort): the host mirror holds the partial fill, but prior
+    //GPU-dirty rows in the touched area must be read back (and the partial progress reapplied)
+    //before those rows become host-authoritative uploads.
+    renderer.synchronize();
+    std::lock_guard vramLock(vram.mutex);
+    std::lock_guard lock(vulkan->backendMutex);
+    if(!vulkan->lost.load() && !vulkan->failed) {
+      u32 fullRows = fill.width ? (u32)(fill.written / fill.width) : 0;
+      u32 rem = fill.width ? (u32)(fill.written % fill.width) : 0;
+      u32 touchedRows = fullRows + (rem ? 1u : 0u);
+      if(touchedRows) {
+        auto rows = vulkan->dirtyRowsForRect(fill.x, fill.y, fill.width, touchedRows);
+        if(!vulkan->readbackRowsLocked(rows, true)) return;
+        applyPartialFillToHost(*this, true);
+      }
+    }
+    u32 fullRows = fill.width ? (u32)(fill.written / fill.width) : 0;
+    if(fullRows) vulkan->markHostWriteLockedRect(fill.x, fill.y, fill.width, fullRows);
+    u32 rem = fill.width ? (u32)(fill.written % fill.width) : 0;
+    if(rem) vulkan->markHostWriteLockedRect(fill.x, (s32)((fill.y + fullRows) & 511), rem, 1);
+    vulkan->maybeReportStatsLocked();
+    return;
+  }
   std::lock_guard lock(vulkan->backendMutex);
   if(vulkan->lost.load() || vulkan->failed) return;
-  if(complete && rendererVulkanActive()) {
+  if(rendererVulkanActive()) {
     if(!vulkan->appendFillOpLocked(fill.x, fill.y, fill.width, fill.height, fill.color, fill.restricted,
                                    fill.parity)) {
       //Fallback to host upload path if the batch could not accept the fill op.
       vulkan->markHostWriteLockedRect(fill.x, fill.y, fill.width, fill.height);
-    } else {
-      //GPU fill now owns the rect; clear any pending host upload bits in it.
-      auto rows = vulkan->dirtyRowsForRect(fill.x, fill.y, fill.width, fill.height);
-      for(u32 i = 0; i < 8; i++) vulkan->cpuDirtyRows[i] &= ~rows[i];
     }
+    //Do not clear cpuDirtyRows here: pending GP0(A0h) host uploads on the same rows at a disjoint X
+    //range (or on an interlace-skipped parity row) must still be uploaded with the batch, and
+    //recordBatchLocked()/recordHostUploadLocked() runs before the fill draw in exact command order,
+    //so the fill itself still wins inside its rect while disjoint uploads survive.
   } else {
-    if(complete) vulkan->markHostWriteLockedRect(fill.x, fill.y, fill.width, fill.height);
-    else {
-      u32 fullRows = fill.width ? (u32)(fill.written / fill.width) : 0;
-      if(fullRows) vulkan->markHostWriteLockedRect(fill.x, fill.y, fill.width, fullRows);
-      u32 rem = fill.width ? (u32)(fill.written % fill.width) : 0;
-      if(rem) vulkan->markHostWriteLockedRect(fill.x, (s32)((fill.y + fullRows) & 511), rem, 1);
-    }
+    vulkan->markHostWriteLockedRect(fill.x, fill.y, fill.width, fill.height);
   }
   vulkan->maybeReportStatsLocked();
 }
@@ -5595,8 +5910,12 @@ auto GPU::vulkanSuspendForSoftware() -> void {
   vulkan->presentingActive.store(false, std::memory_order_release);
 }
 
-auto GPU::vulkanSetWindow(void* window) -> void {
-  if(vulkan) vulkan->window(window);
+auto GPU::vulkanSetWindow(void* window, u64 generation) -> void {
+  if(vulkan) vulkan->window(window, generation);
+}
+
+auto GPU::vulkanPipelineCacheLoadedBytes() const -> u64 {
+  return vulkan ? vulkan->pipelineCacheLoadedBytes : 0;
 }
 
 auto GPU::vulkanSettle() -> void {

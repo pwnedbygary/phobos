@@ -1441,6 +1441,45 @@ namespace ares {
   static std::atomic<bool> pspGraphicsOverlapDirty{false};
   static std::atomic<bool> pspFastFileIoDirty{false};
 
+  // Whether the UI's PS1 renderer selection is Vulkan with Run-Ahead off (direct Vulkan present requested).
+  static auto ps1SettingsWantVulkanSurface() -> bool {
+    const bool wantVulkan = ps1RendererOverridden.load(std::memory_order_acquire)
+      ? ps1RendererOverrideValue.load(std::memory_order_relaxed)
+      : ps1RendererSetting.load(std::memory_order_relaxed);
+    if (!wantVulkan) return false;
+    if (ps1RunAheadAtomic.load(std::memory_order_relaxed) > 0) return false;
+    return true;
+  }
+
+  // Whether PS1 Vulkan owns (or is about to own) the Android window this frame: the CPU present
+  // path must not call ANativeWindow_lock() then. Includes pending activation before the live
+  // switch is applied, a live Run-Ahead resume, and a fresh surfaceEpoch window waiting for the
+  // swapchain; excludes Software, Run-Ahead>0, CPU-scanout Pixel Accuracy, and a clean fallback.
+  static auto ps1PresentationWantsVulkanSurface() -> bool {
+    if (!root || root->name() != "PlayStation") return false;
+    if (!ps1SettingsWantVulkanSurface()) return false;
+    const bool appliedVulkan = ps1CoreRendererVulkanApplied.load(std::memory_order_relaxed);
+    if (!appliedVulkan) return true;  // pending Software -> Vulkan switch
+    if (::ares::PlayStation::rendererVulkanWantsWindow()) return true;
+    // Core still has Run-Ahead applied while the setting just turned it off: pending resume.
+    if (ps1RunAheadCoreApplied > 0 && ps1RunAheadAtomic.load(std::memory_order_relaxed) == 0) return true;
+    return false;
+  }
+
+  // If the CPU currently owns the Android window, detach it from the PS1 core before Vulkan is
+  // resumed so Vulkan waits for the fresh surfaceEpoch window instead of trying to connect to a
+  // CPU-connected BufferQueue; optionally claim the window for Vulkan so CPU present is skipped.
+  static auto ps1DetachCoreWindowForVulkanLocked(bool claimWindow) -> void {
+    #if defined(__ANDROID__)
+    if (phobos::host::windowOwner() == phobos::host::WindowOwner::Cpu) {
+      ::ares::PlayStation::window(nullptr, 0);
+      if (claimWindow) phobos::host::setWindowOwner(phobos::host::WindowOwner::Vulkan);
+    }
+    #else
+    (void)claimWindow;
+    #endif
+  }
+
   // Applies pending live PlayStation renderer/internal-resolution changes at a frame boundary on the emulation
   // thread (runMutex held) and between frames of the CPU video path (windowMutex): switching Vulkan -> Software
   // syncs VRAM and destroys the swapchain/surface before any ANativeWindow_lock; Software -> Vulkan initializes or
@@ -1464,10 +1503,12 @@ namespace ares {
       std::lock_guard<std::mutex> windowLock(windowMutex);
       if (rendererChanged) {
         if (wantVulkan) {
+          ps1DetachCoreWindowForVulkanLocked(true);
           phobos::host::forgetWindowGeometry();
           ::ares::PlayStation::option("Renderer", "Vulkan");
         } else {
           ::ares::PlayStation::option("Renderer", "Software");
+          phobos::host::setWindowOwner(phobos::host::WindowOwner::None);
           phobos::host::forgetWindowGeometry();
         }
         ps1CoreRendererVulkanApplied.store(wantVulkan, std::memory_order_relaxed);
@@ -2312,8 +2353,15 @@ namespace ares {
         #endif
         s32 ps1RunAheadFrames = ps1Session ? ps1RunAheadAtomic.load(std::memory_order_relaxed) : 0;
         if(ps1Session && ps1RunAheadCoreApplied != ps1RunAheadFrames) {
+          std::lock_guard<std::mutex> windowLock(windowMutex);
+          if (ps1RunAheadFrames == 0 && ps1SettingsWantVulkanSurface()) {
+            ps1DetachCoreWindowForVulkanLocked(true);
+          }
           ps1RunAheadCoreApplied = ps1RunAheadFrames;
           ::ares::PlayStation::setRunAhead((u32)ps1RunAheadFrames);
+          #if defined(__ANDROID__)
+          if (ps1RunAheadFrames > 0) phobos::host::setWindowOwner(phobos::host::WindowOwner::None);
+          #endif
         }
         bool ps1UseRunAhead = ps1Session && ps1RunAheadFrames > 0 && !resetRequestedThisFrame &&
                               !fastForwardAtomic.load(std::memory_order_relaxed) && slowSpeed == 1.0 &&
@@ -3192,11 +3240,32 @@ namespace ares {
       }
       // A PS1 game whose Vulkan renderer presents directly on its own swapchain: nothing to draw or lock here;
       // the present-completion hook still feeds the input-latency probe.
+      #if defined(__ANDROID__)
+      if (root && root->name() == "PlayStation") {
+          if (ps1PresentationWantsVulkanSurface()) {
+              phobos::host::setWindowOwner(phobos::host::WindowOwner::Vulkan);
+              windowChanged = false, bufferWidth = 0;
+              if (::ares::PlayStation::presenting() && ps1InputLatencyLog.load(std::memory_order_acquire))
+                  onPs1FramePresented();
+              return;
+          }
+          // Vulkan no longer wants the window (fallback/teardown): wait until it has released its
+          // surface/VkSurfaceKHR before letting the CPU connect to the window.
+          if (phobos::host::windowOwner() == phobos::host::WindowOwner::Vulkan) {
+              if (::ares::PlayStation::rendererOwnsWindow()) {
+                  windowChanged = false, bufferWidth = 0;
+                  return;
+              }
+              phobos::host::setWindowOwner(phobos::host::WindowOwner::None);
+          }
+      }
+      #else
       if (root && root->name() == "PlayStation" && ::ares::PlayStation::presenting()) {
           windowChanged = false, bufferWidth = 0;
           if (ps1InputLatencyLog.load(std::memory_order_acquire)) onPs1FramePresented();
           return;
       }
+      #endif
 
       if (windowChanged || targetW != bufferWidth || targetH != bufferHeight) {
           bufferWidth = targetW;
@@ -4981,6 +5050,13 @@ else if (port->type() == "Keyboard") {
            ps1RendererByProperty ? " (debug.phobos.ps1.renderer)" : "", (int)ps1InternalResolution,
            ps1ResolutionByProperty ? " (debug.phobos.ps1.internal_resolution)" : "");
       ::ares::PlayStation::option("Renderer", ps1RendererVulkan ? "Vulkan" : "Software");
+      {
+        string ps1CacheDir = vulkanCachePath;
+        if (!ps1CacheDir) ps1CacheDir = savesPath;
+        string ps1PipelineCache = ps1CacheDir ? string{ps1CacheDir, "/ps1_vulkan_pipeline_cache.bin"} : string{};
+        ::ares::PlayStation::option("Pipeline Cache", ps1PipelineCache);
+        if (ps1PipelineCache) LOGI("PlayStation: Pipeline cache path: %s", (const char*)ps1PipelineCache);
+      }
       if(ps1RendererFailCheck) LOGI("PlayStation: the Vulkan renderer's start-up check made to fail (debug.phobos.ps1.failcheck)");
       ::ares::PlayStation::option("Renderer Check", ps1RendererFailCheck ? "Fail" : "Pass");
       ::ares::PlayStation::option("Run-Ahead", string{ps1RunAhead});
@@ -6382,6 +6458,12 @@ else if (port->type() == "Keyboard") {
     if (!text.empty()) addLog(LogLevel::Warn, {"PSP: ", text.c_str()});
     return text;
   }
+  auto takePs1Notice() -> std::string {
+    if (!root || root->name() != "PlayStation") return {};
+    std::string text = (const char*)::ares::PlayStation::rendererPollNotice();
+    if (!text.empty()) addLog(LogLevel::Warn, {"PlayStation: ", text.c_str()});
+    return text;
+  }
   auto pspDialogId() -> u32 { return ::ares::PlayStationPortable::dialogID(); }
   auto pspDialog() -> std::vector<u8> { return ::ares::PlayStationPortable::dialogBytes(); }
   auto answerPspDialog(const std::vector<u8>& answer) -> bool { return ::ares::PlayStationPortable::answer(answer); }
@@ -6664,14 +6746,14 @@ else if (port->type() == "Keyboard") {
   }
 
 #if defined(__ANDROID__)
-  auto setSurface(JNIEnv* env, jobject surface) -> void {
+  auto setSurface(JNIEnv* env, jobject surface, jint generation) -> void {
     lock_guard<std::mutex> lock(windowMutex);
     ANativeWindow* window = surface ? ANativeWindow_fromSurface(env, surface) : nullptr;
-    LOGI("PhobosSurface: setSurface called. New=%p", window);
-    phobos::host::setWindow(window);
+    LOGI("PhobosSurface: setSurface called. New=%p generation=%d", window, (int)generation);
+    phobos::host::setWindow(window, (std::int64_t)generation);
     // (and to the PSP's and PS1's cores, whose Vulkan renderers present on it themselves: each keeps its own reference)
     ::ares::PlayStationPortable::window(window);
-    ::ares::PlayStation::window(window);
+    ::ares::PlayStation::window(window, (u64)(u32)generation);
     windowChanged = true;
   }
 #endif

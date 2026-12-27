@@ -138,6 +138,7 @@ import com.phobos.emulator.util.N64SaveTransfer
 import com.phobos.emulator.util.Ps1ControllerFeel
 import com.phobos.emulator.util.Ps1InternalResolution
 import com.phobos.emulator.util.Ps1Renderer
+import com.phobos.emulator.util.Ps1SurfaceEpochController
 import com.phobos.emulator.util.PspDialogAnswer
 import com.phobos.emulator.util.PspDialogRequest
 import com.phobos.emulator.util.PspDrawingThreads
@@ -948,6 +949,7 @@ class MainViewModel(
         // unload (the 64DD quit -> reload crash). Clearing the flag first
         // makes the new screen show "Initializing..." until the load lands.
         _isLoaded.value = false
+        ps1SurfaceController.setLoaded(false, "")
         _isPaused.value = false
         _frameStepping.value = false
         _loadedGame.value = null
@@ -2181,6 +2183,14 @@ class MainViewModel(
     private val _videoGeometry = MutableStateFlow<VideoGeometry?>(null)
     val videoGeometry: StateFlow<VideoGeometry?> = _videoGeometry
 
+    // PS1 surface epoch: keyed on the Android SurfaceView so a live CPU <-> Vulkan presentation
+    // transition gets a brand-new unconnected native Surface (old one detached/destroyed first).
+    // The controller keeps the latest requested (renderer, Run-Ahead) under one lock and runs the
+    // native setter before the epoch update, so rapid toggles never read a stale settings peer.
+    private val _surfaceEpoch = MutableStateFlow(0)
+    val surfaceEpoch: StateFlow<Int> = _surfaceEpoch
+    private val ps1SurfaceController = Ps1SurfaceEpochController { epoch -> _surfaceEpoch.value = epoch }
+
     private val _currentSlot = MutableStateFlow(0)
     val currentSlot: StateFlow<Int> = _currentSlot
 
@@ -2239,15 +2249,17 @@ class MainViewModel(
 
     fun setPs1RunAhead(frames: Int) = viewModelScope.launch(Dispatchers.IO) {
         val clamped = frames.coerceIn(0, 2)
+        // Native, epoch and requested-peer update are serialized under one lock; native runs first
+        // so any surface the new epoch creates already sees the new presentation API in video().
+        ps1SurfaceController.updateRunAhead(clamped) { value -> PhobosCore.setPs1RunAhead(value) }
         settingsStore.setPs1RunAhead(clamped)
-        PhobosCore.setPs1RunAhead(clamped)
     }
 
     /** PlayStation renderer choice ("Software" or "Vulkan"); applies live at the next frame boundary. */
     fun setPs1Renderer(renderer: String) = viewModelScope.launch(Dispatchers.IO) {
         val normalized = Ps1Renderer.normalize(renderer)
+        ps1SurfaceController.updateRenderer(normalized) { value -> PhobosCore.setPs1Renderer(value) }
         settingsStore.setPs1Renderer(normalized)
-        PhobosCore.setPs1Renderer(normalized)
     }
 
     /** PlayStation Vulkan internal resolution 1x-4x; applies live at the next frame boundary. */
@@ -2324,6 +2336,7 @@ class MainViewModel(
             PhobosCore.setPspFastFileIo(settings.value.pspFastFileIo)
             PhobosCore.setPs1Renderer(Ps1Renderer.normalize(settings.value.ps1Renderer))
             PhobosCore.setPs1InternalResolution(Ps1InternalResolution.clamp(settings.value.ps1InternalResolution))
+            ps1SurfaceController.syncRequested(settings.value.ps1Renderer, settings.value.ps1RunAhead)
             PhobosCore.setZxTapeAuto(settings.value.zxTapeAuto)
             PhobosCore.setN64DebugLogging(settings.value.n64DebugLogging)
             PhobosCore.setN64CountPerOp(if (settings.value.n64UseDefaultCountPerOp) 2 else settings.value.n64CountPerOp)
@@ -2385,6 +2398,10 @@ class MainViewModel(
                         val pspNotice = PhobosCore.takePspNotice()
                         if (pspNotice.isNotEmpty()) {
                             withContext(Dispatchers.Main) { Toast.makeText(context, pspNotice, Toast.LENGTH_LONG).show() }
+                        }
+                        val ps1Notice = PhobosCore.takePs1Notice()
+                        if (ps1Notice.isNotEmpty()) {
+                            withContext(Dispatchers.Main) { Toast.makeText(context, ps1Notice, Toast.LENGTH_LONG).show() }
                         }
                     }
 
@@ -3364,6 +3381,7 @@ class MainViewModel(
             PhobosCore.setPs1RunAhead(currentSettings.ps1RunAhead)
             PhobosCore.setPs1Renderer(Ps1Renderer.normalize(currentSettings.ps1Renderer))
             PhobosCore.setPs1InternalResolution(Ps1InternalResolution.clamp(currentSettings.ps1InternalResolution))
+            ps1SurfaceController.syncRequested(currentSettings.ps1Renderer, currentSettings.ps1RunAhead)
             PhobosCore.setN64Upscale(currentSettings.n64Upscale)
             PhobosCore.setRegion(currentSettings.regionPreference.ordinal)
             PhobosCore.setFastForwardSpeed(currentSettings.fastForwardSpeed)
@@ -3458,6 +3476,7 @@ class MainViewModel(
             _isPaused.value = false
             _frameStepping.value = false
             _isLoaded.value = false
+            ps1SurfaceController.setLoaded(false, "")
             _loadedGame.value = null
             _loadedTitle.value = null
             PhobosCore.setPause(false)
@@ -3574,6 +3593,7 @@ class MainViewModel(
                         _perfStats.value = _perfStats.value.copy(renderWidth = 0, renderHeight = 0)
                         _isLoaded.value = true
                         currentSystemName = effectiveSystem
+                        ps1SurfaceController.setLoaded(true, effectiveSystem)
                         currentRomName = rom.name
                         _loadedGame.value = ControlLevel.Game(effectiveSystem, rom.name)
                         _loadedTitle.value = gameTitle(rom.name, rom.title, settings.value.gameTitleDisplay)

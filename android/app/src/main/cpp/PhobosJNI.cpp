@@ -633,8 +633,8 @@ Java_com_phobos_emulator_PhobosCore_setSecondaryRomPath(JNIEnv* env, jobject, js
 }
 
 extern "C" JNIEXPORT void JNICALL
-Java_com_phobos_emulator_PhobosCore_setSurface(JNIEnv* env, jobject, jobject surface) {
-    ares::setSurface(env, surface);
+Java_com_phobos_emulator_PhobosCore_setSurface(JNIEnv* env, jobject, jobject surface, jint generation) {
+    ares::setSurface(env, surface, generation);
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -784,6 +784,11 @@ Java_com_phobos_emulator_PhobosCore_setPspFastFileIo(JNIEnv* env, jobject, jbool
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_phobos_emulator_PhobosCore_takePspNotice(JNIEnv* env, jobject) {
     return env->NewStringUTF(ares::takePspNotice().c_str());
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_phobos_emulator_PhobosCore_takePs1Notice(JNIEnv* env, jobject) {
+    return env->NewStringUTF(ares::takePs1Notice().c_str());
 }
 
 extern "C" JNIEXPORT jint JNICALL

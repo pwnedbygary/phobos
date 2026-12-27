@@ -36,8 +36,10 @@ struct System {
   bool rendererCheckFail = false;
   u32 runAheadFrames = 0;
   void* vulkanLoader = nullptr;
+  string pipelineCache;
   std::mutex windowMutex;
   void* hostWindow = nullptr;
+  u64 windowGeneration = 0;
   static auto hold(void* window, bool held) -> void;
   auto syncHostWindow() -> void;
   ~System();

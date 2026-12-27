@@ -25,6 +25,7 @@ struct VulkanStats {
   u64 syncWaitUs = 0;
   u64 scanoutSkip = 0;
   u64 presentSkip = 0;
+  u64 swapRebuilds = 0;
 };
 
 struct VulkanPresentGeometry {
@@ -32,6 +33,43 @@ struct VulkanPresentGeometry {
   u32 dstX = 0, dstY = 0, dstWidth = 0, dstHeight = 0;
   u32 extentWidth = 0, extentHeight = 0;
   u32 stretch = 0;
+};
+
+//Pure swapchain staleness / suboptimal-rebuild policy (shared by the Android presentation path and
+//host tests): a transform-only difference is never stale; only extent or format changes are.
+struct Ps1SwapchainStaleInfo {
+  bool swapchainValid = false;
+  bool surfaceValid = false;
+  bool capabilitiesValid = false;
+  u32 currentExtentWidth = 0, currentExtentHeight = 0;
+  u32 swapExtentWidth = 0, swapExtentHeight = 0;
+  bool singleUndefinedFormat = false;
+  bool formatMatches = false;
+  //Informational only: a surface transform change alone is not staleness (the swapchain uses
+  //preTransform IDENTITY where allowed; Turnip reports every such present as suboptimal).
+  u32 currentTransform = 0, supportedTransforms = 0;
+};
+auto ps1SwapchainIsStale(const Ps1SwapchainStaleInfo& info) -> bool;
+auto ps1SuboptimalSwapchainRebuild(bool stale, u32 rebuilds, u32 limit = 8) -> bool;
+
+//Suboptimal-present rebuild policy: a transform-only VK_SUBOPTIMAL_KHR latches transformOnly so
+//later frames skip surface capability/format queries (zero Vulkan IPC and heap allocations) until
+//the swapchain, window or presentation state changes; stale extent/format rebuilds stay bounded.
+struct Ps1SuboptimalPolicy {
+  u32 rebuilds = 0;
+  bool transformOnly = false;
+
+  auto needsStaleQuery(u32 limit = 8) const -> bool { return !transformOnly && rebuilds < limit; }
+  auto observe(bool stale, u32 limit = 8) -> bool {
+    if(!needsStaleQuery(limit)) return false;
+    if(stale) { rebuilds++; return true; }
+    transformOnly = true;
+    return false;
+  }
+  auto onSuccess() -> void { rebuilds = 0; transformOnly = false; }
+  auto onWindowChange() -> void { rebuilds = 0; transformOnly = false; }
+  auto onSwapchainChange() -> void { transformOnly = false; }
+  auto onOutOfDate() -> void { transformOnly = false; }
 };
 
 struct GPU : Thread, Memory::Interface {
@@ -90,12 +128,20 @@ struct GPU : Thread, Memory::Interface {
   bool rendererRequestVulkan = false;
   bool rendererInitTried = false;
   string rendererLastNotice;
+  //Diagnostic counters (not serialized): scanout VRAM syncs per frame, save-state Vulkan hooks
+  //that actually ran (non-suspended), and so on, for host tests.
+  u64 scanoutSyncCount = 0;
+  u64 vulkanBeforeSerializeCount = 0;
+  u64 vulkanAfterRestoreCount = 0;
   auto initializeVulkan() -> bool;
   auto shutdownVulkan() -> void;
   auto rendererVulkanActive() const -> bool;
   auto rendererVulkanPresenting() const -> bool;
+  auto rendererVulkanWantsWindow() const -> bool;
+  auto rendererVulkanOwnsWindow() const -> bool;
   auto rendererVulkanLost() const -> bool;
   auto rendererVulkanNotice() -> string;
+  auto rendererVulkanPollNotice() -> string;
   auto vulkanBeginCapture() -> void;
   auto vulkanBeginGroup() -> void;
   auto vulkanCaptureSpan(u32 flags, s32 x, s32 y, s32 width, s32 drx, s32 dgx, s32 dbx,
@@ -131,7 +177,8 @@ struct GPU : Thread, Memory::Interface {
   auto vulkanReadScanoutPixels(std::vector<u32>& pixels) -> bool;
   auto vulkanSuspendForSoftware() -> void;
   auto vulkanResumeForRenderer() -> void;
-  auto vulkanSetWindow(void* window) -> void;
+  auto vulkanSetWindow(void* window, u64 generation = 0) -> void;
+  auto vulkanPipelineCacheLoadedBytes() const -> u64;
   auto vulkanSettle() -> void;
   auto vulkanShot(std::vector<u32>& pixels, u32& width, u32& height) -> bool;
   auto vulkanSetInternalResolution(u32 scale) -> void;
@@ -582,7 +629,7 @@ struct GPU : Thread, Memory::Interface {
   u32 textureBlendPixelsAtQueue = 0;
 
   struct Stats {
-    bool enabled = false;
+    std::atomic<bool> enabled{false};
     std::atomic<u64> finishWaitCount{0};
     std::atomic<u64> finishWaitNs{0};
     std::atomic<u64> syncWaitCount{0};
@@ -692,6 +739,7 @@ struct GPU : Thread, Memory::Interface {
     u32   compactDivider = 0;
     u32   compactMaxY = 0;
     bool  directScanout = false;
+    bool  syncedThisFrame = false;
 
   } scanout{*this};
 

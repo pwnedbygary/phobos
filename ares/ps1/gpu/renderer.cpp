@@ -1360,7 +1360,7 @@ static auto completedAtLeast(u32 completed, u32 target) -> bool {
 auto GPU::Renderer::queue(Render& render) -> u32 {
   if constexpr(Accuracy::GPU::Threaded) {
     if(unlikely(!fifo.write(render))) {
-      if(unlikely(self.stats.enabled)) self.stats.queueFullWaits.fetch_add(1, std::memory_order_relaxed);
+      if(unlikely(self.stats.enabled.load(std::memory_order_relaxed))) self.stats.queueFullWaits.fetch_add(1, std::memory_order_relaxed);
       do { std::this_thread::yield(); } while(!fifo.write(render));
     }
     u32 sequence = workSequence.fetch_add(1, std::memory_order_seq_cst) + 1;
@@ -1434,7 +1434,7 @@ auto GPU::Renderer::synchronize(u32 target) -> void {
   if constexpr(Accuracy::GPU::Threaded) {
     if(self.rendererVulkanActive()) requestFlush(target);
     static constexpr u32 SpinLimit = 128;
-    const bool statsEnabled = self.stats.enabled;
+    const bool statsEnabled = self.stats.enabled.load(std::memory_order_relaxed);
     std::chrono::steady_clock::time_point started;
     if(unlikely(statsEnabled)) started = std::chrono::steady_clock::now();
     auto recordStats = [&](u32 spins) -> void {
@@ -1487,7 +1487,7 @@ auto GPU::Renderer::synchronize(u32 target) -> void {
 auto GPU::Renderer::main(uintptr_t) -> void {
   thread::setName("ps1-gpu-render");
   static constexpr u32 IdleSpinLimit = 128;
-  const bool statsEnabled = self.stats.enabled;
+  const bool statsEnabled = self.stats.enabled.load(std::memory_order_relaxed);
   auto flushPending = [&]() -> bool {
     if(s32(flushRequest.load(std::memory_order_seq_cst) -
            flushedSequence.load(std::memory_order_seq_cst)) <= 0) return false;
@@ -1568,7 +1568,7 @@ auto GPU::Renderer::power(bool resetStats) -> void {
     kill();
     if(resetStats) {
       const char* statsSetting = std::getenv("PHOBOS_PS1_GPU_STATS");
-      self.stats.enabled = statsSetting && statsSetting[0] && statsSetting[0] != '0';
+      self.stats.enabled.store(statsSetting && statsSetting[0] && statsSetting[0] != '0', std::memory_order_relaxed);
       self.stats.reset();
     }
     fifo.flush();

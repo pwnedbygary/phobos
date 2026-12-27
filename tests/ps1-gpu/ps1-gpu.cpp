@@ -12,6 +12,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <initializer_list>
 #include <string>
@@ -5704,6 +5706,602 @@ auto testVulkanHiResSingleTargetFuzz() -> void {
   setPs1Scale(1);
 }
 
+
+//---------------------------------------------------------------------------------------------------------------
+//Track 6 host regressions: FillRect without host readback, swapchain policy, scanout sync, Run-Ahead hooks,
+//pipeline cache round trip.
+
+struct FillParityResult {
+  u64 vram = 0;
+  u32 c0[4] = {};
+  u64 hiSample = 0;
+  u32 hiMismatch = 0;
+};
+
+auto runFillParityScenario(bool vulkan, u32 scale, bool* hostSyncZero) -> FillParityResult {
+  setRenderer(vulkan);
+  setPs1Scale(scale);
+  resetGpu();
+  clearVram(0x2222);
+  setDrawArea(0, 0, 1023, 511);
+  setDrawOffset(0, 0);
+  setMaskBits(false, false);
+  setDrawMode(0, 0, false);
+  //GPU draw on the same rows the fills will overwrite (leaves GPU-dirty rows before the fill).
+  submitWords({0x60000000u | colorWord(0xf0, 0x20, 0x40), xyWord(980, 30), u32(32) | (u32(24) << 16)});
+  pumpIdle();
+  if(vulkan) gpu.vulkanResetStats();
+  //Horizontal wraparound fill at (1008,40) 64x4 (covers x 1008..1023 and 0..47, rows 40..43).
+  setDrawMode(0, 2, false, false, false, false, 15, 0);
+  submitInitializer({0x02000000u | colorWord(0x20, 0xe0, 0x60), xyWord(1008, 40), u32(64) | (u32(4) << 16)});
+  //Vertical wraparound fill at (32,508) 32x8 (covers rows 508..511 and 0..3).
+  submitInitializer({0x02000000u | colorWord(0xa0, 0x20, 0xc0), xyWord(32, 508), u32(32) | (u32(8) << 16)});
+  if(vulkan && hostSyncZero) {
+    auto st = gpu.vulkanStats();
+    *hostSyncZero = st.hostSyncs == 0;
+  }
+  FillParityResult out{};
+  //GP0(C0h) readback of the filled wrapped region.
+  submitInitializer({0xc0000000u, xyWord(1008, 40), u32(4) | (u32(2) << 16)});
+  for(u32 i = 0; i < 4; i++) out.c0[i] = gpu.readGP0();
+  //Raw 15bpp textured rectangle sampling the filled VRAM at x=1008..1023, rows 40..43.
+  submitWords({0x65000000u | colorWord(0xff, 0xff, 0xff), xyWord(100, 100), texWord(48, 40, 15, 0),
+               u32(16) | (u32(4) << 16)});
+  pumpIdle();
+  gpu.vramSyncToHostIfDirty();
+  out.vram = fnvVram();
+  if(vulkan && scale > 1) {
+    std::vector<u32> hi;
+    if(gpu.vulkanReadHiResPixels(hi) && hi.size() == (size_t)(1024 * scale) * (512 * scale)) {
+      u16 fillColor = to16Color(0x20, 0xe0, 0x60);
+      u32 tw = 1024 * scale;
+      for(u32 y = 40; y < 44; y++) {
+        for(u32 x = 1008; x < 1024; x++) {
+          for(u32 sy = 0; sy < scale; sy++)
+            for(u32 sx = 0; sx < scale; sx++)
+              if((hi[(size_t)(y * scale + sy) * tw + x * scale + sx] & 0x7fff) != fillColor) out.hiMismatch++;
+        }
+      }
+      out.hiSample = hi[(size_t)(40 * scale) * tw + 1008 * scale];
+    }
+  }
+  setPs1Scale(1);
+  return out;
+}
+
+auto testVulkanFillRectNoReadback() -> void {
+  bool swZero = false;
+  FillParityResult sw = runFillParityScenario(false, 1, &swZero);
+  CHECK(sw.c0[0] != 0, "fill scenario C0 readback is non-zero");
+  u16 fillColor = to16Color(0x20, 0xe0, 0x60);
+  CHECK((sw.c0[0] & 0xffff) == fillColor, "fill C0 readback returns the fill color");
+  for(u32 scale : {1u, 2u, 4u}) {
+    bool hostSyncZero = false;
+    FillParityResult vk = runFillParityScenario(true, scale, &hostSyncZero);
+    CHECK(hostSyncZero, "%ux GP0(02h) FillRect itself performs no GPU->CPU readback (hostSyncs != 0)", scale);
+    CHECK(vk.vram == sw.vram, "%ux fill scenario canonical VRAM matches Software (0x%016llx != 0x%016llx)",
+          scale, (unsigned long long)vk.vram, (unsigned long long)sw.vram);
+    bool c0Same = true;
+    for(u32 i = 0; i < 4; i++) if(vk.c0[i] != sw.c0[i]) c0Same = false;
+    CHECK(c0Same, "%ux fill C0 readback matches Software", scale);
+    if(scale > 1) {
+      CHECK(vk.hiMismatch == 0, "%ux fill covers the full Nx block exactly (%u mismatches)", scale, vk.hiMismatch);
+    }
+  }
+
+  //Mid-fill serialization after a GPU draw: snapshot + restore must continue identically and keep the
+  //already-written partial fill pixels across the save-state sync.
+  setRenderer(true);
+  setPs1Scale(1);
+  resetGpu();
+  clearVram(0x5a5a);
+  setDrawArea(0, 0, 1023, 511);
+  setDrawOffset(0, 0);
+  setMaskBits(false, false);
+  setDrawMode(0, 0, false);
+  submitWords({0x60000000u | colorWord(0x30, 0x80, 0xf0), xyWord(16, 20), u32(512) | (u32(16) << 16)});
+  pumpIdle();
+  gpu.writeGP0(0x02000000u | colorWord(0xf0, 0x30, 0x90));
+  gpu.writeGP0(xyWord(16, 20));
+  gpu.writeGP0(u32(512) | (u32(64) << 16));
+  CHECK(gpu.fill.active, "Vulkan partial-fill savestate fill active");
+  gpu.stepFill(23);
+  u32 partialWritten = (u32)gpu.fill.written;
+  CHECK(partialWritten > 0 && partialWritten < (u32)(gpu.fill.width * gpu.fill.height),
+        "Vulkan partial-fill savestate has partial progress (%u)", partialWritten);
+  serializer writer;
+  gpu.serialize(writer);
+  auto continueFill = [&]() -> std::pair<u64, u32> {
+    pumpIdle();
+    gpu.vramSyncToHostIfDirty();
+    return {fnvVram(), (u32)gpu.fill.active};
+  };
+  auto original = continueFill();
+  serializer reader(writer.data(), writer.size());
+  gpu.serialize(reader);
+  CHECK(gpu.fill.active && gpu.fill.written == partialWritten,
+        "Vulkan partial-fill savestate restores partial progress (%u != %u)", (u32)gpu.fill.written, partialWritten);
+  auto restored = continueFill();
+  CHECK(original.first == restored.first, "Vulkan partial-fill savestate continuation VRAM matches");
+  //Filled pixels are the fill color after continuation.
+  CHECK((gpu.vram2D[20][16] & 0x7fff) == to16Color(0xf0, 0x30, 0x90),
+        "Vulkan partial-fill continuation writes the fill color");
+  CHECK((gpu.vram2D[20][16] & 0x8000) == 0, "Vulkan fill clears bit 15");
+
+  //A GP0(C0h) read queued while the fill is active runs after it and reads the filled color.
+  setRenderer(false);
+  resetGpu();
+  clearVram(0);
+  gpu.writeGP0(0x02000000u | colorWord(0x20, 0xe0, 0x60));
+  gpu.writeGP0(xyWord(100, 200));
+  gpu.writeGP0(u32(32) | (u32(16) << 16));
+  gpu.writeGP0(0xc0000000u);
+  gpu.writeGP0(xyWord(100, 200));
+  gpu.writeGP0(u32(4) | (u32(1) << 16));
+  pumpIdle();
+  u32 swC0 = gpu.readGP0();
+  setRenderer(true);
+  resetGpu();
+  clearVram(0);
+  gpu.writeGP0(0x02000000u | colorWord(0x20, 0xe0, 0x60));
+  gpu.writeGP0(xyWord(100, 200));
+  gpu.writeGP0(u32(32) | (u32(16) << 16));
+  gpu.writeGP0(0xc0000000u);
+  gpu.writeGP0(xyWord(100, 200));
+  gpu.writeGP0(u32(4) | (u32(1) << 16));
+  pumpIdle();
+  u32 vkC0 = gpu.readGP0();
+  CHECK(vkC0 == swC0, "GP0(C0h) queued during a Vulkan fill reads the filled pixels (0x%08x != 0x%08x)", vkC0, swC0);
+  setRenderer(false);
+  setPs1Scale(1);
+}
+
+
+auto readVramRectC0(u32 x, u32 y, u32 width, u32 height) -> std::vector<u32> {
+  submitInitializer({0xc0000000u, xyWord((s32)x, (s32)y), (width & 0xffff) | ((height & 0xffff) << 16)});
+  size_t words = ((size_t)width * height + 1) / 2;
+  std::vector<u32> out;
+  out.reserve(words);
+  for(size_t i = 0; i < words; i++) out.push_back(gpu.readGP0());
+  return out;
+}
+
+auto writeUploadNoPump(u32 x, u32 y, u32 width, u32 height, const std::vector<u16>& pixels) -> void {
+  gpu.writeGP0(0xa0000000u);
+  gpu.writeGP0(u32(x) | (u32(y) << 16));
+  gpu.writeGP0((width & 0xffff) | ((height & 0xffff) << 16));
+  for(size_t i = 0; i < pixels.size(); i += 2) {
+    u32 low = pixels[i];
+    u32 high = i + 1 < pixels.size() ? pixels[i + 1] : 0;
+    gpu.writeGP0(low | (high << 16));
+  }
+}
+
+auto testVulkanFillRestrictedPartialAndCancel() -> void {
+  auto setupRestricted = [&]() {
+    resetGpu();
+    clearVram(0x2468);
+    setDisplayMode(0, true, false, false, true);
+    gpu.io.vcounter = 0;
+    gpu.io.drawToDisplay = 0;
+    gpu.io.displayStartY = 0;
+    setDrawArea(0, 0, 1023, 511);
+    setDrawOffset(0, 0);
+    setMaskBits(false, false);
+    setDrawMode(0, 0, false);
+    //Prior GPU draw (with drawToDisplay set so the interlaced rectangle covers every row) keeps
+    //rows 18..49 GPU-dirty before the restricted fill.
+    gpu.io.drawToDisplay = 1;
+    submitWords({0x60000000u | colorWord(0x30, 0x80, 0xf0), xyWord(0, 18), u32(512) | (u32(32) << 16)});
+    pumpIdle();
+    gpu.io.drawToDisplay = 0;
+    gpu.writeGP0(0x02000000u | colorWord(0xf0, 0x30, 0x90));
+    gpu.writeGP0(xyWord(64, 20));
+    gpu.writeGP0(u32(128) | (u32(24) << 16));
+    CHECK(gpu.fill.active && gpu.fill.restricted && gpu.fill.parity == 0, "restricted fill setup (parity 0)");
+  };
+  auto runPartial = [&](bool vulkan, bool useReadbackSync) -> u64 {
+    setRenderer(vulkan);
+    setPs1Scale(1);
+    setupRestricted();
+    gpu.stepFill(std::max<u32>(1u, gpu.fill.clocks / 2));
+    CHECK(gpu.fill.active && gpu.fill.written > 0 && gpu.fill.written < (u64)128 * 24,
+          "restricted partial fill progress (%u)", (u32)gpu.fill.written);
+    if(useReadbackSync) {
+      //Mid-fill host reads force syncToHost/readback + applyPartialFillToHost with GPU-dirty rows.
+      u16 evenRow = readVramPixel(64, 20);
+      u16 oddRow = readVramPixel(64, 21);
+      Digest digest;
+      digest.addU32(evenRow);
+      digest.addU32(oddRow);
+      digest.addU32(readVramPixel(64 + 120, 20));
+      digest.addU32(readVramPixel(64 + 120, 21));
+      digest.addVram();
+      return digest.value;
+    }
+    serializer writer;
+    gpu.serialize(writer);
+    Digest digest;
+    digest.addVram();
+    return digest.value;
+  };
+  u64 swPartial = runPartial(false, false);
+  u64 vkPartial = runPartial(true, false);
+  CHECK(vkPartial == swPartial, "restricted partial-fill save-state VRAM matches Software (0x%016llx != 0x%016llx)",
+        (unsigned long long)vkPartial, (unsigned long long)swPartial);
+  u64 swRead = runPartial(false, true);
+  u64 vkRead = runPartial(true, true);
+  CHECK(vkRead == swRead, "restricted partial-fill mid-fill readback matches Software (0x%016llx != 0x%016llx)",
+        (unsigned long long)vkRead, (unsigned long long)swRead);
+  //Even (parity) rows stay background; written odd rows get the fill colour.
+  {
+    setRenderer(true);
+    setupRestricted();
+    gpu.stepFill(std::max<u32>(1u, gpu.fill.clocks / 2));
+    gpu.vramSyncToHostIfDirty();
+    u16 bg = to16Color(0x30, 0x80, 0xf0);
+    u16 fill = to16Color(0xf0, 0x30, 0x90);
+    u16 got20 = readVramPixel(64, 20), got21 = readVramPixel(64, 21);
+    CHECK(got20 == bg, "restricted partial overlay keeps skipped even row 20 background (got 0x%04x want 0x%04x)",
+          got20, bg);
+    CHECK(got21 == fill, "restricted partial overlay writes odd row 21 fill colour (got 0x%04x want 0x%04x)",
+          got21, fill);
+  }
+
+  //GP1(01)-cancelled restricted fill: incomplete-fill readback + overlay must preserve parity rows.
+  auto runCancel = [&](bool vulkan) -> u64 {
+    setRenderer(vulkan);
+    setPs1Scale(1);
+    setupRestricted();
+    gpu.stepFill(std::max<u32>(1u, gpu.fill.clocks / 2));
+    CHECK(gpu.fill.active && gpu.fill.written > 0 && gpu.fill.written < (u64)128 * 24,
+          "restricted cancel partial progress");
+    gpu.writeGP1(0x01000000u);
+    CHECK(!gpu.fill.active, "GP1(01) cancels restricted fill");
+    pumpIdle();
+    gpu.vramSyncToHostIfDirty();
+    Digest digest;
+    digest.addVram();
+    digest.addU32(readVramPixel(64, 20));
+    digest.addU32(readVramPixel(64, 21));
+    digest.addU32(readVramPixel(180, 26));
+    digest.addU32(readVramPixel(180, 27));
+    return digest.value;
+  };
+  u64 swCancel = runCancel(false);
+  u64 vkCancel = runCancel(true);
+  CHECK(vkCancel == swCancel, "restricted cancelled fill matches Software (0x%016llx != 0x%016llx)",
+        (unsigned long long)vkCancel, (unsigned long long)swCancel);
+  {
+    setRenderer(true);
+    setupRestricted();
+    gpu.stepFill(std::max<u32>(1u, gpu.fill.clocks / 2));
+    gpu.writeGP1(0x01000000u);
+    pumpIdle();
+    gpu.vramSyncToHostIfDirty();
+    u16 bg = to16Color(0x30, 0x80, 0xf0);
+    u16 fill = to16Color(0xf0, 0x30, 0x90);
+    u16 got20 = readVramPixel(64, 20), got21 = readVramPixel(64, 21);
+    CHECK(got20 == bg, "cancelled restricted fill keeps skipped even row 20 background (got 0x%04x want 0x%04x)", got20, bg);
+    CHECK(got21 == fill, "cancelled restricted fill keeps written odd row 21 fill (got 0x%04x want 0x%04x)", got21, fill);
+  }
+  setRenderer(false);
+  setPs1Scale(1);
+}
+
+struct UploadFillOrderResult {
+  u64 digest = 0;
+  bool oddSkippedParityOk = true;
+  bool fillInsideOk = true;
+};
+
+auto runUploadFillOrderScenario(bool vulkan, u32 scale, bool interlaced) -> UploadFillOrderResult {
+  setRenderer(vulkan);
+  setPs1Scale(scale);
+  resetGpu();
+  clearVram(0x2222);
+  if(interlaced) {
+    setDisplayMode(0, true, false, false, true);
+    gpu.io.vcounter = 0;
+    gpu.io.drawToDisplay = 0;
+    gpu.io.displayStartY = 0;
+  }
+  setDrawArea(0, 0, 1023, 511);
+  setDrawOffset(0, 0);
+  setMaskBits(false, false);
+  setDrawMode(0, 0, false);
+  std::vector<u16> uploadPixels;
+  for(u32 y = 0; y < 16; y++)
+    for(u32 x = 0; x < 64; x++) uploadPixels.push_back(u16((0x4000 + ((y * 64 + x) * 7) + 1) & 0x7fff));
+  //A0h upload on [x=0..63,y=10..25], immediately followed by 02h fill on [x=128..191,y=10..25]
+  //with NO intervening pump/flush.
+  writeUploadNoPump(0, 10, 64, 16, uploadPixels);
+  std::vector<u16> skippedParityPixels;
+  if(interlaced) {
+    for(u32 y = 0; y < 4; y++)
+      for(u32 x = 0; x < 16; x++)
+        skippedParityPixels.push_back(u16((0x6000 + ((y * 16 + x) * 11) + 1) & 0x7fff));
+    //Inside the fill's X range on rows 10..13: even rows 10/12 are skipped by a restricted fill.
+    writeUploadNoPump(160, 10, 16, 4, skippedParityPixels);
+  }
+  gpu.writeGP0(0x02000000u | colorWord(0x20, 0xe0, 0x60));
+  gpu.writeGP0(xyWord(128, 10));
+  gpu.writeGP0(u32(64) | (u32(16) << 16));
+  pumpIdle();
+  gpu.vramSyncToHostIfDirty();
+  UploadFillOrderResult out{};
+  auto c0A = readVramRectC0(0, 10, 16, 2);
+  auto c0F = readVramRectC0(128, 10, 16, 2);
+  std::vector<u32> c0Skip;
+  if(interlaced) c0Skip = readVramRectC0(160, 10, 16, 1);
+  //Raw 15bpp textured draws sampling the A0h upload, the fill region, and (interlaced) the
+  //interlace-skipped parity row inside the fill rectangle.
+  setDrawMode(0, 2, false, false, false, false, 0, 0);
+  submitWords({0x65000000u | colorWord(0xff, 0xff, 0xff), xyWord(200, 200), texWord(0, 10, 0, 0),
+               u32(16) | (u32(4) << 16)});
+  setDrawMode(0, 2, false, false, false, false, 2, 0);
+  submitWords({0x65000000u | colorWord(0xff, 0xff, 0xff), xyWord(220, 200), texWord(0, 10, 2, 0),
+               u32(16) | (u32(4) << 16)});
+  if(interlaced) {
+    setDrawMode(0, 2, false, false, false, false, 2, 0);
+    submitWords({0x65000000u | colorWord(0xff, 0xff, 0xff), xyWord(240, 200), texWord(32, 10, 2, 0),
+                 u32(16) | (u32(4) << 16)});
+  }
+  pumpIdle();
+  gpu.vramSyncToHostIfDirty();
+  Digest digest;
+  digest.addVram();
+  for(u32 w : c0A) digest.addU32(w);
+  for(u32 w : c0F) digest.addU32(w);
+  for(u32 w : c0Skip) digest.addU32(w);
+  for(u32 y = 200; y < 212; y++) {
+    for(u32 x = 200; x < 272; x++) digest.addU32(gpu.vram2D[y][x]);
+  }
+  out.digest = digest.value;
+  u16 fillColor = to16Color(0x20, 0xe0, 0x60);
+  //For an interlace-restricted fill, row 10 (even) is skipped and rows 11/25 (odd) are filled.
+  out.fillInsideOk = (gpu.vram2D[11][128] & 0x7fff) == fillColor && (gpu.vram2D[25][191] & 0x7fff) == fillColor &&
+                     (!interlaced || (gpu.vram2D[10][128] & 0x7fff) != fillColor);
+  if(interlaced) {
+    //Skipped even rows inside the fill rectangle keep the A0h pixels; odd rows are filled.
+    for(u32 x = 0; x < 16; x++) {
+      if(gpu.vram2D[10][160 + x] != skippedParityPixels[x]) out.oddSkippedParityOk = false;
+      if((gpu.vram2D[11][160 + x] & 0x7fff) != fillColor) out.oddSkippedParityOk = false;
+      if(gpu.vram2D[12][160 + x] != skippedParityPixels[32 + x]) out.oddSkippedParityOk = false;
+      if((gpu.vram2D[13][160 + x] & 0x7fff) != fillColor) out.oddSkippedParityOk = false;
+    }
+  }
+  setPs1Scale(1);
+  return out;
+}
+
+auto testVulkanFillAfterUploadDisjointRows() -> void {
+  for(bool interlaced : {false, true}) {
+    UploadFillOrderResult sw = runUploadFillOrderScenario(false, 1, interlaced);
+    CHECK(sw.fillInsideOk, "upload+fill Software %s fill pixels", interlaced ? "interlaced" : "normal");
+    CHECK(sw.oddSkippedParityOk, "upload+fill Software interlaced skipped-parity A0h pixels");
+    for(u32 scale : {1u, 2u, 4u}) {
+      UploadFillOrderResult vk = runUploadFillOrderScenario(true, scale, interlaced);
+      CHECK(vk.digest == sw.digest, "upload+fill %s %ux: A0h + fill + C0h + textured match Software (0x%016llx != 0x%016llx)",
+            interlaced ? "interlaced" : "normal", scale,
+            (unsigned long long)vk.digest, (unsigned long long)sw.digest);
+      CHECK(vk.fillInsideOk, "upload+fill %s %ux fill pixels preserved", interlaced ? "interlaced" : "normal", scale);
+      CHECK(vk.oddSkippedParityOk, "upload+fill %s %ux skipped parity A0h preserved",
+            interlaced ? "interlaced" : "normal", scale);
+    }
+  }
+  setRenderer(false);
+  setPs1Scale(1);
+}
+
+auto testVulkanSwapchainPolicy() -> void {
+  Ps1SwapchainStaleInfo info{};
+  info.swapchainValid = true;
+  info.surfaceValid = true;
+  info.capabilitiesValid = true;
+  info.currentExtentWidth = 1440; info.currentExtentHeight = 1080;
+  info.swapExtentWidth = 1440; info.swapExtentHeight = 1080;
+  info.formatMatches = true;
+  info.currentTransform = 1;
+  info.supportedTransforms = 0;
+  CHECK(!ps1SwapchainIsStale(info), "transform-only suboptimal surface is not stale");
+  info.swapExtentWidth = 1280;
+  CHECK(ps1SwapchainIsStale(info), "extent change is stale");
+  info.swapExtentWidth = 1440;
+  info.formatMatches = false;
+  CHECK(ps1SwapchainIsStale(info), "format change is stale");
+  info.singleUndefinedFormat = true;
+  CHECK(!ps1SwapchainIsStale(info), "single undefined format accepts any swapchain format");
+  info.singleUndefinedFormat = false; info.formatMatches = true;
+  CHECK(!ps1SuboptimalSwapchainRebuild(false, 0), "non-stale suboptimal does not rebuild");
+  CHECK(ps1SuboptimalSwapchainRebuild(true, 0), "stale suboptimal rebuilds");
+  info.currentExtentWidth = 0;
+  CHECK(ps1SwapchainIsStale(info), "zero current extent is stale");
+  info.currentExtentWidth = 1440;
+  u32 rebuilds = 0;
+  u32 triggered = 0;
+  for(u32 i = 0; i < 12; i++) {
+    if(ps1SuboptimalSwapchainRebuild(true, rebuilds, 8)) { rebuilds++; triggered++; }
+  }
+  CHECK(triggered == 8 && rebuilds == 8, "suboptimal rebuild limit caps repeated remakes at 8 (%u)", triggered);
+
+  //Fast-path policy: transform-only VK_SUBOPTIMAL_KHR latches so later frames query zero
+  //capabilities/formats and rebuild nothing; window/swapchain/OUT_OF_DATE/success reset it.
+  Ps1SuboptimalPolicy policy;
+  CHECK(policy.needsStaleQuery(8), "policy initially queries stale state");
+  CHECK(!policy.observe(false, 8), "transform-only suboptimal does not rebuild");
+  CHECK(policy.transformOnly, "transform-only suboptimal latches");
+  CHECK(!policy.needsStaleQuery(8), "latched transform-only skips all later stale queries");
+  u32 extraQueries = 0;
+  for(u32 i = 0; i < 100; i++) {
+    if(policy.needsStaleQuery(8)) {
+      extraQueries++;
+      policy.observe(false, 8);
+    }
+  }
+  CHECK(extraQueries == 0, "latched transform-only fast path performs zero stale queries (%u)", extraQueries);
+  policy.onSwapchainChange();
+  CHECK(policy.needsStaleQuery(8) && !policy.transformOnly, "swapchain change clears the latch");
+  policy.observe(false, 8);
+  CHECK(policy.transformOnly, "latch re-engages after swapchain change");
+  policy.onOutOfDate();
+  CHECK(policy.needsStaleQuery(8) && !policy.transformOnly, "OUT_OF_DATE clears the latch");
+  policy.observe(false, 8);
+  policy.onWindowChange();
+  CHECK(policy.needsStaleQuery(8) && policy.rebuilds == 0 && !policy.transformOnly,
+        "window change clears latch and rebuild count");
+  CHECK(policy.observe(true, 8) && policy.rebuilds == 1, "stale suboptimal increments rebuild count");
+  policy.onSuccess();
+  CHECK(policy.needsStaleQuery(8) && policy.rebuilds == 0 && !policy.transformOnly,
+        "success clears latch and rebuild count");
+  u32 capped = 0;
+  for(u32 i = 0; i < 12; i++) {
+    if(policy.needsStaleQuery(8) && policy.observe(true, 8)) capped++;
+  }
+  CHECK(capped == 8 && policy.rebuilds == 8, "policy caps repeated stale rebuilds at 8 (%u)", capped);
+  CHECK(!policy.needsStaleQuery(8), "policy stops stale queries once capped");
+}
+
+auto testVulkanScanoutSingleSyncPerFrame() -> void {
+  setRenderer(true);
+  setPs1Scale(1);
+  setupScanoutRegisters(0, false, false, false, false, false);
+  setVramPattern();
+  u64 before = gpu.scanoutSyncCount;
+  for(u32 signalY = 16; signalY < 256; signalY++) scanoutLine(signalY);
+  CHECK(gpu.scanoutSyncCount - before == 1, "Vulkan CPU-scanout path syncs once per frame, not per line (%llu)",
+        (unsigned long long)(gpu.scanoutSyncCount - before));
+  //Frame boundary resets the per-frame flag.
+  runSchedulerCallback([&]() { gpu.scanout.queue(); });
+  u64 mid = gpu.scanoutSyncCount;
+  for(u32 signalY = 16; signalY < 256; signalY++) scanoutLine(signalY);
+  CHECK(gpu.scanoutSyncCount - mid == 1, "next frame syncs once again (%llu)",
+        (unsigned long long)(gpu.scanoutSyncCount - mid));
+  setRenderer(false);
+  setupScanoutRegisters(0, false, false, false, false, false);
+  setVramPattern();
+  u64 swBefore = gpu.scanoutSyncCount;
+  for(u32 signalY = 16; signalY < 256; signalY++) scanoutLine(signalY);
+  CHECK(gpu.scanoutSyncCount == swBefore, "Software scanout performs no Vulkan sync");
+}
+
+auto testVulkanRunAheadSerializeNoop() -> void {
+  setRenderer(true);
+  setPs1Scale(1);
+  ares::PlayStation::setRunAhead(1);
+  resetGpu();
+  CHECK(!gpu.rendererVulkanActive(), "Run-Ahead=1 suspends Vulkan for serialize no-op test");
+  u64 beforeSer = gpu.vulkanBeforeSerializeCount;
+  u64 beforeRest = gpu.vulkanAfterRestoreCount;
+  serializer saved;
+  for(u32 i = 0; i < 3; i++) {
+    gpu.serialize(saved);
+    serializer reader(saved.data(), saved.size());
+    gpu.serialize(reader);
+  }
+  CHECK(gpu.vulkanBeforeSerializeCount == beforeSer && gpu.vulkanAfterRestoreCount == beforeRest,
+        "Run-Ahead suspended before/after serialize are no-ops");
+  ares::PlayStation::setRunAhead(0);
+  resetGpu();
+  CHECK(gpu.rendererVulkanActive(), "Run-Ahead=0 resumes Vulkan");
+  serializer writer;
+  gpu.serialize(writer);
+  CHECK(gpu.vulkanBeforeSerializeCount == beforeSer + 1, "active Vulkan before-serialize runs once");
+  serializer reader(writer.data(), writer.size());
+  gpu.serialize(reader);
+  CHECK(gpu.vulkanAfterRestoreCount == beforeRest + 1, "active Vulkan after-restore runs once");
+  ares::PlayStation::setRunAhead(0);
+}
+
+auto testVulkanPipelineCacheRoundTrip() -> void {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  static std::atomic<u64> cacheSerial{0};
+  const u64 stamp = (u64)std::chrono::steady_clock::now().time_since_epoch().count();
+  const u64 serial = cacheSerial.fetch_add(1, std::memory_order_relaxed);
+  auto path = fs::temp_directory_path(ec) /
+    ("phobos-ps1-pipeline-cache-test-" + std::to_string(stamp) + "-" + std::to_string(serial) + ".bin");
+  fs::remove(path, ec);
+  auto removeCache = [&]() {
+    std::error_code rm;
+    fs::remove(path, rm);
+    fs::remove(fs::path{path.string() + ".new"}, rm);
+  };
+  ares::PlayStation::option("Renderer", "Vulkan");
+  ares::PlayStation::option("Renderer Check", "Pass");
+  ares::PlayStation::option("Pipeline Cache", nall::string{path.string().c_str()});
+  ares::PlayStation::random.entropy(ares::Random::Entropy::None);
+  ares::Node::Object root = std::make_shared<ares::Core::Object>("ps1-gpu-pipeline-cache");
+  gpu.load(root);
+  ares::PlayStation::random.entropy(ares::Random::Entropy::None);
+  gpu.pixelAccuracySetting->setValue(false);
+  gpu.power(true);
+  ares::scheduler.reset();
+  ares::scheduler.setSynchronize(true);
+  CHECK(gpu.rendererVulkanActive(), "pipeline cache test: first load uses Vulkan");
+  CHECK(gpu.vulkanPipelineCacheLoadedBytes() == 0, "pipeline cache test: no cache loaded on first run");
+  gpu.unload();
+  root.reset();
+  CHECK(fs::exists(path, ec), "pipeline cache test: cache file written on unload");
+  auto size1 = fs::exists(path, ec) ? fs::file_size(path, ec) : 0;
+  CHECK(!ec && size1 > 48, "pipeline cache test: cache blob non-empty (%llu bytes)", (unsigned long long)size1);
+
+  //Reload: the valid cache is loaded, and init stays clean.
+  ares::PlayStation::random.entropy(ares::Random::Entropy::None);
+  root = std::make_shared<ares::Core::Object>("ps1-gpu-pipeline-cache-2");
+  gpu.load(root);
+  ares::PlayStation::random.entropy(ares::Random::Entropy::None);
+  gpu.pixelAccuracySetting->setValue(false);
+  gpu.power(true);
+  ares::scheduler.reset();
+  ares::scheduler.setSynchronize(true);
+  CHECK(gpu.rendererVulkanActive(), "pipeline cache test: reload uses Vulkan");
+  CHECK(gpu.vulkanPipelineCacheLoadedBytes() > 0, "pipeline cache test: reloaded cache blob (%llu bytes)",
+        (unsigned long long)gpu.vulkanPipelineCacheLoadedBytes());
+  gpu.unload();
+  root.reset();
+
+  //Corrupted and truncated cache files are ignored safely without failing init.
+  {
+    std::ofstream bad(path, std::ios::binary | std::ios::trunc);
+    const char junk[] = "not a valid pipeline cache";
+    bad.write(junk, (std::streamsize)sizeof(junk));
+  }
+  ares::PlayStation::random.entropy(ares::Random::Entropy::None);
+  root = std::make_shared<ares::Core::Object>("ps1-gpu-pipeline-cache-3");
+  gpu.load(root);
+  ares::PlayStation::random.entropy(ares::Random::Entropy::None);
+  gpu.pixelAccuracySetting->setValue(false);
+  gpu.power(true);
+  ares::scheduler.reset();
+  ares::scheduler.setSynchronize(true);
+  CHECK(gpu.rendererVulkanActive(), "pipeline cache test: corrupted cache does not fail init");
+  CHECK(gpu.vulkanPipelineCacheLoadedBytes() == 0, "pipeline cache test: corrupted cache rejected");
+  gpu.unload();
+  root.reset();
+  {
+    std::ofstream trunc(path, std::ios::binary | std::ios::trunc);
+    const char partial[8] = {'P', 'S', 'V', '1', 1, 0, 0, 0};
+    trunc.write(partial, 8);
+  }
+  ares::PlayStation::random.entropy(ares::Random::Entropy::None);
+  root = std::make_shared<ares::Core::Object>("ps1-gpu-pipeline-cache-4");
+  gpu.load(root);
+  ares::PlayStation::random.entropy(ares::Random::Entropy::None);
+  gpu.pixelAccuracySetting->setValue(false);
+  gpu.power(true);
+  ares::scheduler.reset();
+  ares::scheduler.setSynchronize(true);
+  CHECK(gpu.rendererVulkanActive(), "pipeline cache test: truncated cache does not fail init");
+  CHECK(gpu.vulkanPipelineCacheLoadedBytes() == 0, "pipeline cache test: truncated cache rejected");
+  gpu.unload();
+  root.reset();
+  removeCache();
+  ares::PlayStation::option("Pipeline Cache", "");
+  ares::PlayStation::option("Renderer", "Vulkan");
+  ares::PlayStation::option("Renderer Check", "Pass");
+}
+
 int main(int argc, char** argv) {
   for(int index = 1; index < argc; index++) {
     if(!std::strcmp(argv[index], "--dump")) dumpMode = true;
@@ -5779,6 +6377,12 @@ int main(int argc, char** argv) {
     testVulkanRowUploadTargeted();
     testVulkanBatchedAlphaRect();
     testVulkanHazardBarriersAndUnifiedPass();
+    testVulkanFillRectNoReadback();
+    testVulkanFillRestrictedPartialAndCancel();
+    testVulkanFillAfterUploadDisjointRows();
+    testVulkanSwapchainPolicy();
+    testVulkanScanoutSingleSyncPerFrame();
+    testVulkanRunAheadSerializeNoop();
     testVulkanDeviceLostFallback();
   }
 
@@ -5790,6 +6394,7 @@ int main(int argc, char** argv) {
   if(useVulkan && !benchOnly) {
     testVulkanNoDualSrcBlendFallback();
     testVulkanForcedInitFailureFallback();
+    testVulkanPipelineCacheRoundTrip();
     ares::PlayStation::option("Renderer", "Vulkan");
     ares::PlayStation::option("Renderer Check", "Pass");
   }

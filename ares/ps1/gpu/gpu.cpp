@@ -17,6 +17,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <filesystem>
+#include <fstream>
+#include <span>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -128,7 +131,7 @@ auto GPU::load(Node::Object parent) -> void {
 }
 
 auto GPU::unload() -> void {
-  if(stats.enabled) stats.report("final");
+  if(stats.enabled.load(std::memory_order_relaxed)) stats.report("final");
   renderer.kill();
   vulkanSetWindow(nullptr);
   shutdownVulkan();
@@ -209,7 +212,7 @@ auto GPU::frame() -> void {
 
 auto GPU::step(u32 clocks) -> void {
   static constexpr u32 SyncQuantum = 128;
-  const bool statsEnabled = stats.enabled;
+  const bool statsEnabled = stats.enabled.load(std::memory_order_relaxed);
   if(unlikely(statsEnabled)) {
     const u64 now = clock();
     const u64 last = stats.lastReportClock.load(std::memory_order_relaxed);
@@ -403,6 +406,7 @@ auto GPU::power(bool reset) -> void {
   Thread::create(system.gpuFrequency(), std::bind_front(&GPU::main, this));
   screen->power();
   refreshed = false;
+  scanoutSyncCount = 0;
 
   random.array({vram.data, vram.size});
   display.dotclock = 10;

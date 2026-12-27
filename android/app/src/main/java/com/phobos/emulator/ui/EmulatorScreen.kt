@@ -44,6 +44,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -144,6 +145,7 @@ fun EmulatorScreen(viewModel: MainViewModel, systemName: String, romName: String
     val perfStats by viewModel.perfStats.collectAsState()
     val currentSlot by viewModel.currentSlot.collectAsState()
     val videoGeometry by viewModel.videoGeometry.collectAsState()
+    val surfaceEpoch by viewModel.surfaceEpoch.collectAsState()
     val pspDialog by viewModel.pspDialog.collectAsState()
 
     var showQuitDialog by remember { mutableStateOf(false) }
@@ -508,6 +510,7 @@ fun EmulatorScreen(viewModel: MainViewModel, systemName: String, romName: String
             geometry = videoGeometry,
             systemName = systemName,
             contentHz = contentHz,
+            surfaceEpoch = surfaceEpoch,
             alignTop = settings.showTouchControls,
             bottomReserve = if (isLoaded && showKeyboard && hasKeyboard) keyboardHeight else 0.dp,
             bounds = pictureBounds,
@@ -672,6 +675,7 @@ private fun GamePicture(
     geometry: VideoGeometry?,
     systemName: String,
     contentHz: Double,
+    surfaceEpoch: Int,
     alignTop: Boolean,
     bottomReserve: Dp,
     bounds: PictureBounds,
@@ -679,6 +683,7 @@ private fun GamePicture(
 ) {
     val currentOnTap by rememberUpdatedState(onTap)
     val currentContentHz by rememberUpdatedState(contentHz)
+    val currentSurfaceEpoch by rememberUpdatedState(surfaceEpoch)
     val density = LocalDensity.current
     // In full screen the status bar is hidden, so keep the picture clear of the camera cutout.
     val cutoutTop: Dp = if (settings.fullScreenMode) with(density) { WindowInsets.displayCutout.getTop(density).toDp() } else 0.dp
@@ -713,44 +718,49 @@ private fun GamePicture(
         } else 1
         LaunchedEffect(multiple) { PhobosCore.setPictureMultiple(multiple) }
 
-        AndroidView(
-            factory = { ctx ->
-                SurfaceView(ctx).apply {
-                    setZOrderMediaOverlay(true)
-                    isFocusable = false
-                    setOnGenericMotionListener { _, event ->
-                        GameInputState.handleMotionEvent(
-                            event, viewModel.activeControls.value.mappings, systemName, viewModel.settings.value.pspRightStick,
-                        )
-                    }
-                    holder.addCallback(object : SurfaceHolder.Callback {
-                        override fun surfaceCreated(h: SurfaceHolder) {
-                            DisplayRefresh.setSurfaceFrameRate(h.surface, currentContentHz)
-                            PhobosCore.attachSurface(h.surface)
+        key(surfaceEpoch) {
+            AndroidView(
+                factory = { ctx ->
+                    val creationEpoch = surfaceEpoch
+                    SurfaceView(ctx).apply {
+                        setZOrderMediaOverlay(true)
+                        isFocusable = false
+                        setOnGenericMotionListener { _, event ->
+                            GameInputState.handleMotionEvent(
+                                event, viewModel.activeControls.value.mappings, systemName, viewModel.settings.value.pspRightStick,
+                            )
                         }
-                        override fun surfaceChanged(h: SurfaceHolder, f: Int, w: Int, h2: Int) {
-                            DisplayRefresh.setSurfaceFrameRate(h.surface, currentContentHz)
-                            PhobosCore.refreshSurface(h.surface)
-                        }
-                        override fun surfaceDestroyed(h: SurfaceHolder) {
-                            if (PhobosCore.drawsTo(h.surface)) {
-                                DisplayRefresh.clearSurfaceFrameRate(h.surface)
-                                viewModel.setPause(true)
-                                PhobosCore.detachSurface(h.surface)
+                        holder.addCallback(object : SurfaceHolder.Callback {
+                            override fun surfaceCreated(h: SurfaceHolder) {
+                                DisplayRefresh.setSurfaceFrameRate(h.surface, currentContentHz)
+                                PhobosCore.attachSurface(h.surface, creationEpoch)
                             }
-                        }
-                    })
-                }
-            },
-            update = { view ->
-                view.holder.surface?.takeIf { it.isValid }?.let { DisplayRefresh.setSurfaceFrameRate(it, contentHz) }
-            },
-            modifier = Modifier
-                .align(if (atTop) Alignment.TopCenter else Alignment.Center)
-                .padding(top = topInset)
-                .size(width, height)
-                .onPlaced { bounds.picture = it },
-        )
+                            override fun surfaceChanged(h: SurfaceHolder, f: Int, w: Int, h2: Int) {
+                                DisplayRefresh.setSurfaceFrameRate(h.surface, currentContentHz)
+                                PhobosCore.refreshSurface(h.surface, creationEpoch)
+                            }
+                            override fun surfaceDestroyed(h: SurfaceHolder) {
+                                if (PhobosCore.drawsTo(h.surface)) {
+                                    DisplayRefresh.clearSurfaceFrameRate(h.surface)
+                                    // An epoch change tears this view down on purpose: don't pause the game
+                                    // (the new SurfaceView carries on); a real destruction still pauses.
+                                    if (creationEpoch == currentSurfaceEpoch) viewModel.setPause(true)
+                                    PhobosCore.detachSurface(h.surface, creationEpoch)
+                                }
+                            }
+                        })
+                    }
+                },
+                update = { view ->
+                    view.holder.surface?.takeIf { it.isValid }?.let { DisplayRefresh.setSurfaceFrameRate(it, contentHz) }
+                },
+                modifier = Modifier
+                    .align(if (atTop) Alignment.TopCenter else Alignment.Center)
+                    .padding(top = topInset)
+                    .size(width, height)
+                    .onPlaced { bounds.picture = it },
+            )
+        }
     }
 }
 

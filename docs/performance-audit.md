@@ -803,6 +803,87 @@ the RP6 `216411` validation below is live device evidence.
   timing/cache-tag semantics intentionally differ from Software, and accurate per-dot scanout
   stays CPU.
 
+### 2026-12-26 Track 6: PS1 Vulkan live-switch collapse, per-frame swapchain rebuild and FillRect readback
+
+Branch `feat/ps1-gpu-vulkan`, base `de5c278b4`, uncommitted; **host-verified only, RP6
+validation pending commit/install**. The RP6 Ape Escape diagnostic profile recorded three
+separate failures: a live Software → Vulkan switch (and Run-Ahead `0 ↔ >0` with Vulkan selected)
+tried `vkCreateSwapchainKHR` on a CPU-connected `SurfaceView` (`already connected (cur=2 req=1)`),
+then sat in a silent Vulkan-draw/CPU-scanout hybrid at 10–11 FPS; Turnip returned
+`VK_SUBOPTIMAL_KHR` on every present (1,209 MGS / 901 Ape Escape rebuilds per window) because the
+swapchain uses `preTransform = IDENTITY` on the rotated panel; and every `GP0(02h)` FillRect
+forced a GPU→CPU readback (`27.9 hostSyncs/s`, ~50 ms/s host+fence wait on host) with `uploadKB=0`.
+- **Live-switch/Surface lifecycle fix:** PS1 `surfaceEpoch` in `MainViewModel`/`EmulatorScreen`
+  recreates the keyed `SurfaceView` only on PlayStation CPU-presented ↔ Vulkan-presented
+  transitions (live renderer/Run-Ahead, or a PS1 reload with a changed surface API); native
+  `WindowOwner {None, Cpu, Vulkan}` + JNI generation token in `PhobosHostAndroid`/`PhobosRunner`
+  (passed to `ares::PlayStation::window`/`GPUVulkan::window`, ABA-safe) prevents any CPU
+  `ANativeWindow_lock` while Vulkan owns/pends the window and waits for surface release after
+  teardown; switching to Software/Run-Ahead destroys swapchain + `VkSurfaceKHR` first; an
+  unrecoverable fresh-surface failure calls `suspendForSurfaceFailure()` (sync VRAM once via
+  `prepareForSoftware`, destroy surface, deactivate Vulkan, `pendingNotice` → Toast/log) instead
+  of the hybrid. Native presentation settings update before the epoch change to close the
+  pause/resume race. `Scanout::lineStart()` syncs CPU-scanout VRAM at most once per frame
+  (`syncedThisFrame`), not 240×; `vulkanBeforeSerialize`/`vulkanAfterRestore` are no-ops while
+  Run-Ahead has Vulkan suspended; pre-launch Settings → Emulation gained the PlayStation
+  Renderer/Internal Resolution controls sharing `SettingsStore` with the pause menu.
+- **Swapchain/pipeline-cache fix:** `VK_SUBOPTIMAL_KHR` present/acquire is a successful present;
+  only a real extent/format change is stale (`staleSwapchain()` ignores transform-only mismatch,
+  handles `0xFFFFFFFF`/undefined format, bounded by `swapSuboptimalRebuilds < 8`, reset on
+  `VK_SUCCESS`/window change), `VK_ERROR_OUT_OF_DATE_KHR` rebuilds immediately without CPU lock,
+  `presentPass`/`presentPipeline` are reused when the format is unchanged, and a persistent
+  `VkPipelineCache` (device init, all graphics/compute pipelines, `"Pipeline Cache"` option wired
+  to `ps1_vulkan_pipeline_cache.bin`, validated header/vendor/driver/UUID/checksum, atomic
+  `.new`+rename save on destroy, safe corrupt/truncated ignore) removes uncached pipeline
+  creation. `swapRebuilds` is logged in the 1-second `PS1 VK stats` line.
+- **FillRect/readback + stats fix:** `vulkanPrepareFillStart()` no longer calls
+  `vramHostPrepareWrite()`; `stepFill` keeps the host mirror exact and `applyPartialFillToHost()`
+  re-applies partial fill progress after any mid-fill readback/sync/save-state (and cancelled-fill
+  readback preserves prior GPU-dirty rows). Exact 16px alignment, 1024×512 wrap, bit15=0,
+  interlace parity, command-order GPU fill op, post-fill C0h and textured sampling remain
+  bit-exact. `GPU::Stats::enabled` (and Vulkan stats) is `std::atomic<bool>` with relaxed
+  load/store.
+- **R2 review fixes (independent Gemini Helium High review):** fixed restricted-fill partial
+  overlay parity (`==` skips matching parity), removed the full-row `cpuDirtyRows` clear after
+  `GP0(02h)` so pending disjoint `GP0(A0h)` uploads survive in command order, made `acquireImage`
+  take `VkSemaphore&`, added the `Ps1SuboptimalPolicy` transform-only latch (zero surface queries
+  / heap allocations on steady `VK_SUBOPTIMAL_KHR`, resets on window/swapchain/OUT_OF_DATE/success)
+  with extent-first staleness and a stack format buffer, synchronized the latest requested PS1
+  renderer/Run-Ahead state and native/epoch updates in `Ps1SurfaceEpochController`, and gave the
+  pipeline-cache test a unique temp filename. Added `testVulkanFillRestrictedPartialAndCancel`,
+  `testVulkanFillAfterUploadDisjointRows`, extended `testVulkanSwapchainPolicy`, and rapid-toggle
+  controller JVM tests.
+- **Host verification (2026-12-26):** `ps1-gpu` Software **5,310/5,310** with **63/63 goldens
+  byte-exact**; Vulkan **7,078/7,078** on default and `PHOBOS_PS1_VK_NO_DUAL_SRC=1` (the `ps1-gpu`
+  suite itself exercises 1x/2x/4x via `setPs1Scale()`; only `ps1-runahead` reads
+  `PHOBOS_PS1_GPU_SCALE`); Khronos validation 0 errors/warnings on default/no-dual and
+  `VK_LAYER_VALIDATE_SYNC=1` (0 sync hazards). New host regressions:
+  `testVulkanFillRectNoReadback` (after GPU draw, C0h during/after fill, 1024×512 wrap, textured
+  sample, 1x/2x/4x parity, partial-fill save-state, fill `hostSyncs == 0`),
+  `testVulkanFillRestrictedPartialAndCancel` (interlaced partial save-state/readback + GP1
+  cancellation parity), `testVulkanFillAfterUploadDisjointRows` (A0h + 02h same rows/disjoint X,
+  C0h + textured, 1x/4x, interlaced skipped parity), `testVulkanSwapchainPolicy` (transform-only
+  latch/zero repeated queries/reset/cap; extent/format stale; zero extent),
+  `testVulkanScanoutSingleSyncPerFrame` (1 sync per frame, Software 0),
+  `testVulkanRunAheadSerializeNoop`, `testVulkanPipelineCacheRoundTrip` (write, reload, corrupt,
+  truncated). `ps1-runahead` **238/238** Software/Vulkan 1x/2x/4x, exact `4,421,117` B state;
+  `ps1-recompiler` 162/162; `ps1-controller` 95/95; `phobos-desktop-tests` 220/220; ctest 13
+  (12 passed, `sgb-owner-files` skipped). Host mixed benchmark: Software **1.41–1.43 ms/frame
+  (699–710 FPS; 3 repeats, no regression vs the previous 1.45 ms/690.5 FPS)**; Vulkan **0.98 / 0.97 / 1.15 ms/frame**
+  (1,016.8 / 1,028.4 / 869.5 FPS) at 1x/2x/4x, 20 frames = 40 submits / 120 renderPasses /
+  40 barriers / 40 KiB upload, 0 hostSyncs/fullUploads/swFallbacks. Clang 23.1.7 ASan+UBSan:
+  `ps1-gpu` Software 5,310/5,310 and Vulkan 7,078/7,078, `ps1-runahead` 238/238 Software/Vulkan
+  clean (leak detection off; LSan only known RADV driver allocations, no Phobos frame). Android
+  JVM both flavors: **116 suites / 890 tests / 0 failures / 0 errors / 0 skipped** each;
+  `:app:assembleModernRelease --no-daemon`: `app-modern-release.apk` **41,559,597 bytes**, SHA-256
+  `11d6ed82ec427efdd3a5948f47ce9812c7dbb11fbe5a9727b4a4d1ec06c9ce16`, versionCode `216412`,
+  versionName `2.4.0-701-gde5c278b4`, embedded `lib/arm64-v8a/libphobos_android.so` **21,710,464
+  bytes**, SHA-256 `fcecbea6bb74b55df84d535b4b473a7e2259dd8fd08e1a4fd40ab06edb3d3811`, GNU Build ID
+  `5c572449e859ea1e61e77a13c697e52d2e20a656`; no Gradle/Kotlin daemon left.
+- **Limits:** host tests do not exercise the Android `SurfaceView`/BufferQueue lifecycle itself;
+  RP6 validation of the live-switch recapture, `swapRebuilds=0`, `hostSyncs` drop and steady FPS
+  is pending commit and install. Default remains **Software (exact) / 1x** (Vulkan opt-in).
+
 ### 2026-12-25 Task 64 Tier 2 Phase 2b: 2x–4x dual-resolution Vulkan PS1 GPU and PS1-only UI
 
 Branch `feat/ps1-gpu-vulkan` (base `37bab9bb04404e0606858deeb914abb73e21a947`); later committed

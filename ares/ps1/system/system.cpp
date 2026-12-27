@@ -38,7 +38,7 @@ auto System::hold(void* window, bool held) -> void {
 
 auto System::syncHostWindow() -> void {
   std::lock_guard lock(windowMutex);
-  gpu.vulkanSetWindow(hostWindow);
+  gpu.vulkanSetWindow(hostWindow, system.windowGeneration);
 }
 
 System::~System() {
@@ -46,18 +46,20 @@ System::~System() {
   hostWindow = nullptr;
 }
 
-auto window(void* window) -> void {
+auto window(void* window, u64 generation) -> void {
   //Keep the host's ANativeWindow alive under windowMutex while the backend switches to it, so a UI-thread
   //setSurface(nullptr) can never free a window the emulation thread is handing to initializeVulkan().
+  //A changed generation is a fresh logical surface even if the pointer is reused (ABA safety).
   std::lock_guard lock(system.windowMutex);
-  if(window != system.hostWindow) {
+  if(window != system.hostWindow || generation != system.windowGeneration) {
     System::hold(window, true);
     void* previous = system.hostWindow;
     system.hostWindow = window;
-    gpu.vulkanSetWindow(window);
+    system.windowGeneration = generation;
+    gpu.vulkanSetWindow(window, generation);
     System::hold(previous, false);
   } else {
-    gpu.vulkanSetWindow(window);
+    gpu.vulkanSetWindow(window, generation);
   }
 }
 
@@ -79,6 +81,18 @@ auto rendererActive() -> bool {
 
 auto rendererNotice() -> string {
   return gpu.rendererVulkanNotice();
+}
+
+auto rendererVulkanWantsWindow() -> bool {
+  return gpu.rendererVulkanWantsWindow();
+}
+
+auto rendererOwnsWindow() -> bool {
+  return gpu.rendererVulkanOwnsWindow();
+}
+
+auto rendererPollNotice() -> string {
+  return gpu.rendererVulkanPollNotice();
 }
 
 auto load(Node::System& node, string name) -> bool {
@@ -108,6 +122,7 @@ auto option(string name, string value) -> bool {
     return true;
   }
   if(name == "Renderer Check") system.rendererCheckFail = value == "Fail" || value == "fail";
+  if(name == "Pipeline Cache") system.pipelineCache = value;
   if(name == "Run-Ahead") setRunAhead(value.natural());
   if(name == "Recompiler") {
     if constexpr(Accuracy::CPU::Recompiler) {
@@ -206,7 +221,7 @@ auto System::load(Node::System& root, string name) -> bool {
 
 auto System::unload() -> void {
   if(!node) return;
-  window(nullptr);
+  window(nullptr, 0);
   preserveRecompilerCacheOnUnserialize = false;
   save();
   if(gpu.screen) gpu.screen->quit(); //stop video thread

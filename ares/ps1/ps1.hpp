@@ -40,11 +40,16 @@ auto enumerate() -> std::vector<string>;
   // must not lock/copy the window. settle() drains the GPU for a paused screenshot; shot() returns the last
   // presented frame as 0xAABBGGRR pixels (RGBA byte order: R in the low byte, PNG-ready) at the screen's view
   // size. Any thread.
-  auto window(void* window) -> void;
+  auto window(void* window, u64 generation = 0) -> void;
   auto presenting() -> bool;
   auto settle() -> void;
   auto shot(std::vector<u32>& pixels, u32& width, u32& height) -> bool;
   auto rendererActive() -> bool;
+  // Whether the Vulkan renderer wants/owns the Android window (active or pending, not suspended
+  // by Run-Ahead/surface failure), and one-shot runtime notices for the front end.
+  auto rendererVulkanWantsWindow() -> bool;
+  auto rendererOwnsWindow() -> bool;
+  auto rendererPollNotice() -> string;
   auto rendererNotice() -> string;
   auto configureDualShock(s32 sensitivityPercent, s32 deadzonePercent, bool analogInDigitalMode) -> void;
   auto dualShockSensitivity() -> s32;

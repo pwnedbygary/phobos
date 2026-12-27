@@ -149,6 +149,8 @@ object PhobosCore {
     external fun setPspFastFileIo(fast: Boolean)
     /** What the PSP's core has to tell the user, once (its Vulkan renderer didn't start, or stopped); "" if none. */
     external fun takePspNotice(): String
+    /** What the PS1's core has to tell the user, once (its Vulkan renderer stopped or fell back); "" if none. */
+    external fun takePs1Notice(): String
     /** The number of the PSP's system dialog waiting for the player (util/PspDialogs.kt); 0 for none. */
     external fun pspDialogId(): Int
     /** That dialog's request in the core's byte form ([com.phobos.emulator.util.parsePspDialog]); null for none. */
@@ -167,29 +169,30 @@ object PhobosCore {
     external fun getLaserdiscSides(): List<String>
     /** Puts [side] of the LaserActive disc in the tray, or takes the disc out for ""; false without one. */
     external fun setLaserdiscSide(side: String): Boolean
-    external fun setSurface(surface: Any?)
+    /** [generation] is the logical surface token (surfaceEpoch); a changed token is a fresh Surface. */
+    external fun setSurface(surface: Any?, generation: Int)
 
     // The surface the core draws to. A game screen can replace another (a frontend starting a game over the
     // running one), and the old screen can lose its surface after the new screen attached its own.
     private var attachedSurface: Surface? = null
 
-    fun attachSurface(surface: Surface) {
+    fun attachSurface(surface: Surface, generation: Int) {
         attachedSurface = surface
-        setSurface(surface)
+        setSurface(surface, generation)
     }
 
     /** Whether the core draws to [surface], rather than to a screen's that replaced it. */
     fun drawsTo(surface: Surface): Boolean = attachedSurface === surface
 
     /** Sends [surface] again after a size change, if the core still draws to it. */
-    fun refreshSurface(surface: Surface) {
-        if (drawsTo(surface)) setSurface(surface)
+    fun refreshSurface(surface: Surface, generation: Int) {
+        if (drawsTo(surface)) setSurface(surface, generation)
     }
 
-    fun detachSurface(surface: Surface) {
+    fun detachSurface(surface: Surface, generation: Int) {
         if (!drawsTo(surface)) return
         attachedSurface = null
-        setSurface(null)
+        setSurface(null, generation)
     }
 
     external fun isFirstFrameRendered(): Boolean

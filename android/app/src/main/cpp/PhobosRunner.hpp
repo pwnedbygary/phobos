@@ -196,7 +196,8 @@ namespace ares {
   // Puts [side] of the LaserActive disc in the tray, or takes the disc out for ""; false without one.
   auto setLaserdiscSide(const char* side) -> bool;
 #if defined(__ANDROID__)
-  auto setSurface(JNIEnv* env, jobject surface) -> void;
+  auto setSurface(JNIEnv* env, jobject surface, jint generation) -> void;
+  auto takePs1Notice() -> std::string;
 #endif
   auto getNewLogs() -> std::vector<LogEntry>;
   auto isFirstFrameRendered() -> bool;

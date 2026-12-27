@@ -101,12 +101,12 @@ auto GPU::stepFifo() -> void {
 auto GPU::finishPendingRender() -> void {
   if(!pendingTextureTiming) return;
   std::chrono::steady_clock::time_point started;
-  if(unlikely(stats.enabled)) started = std::chrono::steady_clock::now();
+  if(unlikely(stats.enabled.load(std::memory_order_relaxed))) started = std::chrono::steady_clock::now();
   //Only the CPU-side cache simulation result is needed for the timing counter; blend pixel counts for textured
   //alpha rectangles are collected below and flush the open batch only when their exact GPU counter is required.
   renderer.synchronizeCompleted(pendingTextureSequence);
   if(gpu.vulkan) renderer.textureBlendPixels += vulkanCollectBlend(pendingTextureSequence);
-  if(unlikely(stats.enabled)) {
+  if(unlikely(stats.enabled.load(std::memory_order_relaxed))) {
     auto finished = std::chrono::steady_clock::now();
     stats.finishWaitCount.fetch_add(1, std::memory_order_relaxed);
     stats.finishWaitNs.fetch_add(
@@ -839,7 +839,7 @@ auto GPU::flushUploadRow(u32 count) -> void {
 }
 
 auto GPU::stepFill(u32 clocks) -> void {
-  if(unlikely(stats.enabled)) {
+  if(unlikely(stats.enabled.load(std::memory_order_relaxed))) {
     stats.stepFillCalls.fetch_add(1, std::memory_order_relaxed);
     if(fill.active) {
       u32 active = fill.clocks > fill.elapsed ? fill.clocks - fill.elapsed : 0;
