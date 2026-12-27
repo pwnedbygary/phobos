@@ -7478,6 +7478,84 @@ int main(int argc, char** argv) {
     CHECK(rectBlend > 0 && rectBlend <= 512,
       "vulkan semi-transparent textured rect increments textureBlendPixels (got %u)", rectBlend);
     pumpIdle();
+
+    //CLUT timing-tag lifecycle parity with Software (renderer.cpp loadCLUTCache/invalidateCache):
+    //clipped/degenerate and invalid-draw-area textured draws still update/charge the CLUT tags, and
+    //cache invalidation paths (0x103, VRAM host writes) reset them.
+    const u32 clut4Cycles = (u32)(16.0 * (53'693'175.0 / 33'868'800.0));
+    const u32 clut8Cycles = (u32)(256.0 * (53'693'175.0 / 33'868'800.0));
+    setDrawArea(0, 0, 10, 10);
+    setDrawMode(0, 0, false);
+    auto clippedRectCycles = [&](u32 paletteY, u32 depth) -> u32 {
+      setDrawMode(0, depth, false);
+      const u32 before = gpu.renderer.textureCycles;
+      gpu.writeGP0(0x64000000u | colorWord(0x80, 0x80, 0x80));
+      gpu.writeGP0(xyWord(200, 200));
+      gpu.writeGP0(texWord(0, 0, 0, paletteY));
+      gpu.writeGP0(u32(8) | (u32(8) << 16));
+      gpu.finishPendingRender();
+      pumpIdle();
+      return gpu.renderer.textureCycles - before;
+    };
+    //Fully clipped 4bpp rect: charges one 16-entry CLUT load, then reuses the tag.
+    const u32 clipped4 = clippedRectCycles(401, 0);
+    CHECK(clipped4 == clut4Cycles,
+      "vulkan clipped 4bpp textured rect charges CLUT load (got %u expected %u)", clipped4, clut4Cycles);
+    const u32 clipped4Reuse = clippedRectCycles(401, 0);
+    CHECK(clipped4Reuse == 0,
+      "vulkan clipped textured rect updates CLUT tag (second draw got %u)", clipped4Reuse);
+    //Degenerate (collinear) textured triangle still updates the CLUT tag like Software.
+    {
+      setDrawMode(0, 0, false);
+      const u32 before = gpu.renderer.textureCycles;
+      gpu.writeGP0(0x24000000u | colorWord(0x80, 0x80, 0x80));
+      gpu.writeGP0(xyWord(20, 20));
+      gpu.writeGP0(texWord(0, 0, 0, 403));
+      gpu.writeGP0(xyWord(30, 30));
+      gpu.writeGP0(texWord(0, 1, 0, 0));
+      gpu.writeGP0(xyWord(40, 40));
+      gpu.writeGP0(texWord(0, 2, 0, 0));
+      gpu.finishPendingRender();
+      pumpIdle();
+      const u32 degenerate = gpu.renderer.textureCycles - before;
+      CHECK(degenerate == clut4Cycles,
+        "vulkan degenerate textured triangle charges CLUT load (got %u expected %u)", degenerate,
+        clut4Cycles);
+      const u32 afterDegenerate = clippedRectCycles(403, 0);
+      CHECK(afterDegenerate == 0,
+        "vulkan degenerate textured triangle updates CLUT tag (got %u)", afterDegenerate);
+    }
+    //Invalid drawing area early-out still accounts Software's loadCLUTCache().
+    {
+      setDrawArea(100, 100, 50, 50);
+      const u32 cycles = clippedRectCycles(404, 0);
+      CHECK(cycles == clut4Cycles,
+        "vulkan invalid-draw-area textured rect charges CLUT load (got %u expected %u)", cycles, clut4Cycles);
+      setDrawArea(0, 0, 10, 10);
+    }
+    //8bpp miss loads 256 entries and sets both tags; a following 4bpp draw with the same tag hits.
+    const u32 clipped8 = clippedRectCycles(405, 1);
+    CHECK(clipped8 == clut8Cycles,
+      "vulkan clipped 8bpp textured rect charges 256-entry CLUT load (got %u expected %u)", clipped8,
+      clut8Cycles);
+    const u32 after8bpp = clippedRectCycles(405, 0);
+    CHECK(after8bpp == 0,
+      "vulkan 8bpp CLUT load sets tag4 for following 4bpp draw (got %u)", after8bpp);
+    //0x103 (clear cache) resets timing CLUT tags.
+    gpu.writeGP0(0x01000000u);
+    pumpIdle();
+    const u32 afterClear = clippedRectCycles(405, 0);
+    CHECK(afterClear == clut4Cycles,
+      "vulkan 0x103 cache invalidation resets timing CLUT tags (got %u expected %u)", afterClear,
+      clut4Cycles);
+    //Host VRAM modification invalidation (vramHostModifiedRect via upload) resets timing CLUT tags.
+    upload(0, 401, 2, 1, std::vector<u16>{0, 0});
+    const u32 afterUpload = clippedRectCycles(405, 0);
+    CHECK(afterUpload == clut4Cycles,
+      "vulkan VRAM upload invalidation resets timing CLUT tags (got %u expected %u)", afterUpload,
+      clut4Cycles);
+    setDrawArea(0, 0, 1023, 511);
+    pumpIdle();
   };
 
   if(useVulkan && !benchOnly) {

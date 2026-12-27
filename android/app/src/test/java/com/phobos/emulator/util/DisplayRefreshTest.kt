@@ -94,5 +94,12 @@ class DisplayRefreshTest {
         assertEquals(50.003429, DisplayRefresh.surfaceFrameRate(m60, 50.003429, preferHighRefresh = true), 0.0)
         assertEquals(59.826098, DisplayRefresh.surfaceFrameRate(null, 59.826098, preferHighRefresh = true), 0.0)
         assertEquals(0.0, DisplayRefresh.surfaceFrameRate(m60, 0.0, preferHighRefresh = false), 0.0)
+        // A mode above 1.5x that is NOT a clean integer multiple (e.g. 90 Hz picked for ~50 Hz PAL) must
+        // not clear the surface vote; only clean k >= 2 multiples within MULTIPLE_TOLERANCE do.
+        val m90 = mode(3, 90.0)
+        assertEquals(50.003429, DisplayRefresh.surfaceFrameRate(m90, 50.003429, preferHighRefresh = true), 0.0)
+        assertEquals(59.94, DisplayRefresh.surfaceFrameRate(mode(4, 144.0), 59.94, preferHighRefresh = true), 0.0)
+        // A clean integer multiple (90 Hz for 45 Hz) still clears the vote.
+        assertEquals(0.0, DisplayRefresh.surfaceFrameRate(m90, 45.0, preferHighRefresh = true), 0.0)
     }
 }

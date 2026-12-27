@@ -5184,6 +5184,26 @@ else if (port->type() == "Keyboard") {
       } else {
         unsetenv("PHOBOS_PS1_VK_STATS");
       }
+      // A/B gate for the VK_GOOGLE_display_timing future-timestamp present path: unset/1 keeps the
+      // default (enabled when the extension is advertised), 0 disables chaining VkPresentTimesInfoGOOGLE.
+      {
+        char timingSetting[PROP_VALUE_MAX] = {};
+        if(__system_property_get("debug.phobos.ps1.vk_display_timing", timingSetting) > 0 && timingSetting[0]) {
+          if(!strcmp(timingSetting, "0") || equalsIgnoreCase(timingSetting, "off") ||
+             equalsIgnoreCase(timingSetting, "false")) {
+            setenv("PHOBOS_PS1_VK_DISPLAY_TIMING", "0", 1);
+            LOGI("PS1: Vulkan display-timing timestamp off (debug.phobos.ps1.vk_display_timing)");
+          } else if(!strcmp(timingSetting, "1") || equalsIgnoreCase(timingSetting, "on") ||
+                    equalsIgnoreCase(timingSetting, "true")) {
+            setenv("PHOBOS_PS1_VK_DISPLAY_TIMING", "1", 1);
+            LOGI("PS1: Vulkan display-timing timestamp on (debug.phobos.ps1.vk_display_timing)");
+          } else {
+            unsetenv("PHOBOS_PS1_VK_DISPLAY_TIMING");
+          }
+        } else {
+          unsetenv("PHOBOS_PS1_VK_DISPLAY_TIMING");
+        }
+      }
       #endif
       success = ::ares::PlayStation::load(root, getRegion("[Sony] PlayStation (NTSC-U)", "[Sony] PlayStation (NTSC-J)", "[Sony] PlayStation (PAL)"));
     } else if (identifiedSystem == "PlayStation Portable") {

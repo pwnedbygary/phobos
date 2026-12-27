@@ -31,6 +31,7 @@
   #include <vulkan/vulkan_android.h>
   #include <android/native_window.h>
   #include <android/log.h>
+  #include <time.h>
 #endif
 #include "shaders/shaders.hpp"
 

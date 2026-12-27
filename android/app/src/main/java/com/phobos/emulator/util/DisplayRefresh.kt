@@ -70,7 +70,13 @@ object DisplayRefresh {
      */
     fun surfaceFrameRate(selected: Mode?, contentHz: Double, preferHighRefresh: Boolean): Double {
         if (contentHz <= 0.0) return 0.0
-        if (preferHighRefresh && selected != null && selected.refreshRate > contentHz * 1.5) return 0.0
+        if (preferHighRefresh && selected != null) {
+            val k = (selected.refreshRate / contentHz).roundToInt()
+            if (k >= 2) {
+                val error = abs(selected.refreshRate - k * contentHz)
+                if (error <= selected.refreshRate * MULTIPLE_TOLERANCE) return 0.0
+            }
+        }
         return contentHz
     }
 
