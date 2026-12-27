@@ -92,6 +92,7 @@ import com.phobos.emulator.util.N64SaveFormat
 import com.phobos.emulator.util.Ps1ControllerFeel
 import com.phobos.emulator.util.Ps1InternalResolution
 import com.phobos.emulator.util.Ps1Renderer
+import com.phobos.emulator.util.Ps1TextureFilter
 import com.phobos.emulator.util.PspStartSettings
 import com.phobos.emulator.util.ZX_SCHEMES
 import com.phobos.emulator.util.romTitle
@@ -249,6 +250,7 @@ fun EmulationMenu(
                             item {
                                 MenuSection("PlayStation Settings") {
                                     val ps1Renderer = Ps1Renderer.normalize(settings.ps1Renderer)
+                                    val ps1Filter = Ps1TextureFilter.normalize(settings.ps1TextureFilter)
                                     SettingsDropdownItem(
                                         title = "Renderer",
                                         description = Ps1Renderer.description(ps1Renderer),
@@ -266,6 +268,18 @@ fun EmulationMenu(
                                         onSelect = { viewModel.setPs1InternalResolution(it) },
                                         enabled = ps1Renderer == Ps1Renderer.VULKAN,
                                     )
+                                    Ps1TextureFilterItem(
+                                        current = ps1Filter,
+                                        renderer = ps1Renderer,
+                                        enabled = ps1Renderer == Ps1Renderer.VULKAN,
+                                        live = true,
+                                    ) { viewModel.setPs1TextureFilter(it) }
+                                    Ps1AnisotropyItem(
+                                        current = settings.ps1Anisotropy,
+                                        renderer = ps1Renderer,
+                                        filter = ps1Filter,
+                                        live = true,
+                                    ) { viewModel.setPs1Anisotropy(it) }
                                     SettingsSwitchItem("CPU Recompiler", "Use the JIT recompiler instead of the interpreter. Takes effect after Reset System or reloading the game.", settings.ps1Recompiler) { viewModel.setPs1Recompiler(it) }
                                     SettingsDropdownItem(
                                         title = "Run-Ahead",

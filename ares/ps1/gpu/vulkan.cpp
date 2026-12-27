@@ -38,7 +38,7 @@ struct HwDrawPush {
   u32 targetScale = 1;
   u32 hiMode = 0;
   u32 passFilter = 0;
-  u32 pad = 0;
+  u32 filterParams = 0;  //bits 0..1 mode (0 nearest,1 bilinear,2 bilinear 3D only), bits 4..8 aniso cap
   f32 canvasW = 1024.0f;
   f32 canvasH = 512.0f;
 };
@@ -274,13 +274,23 @@ struct GPUVulkan {
   VkDeviceMemory stencilMemory = VK_NULL_HANDLE;
   VkImageView stencilView = VK_NULL_HANDLE;
   VkFormat dsFormat = VK_FORMAT_UNDEFINED;
+  //Lazy optional bilateral/anisotropic display-filter target (Track 7): allocated only when the
+  //filter mode is non-Nearest, never for the default exact path.
+  VkImage colorFilterImage = VK_NULL_HANDLE;
+  VkDeviceMemory colorFilterMemory = VK_NULL_HANDLE;
+  VkImageView colorFilterView = VK_NULL_HANDLE;
+  bool filterTargetActive = false;
+  u32 textureFilterMode = 0;  //0 nearest, 1 bilinear, 2 bilinear 3D only
+  u32 anisotropyCap = 1;      //1, 2, 4, 8 or 16
 
   //Render passes / framebuffers / pipelines.
   VkRenderPass drawPass = VK_NULL_HANDLE;
+  VkRenderPass drawFilterPass = VK_NULL_HANDLE;
   VkRenderPass unpackPass = VK_NULL_HANDLE;
   VkRenderPass resolvePass = VK_NULL_HANDLE;
   VkRenderPass stencilPass = VK_NULL_HANDLE;
   VkFramebuffer fbDraw = VK_NULL_HANDLE;
+  VkFramebuffer fbDrawFiltered = VK_NULL_HANDLE;
   VkFramebuffer fbUnpack = VK_NULL_HANDLE;
   VkFramebuffer fbStencil = VK_NULL_HANDLE;
   VkFramebuffer fbResolve = VK_NULL_HANDLE;
@@ -310,11 +320,13 @@ struct GPUVulkan {
   VkSampler linearSampler = VK_NULL_HANDLE;
   VkPipeline drawPipeline[HwBlendCount][HwStencilCount]{};
   VkPipeline drawDualPipeline[HwBlendCount][HwStencilCount]{};
+  VkPipeline drawFilteredPipeline[HwBlendCount][HwStencilCount]{};
   VkPipeline unpackPipeline = VK_NULL_HANDLE;
   VkPipeline unpackComputePipeline = VK_NULL_HANDLE;
   VkPipeline resolvePipeline = VK_NULL_HANDLE;
   VkPipeline stencilPipeline = VK_NULL_HANDLE;
   VkShaderModule drawVert = VK_NULL_HANDLE, drawFrag = VK_NULL_HANDLE, drawDualFrag = VK_NULL_HANDLE;
+  VkShaderModule drawFilteredFrag = VK_NULL_HANDLE;
   VkShaderModule unpackVert = VK_NULL_HANDLE, unpackFrag = VK_NULL_HANDLE, unpackComp = VK_NULL_HANDLE;
   VkShaderModule resolveVert = VK_NULL_HANDLE, resolveFrag = VK_NULL_HANDLE;
   VkShaderModule stencilVert = VK_NULL_HANDLE, stencilFrag = VK_NULL_HANDLE;
@@ -479,6 +491,15 @@ struct GPUVulkan {
   auto updateImageDescriptors() -> void;
   auto createRenderPasses() -> bool;
   auto createPipelines() -> bool;
+  auto createHwDrawPipeline(VkPipelineLayout layout, VkShaderModule frag, VkRenderPass pass,
+                            HwBlendKind blendKind, HwStencilKind stencilKind, bool mrt,
+                            VkPipeline& pipeline) -> bool;
+  auto createFilterResourcesLocked() -> bool;
+  auto destroyFilterResourcesLocked() -> void;
+  auto mirrorColorToFilterLocked(VkCommandBuffer command) -> void;
+  auto mirrorColorRunsToFilterLocked(VkCommandBuffer command,
+                                     const std::vector<std::pair<u32, u32>>& runs) -> void;
+  auto setTextureFiltering(u32 mode, u32 aniso) -> bool;
   auto createDescriptorLayoutsAndSets() -> bool;
   auto createBuffer(VkDeviceSize size, VkBufferUsageFlags usage, bool hostVisible, bool hostCoherent,
                     Buffer& out) -> bool;
@@ -850,8 +871,36 @@ auto GPUVulkan::destroyFramebuffer(VkFramebuffer& fb) -> void {
   if(fb) { vk.vkDestroyFramebuffer(device, fb, nullptr); fb = VK_NULL_HANDLE; }
 }
 
+auto GPUVulkan::destroyFilterResourcesLocked() -> void {
+  filterTargetActive = false;
+  if(!device) {
+    colorFilterImage = VK_NULL_HANDLE;
+    colorFilterMemory = VK_NULL_HANDLE;
+    colorFilterView = VK_NULL_HANDLE;
+    drawFilterPass = VK_NULL_HANDLE;
+    fbDrawFiltered = VK_NULL_HANDLE;
+    drawFilteredFrag = VK_NULL_HANDLE;
+    for(u32 b = 0; b < HwBlendCount; b++)
+      for(u32 s = 0; s < HwStencilCount; s++) drawFilteredPipeline[b][s] = VK_NULL_HANDLE;
+    return;
+  }
+  for(u32 b = 0; b < HwBlendCount; b++) {
+    for(u32 s = 0; s < HwStencilCount; s++) {
+      if(drawFilteredPipeline[b][s]) {
+        vk.vkDestroyPipeline(device, drawFilteredPipeline[b][s], nullptr);
+        drawFilteredPipeline[b][s] = VK_NULL_HANDLE;
+      }
+    }
+  }
+  if(drawFilteredFrag) { vk.vkDestroyShaderModule(device, drawFilteredFrag, nullptr); drawFilteredFrag = VK_NULL_HANDLE; }
+  destroyFramebuffer(fbDrawFiltered);
+  destroyImage(colorFilterImage, colorFilterMemory, colorFilterView);
+  if(drawFilterPass) { vk.vkDestroyRenderPass(device, drawFilterPass, nullptr); drawFilterPass = VK_NULL_HANDLE; }
+}
+
 auto GPUVulkan::destroyTargets() -> void {
   if(!device) return;
+  destroyFilterResourcesLocked();
   destroyFramebuffer(fbDraw);
   destroyFramebuffer(fbUnpack);
   destroyFramebuffer(fbStencil);
@@ -864,6 +913,9 @@ auto GPUVulkan::destroyTargets() -> void {
 auto GPUVulkan::updateImageDescriptors() -> void {
   if(!device || !descriptorPool) return;
   VkImageView cView = colorView ? colorView : VK_NULL_HANDLE;
+  //Present and scanout read the filtered target when active; resolve and hi-res readbacks stay
+  //strictly on the canonical colour target.
+  VkImageView scanPresentView = (filterTargetActive && colorFilterView) ? colorFilterView : cView;
   auto writeImage = [&](VkDescriptorSet set, u32 binding, VkImageView view) {
     if(!set || !view) return;
     VkDescriptorImageInfo info{nearestSampler, view, VK_IMAGE_LAYOUT_GENERAL};
@@ -897,7 +949,7 @@ auto GPUVulkan::updateImageDescriptors() -> void {
   }
   if(scanSet && rawView) {
     VkDescriptorImageInfo rawInfo{nearestSampler, rawView, VK_IMAGE_LAYOUT_GENERAL};
-    VkDescriptorImageInfo colInfo{nearestSampler, cView, VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorImageInfo colInfo{nearestSampler, scanPresentView, VK_IMAGE_LAYOUT_GENERAL};
     VkWriteDescriptorSet writes[2]{};
     writes[0] = made<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
     writes[0].dstSet = scanSet;
@@ -914,7 +966,7 @@ auto GPUVulkan::updateImageDescriptors() -> void {
     vk.vkUpdateDescriptorSets(device, 2, writes, 0, nullptr);
   }
   if(presentSet && rawView && cView) {
-    VkDescriptorImageInfo colInfo{linearSampler ? linearSampler : nearestSampler, cView, VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorImageInfo colInfo{linearSampler ? linearSampler : nearestSampler, scanPresentView, VK_IMAGE_LAYOUT_GENERAL};
     VkDescriptorImageInfo rawInfo{nearestSampler, rawView, VK_IMAGE_LAYOUT_GENERAL};
     VkWriteDescriptorSet writes[2]{};
     writes[0] = made<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
@@ -931,6 +983,213 @@ auto GPUVulkan::updateImageDescriptors() -> void {
     writes[1].pImageInfo = &rawInfo;
     vk.vkUpdateDescriptorSets(device, 2, writes, 0, nullptr);
   }
+}
+
+auto GPUVulkan::createFilterResourcesLocked() -> bool {
+  if(filterTargetActive && colorFilterImage && colorFilterView && fbDrawFiltered && drawFilterPass && drawFilteredFrag)
+    return true;
+  if(!device || lost.load() || failed) return false;
+  destroyFilterResourcesLocked();
+  //MRT draw render pass: attachment 0 exact canonical colour, attachment 1 filtered 8-bit colour,
+  //attachment 2 stencil mask. Attachment 1 is only ever written alongside attachment 0.
+  {
+    VkAttachmentDescription attachments[3]{};
+    for(u32 i = 0; i < 2; i++) {
+      attachments[i].format = VK_FORMAT_R8G8B8A8_UNORM;
+      attachments[i].samples = VK_SAMPLE_COUNT_1_BIT;
+      attachments[i].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+      attachments[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+      attachments[i].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+      attachments[i].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      attachments[i].initialLayout = VK_IMAGE_LAYOUT_GENERAL;
+      attachments[i].finalLayout = VK_IMAGE_LAYOUT_GENERAL;
+    }
+    attachments[2].format = dsFormat;
+    attachments[2].samples = VK_SAMPLE_COUNT_1_BIT;
+    attachments[2].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    attachments[2].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    attachments[2].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    attachments[2].stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE;
+    attachments[2].initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    attachments[2].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    VkAttachmentReference colorRefs[2]{};
+    colorRefs[0].attachment = 0;
+    colorRefs[0].layout = VK_IMAGE_LAYOUT_GENERAL;
+    colorRefs[1].attachment = 1;
+    colorRefs[1].layout = VK_IMAGE_LAYOUT_GENERAL;
+    VkAttachmentReference stencilRef{};
+    stencilRef.attachment = 2;
+    stencilRef.layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    VkSubpassDescription subpass{};
+    subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    subpass.colorAttachmentCount = 2;
+    subpass.pColorAttachments = colorRefs;
+    subpass.pDepthStencilAttachment = &stencilRef;
+    VkSubpassDependency dep{};
+    dep.srcSubpass = VK_SUBPASS_EXTERNAL;
+    dep.dstSubpass = 0;
+    dep.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                       VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                       VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    dep.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                       VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+    dep.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
+                        VK_ACCESS_TRANSFER_READ_BIT;
+    dep.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                        VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                        VK_ACCESS_SHADER_READ_BIT;
+    auto info = made<VkRenderPassCreateInfo>(VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO);
+    info.attachmentCount = 3;
+    info.pAttachments = attachments;
+    info.subpassCount = 1;
+    info.pSubpasses = &subpass;
+    info.dependencyCount = 1;
+    info.pDependencies = &dep;
+    if(vk.vkCreateRenderPass(device, &info, nullptr, &drawFilterPass) != VK_SUCCESS) {
+      destroyFilterResourcesLocked();
+      return false;
+    }
+  }
+  const VkImageUsageFlags filterUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                                        VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+  if(!createImage(colorFilterImage, colorFilterMemory, colorFilterView, VK_FORMAT_R8G8B8A8_UNORM, filterUsage,
+                  colorWidth, colorHeight, VK_IMAGE_ASPECT_COLOR_BIT)) {
+    destroyFilterResourcesLocked();
+    return false;
+  }
+  VkImageView filterViews[3] = {colorView, colorFilterView, stencilView};
+  if(!createFramebuffer(drawFilterPass, fbDrawFiltered, filterViews, 3, colorWidth, colorHeight)) {
+    destroyFilterResourcesLocked();
+    return false;
+  }
+  {
+    auto shaderInfo = made<VkShaderModuleCreateInfo>(VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO);
+    shaderInfo.codeSize = sizeof(GPUShaders::drawFilteredFragmentSPIRV);
+    shaderInfo.pCode = GPUShaders::drawFilteredFragmentSPIRV;
+    if(vk.vkCreateShaderModule(device, &shaderInfo, nullptr, &drawFilteredFrag) != VK_SUCCESS) {
+      destroyFilterResourcesLocked();
+      return false;
+    }
+  }
+  for(u32 blend = 0; blend < HwBlendCount; blend++) {
+    HwBlendKind kind = (HwBlendKind)blend;
+    //Filtered mode never uses dual-source blending (choosePasses uses two-pass alpha); map the
+    //dual slots to their non-dual equivalent so every slot is a valid single-output MRT pipeline.
+    if(kind == HwBlendDualHalf) kind = HwBlendHalf;
+    else if(kind == HwBlendDualAdd) kind = HwBlendAdd;
+    for(u32 stencil = 0; stencil < HwStencilCount; stencil++) {
+      if(!createHwDrawPipeline(drawLayout, drawFilteredFrag, drawFilterPass, kind, (HwStencilKind)stencil, true,
+                               drawFilteredPipeline[blend][stencil])) {
+        destroyFilterResourcesLocked();
+        return false;
+      }
+    }
+  }
+  //Copy the current canonical target once into the freshly allocated filtered target.
+  if(!transferCommand || !transferFence) { destroyFilterResourcesLocked(); return false; }
+  if(vk.vkResetCommandBuffer(transferCommand, 0) != VK_SUCCESS) { destroyFilterResourcesLocked(); return false; }
+  auto begin = made<VkCommandBufferBeginInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
+  begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+  if(vk.vkBeginCommandBuffer(transferCommand, &begin) != VK_SUCCESS) { destroyFilterResourcesLocked(); return false; }
+  {
+    VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0,
+      VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+      VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, colorFilterImage,
+      {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    cmdPipelineBarrier(transferCommand, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                       0, nullptr, 0, nullptr, 1, &barrier);
+  }
+  emitBarrier(transferCommand,
+              VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+              VK_PIPELINE_STAGE_TRANSFER_BIT,
+              VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT,
+              VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+  VkImageCopy region{};
+  region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+  region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+  region.extent = {colorWidth, colorHeight, 1};
+  vk.vkCmdCopyImage(transferCommand, colorImage, VK_IMAGE_LAYOUT_GENERAL, colorFilterImage,
+                    VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+  emitBarrier(transferCommand, VK_PIPELINE_STAGE_TRANSFER_BIT,
+              VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+              VK_PIPELINE_STAGE_TRANSFER_BIT,
+              VK_ACCESS_TRANSFER_WRITE_BIT,
+              VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+              VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+  if(vk.vkEndCommandBuffer(transferCommand) != VK_SUCCESS) { destroyFilterResourcesLocked(); return false; }
+  vk.vkResetFences(device, 1, &transferFence);
+  auto submit = made<VkSubmitInfo>(VK_STRUCTURE_TYPE_SUBMIT_INFO);
+  submit.commandBufferCount = 1;
+  submit.pCommandBuffers = &transferCommand;
+  if(vk.vkQueueSubmit(queue, 1, &submit, transferFence) != VK_SUCCESS) {
+    destroyFilterResourcesLocked();
+    return false;
+  }
+  if(vk.vkWaitForFences(device, 1, &transferFence, VK_TRUE, 5000000000ull) != VK_SUCCESS) {
+    destroyFilterResourcesLocked();
+    failDevice(true, "the Vulkan device stopped answering during filter target setup");
+    return false;
+  }
+  vk.vkResetFences(device, 1, &transferFence);
+  filterTargetActive = true;
+  updateImageDescriptors();
+  return true;
+}
+
+auto GPUVulkan::mirrorColorToFilterLocked(VkCommandBuffer command) -> void {
+  if(!filterTargetActive || !colorFilterImage || !colorImage) return;
+  emitBarrier(command,
+              VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+              VK_PIPELINE_STAGE_TRANSFER_BIT,
+              VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT,
+              VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+  VkImageCopy region{};
+  region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+  region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+  region.extent = {colorWidth, colorHeight, 1};
+  vk.vkCmdCopyImage(command, colorImage, VK_IMAGE_LAYOUT_GENERAL, colorFilterImage,
+                    VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+  emitBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT,
+              VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+              VK_PIPELINE_STAGE_TRANSFER_BIT,
+              VK_ACCESS_TRANSFER_WRITE_BIT,
+              VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+              VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+}
+
+auto GPUVulkan::mirrorColorRunsToFilterLocked(VkCommandBuffer command,
+                                             const std::vector<std::pair<u32, u32>>& runs) -> void {
+  if(!filterTargetActive || !colorFilterImage || !colorImage || runs.empty()) return;
+  const u32 scale = internalScale > 1 ? internalScale : 1u;
+  std::vector<VkImageCopy> regions;
+  regions.reserve(runs.size());
+  for(auto [start, end] : runs) {
+    if(start >= end || start >= 512) continue;
+    end = std::min<u32>(end, 512);
+    VkImageCopy copy{};
+    copy.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    copy.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    copy.srcOffset = {0, (s32)(start * scale), 0};
+    copy.dstOffset = {0, (s32)(start * scale), 0};
+    copy.extent = {colorWidth, (end - start) * scale, 1};
+    regions.push_back(copy);
+  }
+  if(regions.empty()) return;
+  //Tight dependency for the uploaded row runs only: cover the unpack output writes (color/
+  //compute), prior filtered-target copies/draws, and previous present/scan fragment reads.
+  emitBarrier(command,
+              VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+              VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+              VK_PIPELINE_STAGE_TRANSFER_BIT,
+              VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+              VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT,
+              VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+  vk.vkCmdCopyImage(command, colorImage, VK_IMAGE_LAYOUT_GENERAL, colorFilterImage,
+                    VK_IMAGE_LAYOUT_GENERAL, (u32)regions.size(), regions.data());
+  //The following drawFilterPass external dependency, scan/present barriers and readback
+  //barriers cover the copy's TRANSFER_WRITE against their reads/writes, so no extra barrier is
+  //needed here (keeps the uploaded-row mirror to one barrier).
 }
 
 auto GPUVulkan::createTargets(u32 scale, bool initial) -> bool {
@@ -1241,6 +1500,154 @@ auto GPUVulkan::createDescriptorLayoutsAndSets() -> bool {
   return true;
 }
 
+auto GPUVulkan::createHwDrawPipeline(VkPipelineLayout layout, VkShaderModule frag, VkRenderPass pass,
+                                         HwBlendKind blendKind, HwStencilKind stencilKind, bool mrt,
+                                         VkPipeline& pipeline) -> bool {
+  auto stencilOps = [&](VkStencilOpState& op, HwStencilKind kind, VkStencilOp passOp, u32 reference) {
+    op.failOp = VK_STENCIL_OP_KEEP;
+    op.passOp = passOp;
+    op.depthFailOp = VK_STENCIL_OP_KEEP;
+    op.compareOp = VK_COMPARE_OP_EQUAL;
+    op.compareMask = 0xFF;
+    op.writeMask = 0xFF;
+    op.reference = reference;
+    (void)kind;
+  };
+  VkPipelineShaderStageCreateInfo stages[2]{};
+  stages[0] = made<VkPipelineShaderStageCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO);
+  stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+  stages[0].module = drawVert;
+  stages[0].pName = "main";
+  stages[1] = made<VkPipelineShaderStageCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO);
+  stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+  stages[1].module = frag;
+  stages[1].pName = "main";
+
+  VkVertexInputBindingDescription binding{};
+  binding.binding = 0;
+  binding.stride = sizeof(HwVertex);
+  binding.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
+  VkVertexInputAttributeDescription attributes[15]{};
+  attributes[0] = {0, 0, VK_FORMAT_R32G32_SFLOAT, (u32)offsetof(HwVertex, pos)};
+  const VkFormat int4 = VK_FORMAT_R32G32B32A32_SINT;
+  attributes[1] = {1, 0, int4, (u32)offsetof(HwVertex, state)};
+  attributes[2] = {2, 0, int4, (u32)offsetof(HwVertex, colorBase)};
+  attributes[3] = {3, 0, int4, (u32)offsetof(HwVertex, colorDelta)};
+  attributes[4] = {4, 0, int4, (u32)offsetof(HwVertex, colorDelta2)};
+  attributes[5] = {5, 0, int4, (u32)offsetof(HwVertex, uvBase)};
+  attributes[6] = {6, 0, int4, (u32)offsetof(HwVertex, uvDelta)};
+  attributes[7] = {7, 0, int4, (u32)offsetof(HwVertex, tex0)};
+  attributes[8] = {8, 0, int4, (u32)offsetof(HwVertex, tex1)};
+  attributes[9] = {9, 0, int4, (u32)offsetof(HwVertex, tex2)};
+  attributes[10] = {10, 0, int4, (u32)offsetof(HwVertex, part0)};
+  attributes[11] = {11, 0, int4, (u32)offsetof(HwVertex, part1)};
+  attributes[12] = {12, 0, int4, (u32)offsetof(HwVertex, part2)};
+  attributes[13] = {13, 0, int4, (u32)offsetof(HwVertex, tri)};
+  attributes[14] = {14, 0, VK_FORMAT_R32G32_SINT, (u32)offsetof(HwVertex, tri[4])};
+  auto input = made<VkPipelineVertexInputStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO);
+  input.vertexBindingDescriptionCount = 1;
+  input.pVertexBindingDescriptions = &binding;
+  input.vertexAttributeDescriptionCount = 15;
+  input.pVertexAttributeDescriptions = attributes;
+
+  auto assembly = made<VkPipelineInputAssemblyStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO);
+  assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+  assembly.primitiveRestartEnable = VK_FALSE;
+  auto viewport = made<VkPipelineViewportStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO);
+  viewport.viewportCount = 1;
+  viewport.scissorCount = 1;
+  auto raster = made<VkPipelineRasterizationStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO);
+  raster.polygonMode = VK_POLYGON_MODE_FILL;
+  raster.cullMode = VK_CULL_MODE_NONE;
+  raster.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+  raster.lineWidth = 1.0f;
+  auto multisample = made<VkPipelineMultisampleStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO);
+  multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+
+  VkPipelineColorBlendAttachmentState blendAttachment[2]{};
+  for(u32 i = 0; i < 2; i++) {
+    blendAttachment[i].colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                                        VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    blendAttachment[i].blendEnable = VK_FALSE;
+    blendAttachment[i].colorBlendOp = VK_BLEND_OP_ADD;
+    blendAttachment[i].alphaBlendOp = VK_BLEND_OP_ADD;
+    blendAttachment[i].srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    blendAttachment[i].dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+  }
+  auto configureBlend = [&](VkPipelineColorBlendAttachmentState& state) {
+    switch(blendKind) {
+    case HwBlendNone: state.blendEnable = VK_FALSE; break;
+    case HwBlendHalf:
+      state.blendEnable = VK_TRUE;
+      state.srcColorBlendFactor = VK_BLEND_FACTOR_CONSTANT_COLOR;
+      state.dstColorBlendFactor = VK_BLEND_FACTOR_CONSTANT_COLOR;
+      break;
+    case HwBlendAdd:
+      state.blendEnable = VK_TRUE;
+      state.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+      state.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+      break;
+    case HwBlendSub:
+      state.blendEnable = VK_TRUE;
+      state.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+      state.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+      state.colorBlendOp = VK_BLEND_OP_REVERSE_SUBTRACT;
+      break;
+    case HwBlendDualHalf:
+      state.blendEnable = VK_TRUE;
+      state.srcColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR;
+      state.dstColorBlendFactor = VK_BLEND_FACTOR_SRC1_COLOR;
+      break;
+    case HwBlendDualAdd:
+      state.blendEnable = VK_TRUE;
+      state.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+      state.dstColorBlendFactor = VK_BLEND_FACTOR_SRC1_COLOR;
+      break;
+    default: break;
+    }
+  };
+  configureBlend(blendAttachment[0]);
+  blendAttachment[1] = blendAttachment[0];
+  VkPipelineColorBlendStateCreateInfo blend = made<VkPipelineColorBlendStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO);
+  blend.attachmentCount = mrt ? 2u : 1u;
+  blend.pAttachments = blendAttachment;
+  blend.blendConstants[0] = blend.blendConstants[1] = blend.blendConstants[2] = blend.blendConstants[3] = 0.5f;
+
+  VkPipelineDepthStencilStateCreateInfo depthStencil =
+    made<VkPipelineDepthStencilStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO);
+  depthStencil.depthTestEnable = VK_FALSE;
+  depthStencil.depthWriteEnable = VK_FALSE;
+  depthStencil.depthCompareOp = VK_COMPARE_OP_ALWAYS;
+  depthStencil.stencilTestEnable = stencilKind != HwStencilOff ? VK_TRUE : VK_FALSE;
+  if(stencilKind == HwStencilKeep) {
+    stencilOps(depthStencil.front, stencilKind, VK_STENCIL_OP_KEEP, 0);
+    stencilOps(depthStencil.back, stencilKind, VK_STENCIL_OP_KEEP, 0);
+  } else if(stencilKind == HwStencilInc) {
+    stencilOps(depthStencil.front, stencilKind, VK_STENCIL_OP_INCREMENT_AND_CLAMP, 0);
+    stencilOps(depthStencil.back, stencilKind, VK_STENCIL_OP_INCREMENT_AND_CLAMP, 0);
+  }
+
+  VkDynamicState dynamics[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+  auto dynamic = made<VkPipelineDynamicStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO);
+  dynamic.dynamicStateCount = 2;
+  dynamic.pDynamicStates = dynamics;
+  auto info = made<VkGraphicsPipelineCreateInfo>(VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO);
+  info.stageCount = 2;
+  info.pStages = stages;
+  info.pVertexInputState = &input;
+  info.pInputAssemblyState = &assembly;
+  info.pViewportState = &viewport;
+  info.pRasterizationState = &raster;
+  info.pMultisampleState = &multisample;
+  info.pDepthStencilState = &depthStencil;
+  info.pColorBlendState = &blend;
+  info.pDynamicState = &dynamic;
+  info.layout = layout;
+  info.renderPass = pass;
+  info.subpass = 0;
+  return vk.vkCreateGraphicsPipelines(device, pipelineCache, 1, &info, nullptr, &pipeline) == VK_SUCCESS;
+}
+
 auto GPUVulkan::createPipelines() -> bool {
   auto makeShader = [&](const u32* words, size_t size, VkShaderModule& module) -> bool {
     auto info = made<VkShaderModuleCreateInfo>(VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO);
@@ -1267,149 +1674,6 @@ auto GPUVulkan::createPipelines() -> bool {
     if(!makeShader(GPUShaders::drawDualFragmentSPIRV, sizeof(GPUShaders::drawDualFragmentSPIRV), drawDualFrag))
       return false;
   }
-
-  auto stencilOps = [&](VkStencilOpState& op, HwStencilKind kind, VkStencilOp passOp, u32 reference) {
-    op.failOp = VK_STENCIL_OP_KEEP;
-    op.passOp = passOp;
-    op.depthFailOp = VK_STENCIL_OP_KEEP;
-    op.compareOp = VK_COMPARE_OP_EQUAL;
-    op.compareMask = 0xFF;
-    op.writeMask = 0xFF;
-    op.reference = reference;
-    (void)kind;
-  };
-
-  auto makeDrawPipeline = [&](VkPipelineLayout layout, VkShaderModule frag, VkRenderPass pass,
-                              HwBlendKind blendKind, HwStencilKind stencilKind, VkPipeline& pipeline) -> bool {
-    VkPipelineShaderStageCreateInfo stages[2]{};
-    stages[0] = made<VkPipelineShaderStageCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO);
-    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-    stages[0].module = drawVert;
-    stages[0].pName = "main";
-    stages[1] = made<VkPipelineShaderStageCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO);
-    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-    stages[1].module = frag;
-    stages[1].pName = "main";
-
-    VkVertexInputBindingDescription binding{};
-    binding.binding = 0;
-    binding.stride = sizeof(HwVertex);
-    binding.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
-    VkVertexInputAttributeDescription attributes[15]{};
-    attributes[0] = {0, 0, VK_FORMAT_R32G32_SFLOAT, (u32)offsetof(HwVertex, pos)};
-    const VkFormat int4 = VK_FORMAT_R32G32B32A32_SINT;
-    attributes[1] = {1, 0, int4, (u32)offsetof(HwVertex, state)};
-    attributes[2] = {2, 0, int4, (u32)offsetof(HwVertex, colorBase)};
-    attributes[3] = {3, 0, int4, (u32)offsetof(HwVertex, colorDelta)};
-    attributes[4] = {4, 0, int4, (u32)offsetof(HwVertex, colorDelta2)};
-    attributes[5] = {5, 0, int4, (u32)offsetof(HwVertex, uvBase)};
-    attributes[6] = {6, 0, int4, (u32)offsetof(HwVertex, uvDelta)};
-    attributes[7] = {7, 0, int4, (u32)offsetof(HwVertex, tex0)};
-    attributes[8] = {8, 0, int4, (u32)offsetof(HwVertex, tex1)};
-    attributes[9] = {9, 0, int4, (u32)offsetof(HwVertex, tex2)};
-    attributes[10] = {10, 0, int4, (u32)offsetof(HwVertex, part0)};
-    attributes[11] = {11, 0, int4, (u32)offsetof(HwVertex, part1)};
-    attributes[12] = {12, 0, int4, (u32)offsetof(HwVertex, part2)};
-    attributes[13] = {13, 0, int4, (u32)offsetof(HwVertex, tri)};
-    attributes[14] = {14, 0, VK_FORMAT_R32G32_SINT, (u32)offsetof(HwVertex, tri[4])};
-    auto input = made<VkPipelineVertexInputStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO);
-    input.vertexBindingDescriptionCount = 1;
-    input.pVertexBindingDescriptions = &binding;
-    input.vertexAttributeDescriptionCount = 15;
-    input.pVertexAttributeDescriptions = attributes;
-
-    auto assembly = made<VkPipelineInputAssemblyStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO);
-    assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-    assembly.primitiveRestartEnable = VK_FALSE;
-    auto viewport = made<VkPipelineViewportStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO);
-    viewport.viewportCount = 1;
-    viewport.scissorCount = 1;
-    auto raster = made<VkPipelineRasterizationStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO);
-    raster.polygonMode = VK_POLYGON_MODE_FILL;
-    raster.cullMode = VK_CULL_MODE_NONE;
-    raster.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
-    raster.lineWidth = 1.0f;
-    auto multisample = made<VkPipelineMultisampleStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO);
-    multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
-
-    VkPipelineColorBlendAttachmentState blendAttachment{};
-    blendAttachment.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
-                                     VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
-    blendAttachment.blendEnable = VK_FALSE;
-    blendAttachment.colorBlendOp = VK_BLEND_OP_ADD;
-    blendAttachment.alphaBlendOp = VK_BLEND_OP_ADD;
-    blendAttachment.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-    blendAttachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
-    VkPipelineColorBlendStateCreateInfo blend = made<VkPipelineColorBlendStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO);
-    blend.attachmentCount = 1;
-    blend.pAttachments = &blendAttachment;
-    blend.blendConstants[0] = blend.blendConstants[1] = blend.blendConstants[2] = blend.blendConstants[3] = 0.5f;
-    switch(blendKind) {
-    case HwBlendNone: blendAttachment.blendEnable = VK_FALSE; break;
-    case HwBlendHalf:
-      blendAttachment.blendEnable = VK_TRUE;
-      blendAttachment.srcColorBlendFactor = VK_BLEND_FACTOR_CONSTANT_COLOR;
-      blendAttachment.dstColorBlendFactor = VK_BLEND_FACTOR_CONSTANT_COLOR;
-      break;
-    case HwBlendAdd:
-      blendAttachment.blendEnable = VK_TRUE;
-      blendAttachment.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
-      blendAttachment.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
-      break;
-    case HwBlendSub:
-      blendAttachment.blendEnable = VK_TRUE;
-      blendAttachment.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
-      blendAttachment.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
-      blendAttachment.colorBlendOp = VK_BLEND_OP_REVERSE_SUBTRACT;
-      break;
-    case HwBlendDualHalf:
-      blendAttachment.blendEnable = VK_TRUE;
-      blendAttachment.srcColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR;
-      blendAttachment.dstColorBlendFactor = VK_BLEND_FACTOR_SRC1_COLOR;
-      break;
-    case HwBlendDualAdd:
-      blendAttachment.blendEnable = VK_TRUE;
-      blendAttachment.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
-      blendAttachment.dstColorBlendFactor = VK_BLEND_FACTOR_SRC1_COLOR;
-      break;
-    default: break;
-    }
-
-    VkPipelineDepthStencilStateCreateInfo depthStencil =
-      made<VkPipelineDepthStencilStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO);
-    depthStencil.depthTestEnable = VK_FALSE;
-    depthStencil.depthWriteEnable = VK_FALSE;
-    depthStencil.depthCompareOp = VK_COMPARE_OP_ALWAYS;
-    depthStencil.stencilTestEnable = stencilKind != HwStencilOff ? VK_TRUE : VK_FALSE;
-    if(stencilKind == HwStencilKeep) {
-      stencilOps(depthStencil.front, stencilKind, VK_STENCIL_OP_KEEP, 0);
-      stencilOps(depthStencil.back, stencilKind, VK_STENCIL_OP_KEEP, 0);
-    } else if(stencilKind == HwStencilInc) {
-      stencilOps(depthStencil.front, stencilKind, VK_STENCIL_OP_INCREMENT_AND_CLAMP, 0);
-      stencilOps(depthStencil.back, stencilKind, VK_STENCIL_OP_INCREMENT_AND_CLAMP, 0);
-    }
-
-    VkDynamicState dynamics[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
-    auto dynamic = made<VkPipelineDynamicStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO);
-    dynamic.dynamicStateCount = 2;
-    dynamic.pDynamicStates = dynamics;
-    auto info = made<VkGraphicsPipelineCreateInfo>(VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO);
-    info.stageCount = 2;
-    info.pStages = stages;
-    info.pVertexInputState = &input;
-    info.pInputAssemblyState = &assembly;
-    info.pViewportState = &viewport;
-    info.pRasterizationState = &raster;
-    info.pMultisampleState = &multisample;
-    info.pDepthStencilState = &depthStencil;
-    info.pColorBlendState = &blend;
-    info.pDynamicState = &dynamic;
-    info.layout = layout;
-    info.renderPass = pass;
-    info.subpass = 0;
-    return vk.vkCreateGraphicsPipelines(device, pipelineCache, 1, &info, nullptr, &pipeline) == VK_SUCCESS;
-  };
-
   for(u32 blend = 0; blend < HwBlendCount; blend++) {
     //Dual-source blend factors require the two-output dual fragment shader and the dualSrcBlend
     //device feature. Never create them with the single-output drawFrag shader.
@@ -1417,11 +1681,11 @@ auto GPUVulkan::createPipelines() -> bool {
     if(dualKind && !dualSrcBlend) continue;
     for(u32 stencil = 0; stencil < HwStencilCount; stencil++) {
       if(dualKind) {
-        if(!makeDrawPipeline(drawLayout, drawDualFrag, drawPass, (HwBlendKind)blend, (HwStencilKind)stencil,
-                             drawDualPipeline[blend][stencil])) return false;
+        if(!createHwDrawPipeline(drawLayout, drawDualFrag, drawPass, (HwBlendKind)blend, (HwStencilKind)stencil,
+                                 false, drawDualPipeline[blend][stencil])) return false;
       } else {
-        if(!makeDrawPipeline(drawLayout, drawFrag, drawPass, (HwBlendKind)blend, (HwStencilKind)stencil,
-                             drawPipeline[blend][stencil])) return false;
+        if(!createHwDrawPipeline(drawLayout, drawFrag, drawPass, (HwBlendKind)blend, (HwStencilKind)stencil,
+                                 false, drawPipeline[blend][stencil])) return false;
       }
     }
   }
@@ -1429,6 +1693,15 @@ auto GPUVulkan::createPipelines() -> bool {
   auto makeSimplePipeline = [&](VkPipelineLayout layout, VkShaderModule vertex, VkShaderModule fragment,
                                 VkRenderPass pass, bool hasColorAttachment, bool stencilSync,
                                 VkPipeline& pipeline) -> bool {
+    auto stencilOps = [&](VkStencilOpState& op, HwStencilKind, VkStencilOp passOp, u32 reference) {
+      op.failOp = VK_STENCIL_OP_KEEP;
+      op.passOp = passOp;
+      op.depthFailOp = VK_STENCIL_OP_KEEP;
+      op.compareOp = VK_COMPARE_OP_EQUAL;
+      op.compareMask = 0xFF;
+      op.writeMask = 0xFF;
+      op.reference = reference;
+    };
     VkPipelineShaderStageCreateInfo stages[2]{};
     stages[0] = made<VkPipelineShaderStageCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO);
     stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
@@ -1606,7 +1879,8 @@ auto GPUVulkan::createResources() -> bool {
 
 struct PipelineCacheHeader {
   u32 magic = 0x31565350;  //"PSV1"
-  u32 version = 1;
+  u32 version = 2;  //bumped for the present.frag smooth-8bit / interlace-footY shader change
+
   u32 payloadSize = 0;
   u32 checksum = 0;
   u32 vendor = 0, device = 0, driver = 0, pointerSize = sizeof(void*);
@@ -1635,7 +1909,7 @@ auto GPUVulkan::loadPipelineCacheFile() -> std::vector<u8> {
   PipelineCacheHeader header{};
   file.read((char*)&header, sizeof(header));
   if(!file) return {};
-  if(header.magic != 0x31565350 || header.version != 1 || header.pointerSize != sizeof(void*)) return {};
+  if(header.magic != 0x31565350 || header.version != 2 || header.pointerSize != sizeof(void*)) return {};
   if(header.vendor != pipelineCacheVendor || header.device != pipelineCacheDevice ||
      header.driver != pipelineCacheDriver || std::memcmp(header.uuid, pipelineCacheUUID, VK_UUID_SIZE) != 0) return {};
   if(header.payloadSize == 0 || header.payloadSize > MostCacheBytes ||
@@ -1979,6 +2253,7 @@ auto GPUVulkan::destroy() -> void {
   destroySwapchain();
   destroyPresentResourcesOnly();
   destroySurface();
+  destroyFilterResourcesLocked();
   //Pipelines and shader modules.
   for(u32 b = 0; b < HwBlendCount; b++) {
     for(u32 s = 0; s < HwStencilCount; s++) {
@@ -2057,6 +2332,15 @@ auto GPUVulkan::destroy() -> void {
   scanOutHeight = 576;
   internalScale = 1;
   hiResOwned = {};
+  filterTargetActive = false;
+  colorFilterImage = VK_NULL_HANDLE;
+  colorFilterMemory = VK_NULL_HANDLE;
+  colorFilterView = VK_NULL_HANDLE;
+  drawFilterPass = VK_NULL_HANDLE;
+  fbDrawFiltered = VK_NULL_HANDLE;
+  drawFilteredFrag = VK_NULL_HANDLE;
+  for(u32 b = 0; b < HwBlendCount; b++)
+    for(u32 s = 0; s < HwStencilCount; s++) drawFilteredPipeline[b][s] = VK_NULL_HANDLE;
   pipelineCache = VK_NULL_HANDLE;
   pipelineCacheLoadedBytes = 0;
   pipelineCacheSavedBytes = 0;
@@ -2481,8 +2765,17 @@ auto GPUVulkan::makeTriangleAttrs(HwVertex& out, const GPU::Render& render, cons
   base.tex1[3] = render.texelOffsetY;
   base.tex2[0] = 0;
   base.tex2[1] = render.interlacedRendering ? (s32)render.activeLineLSB : 0;
-  base.tex2[2] = 0;
-  base.tex2[3] = 0;
+  if(textured) {
+    s32 minU = std::min({v0.u, v1.u, v2.u});
+    s32 maxU = std::max({v0.u, v1.u, v2.u});
+    s32 minV = std::min({v0.v, v1.v, v2.v});
+    s32 maxV = std::max({v0.v, v1.v, v2.v});
+    base.tex2[2] = packHsRows(minU, maxU);
+    base.tex2[3] = packHsRows(minV, maxV);
+  } else {
+    base.tex2[2] = 0;
+    base.tex2[3] = 0;
+  }
   base.tri[0] = v0.x; base.tri[1] = v0.y;
   base.tri[2] = v1.x; base.tri[3] = v1.y;
   base.tri[4] = v2.x; base.tri[5] = v2.y;
@@ -2660,6 +2953,17 @@ auto GPUVulkan::appendRect(HwDraw&, const GPU::Render& render, bool, bool textur
   attrs.tex1[3] = render.texelOffsetY;
   attrs.tex2[0] = (s32)errorMask;
   attrs.tex2[1] = render.interlacedRendering ? (s32)render.activeLineLSB : 0;
+  if(textured) {
+    //Unwrapped rectangle parameter-space bounds (the shader checks bounds before & 0xff/window).
+    s32 baseU = (s32)((u32)u & 0xffu);
+    s32 baseV = (s32)((u32)v & 0xffu);
+    s32 spanW = xEnd - xStart;
+    s32 spanH = yEnd - yStart;
+    s32 endU = baseU + (spanW - 1) * uinc;
+    s32 endV = baseV + (spanH - 1) * vinc;
+    attrs.tex2[2] = packHsRows(std::min(baseU, endU), std::max(baseU, endU));
+    attrs.tex2[3] = packHsRows(std::min(baseV, endV), std::max(baseV, endV));
+  }
   const HwDraw unusedDraw{};
   appendQuad(unusedDraw, active.vertices, attrs, (f32)(xStart * scale), (f32)(yStart * scale),
              (f32)(xEnd * scale), (f32)(yEnd * scale), 0, 0);
@@ -3212,10 +3516,11 @@ auto GPUVulkan::recordHostUploadLocked(VkCommandBuffer command, Buffer& staging,
     vk.vkCmdCopyBufferToImage(command, staging.buffer, rawImage, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
   }
   stats.uploadBytes += stageOffset;
-  if(allCpuDirty) stats.fullUploads++;
+  const bool fullUpload = allCpuDirty;
+  if(fullUpload) stats.fullUploads++;
   else stats.rowUploads += (u32)runs.size();
   const u32 scale = internalScale > 1 ? internalScale : 1u;
-  if(allCpuDirty) {
+  if(fullUpload) {
     allCpuDirty = false;
     cpuDirtyRows.fill(0);
   } else {
@@ -3242,6 +3547,14 @@ auto GPUVulkan::recordHostUploadLocked(VkCommandBuffer command, Buffer& staging,
       vk.vkCmdDispatch(command, (colorWidth + 15u) / 16u, (rowsHi + 15u) / 16u, 1);
     }
     unpackedAny = true;
+    if(fullUpload) {
+      mirrorColorToFilterLocked(command);
+    } else {
+      std::vector<std::pair<u32, u32>> runRanges;
+      runRanges.reserve(runs.size());
+      for(auto run : runs) runRanges.emplace_back(run.start, run.end);
+      mirrorColorRunsToFilterLocked(command, runRanges);
+    }
     return true;
   }
   emitBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
@@ -3267,6 +3580,14 @@ auto GPUVulkan::recordHostUploadLocked(VkCommandBuffer command, Buffer& staging,
     vk.vkCmdEndRenderPass(command);
   }
   unpackedAny = true;
+  if(fullUpload) {
+    mirrorColorToFilterLocked(command);
+  } else {
+    std::vector<std::pair<u32, u32>> runRanges;
+    runRanges.reserve(runs.size());
+    for(auto run : runs) runRanges.emplace_back(run.start, run.end);
+    mirrorColorRunsToFilterLocked(command, runRanges);
+  }
   return true;
 }
 
@@ -3447,10 +3768,11 @@ auto GPUVulkan::recordBatchLocked(VkCommandBuffer command, Buffer& vertexBuffer,
   };
   auto beginDrawPass = [&]() -> bool {
     if(drawPassOpen) return true;
-    if(!fbDraw) return false;
+    const bool useFilterPass = filterTargetActive && drawFilterPass && fbDrawFiltered;
+    if(useFilterPass ? !fbDrawFiltered : !fbDraw) return false;
     auto passInfo = made<VkRenderPassBeginInfo>(VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO);
-    passInfo.renderPass = drawPass;
-    passInfo.framebuffer = fbDraw;
+    passInfo.renderPass = useFilterPass ? drawFilterPass : drawPass;
+    passInfo.framebuffer = useFilterPass ? fbDrawFiltered : fbDraw;
     passInfo.renderArea = {{0, 0}, {colorWidth, colorHeight}};
     vk.vkCmdBeginRenderPass(command, &passInfo, VK_SUBPASS_CONTENTS_INLINE);
     stats.passes++;
@@ -3499,7 +3821,9 @@ auto GPUVulkan::recordBatchLocked(VkCommandBuffer command, Buffer& vertexBuffer,
     }
     bool maskVar = !force;
     bool needStencilSplit = check && maskVar;
-    bool needBlendSplit = d.alpha && (semi == 2 || !dualSrcBlend);
+    //Filtered mode has the additive MRT attachment but no dual-source output: use the 2-pass
+    //alpha path so binary STP/mask remains exact and NO_DUAL_SRC stays clean.
+    bool needBlendSplit = d.alpha && (semi == 2 || !dualSrcBlend || filterTargetActive);
     if(needStencilSplit || needBlendSplit) {
       HwStencilKind skA = !check ? HwStencilOff : (force ? HwStencilInc : HwStencilKeep);
       a = {HwBlendNone, skA, 1, false};
@@ -3541,8 +3865,11 @@ auto GPUVulkan::recordBatchLocked(VkCommandBuffer command, Buffer& vertexBuffer,
     }
     VkPipeline pipeline = VK_NULL_HANDLE;
     if(spec.dual) {
-      if(!dualSrcBlend) return;
+      if(!dualSrcBlend || filterTargetActive) return;
       pipeline = drawDualPipeline[spec.blend][spec.stencil];
+    } else if(filterTargetActive) {
+      if(spec.blend == HwBlendDualHalf || spec.blend == HwBlendDualAdd) return;
+      pipeline = drawFilteredPipeline[spec.blend][spec.stencil];
     } else {
       if(spec.blend == HwBlendDualHalf || spec.blend == HwBlendDualAdd) return;
       pipeline = drawPipeline[spec.blend][spec.stencil];
@@ -3552,12 +3879,15 @@ auto GPUVulkan::recordBatchLocked(VkCommandBuffer command, Buffer& vertexBuffer,
       vk.vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
       lastPipeline = pipeline;
     }
-    u32 pushKey = (u32(scale) << 8u) | (spec.filter & 3u);
+    const u32 filterParams = (textureFilterMode & 3u) | (((anisotropyCap <= 1u ? 0u : anisotropyCap) & 31u) << 4u);
+    //Collision-free push key: bits 0..8 filterParams, bits 12..13 passFilter, bits 16.. scale.
+    u32 pushKey = (u32(scale) << 16u) | ((spec.filter & 3u) << 12u) | filterParams;
     if(pushKey != lastPushKey) {
       HwDrawPush push{};
       push.targetScale = (u32)scale;
       push.hiMode = internalScale > 1 ? 1u : 0u;
       push.passFilter = spec.filter;
+      push.filterParams = filterParams;
       push.canvasW = (f32)colorWidth;
       push.canvasH = (f32)colorHeight;
       vk.vkCmdPushConstants(command, drawLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
@@ -4394,6 +4724,8 @@ auto GPUVulkan::makePresentPush(const HwScanParams& params, const HwPresentParam
   push.viewY1 = params.viewY1;
   push.viewY2 = params.viewY2;
   push.hiScale = params.hiScale > 1 ? params.hiScale : 1;
+  //Bit 0 tells present.frag the display target is the 8-bit filtered attachment (bypass 5-bit decode).
+  push.pad = filterTargetActive ? 1u : 0u;
   return push;
 }
 
@@ -5409,6 +5741,7 @@ auto GPUVulkan::destroyPresentResourcesOnly() -> void {
 //GPU-facing wrappers and resolution/device-loss handling.
 
 auto GPUVulkan::failDevice(bool deviceLost, const char* notice) -> void {
+  destroyFilterResourcesLocked();
   if(deviceLost) lost.store(true, std::memory_order_release);
   failed.store(true, std::memory_order_release);
   presentingActive.store(false, std::memory_order_release);
@@ -5447,6 +5780,11 @@ auto GPUVulkan::releaseHiResTargetLocked() -> void {
       setPendingNotice("the Vulkan renderer couldn't allocate its 1x target");
       failDevice(false);
       return;
+    }
+    if(textureFilterMode != 0 && !createFilterResourcesLocked()) {
+      setPendingNotice("the Vulkan renderer couldn't allocate its filtered 1x target");
+      textureFilterMode = 0;
+      anisotropyCap = 1;
     }
     allCpuDirty = true;
     forceFullUpload = true;
@@ -5497,6 +5835,11 @@ auto GPUVulkan::setInternalResolution(u32 scale) -> bool {
     if(!createTargets(1, false)) { failDevice(false); return false; }
   }
   internalScale = desired;
+  if(textureFilterMode != 0 && !createFilterResourcesLocked()) {
+    setPendingNotice("the Vulkan renderer couldn't allocate its filtered target");
+    textureFilterMode = 0;
+    anisotropyCap = 1;
+  }
   hiResOwned.fill(0);
   allCpuDirty = true;
   forceFullUpload = true;
@@ -5506,6 +5849,65 @@ auto GPUVulkan::setInternalResolution(u32 scale) -> bool {
   gpuVramDirty.store(false, std::memory_order_release);
   stencilValid = false;
   return true;
+}
+
+auto GPUVulkan::setTextureFiltering(u32 mode, u32 aniso) -> bool {
+  std::lock_guard lock(backendMutex);
+  if(mode > 2) mode = 0;
+  u32 cap = 1;
+  if(aniso == 2 || aniso == 4 || aniso == 8 || aniso == 16) cap = aniso;
+  textureFilterMode = mode;
+  anisotropyCap = cap;
+  if(lost.load() || failed || !device) return mode == 0;
+  if(mode == 0) {
+    if(filterTargetActive || colorFilterImage || colorFilterMemory || colorFilterView || fbDrawFiltered ||
+       drawFilterPass || drawFilteredFrag) {
+      if(active.open) flushLocked();
+      if(!waitAllSubmittedLocked()) return false;
+      waitAllPresentFrames();
+      if(!lost.load() && !failed.load() && vk.vkDeviceWaitIdle) vk.vkDeviceWaitIdle(device);
+      destroyFilterResourcesLocked();
+      updateImageDescriptors();
+      presentPending = true;
+      lastPresentParams.valid = false;
+    }
+    return true;
+  }
+  if(filterTargetActive && colorFilterImage && fbDrawFiltered && drawFilterPass && drawFilteredFrag) {
+    presentPending = true;
+    lastPresentParams.valid = false;
+    return true;
+  }
+  if(active.open) flushLocked();
+  if(!waitAllSubmittedLocked()) return false;
+  waitAllPresentFrames();
+  if(lost.load() || failed.load()) return false;
+  if(vk.vkDeviceWaitIdle) vk.vkDeviceWaitIdle(device);
+  if(!createFilterResourcesLocked()) {
+    setPendingNotice("the Vulkan renderer couldn't allocate its filtered target: Nearest is used");
+    textureFilterMode = 0;
+    anisotropyCap = 1;
+    return false;
+  }
+  presentPending = true;
+  lastPresentParams.valid = false;
+  return true;
+}
+
+auto GPU::setTextureFiltering(u32 mode, u32 aniso) -> void {
+  if(mode > 2) mode = 0;
+  u32 cap = 1;
+  if(aniso == 2 || aniso == 4 || aniso == 8 || aniso == 16) cap = aniso;
+  textureFilterMode = mode;
+  anisotropyCap = cap;
+  if(vulkan && rendererVulkanActive()) vulkan->setTextureFiltering(mode, cap);
+}
+
+auto GPU::vulkanFilterTargetActive() const -> bool {
+  if(!vulkan) return false;
+  auto* v = const_cast<GPUVulkan*>(vulkan);
+  std::lock_guard lock(v->backendMutex);
+  return v->filterTargetActive && !v->lost.load() && !v->failed;
 }
 
 auto GPU::initializeVulkan() -> bool {
@@ -5541,6 +5943,7 @@ auto GPU::initializeVulkan() -> bool {
   }
   if(system.runAheadFrames > 0) vulkan->suspended.store(true);
   if(requestedScale > 1) vulkan->setInternalResolution(requestedScale);
+  if(textureFilterMode != 0) vulkan->setTextureFiltering(textureFilterMode, anisotropyCap);
   system.syncHostWindow();
   return true;
 }
@@ -5739,6 +6142,7 @@ auto GPU::vulkanRunAhead(u32 frames) -> void {
     vulkan->presentPending = true;
     vulkan->lastPresentParams.valid = false;
     if(vulkan->desiredScale > 1) vulkan->setInternalResolution(vulkan->desiredScale);
+    vulkan->setTextureFiltering(gpu.textureFilterMode, gpu.anisotropyCap);
   }
   if(!wasSuspended && nowSuspended) {
     vulkan->releaseHiResTargetLocked();
@@ -5948,6 +6352,7 @@ auto GPU::vulkanResumeForRenderer() -> void {
     vulkan->hiResOwned.fill(0);
     vulkan->presentingActive = false;
     if(vulkan->desiredScale > 1) vulkan->setInternalResolution(vulkan->desiredScale);
+    vulkan->setTextureFiltering(gpu.textureFilterMode, gpu.anisotropyCap);
   }
   if(nowSuspended) vulkan->presentingActive.store(false, std::memory_order_release);
 }
@@ -6100,6 +6505,63 @@ auto GPU::vulkanReadHiResPixels(std::vector<u32>& pixels) const -> bool {
     int b5 = std::clamp((int)std::floor(b * 31.0f + 0.2f), 0, 31);
     u32 word = (u32)r5 | ((u32)g5 << 5) | ((u32)b5 << 10) | (a > 0.5f ? 0x8000u : 0u);
     pixels[i] = word;
+  }
+  v.destroyBuffer(temp);
+  return true;
+}
+
+auto GPU::vulkanReadFilterPixels(std::vector<u32>& pixels) const -> bool {
+  if(!vulkan) return false;
+  auto& v = *const_cast<GPUVulkan*>(vulkan);
+  std::lock_guard lock(v.backendMutex);
+  if(v.lost.load() || v.failed || !v.colorImage || !v.device) return false;
+  if(v.active.open && !v.flushLocked()) return false;
+  if(!v.waitAllSubmittedLocked()) return false;
+  VkImage source = (v.filterTargetActive && v.colorFilterImage) ? v.colorFilterImage : v.colorImage;
+  u32 width = v.colorWidth, height = v.colorHeight;
+  VkDeviceSize bytes = (VkDeviceSize)width * height * 4ull;
+  GPUVulkan::Buffer temp{};
+  if(!v.createBuffer(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, true, temp)) return false;
+  if(v.vk.vkResetCommandBuffer(v.transferCommand, 0) != VK_SUCCESS) { v.destroyBuffer(temp); return false; }
+  auto begin = made<VkCommandBufferBeginInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
+  begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+  if(v.vk.vkBeginCommandBuffer(v.transferCommand, &begin) != VK_SUCCESS) { v.destroyBuffer(temp); return false; }
+  bool unpacked = false;
+  if(!v.recordHostUploadLocked(v.transferCommand, v.slots[0].upload, unpacked)) {
+    v.vk.vkEndCommandBuffer(v.transferCommand);
+    v.destroyBuffer(temp);
+    return false;
+  }
+  v.emitBarrier(v.transferCommand,
+                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
+                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                VK_ACCESS_TRANSFER_READ_BIT);
+  VkBufferImageCopy copy{};
+  copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+  copy.imageExtent = {width, height, 1};
+  v.vk.vkCmdCopyImageToBuffer(v.transferCommand, source, VK_IMAGE_LAYOUT_GENERAL, temp.buffer, 1, &copy);
+  v.vk.vkEndCommandBuffer(v.transferCommand);
+  v.vk.vkResetFences(v.device, 1, &v.transferFence);
+  auto submit = made<VkSubmitInfo>(VK_STRUCTURE_TYPE_SUBMIT_INFO);
+  submit.commandBufferCount = 1;
+  submit.pCommandBuffers = &v.transferCommand;
+  if(v.vk.vkQueueSubmit(v.queue, 1, &submit, v.transferFence) != VK_SUCCESS) {
+    v.destroyBuffer(temp);
+    return false;
+  }
+  if(v.vk.vkWaitForFences(v.device, 1, &v.transferFence, VK_TRUE, 5000000000ull) != VK_SUCCESS) {
+    v.destroyBuffer(temp);
+    return false;
+  }
+  v.vk.vkResetFences(v.device, 1, &v.transferFence);
+  v.invalidateBuffer(temp, 0, bytes);
+  const u8* src = temp.mapped;
+  pixels.resize((size_t)width * height);
+  for(size_t i = 0; i < pixels.size(); i++) {
+    pixels[i] = (u32)src[i * 4 + 0] | ((u32)src[i * 4 + 1] << 8) |
+                ((u32)src[i * 4 + 2] << 16) | ((u32)src[i * 4 + 3] << 24);
   }
   v.destroyBuffer(temp);
   return true;

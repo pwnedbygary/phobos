@@ -48,6 +48,10 @@ object PhobosCore {
     external fun setPs1Renderer(renderer: String)
     /** PlayStation Vulkan internal resolution: 1 (Native) through 4. Applies live at the next frame boundary. */
     external fun setPs1InternalResolution(scale: Int)
+    /** PlayStation optional texture filtering: 0 Nearest (exact), 1 Bilinear, 2 Bilinear (3D Only). Applies live. */
+    external fun setPs1TextureFilter(mode: Int)
+    /** PlayStation anisotropic filtering cap: 0 Off, 2, 4, 8 or 16. Applies live at the next frame boundary. */
+    external fun setPs1Anisotropy(aniso: Int)
     external fun setCustomDriverPath(path: String)
     external fun setPs1AnalogMode(enabled: Boolean)
     /** PS1 DualShock controller feel: sensitivity 100..150%, deadzone 0..30%, stick in digital mode. */

@@ -193,10 +193,15 @@ struct GPU : Thread, Memory::Interface {
   auto vulkanHiResOwnedAny() const -> bool;
   auto vulkanHiResOwnedCount() const -> u32;
   auto vulkanHiResTargetActive() const -> bool;
+  auto vulkanFilterTargetActive() const -> bool;
+  auto setTextureFiltering(u32 mode, u32 aniso) -> void;
   auto vulkanMaxInternalScaleForLimits(u32 maxImageDim2D, u32 maxFbWidth, u32 maxFbHeight,
                                         u32 maxViewportWidth, u32 maxViewportHeight) const -> u32;
   auto vulkanSimulateScanExtentFailure() -> void;
   auto vulkanReadHiResPixels(std::vector<u32>& pixels) const -> bool;
+  //Test hook: reads the display colour attachment (filtered target when active, else canonical
+  //colour) as packed r | g<<8 | b<<16 | a<<24 at target resolution.
+  auto vulkanReadFilterPixels(std::vector<u32>& pixels) const -> bool;
   auto vramSyncToHost() -> void;
   auto vramSyncToHostLocked() -> void;
   auto vramHostPrepareWrite() -> void;
@@ -752,6 +757,11 @@ struct GPU : Thread, Memory::Interface {
 
   Node::Setting::Boolean pixelAccuracySetting;
   bool pixelAccuracy = false;
+  //PS1 optional display-space texture filtering (Track 7): 0 Nearest (default), 1 Bilinear,
+  //2 Bilinear (3D only); anisotropy cap 1/2/4/8/16. Desired across Software/Vulkan switches;
+  //the Vulkan backend activates its lazy filter target only when mode != 0.
+  u32 textureFilterMode = 0;
+  u32 anisotropyCap = 1;
 
   u16* vram2D[512];
   u8   ditherTable[4][4][256];

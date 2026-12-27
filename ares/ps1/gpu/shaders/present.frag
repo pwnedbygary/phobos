@@ -137,7 +137,14 @@ void main() {
     sourceRow &= 511;
     if(pc.depth == 0u) {
       int vramX = (int(pc.displayStartX) + sourcePixel) & 1023;
-      outColor = from15(color15(sourceRow, vramX));
+      if((pc.pad & 1u) != 0u) {
+        //Filtered 1x display target: already smooth 8-bit RGB (canonical 5-bit for unfiltered primitives).
+        vec4 c = texelFetch(colorImage, ivec2(vramX, sourceRow), 0);
+        outColor = vec4(c.rgb, 1.0);
+      } else {
+        //Bit-exact canonical 1x nearest path: preserve the exact 5-bit expansion.
+        outColor = from15(color15(sourceRow, vramX));
+      }
     } else {
       uint sourceX = (pc.displayStartX * 2u + uint(sourcePixel) * 3u) & 2047u;
       uint color = byteAt(sourceRow, sourceX)
@@ -250,7 +257,9 @@ void main() {
   //bilinear taps per axis (offset d = 1 - 1/foot) reproduces the box filter's centre/neighbour
   //weights; when upsampling, a single bilinear tap at the continuous coordinate.
   float footX = abs(float(lastX - firstX) * fscale / (float(divider) * float(pc.dstWidth)));
-  float footY = abs(float(srcH) / float(pc.dstHeight));
+  //Non-interleaved interlace pairs two native rows per displayed line: account for the paired
+  //rows in the vertical footprint so the resolve does not over-blur vertically.
+  float footY = abs(float(srcH) / (float(pc.dstHeight) * ((interlace && !interleaved) ? 2.0 : 1.0)));
   float offX = footX > 1.0 ? 1.0 - 1.0 / footX : 0.0;
   float offY = footY > 1.0 ? 1.0 - 1.0 / footY : 0.0;
   vec2 texWH = vec2(textureSize(colorImage, 0));
@@ -264,8 +273,7 @@ void main() {
   } else {
     c = sampleHiColor(vec2(centerX, centerY), texWH, minEdgeX, maxEdgeX, minEdgeY, maxEdgeY);
   }
-  uint r5 = uint(decode5(c.r));
-  uint g5 = uint(decode5(c.g));
-  uint b5 = uint(decode5(c.b));
-  outColor = from15(r5 | (g5 << 5u) | (b5 << 10u));
+  //At N>1 (or with the filtered target active) output the smooth 8-bit RGB directly instead of
+  //re-quantising through the 5-bit PS1 decode, so bilinear/aniso gradients and AA edges stay smooth.
+  outColor = vec4(c.rgb, 1.0);
 }

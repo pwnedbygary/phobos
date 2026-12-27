@@ -1,7 +1,7 @@
 # Phobos performance audit — current
 
 **Reconciled 2026-12-27 against master `091c3d82a` plus branch `feat/ps1-gpu-vulkan` at
-`a278f6e7e` (`versionCode 216412`) with Track 6b uncommitted.** This document carries the measurement
+`f82a96604` (`versionCode 216414`, RP6-validated Track 6b) with Track 7 uncommitted.** This document carries the measurement
 methodology, the accuracy-vs-speed defaults Phobos inherits, the N64 performance history in
 summary, and the open performance items. The superseded September 2026 drafts ("no speedup
 established", the pre-measurement investigation backlog, the per-day follow-up essays) are
@@ -888,9 +888,9 @@ forced a GPU→CPU readback (`27.9 hostSyncs/s`, ~50 ms/s host+fence wait on hos
 
 ### 2026-12-26..27 Track 6b: Android 60 Hz present cadence, filtered hi-res present, periodic GPU stats and input eventTime telemetry
 
-Branch `feat/ps1-gpu-vulkan`, base `a278f6e7e`, uncommitted; **host-verified only, RP6 hardware
-re-validation pending the user clearing RP6 access** (no `adb` or device work). Findings from
-the read-only RP6 audit (`ses_d4a475da3ffe9EBcGWKAUPuK4U`):
+Branch `feat/ps1-gpu-vulkan`, base `a278f6e7e`, committed `f82a96604`; **RP6 hardware validated
+at `versionCode 216414`** (periodic GPU stats fixed in Track 7 below). Findings from the
+read-only RP6 audit (`ses_d4a475da3ffe9EBcGWKAUPuK4U`):
 - **MGS 16–33 ms `vkQueuePresentKHR` stalls (`Over20ms = 110–153`):** stack samples pointed at
   `/system_ext/lib64/libpenguin_impl.so` (`penguinQueueBuffer` -> `usleep`), not Turnip. Duplicate
   frame `presentSkip` reduced 30 FPS games like MGS to ~30 presents/s, where
@@ -911,10 +911,10 @@ Implementation / evidence:
   `maxQueueSubmitUs`, `maxQueuePresentUs`, `presentSubmits` and `presentSubmitUs`, recorded only
   when `stats.enabled` is true (no clock reads when off); `presentSubmitNs` now sums just those
   two queue calls. 60 FPS and `sync_video=0` fast-forward behavior unchanged in host suites.
-- **Periodic GPU stats (`gpu.cpp`/`gpu.hpp`):** `GPU::statsAdvance(clocks)` adds stepped clocks
-  only while `stats.enabled` is true and reports every `Thread::Second`, so
-  `debug.phobos.ps1.gpustats=1` prints periodic 1-second lines despite `Scheduler::exit()`
-  subtracting the min thread clock; zero work when disabled. `testGpuStatsPeriodic` 7 checks.
+- **Periodic GPU stats (`gpu.cpp`/`gpu.hpp`):** Track 6b added gated `GPU::statsAdvance(clocks)`
+  (zero work when disabled) but compared against the scheduler sentinel `Thread::Second`, so
+  `debug.phobos.ps1.gpustats=1` still printed **0 lines** on RP6 `216414`; Track 7 fixes the
+  threshold to real GPU dot clocks (NTSC ~53,693,175) and updates `testGpuStatsPeriodic`.
 - **Filtered hi-res resolve (`present.frag`, `shaders.hpp`, `vulkan.cpp`):** the `scale <= 1`
   path is unchanged and canonical 1x bit-exact (63/63 goldens). At `scale > 1`, 15bpp samples
   the Nx `colorImage` through a new bilinear REPEAT `linearSampler`: single hardware bilinear tap
@@ -970,6 +970,72 @@ Implementation / evidence:
   (30 FPS MGS present cadence/`Over20ms`, 60 FPS Ape Escape and `sync_video=0` FF, 2x/3x/4x
   filtered edges/border clamp, `eventAgeUs` log, PS1 resolution helper text). Default remains
   **Software (exact) / 1x** (Vulkan opt-in).
+
+### 2026-12-27 RP6 `216414` hardware validation of Track 6b and Track 7 host verification
+
+**RP6 `216414` (base `f82a96604`, 120.00001 Hz, Turnip; APK 41,570,341 B SHA-256
+`f2c36f52ef2d02eac1bb73666ce057b0aa7fbfb2a733cfa4604bc1c754d1db43`, versionName
+`2.4.0-703-gf82a96604`, lib 21,736,112 B SHA-256
+`b8ea53c63daa362c275839f14e9d0921ed2e7357e2954a57856bba8b0b7ada33` Build ID
+`3d6642ddef17368d28d589ddb8e061666459da32`):**
+- **MGS state0:** paced Software 1x 59.89 FPS / 8.33 ms / Over20ms 0 (retest 59.90 / 9.21 / 1),
+  interpreter 59.88 / 12.04 / 0 (retest 59.89 / 10.07 / 0); Vulkan 1x **59.90 FPS, Over20ms 0,
+  18.70 ms longest** (retest 59.89 / 9.18 / 0 / 19.30), Vulkan 4x **59.89 / 0 / 18.60 ms**
+  (retest 59.90 / 8.98 / 0 / 18.40) vs 216413's 117/150 Over20ms frames; `presentSubmits`
+  60.20/60.16/s (retest 60.20/60.24), `presentSkip`/`swapRebuilds`/`hostSyncs` 0;
+  `queuePresentUs` mean 234,419.92/244,982.80 µs/s; display stayed 120.00001 Hz. Fast-forward
+  Vulkan 1x/4x 254.77/250.13 FPS (-1.03%/-1.38% vs 216413); Software FF 269.8→260.58 (retest
+  269.28); interpreter FF 144.4→144.88 (retest 141.83). Caveats: primary SW/interpreter avg-frame
+  passes ran while CPU was 2.80 GHz vs 3.19 GHz in retest; **periodic GPU stats 0 lines**
+  (threshold used `Thread::Second`; fixed in Track 7); `cbUnderruns` 1 per 25 s at 1x/4x (retest
+  2/1) with audio xruns 0 — 135–158× below 216413 but not strictly 0.
+- **Ape Escape state1 (`e98db5...` current 3D field scene; old `47265e...` cutscene artifact not
+  comparable):** paced Software 59.88 / 11.47 ms / 0, interpreter 59.89 / 11.07 / 0, Vulkan 1x
+  59.89 / 12.47 / 0, Vulkan 4x 59.89 / 11.15 / 0, live SW→VK4x 59.89 / 11.84 / 0, live RA
+  0→1→0 59.87 / 12.10 / 0; `swapRebuilds`/`hostSyncs`/`presentSkip` 0, audio xruns 0; FF SW
+  121.69, interpreter 133.51, VK 1x 123.15, VK 4x 122.80. Live UI switch created exactly 1
+  swapchain (1440x1080), 0 `already connected`/`-22` errors.
+- **Input probes (30/30 edges):** `eventAgeUs` mean/median SW 1x 3560.9/3553.5, SW RA1
+  3755.1/3790.5, VK 1x 3642.5/3586.5, VK 4x 4078.1/3821.5; present−poll median 6227.0 (SW RA0),
+  13121.0 (SW RA1), 5787.0 (VK 1x), 8335.0 (VK 4x).
+- **Visual/integrity:** MGS 4x crop 272 colors/gradient 1.231/mid 0.288 vs 1x 171/0.929/0.147;
+  Ape 4x 5335/2.121/0.321 vs 1x 1316/1.653/0.146; live-switch crop tracks 4x; border-edge check
+  clean (monotonic edge blend, off-rect luma ≤0.087, no wrap/bleed); helper text and persisted
+  prefs verified; PS1 states 17/PS1 saves 3/GB states 5 files SHA-256 identical; 0
+  crashes/ANRs/tombstones/device-losses/fallbacks across 118 logs; temporary `debug.phobos.*`
+  props cleared.
+
+**Track 7 optional PS1 Vulkan bilinear/anisotropic filtering + dot-clock stats fix + PS1 UI
+(2026-12-27, branch `feat/ps1-gpu-vulkan`, base `f82a96604`, uncommitted, host-verified;
+RP6 validation pending the user clearing RP6 access; no adb):**
+- **Architecture:** additive `draw_filtered.frag` MRT shader writes attachment 0 exactly as
+  `draw.frag` (canonical 1x nearest, 63/63 goldens) and attachment 1 smooth 8-bit filtered RGB
+  (4/8bpp CLUT + 15bpp, zero `0x0000` tap skip with renormalisation, binary STP/mask from the
+  centre tap, `F_FILL`/`F_COPY`/`F_ERROR`/untextured/3D-only rect copy `outColor`); per-primitive
+  pre-texWindow UV bounds packed into `HwVertex.tex2[2]/[3]` (224 B unchanged) with wrapped-rect
+  unwrapped parameter bounds; `HwDrawPush.filterParams` bits 0..1 mode, bits 4..8 aniso cap and
+  collision-free push key. Bilinear uses 12.12 fixed-point continuous UV with texel centres
+  `i+0.5`; anisotropy derives the UV Jacobian analytically from affine vertex UV planes divided
+  by target scale, computes `r1/r2` and samples up to 16 truncated-Gaussian taps along the major
+  eigenvector only when `r1 > 1 && r1/r2 > 1.05`. Lazy MRT `colorFilterImage`/render pass/
+  framebuffers/pipelines/descriptor retarget allocate only on first non-Nearest activation
+  (Nearest allocates nothing); uploads/unpack/clear/scale changes mirror into the filter target;
+  present writes smooth 8-bit RGB for scale>1 or filtered flag while keeping `scale==1&&!filtered`
+  bit-exact; non-interleaved interlace `footY` paired-row fix; pipeline-cache header version 1→2.
+- **Stats fix:** `GPU::statsAdvance()` now uses one second of GPU dot clocks
+  (`system.gpuFrequency()` fallback 53,693,175), single relaxed gate when disabled; realistic
+  clock `testGpuStatsPeriodic`.
+- **Settings/UI:** core `setTextureFiltering` + `"Texture Filtering"`/`"Anisotropic Filtering"`
+  options; persisted defaults Nearest (Exact)/Off, choices Bilinear/Bilinear (3D Only) and
+  0/2/4/8/16, `effective()` forces Off while Nearest and persists aniso across toggles; ADB
+  overrides `debug.phobos.ps1.texture_filter`/`.anisotropy`; live-applied at frame boundaries
+  without `ps1SurfaceEpoch`/`ps1SurfaceController`; PS1-only pre-launch and pause-menu rows gated
+  on Vulkan and non-Nearest filtering.
+- **R2 review fixes (Gemini Helium High cross-family):** semi mode 3 scales `outFiltered` by 0.25; upload mirror copies only dirty row runs (one batched `vkCmdCopyImage`, `GENERAL` render-pass attachment layouts, one tight barrier; full copy only for full unpack/init); `Bilinear` (mode 1) magnifies `GP0(64h..7Fh)` rects across subpixels with UV-bounds clamping while mode 2 rects stay exact; modulated filtered RGB uses canonical `c5*8` multiply scale (dither off, documented); anisotropic taps span `±0.5*r1`. New tests: `testVulkanFilterSemiModesAndModulation`, `testVulkanFilterRectBilinearMagnification`, `testVulkanFilterPartialUploadPreservesFiltered`.
+- **Verification R2:** `ps1-gpu` Software 5,319/5,319 (63/63 goldens), Vulkan 7,985/7,985 default/`NO_DUAL_SRC=1`/VVL+sync 0 errors/warnings/hazards; `ps1-runahead` 238/238 SW/VK 1x/2x/4x (`4,421,117` B), `ps1-recompiler` 162, `ps1-controller` 95, `phobos-desktop-tests` 220, ctest 13 (12+skip); shaders 15/15 Vulkan 1.0 (glslang 16.7.0); host `VK_NO_PROTOTYPES` no NEEDED libvulkan/undefined `vk*`; ASan+UBSan (`detect_leaks=0`) clean on gpu SW 5,319/VK 7,985, runahead 238 SW/VK, controller 95; temp ASan build removed. Host mixed benchmark: Software 1.44 ms (692.4 FPS; no SW path changed); Vulkan Nearest 0.92–1.01/0.98–1.00/1.14–1.15 ms at 1x/2x/4x; filtered 4x barriers **80→60** (one mirror barrier), Bilinear 1.25–1.26 ms (795–799 FPS), Aniso 4x/8x/16x 1.43–1.44/1.66–1.70/1.93–1.94 ms (515–702 FPS; 40 submits/120 passes/60 barriers/40 KiB upload over 20 frames). Android JVM 118 suites/899 tests/0 failures/errors/skipped each flavor; release APK 41,602,321 B SHA-256 `58f58c3007e64a2a4ad0c52a05e73c3392f38837cd41d94b6521607fd61261ee` versionCode `216414` versionName `2.4.0-703-gf82a96604`, APK Signature Scheme v2 verified (cert SHA-256 `99ceec16f275ccdd7c37f3b9bd0dc3ca95f5f34be51d6b40159deda7df23343d`), embedded lib 21,808,576 B SHA-256 `0e10be0a0e39b2d0d87f52594a5709a0b5cfb10b82d42df94ed7cae484c5912a` Build ID `6fcf59c95a416518101a48a883754157a71aee8c`; no Gradle/Kotlin daemon left.
+- **Limits/pending:** host tests do not exercise Adreno Turnip on device; RP6 validation of
+  Track 7 (filtered visuals/live switch/aniso/UI and fixed periodic GPU stats output) is pending
+  post-commit. Default remains Nearest (Exact)/Off and Software (exact)/1x.
 
 ### 2026-12-25 Task 64 Tier 2 Phase 2b: 2x–4x dual-resolution Vulkan PS1 GPU and PS1-only UI
 

@@ -9,7 +9,7 @@
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 OUT=$HERE/shaders.hpp
-STAGES="draw.vert draw.frag resolve.vert resolve.frag unpack.vert unpack.frag unpack.comp stencil.vert stencil.frag scan.vert scan.frag present.vert present.frag"
+STAGES="draw.vert draw.frag draw_filtered.frag resolve.vert resolve.frag unpack.vert unpack.frag unpack.comp stencil.vert stencil.frag scan.vert scan.frag present.vert present.frag"
 ALL="$STAGES compile.sh"
 
 sha256() {
@@ -50,6 +50,8 @@ header() {
   echo "static const u32 drawFragmentSPIRV[] = {"; words "$work/draw.frag.spv"; echo "};"
   echo
   echo "static const u32 drawDualFragmentSPIRV[] = {"; words "$work/draw_dual.frag.spv"; echo "};"
+  echo
+  echo "static const u32 drawFilteredFragmentSPIRV[] = {"; words "$work/draw_filtered.frag.spv"; echo "};"
   echo
   echo "static const u32 resolveVertexSPIRV[] = {"; words "$work/resolve.vert.spv"; echo "};"
   echo

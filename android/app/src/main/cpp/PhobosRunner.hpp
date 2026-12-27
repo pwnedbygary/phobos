@@ -101,6 +101,9 @@ namespace ares {
   // Applied live at the next frame boundary when the core permission allows it.
   auto setPs1Renderer(const char* renderer) -> void;
   auto setPs1InternalResolution(s32 scale) -> void;
+  // PS1 optional texture filtering: mode 0 Nearest, 1 Bilinear, 2 Bilinear (3D only); aniso 0/2/4/8/16.
+  auto setPs1TextureFilter(s32 mode) -> void;
+  auto setPs1Anisotropy(s32 aniso) -> void;
   auto setN64ExpansionPak(bool enabled) -> void;
   auto setN64DisableVIProcessing(bool enabled) -> void;
   auto setN64WeaveDeinterlacing(bool enabled) -> void;

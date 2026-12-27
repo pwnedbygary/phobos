@@ -213,9 +213,12 @@ auto GPU::frame() -> void {
 
 auto GPU::statsAdvance(u64 clocks) -> void {
   if(!stats.enabled.load(std::memory_order_relaxed)) return;
+  //One real second is one second of GPU dot clocks (~53,693,175 Hz NTSC), not the scheduler's
+  //infinite sentinel Thread::Second. Guard a missing/zero frequency with the NTSC nominal clock.
+  const u64 gpuFrequency = system.gpuFrequency() ? system.gpuFrequency() : 53'693'175u;
   stats.elapsedClocks += clocks;
-  if(stats.elapsedClocks >= Thread::Second) {
-    stats.elapsedClocks -= Thread::Second;
+  if(stats.elapsedClocks >= gpuFrequency) {
+    stats.elapsedClocks -= gpuFrequency;
     stats.periodicReports.fetch_add(1, std::memory_order_relaxed);
     stats.report("periodic");
   }

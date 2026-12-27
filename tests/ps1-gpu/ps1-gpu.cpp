@@ -3641,6 +3641,17 @@ auto runHostBenchmark() -> void {
     runMixedMode("mixed Vulkan 1x", true, 1);
     runMixedMode("mixed Vulkan 2x", true, 2);
     runMixedMode("mixed Vulkan 4x", true, 4);
+    if(const char* filterBench = std::getenv("PHOBOS_PS1_GPU_BENCH_FILTER"); filterBench && filterBench[0] && filterBench[0] != '0') {
+      ares::PlayStation::setTextureFiltering(1, 0);
+      runMixedMode("mixed VK 4x Bilinear", true, 4);
+      for(u32 cap : {4u, 8u, 16u}) {
+        char label[48];
+        std::snprintf(label, sizeof(label), "mixed VK 4x Aniso %ux", cap);
+        ares::PlayStation::setTextureFiltering(1, cap);
+        runMixedMode(label, true, 4);
+      }
+      ares::PlayStation::setTextureFiltering(0, 0);
+    }
     ares::PlayStation::option("Internal Resolution", nall::string{1});
   } else {
     runMixedMode("mixed Software 1x", false, 1);
@@ -5616,6 +5627,49 @@ auto testVulkanNoDualSrcBlendFallback() -> void {
   ares::PlayStation::option("Renderer", "Vulkan");
 }
 
+auto testVulkanFilterNoDualSrcSTP() -> void {
+  setenv("PHOBOS_PS1_VK_NO_DUAL_SRC", "1", 1);
+  ares::PlayStation::option("Renderer", "Vulkan");
+  ares::PlayStation::option("Renderer Check", "Pass");
+  ares::PlayStation::random.entropy(ares::Random::Entropy::None);
+  ares::Node::Object root = std::make_shared<ares::Core::Object>("ps1-gpu-filter-nodual");
+  gpu.load(root);
+  resetGpu();
+  CHECK(gpu.rendererVulkanActive(), "filter NO_DUAL_SRC test runs on Vulkan");
+  CHECK(!gpu.vulkanDualSrcBlendActive(), "dual-source blend disabled for filter NO_DUAL_SRC test");
+  //Software canonical reference for a textured-alpha/STP scenario.
+  setRenderer(false);
+  ares::PlayStation::setTextureFiltering(0, 0);
+  resetGpu();
+  featureScenario(0);
+  u64 swHash = featureVramHash();
+  setRenderer(true);
+  ares::PlayStation::setTextureFiltering(1, 4);
+  resetGpu();
+  CHECK(gpu.vulkanFilterTargetActive(), "Bilinear activates the MRT filter target with NO_DUAL_SRC");
+  featureScenario(0);
+  pumpIdle();
+  u64 vkHash = featureVramHash();
+  CHECK(vkHash == swHash, "NO_DUAL_SRC filtered alpha/STP canonical VRAM matches Software (0x%016llx != 0x%016llx)",
+        (unsigned long long)vkHash, (unsigned long long)swHash);
+  std::vector<u32> fp;
+  CHECK(gpu.vulkanReadFilterPixels(fp), "NO_DUAL_SRC filter read");
+  u32 badAlpha = 0, lit = 0;
+  for(auto p : fp) {
+    u32 a = (p >> 24) & 0xff;
+    if(a != 0 && a != 255) badAlpha++;
+    if(p & 0xffffffu) lit++;
+  }
+  CHECK(lit > 0, "NO_DUAL_SRC filtered target drew textured pixels");
+  CHECK(badAlpha == 0, "NO_DUAL_SRC filtered target alpha stays binary STP/mask (%u non-binary)", badAlpha);
+  ares::PlayStation::setTextureFiltering(0, 0);
+  CHECK(!gpu.vulkanFilterTargetActive(), "NO_DUAL_SRC Nearest switch frees the filter target");
+  gpu.unload();
+  root.reset();
+  unsetenv("PHOBOS_PS1_VK_NO_DUAL_SRC");
+  ares::PlayStation::option("Renderer", "Vulkan");
+}
+
 auto testVulkanForcedInitFailureFallback() -> void {
   ares::PlayStation::option("Renderer", "Vulkan");
   ares::PlayStation::option("Renderer Check", "Fail");
@@ -5644,6 +5698,821 @@ auto testVulkanForcedInitFailureFallback() -> void {
   gpu.unload();
   fallbackRoot.reset();
   ares::PlayStation::option("Renderer Check", "Pass");
+}
+
+
+//---------------------------------------------------------------------------------------------------------------
+//Track 7: optional Vulkan display-space bilinear/anisotropic texture filtering and lazy MRT target.
+
+auto ps1SetFilter(u32 mode, u32 aniso) -> void {
+  ares::PlayStation::setTextureFiltering(mode, aniso);
+}
+
+auto ps1FilterPixels(std::vector<u32>& pixels) -> bool {
+  return gpu.vulkanReadFilterPixels(pixels);
+}
+
+auto ps1Px(const std::vector<u32>& p, u32 stride, u32 x, u32 y) -> u32 {
+  return p[(size_t)y * stride + x];
+}
+auto ps1R(u32 v) -> u32 { return v & 0xff; }
+auto ps1G(u32 v) -> u32 { return (v >> 8) & 0xff; }
+auto ps1B(u32 v) -> u32 { return (v >> 16) & 0xff; }
+auto ps1A(u32 v) -> u32 { return (v >> 24) & 0xff; }
+auto ps1Expand5(u32 c5) -> u32 { return (c5 << 3) | (c5 >> 2); }
+
+auto ps1DrawTexturedQuad(u32 command, u32 depth, s32 x0, s32 y0, s32 x1, s32 y1,
+                         u32 u0, u32 v0, u32 u1, u32 v1, u32 u2, u32 v2, u32 u3, u32 v3,
+                         u32 semi = 0, u32 paletteX = 0, u32 paletteY = 0,
+                         u32 pageX = 0, u32 pageY = 0) -> void {
+  submitWords({
+    (command << 24) | colorWord(0x80, 0x80, 0x80),
+    xyWord(x0, y0), texWord(u0, v0, paletteX, paletteY),
+    xyWord(x1, y0), pageWord(u1, v1, pageX, pageY, semi, depth),
+    xyWord(x0, y1), lowUV(u2, v2),
+    xyWord(x1, y1), lowUV(u3, v3),
+  });
+}
+
+auto ps1DrawTexturedTriangle(u32 command, u32 depth, s32 x0, s32 y0, s32 x1, s32 y1, s32 x2, s32 y2,
+                             u32 u0, u32 v0, u32 u1, u32 v1, u32 u2, u32 v2,
+                             u32 semi = 0, u32 paletteX = 0, u32 paletteY = 0,
+                             u32 pageX = 0, u32 pageY = 0) -> void {
+  submitWords({
+    (command << 24) | colorWord(0x80, 0x80, 0x80),
+    xyWord(x0, y0), texWord(u0, v0, paletteX, paletteY),
+    xyWord(x1, y1), pageWord(u1, v1, pageX, pageY, semi, depth),
+    xyWord(x2, y2), lowUV(u2, v2),
+  });
+}
+
+auto ps1DefaultDrawState() -> void {
+  setDrawArea(0, 0, 1023, 511);
+  setDrawOffset(0, 0);
+  setMaskBits(false, false);
+  setTextureWindow(0, 0, 0, 0);
+}
+
+auto testVulkanFilterDefaultAndCanonicalInvariance() -> void {
+  setRenderer(true);
+  setPs1Scale(1);
+  ps1SetFilter(0, 0);
+  resetGpu();
+  CHECK(!gpu.vulkanFilterTargetActive(), "default Nearest/Off allocates no filter target");
+  clearVram(0);
+  uploadTextureFixture();
+  setDrawArea(0, 0, 1023, 511);
+  setDrawOffset(0, 0);
+  setMaskBits(false, false);
+  setDrawMode(0, 2, false);
+  submitWords({0x65000000u | colorWord(0x80, 0x80, 0x80), xyWord(20, 20), texWord(0, 0),
+               u32(16) | (u32(16) << 16)});
+  pumpIdle();
+  CHECK(!gpu.vulkanFilterTargetActive(), "Nearest/Off keeps the lazy filter target unallocated after draws");
+
+  //Canonical 1x VRAM and hi-res readbacks stay byte-identical to Nearest (and Software) while
+  //Bilinear / Bilinear (3D Only) / every anisotropy cap run.
+  setRenderer(false); setPs1Scale(1); ps1SetFilter(0, 0);
+  resetGpu(); featureScenario(0); u64 swCanonical = featureVramHash();
+  setRenderer(true); setPs1Scale(2); ps1SetFilter(0, 0);
+  resetGpu(); featureScenario(0); u64 nearestVram = featureVramHash();
+  CHECK(nearestVram == swCanonical, "2x Nearest canonical VRAM matches Software (0x%016llx != 0x%016llx)",
+        (unsigned long long)nearestVram, (unsigned long long)swCanonical);
+  std::vector<u32> nearestHi;
+  CHECK(gpu.vulkanReadHiResPixels(nearestHi), "2x Nearest hi read");
+  u64 nearestHiHash = fnvBytes(nearestHi.data(), nearestHi.size() * sizeof(u32));
+  struct FilterCase { u32 mode; u32 aniso; };
+  const FilterCase cases[] = {{1,0}, {1,2}, {1,4}, {1,8}, {1,16}, {2,0}, {2,4}, {2,16}};
+  for(auto c : cases) {
+    setRenderer(true); setPs1Scale(2); ps1SetFilter(c.mode, c.aniso);
+    resetGpu(); featureScenario(0); pumpIdle();
+    CHECK(gpu.vulkanFilterTargetActive(), "filter target active for mode %u aniso %u", c.mode, c.aniso);
+    u64 vram = featureVramHash();
+    CHECK(vram == swCanonical, "mode %u aniso %u canonical VRAM matches Software (0x%016llx != 0x%016llx)",
+          c.mode, c.aniso, (unsigned long long)vram, (unsigned long long)swCanonical);
+    std::vector<u32> hi;
+    CHECK(gpu.vulkanReadHiResPixels(hi), "mode %u aniso %u hi read", c.mode, c.aniso);
+    u64 hiHash = fnvBytes(hi.data(), hi.size() * sizeof(u32));
+    CHECK(hiHash == nearestHiHash, "mode %u aniso %u hi-res pixels stay canonical (0x%016llx != 0x%016llx)",
+          c.mode, c.aniso, (unsigned long long)hiHash, (unsigned long long)nearestHiHash);
+  }
+  ps1SetFilter(0, 0);
+  setPs1Scale(1);
+  CHECK(!gpu.vulkanFilterTargetActive(), "switching back to Nearest frees the lazy filter target");
+}
+
+auto testVulkanBilinearTextureTypesAndPresent() -> void {
+  setRenderer(true);
+  setPs1Scale(1);
+  ps1SetFilter(1, 0);
+  resetGpu();
+  CHECK(gpu.vulkanFilterTargetActive(), "Bilinear activates the lazy MRT target");
+
+  //15bpp: two texels (r5=1, r5=31) magnified across 64 px must give smooth 8-bit values.
+  clearVram(0);
+  upload(0, 0, 2, 1, {u16(1), u16(31)});
+  setDrawArea(0, 0, 1023, 511);
+  setDrawOffset(0, 0);
+  setMaskBits(false, false);
+  setDrawMode(0, 2, false);
+  ps1DrawTexturedQuad(0x2d, 2, 20, 20, 84, 84, 0, 0, 1, 0, 0, 0, 1, 0);
+  pumpIdle();
+  std::vector<u32> fp;
+  CHECK(ps1FilterPixels(fp), "15bpp filter read");
+  CHECK(fp.size() == (size_t)1024 * 512, "15bpp filter size");
+  if(fp.size() == (size_t)1024 * 512) {
+    u32 unique = 0;
+    bool seen[256] = {};
+    u32 nonExpansion = 0;
+    bool isExp[256] = {};
+    for(u32 c5 = 0; c5 < 32; c5++) isExp[ps1Expand5(c5)] = true;
+    u32 minR = 255, maxR = 0;
+    for(u32 x = 24; x < 80; x++) {
+      u32 r = ps1R(ps1Px(fp, 1024, x, 50));
+      if(!seen[r]) { seen[r] = true; unique++; if(!isExp[r]) nonExpansion++; }
+      minR = std::min(minR, r); maxR = std::max(maxR, r);
+    }
+    CHECK(unique >= 20, "15bpp bilinear yields a smooth 8-bit gradient (%u unique red values)", unique);
+    CHECK(nonExpansion >= 5, "15bpp bilinear values are 8-bit smooth, not re-crushed to 5-bit (%u non-expansion)", nonExpansion);
+    CHECK(minR <= 30 && maxR >= 225, "15bpp bilinear spans dark to bright (%u..%u)", minR, maxR);
+    u32 canonicalMin = 255, canonicalMax = 0;
+    //Canonical attachment remains the exact 2-level nearest result; sample subpixel-0 at 1x via resolve.
+    gpu.vramSyncToHostIfDirty();
+    canonicalMin = std::min(ps1Expand5(gpu.vram2D[50][21] & 31), ps1Expand5(gpu.vram2D[50][70] & 31));
+    canonicalMax = std::max(ps1Expand5(gpu.vram2D[50][21] & 31), ps1Expand5(gpu.vram2D[50][70] & 31));
+    CHECK(canonicalMin == 8 && canonicalMax == 255, "15bpp canonical VRAM stays the exact two nearest texels (%u,%u)",
+          canonicalMin, canonicalMax);
+  }
+
+  //4bpp CLUT: red -> green -> blue -> yellow nibbles across one word.
+  clearVram(0);
+  upload(0, 450, 4, 1, {u16(0x001f), u16(0x03e0), u16(0x7c00), u16(0x03ff)});
+  upload(0, 0, 1, 1, {u16(0x3210)});
+  setDrawMode(0, 0, false);
+  ps1DrawTexturedQuad(0x2d, 0, 20, 20, 84, 84, 0, 0, 3, 0, 0, 0, 3, 0, 0, 0, 450);
+  pumpIdle();
+  CHECK(ps1FilterPixels(fp), "4bpp filter read");
+  if(fp.size() == (size_t)1024 * 512) {
+    bool sawExact = false, sawBlend = false;
+    for(u32 x = 20; x < 84; x++) {
+      u32 p = ps1Px(fp, 1024, x, 50);
+      if(ps1R(p) > 150 && ps1G(p) < 80 && ps1B(p) < 40) sawExact = true;  // red-dominant texel
+      if(ps1R(p) > 60 && ps1R(p) < 200 && ps1G(p) > 60 && ps1G(p) < 200 && ps1B(p) < 20) sawBlend = true;
+    }
+    CHECK(sawExact && sawBlend, "4bpp CLUT bilinear blends CLUT entries (exact=%d blend=%d)", sawExact, sawBlend);
+  }
+
+  //8bpp CLUT: two indices per word across two words.
+  clearVram(0);
+  upload(0, 460, 4, 1, {u16(0x001f), u16(0x03e0), u16(0x7c00), u16(0x03ff)});
+  upload(0, 0, 2, 1, {u16(0x0100), u16(0x0302)});
+  setDrawMode(0, 1, false);
+  ps1DrawTexturedQuad(0x2d, 1, 20, 20, 84, 84, 0, 0, 3, 0, 0, 0, 3, 0, 0, 0, 460);
+  pumpIdle();
+  CHECK(ps1FilterPixels(fp), "8bpp filter read");
+  if(fp.size() == (size_t)1024 * 512) {
+    bool sawExact = false, sawBlend = false;
+    for(u32 x = 20; x < 84; x++) {
+      u32 p = ps1Px(fp, 1024, x, 50);
+      if(ps1G(p) > 150 && ps1R(p) < 80 && ps1B(p) < 40) sawExact = true;
+      if(ps1R(p) > 60 && ps1R(p) < 200 && ps1G(p) > 60 && ps1G(p) < 200 && ps1B(p) < 20) sawBlend = true;
+    }
+    CHECK(sawExact && sawBlend, "8bpp CLUT bilinear blends CLUT entries (exact=%d blend=%d)", sawExact, sawBlend);
+  }
+
+  //Texture window: coordinates wrap through window mask/offset after bounds clamping.
+  clearVram(0);
+  std::vector<u16> winTex(16, u16(0x7fff));  //bright sentinel everywhere
+  for(u32 x = 8; x < 12; x++) winTex[x] = u16(0x0421);  //dark c5=1 gray
+  upload(0, 0, 16, 1, winTex);
+  setTextureWindow(31, 0, 1, 0);
+  setDrawMode(0, 2, false);
+  ps1DrawTexturedQuad(0x2d, 2, 20, 20, 84, 84, 0, 0, 3, 0, 0, 0, 3, 0);
+  pumpIdle();
+  CHECK(ps1FilterPixels(fp), "texWindow filter read");
+  if(fp.size() == (size_t)1024 * 512) {
+    u32 maxR = 0, drawn = 0;
+    for(u32 y = 30; y < 70; y++) for(u32 x = 30; x < 70; x++) {
+      u32 p = ps1Px(fp, 1024, x, y);
+      if((p & 0xffffffu) != 0) drawn++;
+      maxR = std::max(maxR, ps1R(p));
+    }
+    CHECK(drawn > 200, "texWindow draw wrote pixels (%u)", drawn);
+    CHECK(maxR <= 20, "texWindow maps taps into the masked/offset window only (maxR=%u)", maxR);
+  }
+  setTextureWindow(0, 0, 0, 0);
+
+  //F_ERROR draws fall back to the exact canonical path (outFiltered == outColor).
+  clearVram(0);
+  upload(0, 0, 16, 1, {u16(1),u16(31),u16(1),u16(31),u16(1),u16(31),u16(1),u16(31),
+                         u16(1),u16(31),u16(1),u16(31),u16(1),u16(31),u16(1),u16(31)});
+  std::vector<u32> errorNearest;
+  ps1SetFilter(0, 0);
+  resetGpu();
+  ps1DefaultDrawState();
+  clearVram(0);
+  upload(0, 0, 16, 1, {u16(1),u16(31),u16(1),u16(31),u16(1),u16(31),u16(1),u16(31),
+                       u16(1),u16(31),u16(1),u16(31),u16(1),u16(31),u16(1),u16(31)});
+  setDrawMode(0, 2, false);
+  submitWords({0x65000000u | colorWord(0x80, 0x80, 0x80), xyWord(20, 20), texWord(3, 0),
+               u32(16) | (u32(16) << 16)});
+  pumpIdle();
+  CHECK(ps1FilterPixels(errorNearest), "F_ERROR nearest read");
+  ps1SetFilter(1, 0);
+  resetGpu();
+  ps1DefaultDrawState();
+  clearVram(0);
+  upload(0, 0, 16, 1, {u16(1),u16(31),u16(1),u16(31),u16(1),u16(31),u16(1),u16(31),
+                       u16(1),u16(31),u16(1),u16(31),u16(1),u16(31),u16(1),u16(31)});
+  setDrawMode(0, 2, false);
+  submitWords({0x65000000u | colorWord(0x80, 0x80, 0x80), xyWord(20, 20), texWord(3, 0),
+               u32(16) | (u32(16) << 16)});
+  pumpIdle();
+  std::vector<u32> errorFiltered;
+  CHECK(ps1FilterPixels(errorFiltered), "F_ERROR filtered read");
+  CHECK(errorNearest == errorFiltered, "F_ERROR draw keeps outFiltered byte-identical to canonical nearest");
+
+  //Present smooth 8-bit at 1x and 4x: the display path must not re-quantise through 5-bit decode5.
+  for(u32 scale : {1u, 4u}) {
+    ps1SetFilter(1, 0);
+    setPs1Scale(scale);
+    gpu.screen->setOverscan(false);
+    scanoutGpuSetup(1, false, false, false, false, false, 0);
+    gpu.screen->setOverscan(false);
+    ps1SetFilter(1, 0);
+    clearVram(0);
+    upload(0, 0, 2, 1, {u16(1), u16(31)});
+    setDrawArea(0, 0, 1023, 511);
+    setDrawOffset(0, 0);
+    setMaskBits(false, false);
+    setDrawMode(0, 2, false);
+    ps1DrawTexturedQuad(0x2d, 2, 0, 0, 1023, 511, 0, 0, 1, 0, 0, 0, 1, 0);
+    pumpIdle();
+    std::vector<u32> present;
+    constexpr u32 extentW = 640, extentH = 480;
+    CHECK(gpu.vulkanPresentOffscreenPixels(present, extentW, extentH), "%ux filter present render", scale);
+    CHECK(present.size() == (size_t)extentW * extentH, "%ux filter present size", scale);
+    if(present.size() == (size_t)extentW * extentH) {
+      bool isExp[256] = {};
+      for(u32 c5 = 0; c5 < 32; c5++) isExp[ps1Expand5(c5)] = true;
+      u32 nonExpansion = 0, guessed = 0;
+      for(u32 y = 100; y < 380; y++) for(u32 x = 100; x < 540; x++) {
+        u32 p = present[(size_t)y * extentW + x];
+        if(!isExp[p & 0xff] || !isExp[(p >> 8) & 0xff]) nonExpansion++;
+        if(p & 0xffffffu) guessed++;
+      }
+      CHECK(guessed > 10000, "%ux filtered present drew the gradient (%u lit)", scale, guessed);
+      CHECK(nonExpansion > 1000, "%ux filtered present outputs smooth 8-bit without 5-bit re-quantising (%u)",
+            scale, nonExpansion);
+    }
+  }
+  gpu.screen->setOverscan(true);
+  setPs1Scale(1);
+  ps1SetFilter(0, 0);
+}
+
+auto testVulkanFilterTransparencyAndSTP() -> void {
+  setRenderer(true);
+  setPs1Scale(1);
+  ps1SetFilter(1, 0);
+  resetGpu();
+  clearVram(0);
+  upload(0, 0, 2, 1, {u16(0x7fff), u16(0x0000)});
+  setDrawArea(0, 0, 1023, 511);
+  setDrawOffset(0, 0);
+  setMaskBits(false, false);
+  setDrawMode(0, 2, false);
+  ps1DrawTexturedQuad(0x2d, 2, 20, 20, 84, 84, 0, 0, 1, 0, 0, 0, 1, 0);
+  pumpIdle();
+  std::vector<u32> fp;
+  CHECK(ps1FilterPixels(fp), "transparent boundary filter read");
+  if(fp.size() == (size_t)1024 * 512) {
+    u32 minR = 255, minG = 255, minB = 255, drawn = 0;
+    for(u32 y = 30; y < 70; y++) for(u32 x = 24; x < 78; x++) {
+      u32 p = ps1Px(fp, 1024, x, y);
+      if((p & 0xffffffu) == 0) continue;
+      drawn++;
+      minR = std::min(minR, ps1R(p)); minG = std::min(minG, ps1G(p)); minB = std::min(minB, ps1B(p));
+    }
+    CHECK(drawn > 100, "transparent boundary drew opaque texel region (%u)", drawn);
+    CHECK(minR >= 250 && minG >= 250 && minB >= 250,
+          "0x0000 transparent texel is skipped with no dark fringe (%u,%u,%u)", minR, minG, minB);
+  }
+
+  //All-transparent texture discards; the filtered target stays untouched.
+  clearVram(0);
+  ps1SetFilter(0, 0);
+  resetGpu();
+  ps1DefaultDrawState();
+  upload(0, 0, 2, 1, {u16(0), u16(0)});
+  ps1SetFilter(1, 0);
+  setDrawMode(0, 2, false);
+  ps1DrawTexturedQuad(0x2d, 2, 20, 20, 84, 84, 0, 0, 1, 0, 0, 0, 1, 0);
+  pumpIdle();
+  CHECK(ps1FilterPixels(fp), "all-transparent filter read");
+  if(fp.size() == (size_t)1024 * 512) {
+    u32 lit = 0;
+    for(auto p : fp) if((p & 0xffffffffu) != 0) lit++;
+    CHECK(lit == 0, "all-transparent textured draw leaves the filtered target untouched (%u pixels)", lit);
+  }
+
+  //Binary STP/mask: all filtered pixels have alpha 0 or 255 even under two-pass semi blending.
+  clearVram(0);
+  ps1SetFilter(0, 0);
+  resetGpu();
+  ps1DefaultDrawState();
+  uploadTextureFixture();
+  ps1SetFilter(1, 4);
+  for(u32 semi = 0; semi < 4; semi++) {
+    setDrawMode(semi, 0, false);
+    ps1DrawTexturedQuad(0x2e, 0, 30 + (s32)semi * 30, 120, 46 + (s32)semi * 30, 140,
+                        0, 0, 8, 4, 2, 6, 10, 10, semi, 0, 400);
+  }
+  pumpIdle();
+  CHECK(ps1FilterPixels(fp), "STP filter read");
+  if(fp.size() == (size_t)1024 * 512) {
+    u32 badAlpha = 0;
+    for(auto p : fp) { u32 a = ps1A(p); if(a != 0 && a != 255) badAlpha++; }
+    CHECK(badAlpha == 0, "filtered target alpha stays binary STP/mask (%u non-binary)", badAlpha);
+  }
+  ps1SetFilter(0, 0);
+}
+
+auto testVulkanFilterSemiModesAndModulation() -> void {
+  setRenderer(true);
+  setPs1Scale(1);
+  ps1SetFilter(1, 0);
+  //Background flat c5=16 (stored 132), foreground raw 15bpp texel c5=8 (stored 66) with STP=1.
+  const u16 bgWord = to16Color(0x80, 0x80, 0x80);
+  const u16 fgWord = u16((8) | (8 << 5) | (8 << 10) | 0x8000);
+  for(u32 semi = 0; semi < 4; semi++) {
+    resetGpu();
+    ps1DefaultDrawState();
+    clearVram(0);
+    setMaskBits(false, false);
+    setDrawMode(semi, 2, false);
+    //Background untextured rectangle.
+    submitWords({0x60000000u | colorWord(0x80, 0x80, 0x80), xyWord(20, 20), u32(16) | (u32(16) << 16)});
+    upload(0, 0, 1, 1, {fgWord});
+    setDrawMode(semi, 2, false);
+    //Foreground 1x1 textured alpha raw rectangle sampling the STP texel over the background.
+    submitWords({0x6f000000u | colorWord(0x80, 0x80, 0x80), xyWord(24, 24), texWord(0, 0)});
+    pumpIdle();
+    std::vector<u32> fp;
+    CHECK(ps1FilterPixels(fp), "semi mode %u filter read", semi);
+    if(fp.size() == (size_t)1024 * 512) {
+      u32 p = ps1Px(fp, 1024, 24, 24);
+      u32 r = ps1R(p), g = ps1G(p), b = ps1B(p);
+      u32 want = semi == 0 ? 99 : (semi == 1 ? 198 : (semi == 2 ? 66 : 148));
+      CHECK(std::abs((s32)r - (s32)want) <= 3 && std::abs((s32)g - (s32)want) <= 3 &&
+            std::abs((s32)b - (s32)want) <= 3,
+            "filtered semi mode %u RGB matches PS1 blend (got %u,%u,%u want ~%u)", semi, r, g, b, want);
+      if(semi == 3) {
+        CHECK(r < 170 && r > 135, "semi=3 outFiltered uses B + F/4, not B + F (%u)", r);
+      }
+    }
+  }
+  //Untextured semi modes 0..3: outFiltered == outColor with canonical blend/scaling behavior.
+  for(u32 semi = 0; semi < 4; semi++) {
+    resetGpu();
+    ps1DefaultDrawState();
+    clearVram(0);
+    setMaskBits(false, false);
+    setDrawMode(0, 2, false);
+    submitWords({0x60000000u | colorWord(0x80, 0x80, 0x80), xyWord(20, 20), u32(16) | (u32(16) << 16)});
+    setDrawMode(semi, 2, false);
+    submitWords({0x62000000u | colorWord(0x80, 0x80, 0x80), xyWord(20, 20), u32(16) | (u32(16) << 16)});
+    pumpIdle();
+    std::vector<u32> fp;
+    CHECK(ps1FilterPixels(fp), "untextured semi=%u filter read", semi);
+    if(fp.size() == (size_t)1024 * 512) {
+      u32 p = ps1Px(fp, 1024, 24, 24);
+      u32 want = semi == 0 ? 132 : (semi == 1 ? 255 : (semi == 2 ? 0 : 165));
+      CHECK(std::abs((s32)ps1R(p) - (s32)want) <= 3 && std::abs((s32)ps1G(p) - (s32)want) <= 3 &&
+            std::abs((s32)ps1B(p) - (s32)want) <= 3,
+            "untextured semi=%u outFiltered matches canonical blend (got %u,%u,%u want ~%u)",
+            semi, ps1R(p), ps1G(p), ps1B(p), want);
+    }
+  }
+  //Modulated solid texture (c5=15, white vertex color): canonical PS1 modulation uses c5*8.
+  {
+    resetGpu();
+    ps1DefaultDrawState();
+    clearVram(0);
+    upload(0, 0, 1, 1, {u16(15 | (15 << 5) | (15 << 10))});
+    setDrawMode(0, 2, false);
+    submitWords({0x6c000000u | colorWord(0xff, 0xff, 0xff), xyWord(24, 24), texWord(0, 0)});
+    pumpIdle();
+    std::vector<u32> fp;
+    CHECK(ps1FilterPixels(fp), "modulated brightness filter read");
+    if(fp.size() == (size_t)1024 * 512) {
+      u32 p = ps1Px(fp, 1024, 24, 24);
+      CHECK(ps1R(p) == 239 && ps1G(p) == 239 && ps1B(p) == 239,
+            "modulated filtered solid texture matches canonical c5*8 brightness (got %u,%u,%u want 239)",
+            ps1R(p), ps1G(p), ps1B(p));
+    }
+  }
+  ps1SetFilter(0, 0);
+}
+
+auto testVulkanFilterRectBilinearMagnification() -> void {
+  const u16 sentinel = to16Color(0x00, 0xf8, 0x00);  //green atlas border outside sprite bounds
+  const u16 darkRed = u16(4);
+  const u16 brightRed = u16(31);
+  (void)sentinel;
+  for(u32 scale : {2u, 4u}) {
+    //Mode 1 (Bilinear): magnified textured rectangle must produce smooth subpixel intermediates,
+    //clamped to the sprite's UV bounds (no green atlas-border bleed), canonical outColor exact.
+    auto run = [&](u32 mode, std::vector<u32>& fp, u64& canonicalHash) -> void {
+      setRenderer(true);
+      setPs1Scale(scale);
+      ps1SetFilter(mode, 0);
+      resetGpu();
+      ps1DefaultDrawState();
+      clearVram(0);
+      std::vector<u16> tex(16 * 16, to16Color(0x00, 0xf8, 0x00));
+      for(u32 y = 4; y < 8; y++) {
+        for(u32 x = 4; x < 8; x++) tex[(size_t)y * 16 + x] = (x & 1u) ? brightRed : darkRed;
+      }
+      //Place the same 16x16 atlas at the page origin (x/y 0..15, page base 0,0).
+      upload(0, 0, 16, 16, tex);
+      //Repair the atlas: uploadTexture path writes rows 0..15; the helper above uploads 16x16 from (0,0).
+      setDrawMode(0, 2, false);
+      submitWords({0x65000000u | colorWord(0x80, 0x80, 0x80), xyWord(20, 20), texWord(4, 4),
+                   u32(4) | (u32(4) << 16)});
+      pumpIdle();
+      CHECK(ps1FilterPixels(fp), "rect bilinear mode %u scale %u filter read", mode, scale);
+      gpu.vramSyncToHostIfDirty();
+      canonicalHash = fnvBytes(gpu.vram.data, gpu.vram.size);
+      //Canonical outColor at 1x pixels 20..23 equals the exact sampled sprite texels.
+      for(u32 dy = 0; dy < 4; dy++) for(u32 dx = 0; dx < 4; dx++) {
+        u16 want = ((4 + dx) & 1u) ? brightRed : darkRed;
+        CHECK(readVramPixel(20 + dx, 20 + dy) == want,
+              "rect mode %u scale %u canonical pixel (%u,%u)=0x%04x want 0x%04x",
+              mode, scale, 20 + dx, 20 + dy, readVramPixel(20 + dx, 20 + dy), want);
+      }
+    };
+    std::vector<u32> fpBilinear, fp3D;
+    u64 canonBilinear = 0, canon3D = 0;
+    run(1, fpBilinear, canonBilinear);
+    run(2, fp3D, canon3D);
+    CHECK(canonBilinear == canon3D, "rect Bilinear and 3D-Only keep identical canonical VRAM");
+    const u32 stride = 1024 * scale;
+    if(fpBilinear.size() == (size_t)stride * (512 * scale) && fp3D.size() == fpBilinear.size()) {
+      u32 intermediates = 0, unique = 0;
+      bool seen[256] = {};
+      u32 bleed = 0, wrong3D = 0;
+      for(u32 sy = 0; sy < 4 * scale; sy++) for(u32 sx = 0; sx < 4 * scale; sx++) {
+        u32 x = 20 * scale + sx, y = 20 * scale + sy;
+        u32 pb = ps1Px(fpBilinear, stride, x, y);
+        u32 p3 = ps1Px(fp3D, stride, x, y);
+        if(ps1G(pb) != 0 || ps1B(pb) != 0) bleed++;
+        u32 r = ps1R(pb);
+        if(!seen[r]) { seen[r] = true; unique++; }
+        if(r > 45 && r < 245) intermediates++;
+        u16 texX = 4 + sx / scale;
+        u16 wantWord = (texX & 1u) ? brightRed : darkRed;
+        u32 wantR = ps1Expand5(wantWord & 31u);
+        if(ps1R(p3) != wantR) wrong3D++;
+      }
+      CHECK(bleed == 0, "rect Bilinear scale %u does not bleed green atlas border (%u pixels)", scale, bleed);
+      CHECK(unique >= 4 && intermediates > 10 * scale,
+            "rect Bilinear scale %u produces smooth subpixel intermediates (unique=%u mid=%u)",
+            scale, unique, intermediates);
+      CHECK(wrong3D == 0, "rect Bilinear 3D-Only scale %u keeps blocks pixel-exact (%u wrong)", scale, wrong3D);
+    }
+    //3D-Only: every pixel inside each scale x scale block is exactly the sampled texel color.
+    for(u32 dy = 0; dy < 4; dy++) for(u32 dx = 0; dx < 4; dx++) {
+      u16 wantWord = ((4 + dx) & 1u) ? brightRed : darkRed;
+      u32 wantR = ps1Expand5(wantWord & 31u);
+      for(u32 sy = 0; sy < scale; sy++) for(u32 sx = 0; sx < scale; sx++) {
+        u32 p = ps1Px(fp3D, stride, (20 + dx) * scale + sx, (20 + dy) * scale + sy);
+        CHECK(ps1R(p) == wantR && ps1G(p) == 0 && ps1B(p) == 0,
+              "rect 3D-Only scale %u block (%u,%u) exact (got %u,%u,%u want %u)",
+              scale, dx, dy, ps1R(p), ps1G(p), ps1B(p), wantR);
+      }
+    }
+  }
+  ps1SetFilter(0, 0);
+  setPs1Scale(1);
+}
+
+auto testVulkanFilterPartialUploadPreservesFiltered() -> void {
+  for(u32 scale : {2u, 4u}) {
+    setRenderer(true);
+    setPs1Scale(scale);
+    ps1SetFilter(1, 0);
+    resetGpu();
+    ps1DefaultDrawState();
+    clearVram(0);
+    upload(0, 0, 2, 1, {u16(1), u16(31)});
+    setDrawMode(0, 2, false);
+    //Smooth filtered geometry in VRAM rows 20..84.
+    ps1DrawTexturedQuad(0x2d, 2, 20, 20, 84, 84, 0, 0, 1, 0, 0, 0, 1, 0);
+    pumpIdle();
+    std::vector<u32> before, after;
+    CHECK(ps1FilterPixels(before), "partial upload before read scale %u", scale);
+    const u32 stride = 1024 * scale;
+    const size_t fullSize = (size_t)stride * (512 * scale);
+    CHECK(before.size() == fullSize, "partial upload before size scale %u", scale);
+    if(before.size() != fullSize) continue;
+    //Region A: interior of the smooth filtered geometry.
+    const u32 ax0 = 26 * scale, ax1 = 78 * scale, ay0 = 30 * scale, ay1 = 70 * scale;
+    u32 smooth = 0;
+    bool isExp[256] = {};
+    for(u32 c5 = 0; c5 < 32; c5++) isExp[ps1Expand5(c5)] = true;
+    for(u32 y = ay0; y < ay1; y++) for(u32 x = ax0; x < ax1; x++) {
+      if(!isExp[ps1R(ps1Px(before, stride, x, y))]) smooth++;
+    }
+    CHECK(smooth > 1000, "partial upload fixture has smooth filtered region A (scale %u: %u)", scale, smooth);
+    //Dirty GP0(A0h) host upload into disjoint rows 200..201 (x 100..103 only).
+    std::vector<u16> uploadRow(4 * 2, u16(0x7fff));
+    upload(100, 200, 4, 2, uploadRow);
+    CHECK(ps1FilterPixels(after), "partial upload after read scale %u", scale);
+    if(after.size() != fullSize) continue;
+    //Region A must preserve its smooth filtered pixels (a full-target mirror would revert them).
+    u32 changedA = 0;
+    for(u32 y = ay0; y < ay1; y++) for(u32 x = ax0; x < ax1; x++) {
+      if(ps1Px(before, stride, x, y) != ps1Px(after, stride, x, y)) changedA++;
+    }
+    CHECK(changedA == 0, "disjoint row upload preserves filtered geometry in region A (scale %u: %u changed)",
+          scale, changedA);
+    //Region B must reflect the newly uploaded bright texels at the target subpixels.
+    u32 litB = 0;
+    for(u32 sy = 0; sy < 2 * scale; sy++) for(u32 sx = 0; sx < 4 * scale; sx++) {
+      u32 p = ps1Px(after, stride, 100 * scale + sx, 200 * scale + sy);
+      if(ps1R(p) == 255 && ps1G(p) == 255 && ps1B(p) == 255) litB++;
+    }
+    CHECK(litB == 2 * scale * 4 * scale,
+          "disjoint row upload mirrors into filtered target region B (scale %u: %u/%u)",
+          scale, litB, 2 * scale * 4 * scale);
+    //Canonical host VRAM also sees the upload.
+    CHECK(readVramPixel(100, 200) == 0x7fff, "partial upload reflects in canonical VRAM scale %u", scale);
+  }
+  ps1SetFilter(0, 0);
+  setPs1Scale(1);
+}
+
+auto testVulkanFilterBoundsAnd3DOnly() -> void {
+  setRenderer(true);
+  setPs1Scale(1);
+  ps1SetFilter(1, 0);
+  resetGpu();
+  //Triangle UV bounds: dark valid texels 0..3, bright sentinel 4..7 must never bleed in.
+  clearVram(0);
+  std::vector<u16> tex(8, u16(0x7fff));
+  for(u32 i = 0; i < 4; i++) tex[i] = u16(0x1084);  //c5=4 gray
+  upload(0, 0, 8, 1, tex);
+  setDrawArea(0, 0, 1023, 511);
+  setDrawOffset(0, 0);
+  setMaskBits(false, false);
+  setDrawMode(0, 2, false);
+  ps1DrawTexturedTriangle(0x25, 2, 20, 20, 100, 20, 60, 100, 0, 0, 3, 0, 1, 0);
+  pumpIdle();
+  std::vector<u32> fp;
+  CHECK(ps1FilterPixels(fp), "triangle bounds filter read");
+  if(fp.size() == (size_t)1024 * 512) {
+    u32 maxR = 0, drawn = 0;
+    for(u32 y = 18; y < 105; y++) for(u32 x = 18; x < 105; x++) {
+      u32 p = ps1Px(fp, 1024, x, y);
+      if(ps1A(p) || (p & 0xffffffu)) drawn++;
+      maxR = std::max(maxR, ps1R(p));
+    }
+    CHECK(drawn > 300, "triangle bounds draw wrote pixels (%u)", drawn);
+    CHECK(maxR <= 40, "triangle UV bounds reject bright sentinel texels outside vertices (maxR=%u)", maxR);
+  }
+
+  //Wrapped rectangle parameter-space bounds: u=250 width 8 wraps to 250..255,0,1; sentinel 2/249 stay out.
+  clearVram(0);
+  std::vector<u16> row(256, u16(0x7fff));
+  for(u32 i : {250u, 251u, 252u, 253u, 254u, 255u, 0u, 1u}) row[i] = u16(0x1084);
+  std::vector<u16> rows16;
+  for(u32 y = 0; y < 16; y++) rows16.insert(rows16.end(), row.begin(), row.end());
+  upload(0, 0, 256, 16, rows16);
+  setDrawMode(0, 2, false);
+  submitWords({0x65000000u | colorWord(0x80, 0x80, 0x80), xyWord(20, 20), texWord(250, 0),
+               u32(8) | (u32(16) << 16)});
+  pumpIdle();
+  CHECK(ps1FilterPixels(fp), "wrapped rect bounds read");
+  if(fp.size() == (size_t)1024 * 512) {
+    u32 maxR = 0, dark = 0;
+    for(u32 y = 20; y < 36; y++) for(u32 x = 20; x < 28; x++) {
+      u32 p = ps1Px(fp, 1024, x, y);
+      if(ps1R(p) > 20 && ps1R(p) < 50) dark++;
+      maxR = std::max(maxR, ps1R(p));
+    }
+    CHECK(dark == 8 * 16, "wrapped rect samples wrapped texels 250..255,0,1 (%u/128)", dark);
+    CHECK(maxR <= 40, "wrapped rect bounds reject bright sentinel texels (%u)", maxR);
+  }
+
+  //Bilinear (3D Only): F_RECT stays byte-identical to Nearest; triangles filter.
+  std::vector<u32> rectNearest;
+  ps1SetFilter(0, 0);
+  resetGpu();
+  ps1DefaultDrawState();
+  clearVram(0);
+  upload(0, 0, 16, 1, {u16(1),u16(31),u16(1),u16(31),u16(1),u16(31),u16(1),u16(31),
+                       u16(1),u16(31),u16(1),u16(31),u16(1),u16(31),u16(1),u16(31)});
+  setDrawMode(0, 2, false);
+  submitWords({0x65000000u | colorWord(0x80, 0x80, 0x80), xyWord(20, 20), texWord(0, 0),
+               u32(16) | (u32(16) << 16)});
+  pumpIdle();
+  CHECK(ps1FilterPixels(rectNearest), "3D-only rect nearest read");
+
+  ps1SetFilter(2, 16);
+  resetGpu();
+  ps1DefaultDrawState();
+  clearVram(0);
+  upload(0, 0, 16, 1, {u16(1),u16(31),u16(1),u16(31),u16(1),u16(31),u16(1),u16(31),
+                       u16(1),u16(31),u16(1),u16(31),u16(1),u16(31),u16(1),u16(31)});
+  setDrawMode(0, 2, false);
+  submitWords({0x65000000u | colorWord(0x80, 0x80, 0x80), xyWord(20, 20), texWord(0, 0),
+               u32(16) | (u32(16) << 16)});
+  pumpIdle();
+  std::vector<u32> rect3d;
+  CHECK(ps1FilterPixels(rect3d), "3D-only rect filtered read");
+  CHECK(rectNearest == rect3d, "Bilinear (3D Only) leaves F_RECT byte-identical to Nearest");
+
+  clearVram(0);
+  ps1SetFilter(0, 0); resetGpu();
+  ps1DefaultDrawState();
+  clearVram(0); upload(0, 0, 2, 1, {u16(1), u16(31)});
+  ps1SetFilter(2, 16);
+  setDrawMode(0, 2, false);
+  ps1DrawTexturedQuad(0x2d, 2, 20, 20, 84, 84, 0, 0, 1, 0, 0, 0, 1, 0);
+  pumpIdle();
+  std::vector<u32> tri3d;
+  CHECK(ps1FilterPixels(tri3d), "3D-only quad filtered read");
+  if(tri3d.size() == (size_t)1024 * 512) {
+    bool smooth = false;
+    for(u32 x = 24; x < 80; x++) {
+      u32 r = ps1R(ps1Px(tri3d, 1024, x, 50));
+      if(r > 30 && r < 230) smooth = true;
+    }
+    CHECK(smooth, "Bilinear (3D Only) filters textured geometry (non-rect primitives)");
+  }
+  ps1SetFilter(0, 0);
+}
+
+auto testVulkanAnisotropicFiltering() -> void {
+  setRenderer(true);
+  setPs1Scale(1);
+  ps1SetFilter(0, 0);
+  resetGpu();
+  clearVram(0);
+  //Oblique/minified high-frequency floor texture: v stripes (minor-axis detail) with per-u noise.
+  const u32 texW = 256, texH = 32;
+  std::vector<u16> tex((size_t)texW * texH);
+  for(u32 y = 0; y < texH; y++) {
+    for(u32 x = 0; x < texW; x++) {
+      s32 stripe = (((y / 4) & 1) != 0) ? 24 : 8;
+      s32 noise = (s32)((x * 7 + (x * x) % 5) % 9) - 4;
+      s32 c = std::clamp(stripe + noise, 1, 31);
+      tex[(size_t)y * texW + x] = (u16)(c | (c << 5) | (c << 10));
+    }
+  }
+  upload(0, 0, texW, texH, tex);
+  setDrawArea(0, 0, 1023, 511);
+  setDrawOffset(0, 0);
+  setMaskBits(false, false);
+  setDrawMode(0, 2, false);
+  //Screen 32x80 px spans u 0..192 (du/dx=6) and v 0..20 (dv/dy=0.25): strongly anisotropic.
+  auto drawFloor = [&]() {
+    ps1DrawTexturedQuad(0x2d, 2, 40, 40, 72, 120, 0, 0, 192, 0, 0, 20, 192, 20);
+  };
+  auto measure = [&](std::vector<u32>& fp, u64* vramHash, double& ratio, double& contrast, double& noise) {
+    clearVram(0);
+    resetGpu();
+    ps1DefaultDrawState();
+    clearVram(0);
+    upload(0, 0, texW, texH, tex);
+    setDrawMode(0, 2, false);
+    drawFloor();
+    pumpIdle();
+    *vramHash = fnvVram();
+    CHECK(ps1FilterPixels(fp), "aniso filter read");
+    const u32 rx0 = 46, rx1 = 66, ry0 = 50, ry1 = 110;
+    std::vector<double> rowMean;
+    for(u32 y = ry0; y < ry1; y++) {
+      double sum = 0;
+      for(u32 x = rx0; x < rx1; x++) sum += ps1R(ps1Px(fp, 1024, x, y));
+      rowMean.push_back(sum / (double)(rx1 - rx0));
+    }
+    double meanAll = 0;
+    for(double m : rowMean) meanAll += m;
+    meanAll /= (double)rowMean.size();
+    double varY = 0;
+    for(double m : rowMean) varY += (m - meanAll) * (m - meanAll);
+    contrast = std::sqrt(varY / (double)rowMean.size());
+    double err = 0;
+    u32 count = 0;
+    for(u32 y = ry0; y < ry1; y++) {
+      double m = rowMean[y - ry0];
+      for(u32 x = rx0; x < rx1; x++) {
+        double d = (double)ps1R(ps1Px(fp, 1024, x, y)) - m;
+        err += d * d;
+        count++;
+      }
+    }
+    noise = std::sqrt(err / (double)count);
+    ratio = contrast / (noise + 1.0);
+  };
+  double nearestRatio = 0, bilinearRatio = 0;
+  double nearestC = 0, nearestN = 0, bilinearC = 0, bilinearN = 0;
+  std::vector<u32> fpNearest, fpBilinear, fp;
+  u64 nearestVram = 0, bilinearVram = 0, anisoVram = 0;
+  measure(fpNearest, &nearestVram, nearestRatio, nearestC, nearestN);
+  ps1SetFilter(1, 0);
+  measure(fpBilinear, &bilinearVram, bilinearRatio, bilinearC, bilinearN);
+  CHECK(nearestVram == bilinearVram, "Nearest and Bilinear canonical floor VRAM identical");
+  double ratios[4] = {};
+  u32 ri = 0;
+  for(u32 cap : {2u, 4u, 8u, 16u}) {
+    ps1SetFilter(1, cap);
+    double ratio = 0, c = 0, n = 0;
+    measure(fp, &anisoVram, ratio, c, n);
+    ratios[ri++] = ratio;
+    CHECK(anisoVram == nearestVram, "aniso %ux canonical floor VRAM stays untouched", cap);
+    CHECK(ratio > bilinearRatio * 1.02,
+          "aniso %ux preserves more minor-axis stripe detail than Bilinear (ratio %.3f vs %.3f, contrast %.2f noise %.2f)",
+          cap, ratio, bilinearRatio, c, n);
+  }
+  bool best = ratios[3] >= ratios[0] && ratios[3] >= ratios[1] && ratios[3] >= ratios[2];
+  CHECK(best, "16x anisotropic detail is the strongest cap (bilinear %.3f, 2x %.3f, 4x %.3f, 8x %.3f, 16x %.3f)",
+        bilinearRatio, ratios[0], ratios[1], ratios[2], ratios[3]);
+  CHECK(fpNearest.size() == (size_t)1024 * 512, "aniso nearest target size");
+  ps1SetFilter(0, 0);
+}
+
+auto testVulkanFilterLiveSwitching() -> void {
+  setRenderer(true);
+  setPs1Scale(1);
+  ps1SetFilter(0, 0);
+  resetGpu();
+  //Software reference canonical hash for a mixed textured/untextured scenario.
+  setRenderer(false); ps1SetFilter(0, 0); setPs1Scale(1);
+  resetGpu(); featureScenario(1); u64 swHash = featureVramHash();
+  setRenderer(true);
+  struct Config { u32 mode; u32 aniso; };
+  const Config configs[] = {{1,0}, {2,0}, {1,2}, {1,4}, {1,8}, {1,16}, {2,8}, {0,0}};
+  for(u32 scale : {1u, 2u, 4u}) {
+    setPs1Scale(scale);
+    for(auto c : configs) {
+      ps1SetFilter(c.mode, c.aniso);
+      resetGpu();
+      featureScenario(1);
+      pumpIdle();
+      CHECK(gpu.vulkanFilterTargetActive() == (c.mode != 0),
+            "live switch scale %ux mode %u aniso %u filter active=%d", scale, c.mode, c.aniso,
+            gpu.vulkanFilterTargetActive() ? 1 : 0);
+      u64 hash = featureVramHash();
+      CHECK(hash == swHash, "live switch scale %ux mode %u aniso %u canonical VRAM matches Software",
+            scale, c.mode, c.aniso);
+      std::vector<u32> fp;
+      CHECK(ps1FilterPixels(fp), "live switch read scale %ux mode %u", scale, c.mode);
+      CHECK(fp.size() == (size_t)(1024 * scale) * (512 * scale), "live switch filter target extent at %ux", scale);
+    }
+  }
+  //Host upload mirroring while Bilinear is live at 4x: modify a VRAM row and sample it textured.
+  setPs1Scale(4);
+  ps1SetFilter(1, 4);
+  resetGpu();
+  clearVram(0);
+  setDrawArea(0, 0, 1023, 511);
+  setDrawOffset(0, 0);
+  setMaskBits(false, false);
+  setDrawMode(0, 2, false);
+  //Consume the initial full upload with a draw far from the fixture.
+  submitWords({0x65000000u | colorWord(0x80, 0x80, 0x80), xyWord(0, 0), texWord(0, 0),
+               u32(1) | (u32(1) << 16)});
+  pumpIdle();
+  //Upload a 1x1 bright row element through the normal host-upload path.
+  gpu.vramHostPrepareWrite(500, 300, 1, 1);
+  gpu.vram2D[300][500] = u16(0x7fff);
+  gpu.vramHostModifiedRect(500, 300, 1, 1);
+  //page base X=7 (448) + u=52 -> VRAM x=500; pageY=1 (256) + v=44 -> row 300.
+  gpu.io.texturePageBaseX = 7;
+  gpu.io.texturePageBaseY = 1;
+  gpu.io.texturePageBaseY2 = 0;
+  setDrawMode(0, 2, false, false, false, false, 7, 1);
+  submitWords({0x65000000u | colorWord(0x80, 0x80, 0x80), xyWord(20, 20), texWord(52, 44),
+               u32(8) | (u32(8) << 16)});
+  pumpIdle();
+  std::vector<u32> fp;
+  CHECK(ps1FilterPixels(fp), "upload mirror filter read");
+  const u32 scale = 4, stride = 1024 * scale;
+  if(fp.size() == (size_t)stride * (512 * scale)) {
+    u32 lit = 0;
+    for(u32 sy = 0; sy < scale; sy++) for(u32 sx = 0; sx < scale; sx++) {
+      u32 p = ps1Px(fp, stride, 20 * scale + sx, 20 * scale + sy);
+      if(ps1R(p) > 240) lit++;
+    }
+    CHECK(lit == scale * scale, "host upload mirrors into the filtered target at 4x (%u/%u)", lit, scale * scale);
+  }
+  ps1SetFilter(0, 0);
+  setPs1Scale(1);
+  resetGpu();
+  CHECK(!gpu.vulkanFilterTargetActive(), "final Nearest switch leaves no filter target active");
 }
 
 } //namespace
@@ -6483,22 +7352,26 @@ auto testVulkanPipelineCacheRoundTrip() -> void {
 
 auto testGpuStatsPeriodic() -> void {
   const bool wasEnabled = gpu.stats.enabled.load(std::memory_order_relaxed);
+  const u64 gpuHz = ares::PlayStation::system.gpuFrequency() ? ares::PlayStation::system.gpuFrequency() : 53'693'175u;
+  CHECK(gpuHz > 50'000'000 && gpuHz < 60'000'000,
+        "periodic GPU stats: GPU dot clock is a real ~53.69M Hz count (%llu)", (unsigned long long)gpuHz);
+  CHECK(gpuHz != (u64)ares::Thread::Second, "periodic GPU stats: threshold is not the scheduler sentinel");
   gpu.stats.reset();
   gpu.stats.enabled.store(true, std::memory_order_relaxed);
-  gpu.statsAdvance(ares::Thread::Second - 1);
-  CHECK(gpu.stats.periodicReports.load() == 0, "periodic GPU stats: no report before one second of clocks");
+  gpu.statsAdvance(gpuHz - 1);
+  CHECK(gpu.stats.periodicReports.load() == 0, "periodic GPU stats: no report before one second of dot clocks");
   gpu.statsAdvance(1);
-  CHECK(gpu.stats.periodicReports.load() == 1, "periodic GPU stats: first report after one second of clocks");
+  CHECK(gpu.stats.periodicReports.load() == 1, "periodic GPU stats: first report after one second of dot clocks");
   CHECK(gpu.stats.elapsedClocks == 0, "periodic GPU stats: elapsed clocks reset after report");
   gpu.statsAdvance(64);
-  gpu.statsAdvance(ares::Thread::Second - 65);
+  gpu.statsAdvance(gpuHz - 65);
   CHECK(gpu.stats.periodicReports.load() == 1, "periodic GPU stats: no report before the next full second");
   gpu.statsAdvance(1);
-  CHECK(gpu.stats.periodicReports.load() == 2, "periodic GPU stats: second report after one more second of clocks");
+  CHECK(gpu.stats.periodicReports.load() == 2, "periodic GPU stats: second report after one more second of dot clocks");
   CHECK(gpu.stats.elapsedClocks == 0, "periodic GPU stats: elapsed clocks reset after second report");
   gpu.stats.enabled.store(false, std::memory_order_relaxed);
   gpu.stats.elapsedClocks = 123;
-  gpu.statsAdvance(ares::Thread::Second);
+  gpu.statsAdvance(gpuHz);
   CHECK(gpu.stats.elapsedClocks == 123 && gpu.stats.periodicReports.load() == 2,
         "periodic GPU stats: disabled counters do not advance");
   gpu.stats.enabled.store(wasEnabled, std::memory_order_relaxed);
@@ -6590,6 +7463,15 @@ int main(int argc, char** argv) {
     testVulkanSwapchainPolicy();
     testVulkanScanoutSingleSyncPerFrame();
     testVulkanRunAheadSerializeNoop();
+    testVulkanFilterDefaultAndCanonicalInvariance();
+    testVulkanBilinearTextureTypesAndPresent();
+    testVulkanFilterTransparencyAndSTP();
+    testVulkanFilterBoundsAnd3DOnly();
+    testVulkanFilterSemiModesAndModulation();
+    testVulkanFilterRectBilinearMagnification();
+    testVulkanFilterPartialUploadPreservesFiltered();
+    testVulkanAnisotropicFiltering();
+    testVulkanFilterLiveSwitching();
     testVulkanDeviceLostFallback();
   }
 
@@ -6600,6 +7482,7 @@ int main(int argc, char** argv) {
   //Forced start-up check failure fallback is checked with a fresh load (Vulkan-mode runs), then state restored.
   if(useVulkan && !benchOnly) {
     testVulkanNoDualSrcBlendFallback();
+    testVulkanFilterNoDualSrcSTP();
     testVulkanForcedInitFailureFallback();
     testVulkanPipelineCacheRoundTrip();
     ares::PlayStation::option("Renderer", "Vulkan");

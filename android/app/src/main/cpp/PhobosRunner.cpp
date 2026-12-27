@@ -1114,10 +1114,20 @@ namespace ares {
   static std::atomic<bool> ps1RendererOverrideValue{false};
   static std::atomic<bool> ps1ResolutionOverridden{false};
   static std::atomic<s32> ps1ResolutionOverrideValue{1};
+  // PS1 optional texture filtering: mode 0 Nearest (exact default), 1 Bilinear, 2 Bilinear (3D only);
+  // anisotropy cap 0 Off/1x, 2/4/8/16. debug.phobos.ps1.texture_filter / .anisotropy override at load.
+  static std::atomic<s32> ps1TextureFilterSetting{0};
+  static std::atomic<s32> ps1AnisotropySetting{0};
+  static std::atomic<bool> ps1TextureFilterOverridden{false};
+  static std::atomic<s32> ps1TextureFilterOverrideValue{0};
+  static std::atomic<bool> ps1AnisotropyOverridden{false};
+  static std::atomic<s32> ps1AnisotropyOverrideValue{0};
   static std::atomic<bool> ps1GraphicsDirty{false};
   // What the running core currently has applied, so live switches only touch changed fields.
   static std::atomic<bool> ps1CoreRendererVulkanApplied{false};
   static s32 ps1CoreResolutionApplied{1};
+  static s32 ps1CoreTextureFilterApplied{0};
+  static s32 ps1CoreAnisotropyApplied{0};
   // Load-time debug.phobos.ps1.analog_* override presence per field: preserved when another feel
   // control changes live, cleared on unload and re-read at the next PlayStation load.
   static std::atomic<bool> ps1AnalogSensitivityOverridden{false};
@@ -1497,11 +1507,22 @@ namespace ares {
     const s32 wantResolution = std::clamp(ps1ResolutionOverridden.load(std::memory_order_acquire)
       ? ps1ResolutionOverrideValue.load(std::memory_order_relaxed)
       : ps1InternalResolutionSetting.load(std::memory_order_relaxed), 1, 4);
+    const s32 wantFilter = std::clamp(ps1TextureFilterOverridden.load(std::memory_order_acquire)
+      ? ps1TextureFilterOverrideValue.load(std::memory_order_relaxed)
+      : ps1TextureFilterSetting.load(std::memory_order_relaxed), 0, 2);
+    s32 wantAniso = ps1AnisotropyOverridden.load(std::memory_order_acquire)
+      ? ps1AnisotropyOverrideValue.load(std::memory_order_relaxed)
+      : ps1AnisotropySetting.load(std::memory_order_relaxed);
+    if (wantAniso != 2 && wantAniso != 4 && wantAniso != 8 && wantAniso != 16) wantAniso = 0;
+    // Effective anisotropy is Off when Nearest/Off; the persisted cap is kept for later toggles.
+    const s32 effectiveAniso = wantFilter == 0 ? 0 : wantAniso;
     const bool appliedVulkan = ps1CoreRendererVulkanApplied.load(std::memory_order_relaxed);
     const bool rendererChanged = wantVulkan != appliedVulkan;
     const s32 appliedResolution = ps1CoreResolutionApplied;
     const bool resolutionChanged = wantResolution != appliedResolution;
-    if (!rendererChanged && !resolutionChanged && !ps1GraphicsDirty.exchange(false, std::memory_order_acq_rel))
+    const bool filterChanged = wantFilter != ps1CoreTextureFilterApplied || effectiveAniso != ps1CoreAnisotropyApplied;
+    if (!rendererChanged && !resolutionChanged && !filterChanged &&
+        !ps1GraphicsDirty.exchange(false, std::memory_order_acq_rel))
       return;
     ps1GraphicsDirty.store(false, std::memory_order_release);
     {
@@ -1522,11 +1543,21 @@ namespace ares {
         ::ares::PlayStation::option("Internal Resolution", nall::string{wantResolution});
         ps1CoreResolutionApplied = wantResolution;
       }
+      if (filterChanged || rendererChanged) {
+        ::ares::PlayStation::setTextureFiltering((u32)wantFilter, (u32)effectiveAniso);
+        ps1CoreTextureFilterApplied = wantFilter;
+        ps1CoreAnisotropyApplied = effectiveAniso;
+      }
     }
     if (rendererChanged)
       LOGI("PlayStation: renderer switched live to %s", wantVulkan ? "Vulkan" : "Software");
     if (resolutionChanged)
       LOGI("PlayStation: internal resolution switched live to %dx", (int)wantResolution);
+    if (filterChanged)
+      LOGI("PlayStation: texture filtering switched live to %s (anisotropy %s)",
+           wantFilter == 0 ? "Nearest" : (wantFilter == 1 ? "Bilinear" : "Bilinear (3D Only)"),
+           effectiveAniso == 0 ? "Off" : (effectiveAniso == 2 ? "2x" : (effectiveAniso == 4 ? "4x" :
+             (effectiveAniso == 8 ? "8x" : "16x"))));
   }
 
   // Applies pending live PSP graphics changes at a frame boundary, on the emulation thread (runMutex held), only
@@ -4168,9 +4199,13 @@ namespace ares {
         ps1RunAheadCoreApplied = -1;
         ps1RendererOverridden.store(false, std::memory_order_release);
         ps1ResolutionOverridden.store(false, std::memory_order_release);
+        ps1TextureFilterOverridden.store(false, std::memory_order_release);
+        ps1AnisotropyOverridden.store(false, std::memory_order_release);
         ps1GraphicsDirty.store(false, std::memory_order_release);
         ps1CoreRendererVulkanApplied.store(false, std::memory_order_relaxed);
         ps1CoreResolutionApplied = 1;
+        ps1CoreTextureFilterApplied = 0;
+        ps1CoreAnisotropyApplied = 0;
         // Its threads leave the scheduler with it, not at the next load: at exit a core's threads take themselves out
         // of the scheduler's list as they're destroyed, and the scheduler (android_globals.cpp) may be destroyed
         // first, as the order of globals across files allows: with libstdc++ its list is freed without being emptied.
@@ -4461,6 +4496,10 @@ else if (port->type() == "Keyboard") {
     s32 ps1InternalResolution = ps1InternalResolutionSetting.load(std::memory_order_relaxed);
     bool ps1RendererByProperty = false;
     bool ps1ResolutionByProperty = false;
+    s32 ps1TextureFilter = ps1TextureFilterSetting.load(std::memory_order_relaxed);
+    s32 ps1Anisotropy = ps1AnisotropySetting.load(std::memory_order_relaxed);
+    bool ps1TextureFilterByProperty = false;
+    bool ps1AnisotropyByProperty = false;
     s32 ps1AnalogSensitivity = ps1AnalogSensitivitySetting.load(std::memory_order_relaxed);
     s32 ps1AnalogDeadzone = ps1AnalogDeadzoneSetting.load(std::memory_order_relaxed);
     bool ps1AnalogInDigital = ps1AnalogInDigitalSetting.load(std::memory_order_relaxed);
@@ -4517,6 +4556,39 @@ else if (port->type() == "Keyboard") {
       }
       ps1InternalResolution = propertyNumberWithPresence("debug.phobos.ps1.internal_resolution", 1, 4,
                                                           ps1InternalResolution, ps1ResolutionByProperty);
+      char filterProp[PROP_VALUE_MAX] = {};
+      if (__system_property_get("debug.phobos.ps1.texture_filter", filterProp) > 0 && filterProp[0]) {
+        if (!strcmp(filterProp, "nearest") || !strcmp(filterProp, "Nearest") || !strcmp(filterProp, "0")) {
+          ps1TextureFilter = 0;
+          ps1TextureFilterByProperty = true;
+        } else if (!strcmp(filterProp, "bilinear") || !strcmp(filterProp, "Bilinear") || !strcmp(filterProp, "1")) {
+          ps1TextureFilter = 1;
+          ps1TextureFilterByProperty = true;
+        } else if (!strcmp(filterProp, "bilinear3d") || !strcmp(filterProp, "Bilinear (3D Only)") ||
+                   !strcmp(filterProp, "2")) {
+          ps1TextureFilter = 2;
+          ps1TextureFilterByProperty = true;
+        }
+      }
+      char anisoProp[PROP_VALUE_MAX] = {};
+      if (__system_property_get("debug.phobos.ps1.anisotropy", anisoProp) > 0 && anisoProp[0]) {
+        if (!strcmp(anisoProp, "off") || !strcmp(anisoProp, "Off") || !strcmp(anisoProp, "0")) {
+          ps1Anisotropy = 0;
+          ps1AnisotropyByProperty = true;
+        } else if (!strcmp(anisoProp, "2") || !strcmp(anisoProp, "2x")) {
+          ps1Anisotropy = 2;
+          ps1AnisotropyByProperty = true;
+        } else if (!strcmp(anisoProp, "4") || !strcmp(anisoProp, "4x")) {
+          ps1Anisotropy = 4;
+          ps1AnisotropyByProperty = true;
+        } else if (!strcmp(anisoProp, "8") || !strcmp(anisoProp, "8x")) {
+          ps1Anisotropy = 8;
+          ps1AnisotropyByProperty = true;
+        } else if (!strcmp(anisoProp, "16") || !strcmp(anisoProp, "16x")) {
+          ps1Anisotropy = 16;
+          ps1AnisotropyByProperty = true;
+        }
+      }
     }
     // PS1 opt-in pacing/latency probes, default off.
     ps1HybridWait = propertyNumber("debug.phobos.ps1.hybrid_wait_us", 0, 2000, 0);
@@ -5043,17 +5115,29 @@ else if (port->type() == "Keyboard") {
       #if defined(__ANDROID__)
       ps1RendererFailCheck = propertyOn("debug.phobos.ps1.failcheck");
       #endif
+      const s32 ps1EffectiveAniso = ps1TextureFilter == 0 ? 0 : ps1Anisotropy;
       ps1RendererOverrideValue.store(ps1RendererVulkan, std::memory_order_relaxed);
       ps1ResolutionOverrideValue.store(ps1InternalResolution, std::memory_order_relaxed);
+      ps1TextureFilterOverrideValue.store(ps1TextureFilter, std::memory_order_relaxed);
+      ps1AnisotropyOverrideValue.store(ps1Anisotropy, std::memory_order_relaxed);
       ps1RendererOverridden.store(ps1RendererByProperty, std::memory_order_release);
       ps1ResolutionOverridden.store(ps1ResolutionByProperty, std::memory_order_release);
+      ps1TextureFilterOverridden.store(ps1TextureFilterByProperty, std::memory_order_release);
+      ps1AnisotropyOverridden.store(ps1AnisotropyByProperty, std::memory_order_release);
       ps1CoreRendererVulkanApplied.store(ps1RendererVulkan, std::memory_order_relaxed);
       ps1CoreResolutionApplied = ps1InternalResolution;
+      ps1CoreTextureFilterApplied = ps1TextureFilter;
+      ps1CoreAnisotropyApplied = ps1EffectiveAniso;
       ps1GraphicsDirty.store(false, std::memory_order_release);
-      LOGI("PlayStation: renderer %s%s, internal resolution %dx%s",
+      LOGI("PlayStation: renderer %s%s, internal resolution %dx%s, texture filtering %s%s anisotropy %s%s",
            ps1RendererVulkan ? "Vulkan (1x byte-exact base, opt-in)" : "Software (exact)",
            ps1RendererByProperty ? " (debug.phobos.ps1.renderer)" : "", (int)ps1InternalResolution,
-           ps1ResolutionByProperty ? " (debug.phobos.ps1.internal_resolution)" : "");
+           ps1ResolutionByProperty ? " (debug.phobos.ps1.internal_resolution)" : "",
+           ps1TextureFilter == 0 ? "Nearest" : (ps1TextureFilter == 1 ? "Bilinear" : "Bilinear (3D Only)"),
+           ps1TextureFilterByProperty ? " (debug.phobos.ps1.texture_filter)" : "",
+           ps1EffectiveAniso == 0 ? "Off" : (ps1EffectiveAniso == 2 ? "2x" : (ps1EffectiveAniso == 4 ? "4x" :
+             (ps1EffectiveAniso == 8 ? "8x" : "16x"))),
+           ps1AnisotropyByProperty ? " (debug.phobos.ps1.anisotropy)" : "");
       ::ares::PlayStation::option("Renderer", ps1RendererVulkan ? "Vulkan" : "Software");
       {
         string ps1CacheDir = vulkanCachePath;
@@ -5066,6 +5150,8 @@ else if (port->type() == "Keyboard") {
       ::ares::PlayStation::option("Renderer Check", ps1RendererFailCheck ? "Fail" : "Pass");
       ::ares::PlayStation::option("Run-Ahead", string{ps1RunAhead});
       ::ares::PlayStation::option("Internal Resolution", string{ps1InternalResolution});
+      ::ares::PlayStation::option("Texture Filtering", string{ps1TextureFilter});
+      ::ares::PlayStation::option("Anisotropic Filtering", string{ps1EffectiveAniso});
       // Always supply the host loader: a live Software -> Vulkan switch later needs it too.
       ::ares::PlayStation::vulkanLoader(phobos::host::vulkanLoader());
       ps1RunAheadCoreApplied = ps1RunAhead;
@@ -5872,6 +5958,20 @@ else if (port->type() == "Keyboard") {
     ps1InternalResolutionSetting.store(scale, std::memory_order_relaxed);
     ps1GraphicsDirty.store(true, std::memory_order_release);
     LOGI("PlayStation: internal resolution setting %dx (applies at the next frame boundary)", (int)scale);
+  }
+  auto setPs1TextureFilter(s32 mode) -> void {
+    if (mode < 0 || mode > 2) mode = 0;
+    ps1TextureFilterSetting.store(mode, std::memory_order_relaxed);
+    ps1GraphicsDirty.store(true, std::memory_order_release);
+    LOGI("PlayStation: texture filtering setting %s (applies at the next frame boundary)",
+         mode == 0 ? "Nearest" : (mode == 1 ? "Bilinear" : "Bilinear (3D Only)"));
+  }
+  auto setPs1Anisotropy(s32 aniso) -> void {
+    if (aniso != 2 && aniso != 4 && aniso != 8 && aniso != 16) aniso = 0;
+    ps1AnisotropySetting.store(aniso, std::memory_order_relaxed);
+    ps1GraphicsDirty.store(true, std::memory_order_release);
+    LOGI("PlayStation: anisotropy setting %s (applies at the next frame boundary)",
+         aniso == 0 ? "Off" : (aniso == 2 ? "2x" : (aniso == 4 ? "4x" : (aniso == 8 ? "8x" : "16x"))));
   }
   auto setSkipBootRom(bool enabled) -> void { skipBootRom = enabled; LOGI("Skip Boot ROM set to %s (applies on next load)", enabled ? "enabled" : "disabled"); }
   // VI/deinterlace/supersample settings are read by scanoutAsync each frame; the setters

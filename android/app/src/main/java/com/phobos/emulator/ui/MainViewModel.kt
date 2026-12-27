@@ -136,9 +136,11 @@ import com.phobos.emulator.util.N64SaveKind
 import com.phobos.emulator.util.N64SaveRead
 import com.phobos.emulator.util.N64SaveTransfer
 import com.phobos.emulator.util.Ps1ControllerFeel
+import com.phobos.emulator.util.Ps1Anisotropy
 import com.phobos.emulator.util.Ps1InternalResolution
 import com.phobos.emulator.util.Ps1Renderer
 import com.phobos.emulator.util.Ps1SurfaceEpochController
+import com.phobos.emulator.util.Ps1TextureFilter
 import com.phobos.emulator.util.PspDialogAnswer
 import com.phobos.emulator.util.PspDialogRequest
 import com.phobos.emulator.util.PspDrawingThreads
@@ -2269,6 +2271,20 @@ class MainViewModel(
         PhobosCore.setPs1InternalResolution(clamped)
     }
 
+    /** PlayStation optional texture filtering; applies live at the next frame boundary (no Surface recreate). */
+    fun setPs1TextureFilter(filter: String) = viewModelScope.launch(Dispatchers.IO) {
+        val normalized = Ps1TextureFilter.normalize(filter)
+        settingsStore.setPs1TextureFilter(normalized)
+        PhobosCore.setPs1TextureFilter(Ps1TextureFilter.coreValue(normalized))
+    }
+
+    /** PlayStation anisotropic filtering cap; applies live at the next frame boundary (no Surface recreate). */
+    fun setPs1Anisotropy(aniso: Int) = viewModelScope.launch(Dispatchers.IO) {
+        val normalized = Ps1Anisotropy.normalize(aniso)
+        settingsStore.setPs1Anisotropy(normalized)
+        PhobosCore.setPs1Anisotropy(normalized)
+    }
+
     fun setSkipBootRom(enabled: Boolean) = viewModelScope.launch {
         settingsStore.setSkipBootRom(enabled)
         PhobosCore.setSkipBootRom(enabled)
@@ -2336,6 +2352,8 @@ class MainViewModel(
             PhobosCore.setPspFastFileIo(settings.value.pspFastFileIo)
             PhobosCore.setPs1Renderer(Ps1Renderer.normalize(settings.value.ps1Renderer))
             PhobosCore.setPs1InternalResolution(Ps1InternalResolution.clamp(settings.value.ps1InternalResolution))
+            PhobosCore.setPs1TextureFilter(Ps1TextureFilter.coreValue(settings.value.ps1TextureFilter))
+            PhobosCore.setPs1Anisotropy(Ps1Anisotropy.normalize(settings.value.ps1Anisotropy))
             ps1SurfaceController.syncRequested(settings.value.ps1Renderer, settings.value.ps1RunAhead)
             PhobosCore.setZxTapeAuto(settings.value.zxTapeAuto)
             PhobosCore.setN64DebugLogging(settings.value.n64DebugLogging)
@@ -3381,6 +3399,8 @@ class MainViewModel(
             PhobosCore.setPs1RunAhead(currentSettings.ps1RunAhead)
             PhobosCore.setPs1Renderer(Ps1Renderer.normalize(currentSettings.ps1Renderer))
             PhobosCore.setPs1InternalResolution(Ps1InternalResolution.clamp(currentSettings.ps1InternalResolution))
+            PhobosCore.setPs1TextureFilter(Ps1TextureFilter.coreValue(currentSettings.ps1TextureFilter))
+            PhobosCore.setPs1Anisotropy(Ps1Anisotropy.normalize(currentSettings.ps1Anisotropy))
             ps1SurfaceController.syncRequested(currentSettings.ps1Renderer, currentSettings.ps1RunAhead)
             PhobosCore.setN64Upscale(currentSettings.n64Upscale)
             PhobosCore.setRegion(currentSettings.regionPreference.ordinal)

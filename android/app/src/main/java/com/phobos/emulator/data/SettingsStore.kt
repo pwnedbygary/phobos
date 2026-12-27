@@ -18,9 +18,11 @@ import com.phobos.emulator.ui.touch.AnalogMode
 import com.phobos.emulator.ui.touch.DpadMode
 import com.phobos.emulator.ui.touch.HapticLevel
 import com.phobos.emulator.ui.touch.TouchPrefs
+import com.phobos.emulator.util.Ps1Anisotropy
 import com.phobos.emulator.util.Ps1ControllerFeel
 import com.phobos.emulator.util.Ps1InternalResolution
 import com.phobos.emulator.util.Ps1Renderer
+import com.phobos.emulator.util.Ps1TextureFilter
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
@@ -258,6 +260,10 @@ data class EmulatorSettings(
     val ps1Renderer: String = Ps1Renderer.SOFTWARE,
     /** PlayStation Vulkan internal resolution: 1 (Native, default) through 4. */
     val ps1InternalResolution: Int = Ps1InternalResolution.DEFAULT,
+    /** PlayStation optional Vulkan texture filtering: Nearest (Exact, default), Bilinear, Bilinear (3D Only). */
+    val ps1TextureFilter: String = Ps1TextureFilter.NEAREST,
+    /** PlayStation anisotropic cap for Bilinear: Off (default) or 2x/4x/8x/16x; persisted across toggles. */
+    val ps1Anisotropy: Int = Ps1Anisotropy.OFF,
     val skipBootRom: Boolean = false,
     val customDriverPath: String = "",
     val driverUpdateNotifications: Boolean = true,
@@ -457,6 +463,8 @@ class SettingsStore(private val dataStore: DataStore<Preferences>) {
         val PS1_RUN_AHEAD = intPreferencesKey("ps1_run_ahead")
         val PS1_RENDERER = stringPreferencesKey("ps1_renderer")
         val PS1_INTERNAL_RESOLUTION = intPreferencesKey("ps1_internal_resolution")
+        val PS1_TEXTURE_FILTER = stringPreferencesKey("ps1_texture_filter")
+        val PS1_ANISOTROPY = intPreferencesKey("ps1_anisotropy")
         val SKIP_BOOT_ROM = booleanPreferencesKey("skip_boot_rom")
         val CUSTOM_DRIVER_PATH = stringPreferencesKey("custom_driver_path")
         val DRIVER_UPDATE_NOTIFICATIONS = booleanPreferencesKey("driver_update_notifications")
@@ -710,6 +718,8 @@ class SettingsStore(private val dataStore: DataStore<Preferences>) {
             ps1RunAhead = safeGet(PS1_RUN_AHEAD, 0).coerceIn(0, 2),
             ps1Renderer = Ps1Renderer.normalize(safeGetString(PS1_RENDERER, Ps1Renderer.SOFTWARE)),
             ps1InternalResolution = Ps1InternalResolution.clamp(safeGet(PS1_INTERNAL_RESOLUTION, Ps1InternalResolution.DEFAULT)),
+            ps1TextureFilter = Ps1TextureFilter.normalize(safeGetString(PS1_TEXTURE_FILTER, Ps1TextureFilter.NEAREST)),
+            ps1Anisotropy = Ps1Anisotropy.normalize(safeGet(PS1_ANISOTROPY, Ps1Anisotropy.OFF)),
             skipBootRom = safeGet(SKIP_BOOT_ROM, false),
             customDriverPath = safeGetString(CUSTOM_DRIVER_PATH, ""),
             driverUpdateNotifications = safeGet(DRIVER_UPDATE_NOTIFICATIONS, true),
@@ -990,6 +1000,12 @@ class SettingsStore(private val dataStore: DataStore<Preferences>) {
     suspend fun setPs1Renderer(renderer: String) = dataStore.edit { it[PS1_RENDERER] = Ps1Renderer.normalize(renderer) }
     suspend fun setPs1InternalResolution(scale: Int) = dataStore.edit {
         it[PS1_INTERNAL_RESOLUTION] = Ps1InternalResolution.clamp(scale)
+    }
+    suspend fun setPs1TextureFilter(filter: String) = dataStore.edit {
+        it[PS1_TEXTURE_FILTER] = Ps1TextureFilter.normalize(filter)
+    }
+    suspend fun setPs1Anisotropy(aniso: Int) = dataStore.edit {
+        it[PS1_ANISOTROPY] = Ps1Anisotropy.normalize(aniso)
     }
     suspend fun setSkipBootRom(enabled: Boolean) = dataStore.edit { it[SKIP_BOOT_ROM] = enabled }
     suspend fun setCustomDriverPath(path: String) = dataStore.edit { it[CUSTOM_DRIVER_PATH] = path }

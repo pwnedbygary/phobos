@@ -376,6 +376,16 @@ Java_com_phobos_emulator_PhobosCore_setPs1InternalResolution(JNIEnv* env, jobjec
 }
 
 extern "C" JNIEXPORT void JNICALL
+Java_com_phobos_emulator_PhobosCore_setPs1TextureFilter(JNIEnv* env, jobject, jint mode) {
+    ares::setPs1TextureFilter((s32)mode);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_phobos_emulator_PhobosCore_setPs1Anisotropy(JNIEnv* env, jobject, jint aniso) {
+    ares::setPs1Anisotropy((s32)aniso);
+}
+
+extern "C" JNIEXPORT void JNICALL
 Java_com_phobos_emulator_PhobosCore_setLogLevel(JNIEnv* env, jobject, jint level) {
     ares::setLogLevel((s32)level);
 }

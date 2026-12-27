@@ -24,6 +24,10 @@ auto setInternalResolution(u32 scale) -> void {
   gpu.vulkanSetInternalResolution(scale);
 }
 
+auto setTextureFiltering(u32 mode, u32 aniso) -> void {
+  gpu.setTextureFiltering(mode, aniso);
+}
+
 auto vulkanLoader(void* getInstanceProcAddr) -> void {
   system.vulkanLoader = getInstanceProcAddr;
 }
@@ -119,6 +123,24 @@ auto option(string name, string value) -> bool {
   }
   if(name == "Internal Resolution") {
     setInternalResolution(value.natural());
+    return true;
+  }
+  if(name == "Texture Filtering") {
+    //Nearest (exact), Bilinear, or Bilinear (3D Only); numeric 0/1/2 is accepted as well.
+    u32 mode = 0;
+    if(value == "Bilinear" || value == "bilinear" || value == "1") mode = 1;
+    else if(value == "Bilinear (3D Only)" || value == "bilinear3d" || value == "2") mode = 2;
+    setTextureFiltering(mode, gpu.anisotropyCap);
+    return true;
+  }
+  if(name == "Anisotropic Filtering") {
+    //Off/1x, 2x, 4x, 8x, 16x; numeric strings accepted too.
+    u32 aniso = 1;
+    if(value == "2x" || value == "2") aniso = 2;
+    else if(value == "4x" || value == "4") aniso = 4;
+    else if(value == "8x" || value == "8") aniso = 8;
+    else if(value == "16x" || value == "16") aniso = 16;
+    setTextureFiltering(gpu.textureFilterMode, aniso);
     return true;
   }
   if(name == "Renderer Check") system.rendererCheckFail = value == "Fail" || value == "fail";

@@ -55,6 +55,90 @@ object Ps1InternalResolution {
         }
 }
 
+/**
+ * The PlayStation Vulkan renderer's optional display-space texture filtering. Nearest (Exact) is
+ * the default and byte-exact canonical path; Bilinear and Bilinear (3D Only) smooth textured
+ * primitives at display time while canonical 1x VRAM and save states stay exact. Persisted as a
+ * string and handed to the PS1 core; the provider may override at load with
+ * debug.phobos.ps1.texture_filter.
+ */
+object Ps1TextureFilter {
+    const val NEAREST = "Nearest"
+    const val BILINEAR = "Bilinear"
+    const val BILINEAR_3D = "Bilinear (3D Only)"
+
+    val choices = listOf(NEAREST, BILINEAR, BILINEAR_3D)
+
+    fun normalize(filter: String?): String = when (filter) {
+        BILINEAR, "bilinear", "1" -> BILINEAR
+        BILINEAR_3D, "bilinear3d", "2" -> BILINEAR_3D
+        else -> NEAREST
+    }
+
+    fun coreValue(filter: String): Int = when (normalize(filter)) {
+        BILINEAR -> 1
+        BILINEAR_3D -> 2
+        else -> 0
+    }
+
+    fun label(filter: String): String = when (normalize(filter)) {
+        BILINEAR -> BILINEAR
+        BILINEAR_3D -> BILINEAR_3D
+        else -> "Nearest (Exact)"
+    }
+
+    fun description(renderer: String, live: Boolean = false): String =
+        if (Ps1Renderer.normalize(renderer) == Ps1Renderer.VULKAN) {
+            "Smooths PS1 textures with CLUT-aware bilinear filtering in Vulkan; Bilinear (3D Only) leaves " +
+                "sprites and rectangles pixel-exact. Canonical 1x VRAM and save states stay exact." +
+                (if (live) " Applies live;" else " Applies when a game starts.") +
+                " Nearest (Exact) is the default."
+        } else {
+            "Vulkan renderer only. Software and Run-Ahead always render exact Nearest at 1x."
+        }
+}
+
+/**
+ * The PlayStation Vulkan renderer's anisotropic filtering cap for Bilinear texture filtering:
+ * Off (default) or 2x/4x/8x/16x. Enabled only when Renderer is Vulkan and Texture Filtering is
+ * not Nearest; the persisted choice survives toggling back to Nearest (effective() reports Off
+ * while Nearest is active).
+ */
+object Ps1Anisotropy {
+    const val OFF = 0
+
+    val choices = listOf(0, 2, 4, 8, 16)
+
+    fun normalize(aniso: Int): Int = when (aniso) {
+        2, 4, 8, 16 -> aniso
+        else -> OFF
+    }
+
+    fun label(aniso: Int): String = when (normalize(aniso)) {
+        OFF -> "Off"
+        else -> "${normalize(aniso)}x"
+    }
+
+    fun enabled(renderer: String, filter: String): Boolean =
+        Ps1Renderer.normalize(renderer) == Ps1Renderer.VULKAN &&
+            Ps1TextureFilter.normalize(filter) != Ps1TextureFilter.NEAREST
+
+    /** The core's effective cap: Off while Texture Filtering is Nearest, else the normalized choice. */
+    fun effective(filter: String, aniso: Int): Int =
+        if (Ps1TextureFilter.normalize(filter) == Ps1TextureFilter.NEAREST) OFF else normalize(aniso)
+
+    fun description(renderer: String, filter: String, live: Boolean = false): String = when {
+        Ps1Renderer.normalize(renderer) != Ps1Renderer.VULKAN ->
+            "Vulkan renderer only. Software and Run-Ahead always render exact Nearest at 1x."
+        Ps1TextureFilter.normalize(filter) == Ps1TextureFilter.NEAREST ->
+            "Choose Bilinear or Bilinear (3D Only) to enable anisotropic filtering."
+        else ->
+            "Sharpens oblique and distant textures by sampling along the view angle; higher caps keep more " +
+                "detail at the same GPU cost per tap. Canonical 1x VRAM and save states stay exact." +
+                (if (live) " Applies live." else " Applies when a game starts.")
+    }
+}
+
 /** How a loaded PlayStation surface is presented: by the CPU (Software or Run-Ahead) or by Vulkan's swapchain. */
 enum class Ps1Presentation { NONE, CPU, VULKAN }
 
