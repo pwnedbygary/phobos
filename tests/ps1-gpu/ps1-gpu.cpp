@@ -7430,7 +7430,58 @@ int main(int argc, char** argv) {
   testScanoutWrapAndExpand();
   testGpuStatsPeriodic();
 
+  //7. Vulkan textured timing calibration: clipped area + depth-scaled cache miss estimate (not bbox * 2)
+  //   and textureBlendPixels restricted to textured semi-transparent rectangles only (matching Software).
+  auto testVulkanTexturedTimingCalibration = [&]() -> void {
+    resetGpu();
+    setVramPattern();
+    uploadTextureFixture();
+    setDrawArea(0, 0, 1023, 511);
+    setDrawOffset(0, 0);
+    setMaskBits(false, false);
+    setDrawMode(0, 0, false);
+    pumpIdle();
+
+    //Semi-transparent 4bpp textured quad (0x2e): must accumulate realistic textureCycles (well below
+    //raw bbox*2 = 200*100*2 = 40,000) and ZERO textureBlendPixels (Software only counts rectangles).
+    const u32 cyclesBefore = gpu.renderer.textureCycles;
+    const u32 blendBefore = gpu.renderer.textureBlendPixels;
+    gpu.writeGP0(0x2e000000u | colorWord(0x80, 0x80, 0x80));
+    gpu.writeGP0(xyWord(20, 20));
+    gpu.writeGP0(texWord(0, 0, 0, 400));
+    gpu.writeGP0(xyWord(220, 20));
+    gpu.writeGP0(texWord(63, 0, 0, 0) | (0u << 16));  //tpage 0, 4bpp
+    gpu.writeGP0(xyWord(20, 120));
+    gpu.writeGP0(texWord(0, 63, 0, 0));
+    gpu.writeGP0(xyWord(220, 120));
+    gpu.writeGP0(texWord(63, 63, 0, 0));
+    gpu.finishPendingRender();
+    const u32 quadCycles = gpu.renderer.textureCycles - cyclesBefore;
+    const u32 quadBlend = gpu.renderer.textureBlendPixels - blendBefore;
+    CHECK(quadCycles > 0 && quadCycles < 20000,
+      "vulkan 4bpp textured quad textureCycles calibrated (got %u, must be 1..19999)", quadCycles);
+    CHECK(quadBlend == 0, "vulkan textured polygon must not increment textureBlendPixels (got %u)", quadBlend);
+    pumpIdle();
+
+    //Semi-transparent textured rectangle (0x66): DOES increment textureBlendPixels.
+    const u32 rectCyclesBefore = gpu.renderer.textureCycles;
+    const u32 rectBlendBefore = gpu.renderer.textureBlendPixels;
+    gpu.writeGP0(0x66000000u | colorWord(0x80, 0x80, 0x80));
+    gpu.writeGP0(xyWord(30, 30));
+    gpu.writeGP0(texWord(0, 0, 0, 400));
+    gpu.writeGP0(u32(32) | (u32(16) << 16));
+    gpu.finishPendingRender();
+    const u32 rectCycles = gpu.renderer.textureCycles - rectCyclesBefore;
+    const u32 rectBlend = gpu.renderer.textureBlendPixels - rectBlendBefore;
+    CHECK(rectCycles > 0 && rectCycles < 1000,
+      "vulkan 4bpp textured rect textureCycles calibrated (got %u)", rectCycles);
+    CHECK(rectBlend > 0 && rectBlend <= 512,
+      "vulkan semi-transparent textured rect increments textureBlendPixels (got %u)", rectBlend);
+    pumpIdle();
+  };
+
   if(useVulkan && !benchOnly) {
+    testVulkanTexturedTimingCalibration();
     testVulkanFeatureParity();
     testVulkanHardwareParitySuite();
     testVulkanCopySourceWraparound();

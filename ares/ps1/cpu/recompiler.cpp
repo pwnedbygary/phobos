@@ -930,6 +930,7 @@ auto CPU::Recompiler::emit(u32 address, u8*& body, u64& codeLines, u8& hasGteSlo
     if(!self.fastBooted && (dynamicTarget || staticTarget == 0x8003'0000)) fastBootCheck = true;
   }
   bool isStaticSelfLoop = (blockBranch >= 0 && !dynamicTarget && staticTarget == address);
+  bool isStaticSelfBranch = (blockBranch >= 0 && !dynamicTarget && staticTarget == instrs[blockBranch].address);
 
   std::vector<IcacheTuple> bodyIcacheTuples;
   std::vector<IcacheTuple> timingEntryTuples;
@@ -1475,8 +1476,11 @@ auto CPU::Recompiler::emit(u32 address, u8*& body, u64& codeLines, u8& hasGteSlo
     }
 
     //Self-branch idle detection (delay word == 0 on a taken self-branch with IE enabled).
-    if(delayWord == 0 && (isStaticSelfLoop || dynamicTarget)) {
-      if(dynamicTarget) {
+    //Must match delay-slots.cpp (`delay.branch[0].address == ipu.pc && ipu.pb == ipu.pc + 4`):
+    //only a branch targeting itself (`branchAddress`) enters idle(), never a multi-instruction
+    //loop jumping back to the block head (`address != branchAddress`).
+    if(delayWord == 0 && (isStaticSelfBranch || dynamicTarget)) {
+      if(dynamicTarget || fastBootCheck) {
         auto noIdle = cmp32_jump(reg(1), imm(0), flag_eq);
         auto notSelf = cmp32_jump(reg(0), imm(branchAddress), flag_ne);
         mov32_u8(reg(2), field(&self.scc.status.frame[0].interruptEnable));

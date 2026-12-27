@@ -906,13 +906,17 @@ namespace ares {
           else if (nodeName == "View")   b = VirtualGamepad::Start;
           else if (nodeName == "Escape") b = VirtualGamepad::Select;
       } else if (systemName == "PlayStation") {
-          // DualShock uses L1, R1, L2, R2, L3, R3 explicitly
+          // DualShock uses L1, R1, L2, R2, L3, R3 explicitly.
+          // Clear the generic Genesis "Mode" -> Select fallback: on DualShock, "Mode" is the
+          // physical red Analog LED button, so binding it to Select would flip analog mode and
+          // wipe rumbleConfig every time Select is pressed (e.g. MGS Codec).
           if      (nodeName == "L1") b = VirtualGamepad::L1;
           else if (nodeName == "R1") b = VirtualGamepad::R1;
           else if (nodeName == "L2") b = VirtualGamepad::L2;
           else if (nodeName == "R2") b = VirtualGamepad::R2;
           else if (nodeName == "L3") b = VirtualGamepad::L3;
           else if (nodeName == "R3") b = VirtualGamepad::R3;
+          else if (nodeName == "Mode") b = 0;
       } else if (systemName.beginsWith("Neo Geo") && !systemName.beginsWith("Neo Geo Pocket")) {
           // Neo Geo / Neo Geo CD 4-button default (Xbox-layout reference):
           // X=A, Y=B, A=C, B=D — and the shoulders/stick-click carry the
@@ -3259,11 +3263,16 @@ namespace ares {
       u32 targetH = rotate ? width : (scale2x ? height * 2 : height * multiple);
 
       // Ask for a display rate that fits the game (e.g. 60 Hz rather than 120 for a 60 Hz
-      // game). On a 120 Hz panel a frame that finishes a little early or late in its period
-      // stays up for one refresh or three; at 60 Hz each frame gets one whole refresh.
+      // game). On PlayStation, Kotlin's DisplayRefresh owns the Surface.setFrameRate vote because
+      // it inspects display.supportedModes (on 120 Hz integer-multiple panels it clears the 60 Hz
+      // vote so Qualcomm's Penguin pacer doesn't stall vkQueuePresentKHR; on 60 Hz / PAL panels
+      // it still votes the exact content rate).
       static double hintedFrameRate = 0.0;
       double contentRate = refreshRateAtomic.load();
-      if (windowChanged || std::abs(contentRate - hintedFrameRate) > 0.5) {
+      bool ps1Session = root && root->name() == "PlayStation";
+      if (ps1Session) {
+          hintedFrameRate = 0.0;
+      } else if (windowChanged || std::abs(contentRate - hintedFrameRate) > 0.5) {
           phobos::host::hintFrameRate(contentRate);
           hintedFrameRate = contentRate;
       }

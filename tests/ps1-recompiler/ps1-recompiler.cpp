@@ -2344,12 +2344,70 @@ auto groupFastPath() -> void {
         failures++;
       }
     };
-    //Static self-branch: excluded from fastEligible, must match interpreter exactly.
+    //Static self-branch at end of multi-instruction block: hits idleExitLabel and matches interpreter.
     idleCase("idle() static self-branch", {
       ADDIU(1, 0, 1),
       BGEZ(1, branchOffset(1, 1)),
       NOP(),
-    }, 8, false, 0);
+    }, 8, false, 1);
+    //Multi-instruction counted loop with NOP delay slot and IE=1: MUST NOT trigger self-branch idle().
+    //Regression for isStaticSelfLoop vs isStaticSelfBranch: previously any loop jumping back to the
+    //block head (address != branchAddress) with a NOP delay slot entered idle() and burned 4,096
+    //cycles on every iteration (~4,000x/s in MGS, halving internal framerate from 30 to 16 FPS).
+    {
+      checks++;
+      u64 interpClock = 0, recompClock = 0;
+      u64 loopIdleExits = 0, loopChainHits = 0;
+      u32 interpR1 = 0, recompR1 = 0, interpR2 = 0, recompR2 = 0;
+      auto runLoop = [&](bool recomp) -> void {
+        powerComponents();
+        cpu.ram.fill(0);
+        //r1 = 64; r2 = 0; loop: r1 -= 1; r2 += 3; bne r1, zero, loop; nop; r2 += 7; break (KSEG2)
+        const std::vector<u32> words = {
+          ADDIU(1, 0, 64),
+          ADDIU(2, 0, 0),
+          //loop (word index 2):
+          ADDIU(1, 1, -1),
+          ADDIU(2, 2, 3),
+          BNE(1, 0, branchOffset(4, 2)),
+          NOP(),
+          ADDIU(2, 2, 7),
+          LUI(31, 0xc000),
+          JR(31),
+          NOP(),
+        };
+        for(u32 n = 0; n < words.size(); n++) cpu.ram.write<Word>(ProgramBase + n * 4, words[n]);
+        cpu.ipu.pc = ProgramBase;
+        cpu.ipu.pd = ProgramBase + 4;
+        cpu.scc.status.frame[0].interruptEnable = 1;
+        cpu.recompiler.enabled = recomp;
+        cpu.recompiler.resetStats();
+        cpu.recompiler.reset();
+        for(u32 n = 0; n < 4 && cpu.ipu.pc < 0xc000'0000u; n++) cpu.main();
+        u64 totalClocks = cpu.clock() / cpu.scalar() + cpu.accruedCycles;
+        if(recomp) {
+          recompClock = totalClocks;
+          loopIdleExits = cpu.recompiler.idleExits;
+          loopChainHits = cpu.recompiler.chainHits;
+          recompR1 = cpu.ipu.r[1];
+          recompR2 = cpu.ipu.r[2];
+        } else {
+          interpClock = totalClocks;
+          interpR1 = cpu.ipu.r[1];
+          interpR2 = cpu.ipu.r[2];
+        }
+      };
+      runLoop(false);
+      runLoop(true);
+      if(loopIdleExits != 0 || loopChainHits == 0 || interpR1 != 0 || recompR1 != 0
+      || interpR2 != 64 * 3 + 7 || recompR2 != interpR2 || recompClock > interpClock * 2 + 64) {
+        printf("%s: multi-instruction NOP-delay loop failed (idleExits=%llu chainHits=%llu r1=%u/%u r2=%u/%u clocks=%llu/%llu)\n",
+          group, (unsigned long long)loopIdleExits, (unsigned long long)loopChainHits,
+          interpR1, recompR1, interpR2, recompR2,
+          (unsigned long long)interpClock, (unsigned long long)recompClock);
+        failures++;
+      }
+    }
     //Dynamic JR self-branch with fastBooted = 1: hits fast body and idleExitLabel.
     idleCase("idle() dynamic JR self-branch (fast path)", {
       LUI(2, 0x8000),

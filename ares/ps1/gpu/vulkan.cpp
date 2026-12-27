@@ -459,6 +459,8 @@ struct GPUVulkan {
   PresentFrame presentFrames[PresentFrames];
   u32 presentFrameIndex = 0;
   u32 latestPresentFrame = 0;
+  u32 timingClutTag4 = ~0u;
+  u32 timingClutTag8 = ~0u;
   std::vector<VkSemaphore> retiredAcquireSemaphores;
   std::atomic<bool> pendingSwapRebuild{false};
 
@@ -3227,7 +3229,11 @@ auto GPUVulkan::tryExecute(GPU::Render& render) -> bool {
     //Software texture/CLUT cache invalidation is irrelevant to the hardware renderer; keep the CPU cache
     //arrays invalid for software-state compatibility without any per-pixel simulation work.
     if(command == 0x102) gpu.invalidateTextureCache();
-    else gpu.invalidateCache();
+    else {
+      gpu.invalidateCache();
+      timingClutTag4 = ~0u;
+      timingClutTag8 = ~0u;
+    }
     cpuCachesAuthoritative = false;
     return true;
   }
@@ -3270,13 +3276,65 @@ auto GPUVulkan::tryExecute(GPU::Render& render) -> bool {
     if(command >= 0x20 && command <= 0x3f) textured = (command & 4u) != 0;
     else if(command >= 0x60 && command <= 0x7f) textured = (command & 4u) != 0;
     if(textured) {
-      const auto& d = active.draws[drawsBefore];
-      u32 w = d.bbox[2] > d.bbox[0] ? (u32)(d.bbox[2] - d.bbox[0]) : 1u;
-      u32 h = d.bbox[3] > d.bbox[1] ? (u32)(d.bbox[3] - d.bbox[1]) : 1u;
-      u64 pixels = (u64)std::max(1u, w) * std::max(1u, h);
-      u64 estimate = std::min<u64>(pixels * 2ull, 0x3fffffffull);
-      gpu.renderer.textureCycles += (u32)estimate;
-      if(command & 2u) {
+      //Estimate real PS1 texture-cache miss + CLUT-load cycles from clipped primitive pixel area
+      //rather than raw bounding-box * 2 (which inflated io.pcounter 4-10x above Software and
+      //caused GPU-bound games to drop extra internal frames under Vulkan).
+      u64 pixels = 0;
+      if(command >= 0x60 && command <= 0x7f) {
+        s32 x0 = i11(render.v0.x + render.drawingAreaOffsetX);
+        s32 y0 = i11(render.v0.y + render.drawingAreaOffsetY);
+        s32 x1 = x0 + render.size.w;
+        s32 y1 = y0 + render.size.h;
+        u32 cw = max(0, min(x1, (s32)render.drawingAreaOriginX2 + 1) - max(x0, (s32)render.drawingAreaOriginX1));
+        u32 ch = max(0, min(y1, (s32)render.drawingAreaOriginY2 + 1) - max(y0, (s32)render.drawingAreaOriginY1));
+        pixels = (u64)cw * ch;
+      } else {
+        s32 first = render.drawableArea(render.v0, render.v1, render.v2);
+        s32 second = (command & 8u) ? render.drawableArea(render.v1, render.v2, render.v3) : 0;
+        if(first || second) {
+          pixels = ((u64)std::abs(first) >> 1) + ((u64)std::abs(second) >> 1);
+          s32 ox = render.drawingAreaOffsetX, oy = render.drawingAreaOffsetY;
+          GPU::Point origin = first ? (GPU::Point)render.v0 : (GPU::Point)render.v1;
+          s32 x0 = origin.x + ox, x1 = x0, y0 = origin.y + oy, y1 = y0;
+          auto extend = [&](const GPU::Vertex& v) {
+            x0 = min(x0, v.x + ox); x1 = max(x1, v.x + ox);
+            y0 = min(y0, v.y + oy); y1 = max(y1, v.y + oy);
+          };
+          extend(render.v1); extend(render.v2);
+          if(second) extend(render.v3);
+          s64 full = (s64)(x1 - x0 + 1) * (y1 - y0 + 1);
+          s32 cx0 = max(x0, (s32)render.drawingAreaOriginX1), cx1 = min(x1, (s32)render.drawingAreaOriginX2);
+          s32 cy0 = max(y0, (s32)render.drawingAreaOriginY1), cy1 = min(y1, (s32)render.drawingAreaOriginY2);
+          s64 clipped = (s64)max(0, cx1 - cx0 + 1) * max(0, cy1 - cy0 + 1);
+          if(!clipped) pixels = 0;
+          else if(full > 0) pixels = (u64)((s64)pixels * clipped / full);
+        }
+      }
+      if(render.interlacedRendering) pixels /= 2;
+      u64 estimate = 0;
+      if(pixels > 0) {
+        //8-byte PS1 texture cache line holds 16 texels (4bpp), 8 (8bpp), or 4 (15bpp), costing
+        //13 GPU clocks per miss; ~1.5x line reuse yields realistic Software-parity miss rates.
+        u64 divisor = render.textureDepth == 0 ? 24ull : (render.textureDepth == 1 ? 12ull : 6ull);
+        estimate = std::max<u64>(13ull, (pixels * 13ull + divisor - 1ull) / divisor);
+        if(render.textureDepth < 2) {
+          u32 tag = (render.texturePaletteY << 6 | render.texturePaletteX >> 4) & 0x7fff;
+          if(render.textureDepth == 0 && timingClutTag4 != tag) {
+            timingClutTag4 = tag;
+            estimate += (u64)(16.0 * CpuToGpuClocks);
+          } else if(render.textureDepth == 1 && timingClutTag8 != tag) {
+            timingClutTag8 = tag;
+            timingClutTag4 = tag;
+            estimate += (u64)(256.0 * CpuToGpuClocks);
+          } else if(render.textureDepth == 1 && timingClutTag4 != tag) {
+            timingClutTag4 = tag;
+            estimate += (u64)(16.0 * CpuToGpuClocks);
+          }
+        }
+      }
+      gpu.renderer.textureCycles += (u32)std::min<u64>(estimate, 0x3fffffffull);
+      //Software only counts textureBlendPixels on textured semi-transparent rectangles (0x60..0x7f).
+      if(command >= 0x60 && command <= 0x7f && (command & 2u) && pixels > 0) {
         u64 blendEstimate = std::min<u64>(pixels / 2ull + 1ull, 0x3fffffffull);
         gpu.renderer.textureBlendPixels += (u32)blendEstimate;
       }
@@ -4271,6 +4329,8 @@ auto GPUVulkan::resetFromCpu() -> void {
   }
   active = {};
   activeSlot = ~0u;
+  timingClutTag4 = ~0u;
+  timingClutTag8 = ~0u;
   allCpuDirty = true;
   forceFullUpload = true;
   cpuDirtyRows.fill(0);
@@ -6208,6 +6268,8 @@ auto GPU::vulkanAfterRestore() -> void {
   if(vulkan->device && !vulkan->lost.load() && !vulkan->failed) vulkan->vk.vkQueueWaitIdle(vulkan->queue);
   for(auto& slot : vulkan->slots) slot.busy = false;
   vulkan->active = {};
+  vulkan->timingClutTag4 = clutCacheTag4;
+  vulkan->timingClutTag8 = clutCacheTag8;
   vulkan->allCpuDirty = true;
   vulkan->forceFullUpload = true;
   vulkan->cpuDirtyRows.fill(0);

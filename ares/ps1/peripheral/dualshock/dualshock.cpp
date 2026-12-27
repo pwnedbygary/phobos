@@ -125,8 +125,6 @@ auto DualShock::reset() -> void {
   state = State::Idle;
   _active = false;
   outputData.clear();
-  analogMode = 1;
-  configMode = 0;
   inputData.clear();
   command = commandStep = 0;
 }
@@ -168,22 +166,6 @@ auto DualShock::toggleAnalogMode() -> bool {
   return true;
 }
 
-// Serve the next queued response byte without requiring a host byte first.
-// Ape Escape sends only `01 42` per poll and reads the full 8-byte response
-// from SIO RX via Peripheral::receive(); popping here hands the queued bytes
-// straight to the game (the bus() select-path never drains them).
-auto DualShock::popResponse() -> s32 {
-  if(outputData.empty()) return -1;
-  u8 out = outputData.front();
-  outputData.erase(outputData.begin());
-  commandStep++;
-  if(outputData.empty()) {
-    commandStep = 0;
-    state = State::Idle;
-  }
-  return out;
-}
-
 auto DualShock::active() -> bool {
   return _active || state != State::Idle;
 }
@@ -222,12 +204,8 @@ auto DualShock::bus(u8 data) -> u8 {
 
   //set led state / analog mode
   if(command == 0x44 && commandStep == 1) {
-    if(input <= 1) {
-      analogMode = input;
-      for(auto n : range(6)) rumbleConfig[n] = 0xff;
-    } else if(outputData.size() > 2) {
-      outputData[2] = 0xff;
-    }
+    if(input <= 1) analogMode = input;
+    else if(outputData.size() > 2) outputData[2] = 0xff;
   }
   if(command == 0x44 && commandStep == 2) modeLocked = (input & 3) == 3;
 
@@ -239,7 +217,7 @@ auto DualShock::bus(u8 data) -> u8 {
   }
 
   //variable response B
-  if(command == 0x4c && commandStep == 0) {
+  if(command == 0x4c && commandStep == 1) {
     u8 value = 0x00;
     if(input == 0x00) value = 0x04;
     if(input == 0x01) value = 0x07;
@@ -256,11 +234,7 @@ auto DualShock::bus(u8 data) -> u8 {
   }
 
   //if there is data in the output queue, return that
-  // Ape Escape sends `01 42` and does NOT clock out the response bytes (it
-  // reads them from SIO RX instead). The next `01` select must NOT pop a stale
-  // response byte (that shifts every poll by one); it starts a fresh transfer
-  // below (Idle clears the leftover queue).
-  if(outputData.size() > 0 && input != 0x01) {
+  if(outputData.size() > 0) {
     output = outputData.front();
     outputData.erase(outputData.begin());
     commandStep++;

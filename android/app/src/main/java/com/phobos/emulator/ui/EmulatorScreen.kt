@@ -333,13 +333,14 @@ fun EmulatorScreen(viewModel: MainViewModel, systemName: String, romName: String
     // preferredDisplayModeId is what switches the mode there. Read the live native
     // hint (not polled perfStats), which unload resets and the core updates ASAP.
     val activity = view.context as? Activity
-    var contentHz by remember { mutableStateOf(60.0) }
+    var surfaceFrameRateHz by remember(systemName) {
+        mutableStateOf(if (systemName == "PlayStation") 0.0 else 60.0)
+    }
     LaunchedEffect(isLoaded) {
         if (!isLoaded || activity == null || viewModel.emulatorScreenReplaced(screen)) return@LaunchedEffect
         while (true) {
             val hz = PhobosCore.getRefreshRateHint()
             if (hz > 1.0) {
-                contentHz = hz
                 // PS1 defaults to the high-refresh integer-multiple path (120 Hz for 60 Hz);
                 // debug.phobos.display.prefer_high_refresh=0|1 overrides for A/B benchmarks.
                 val override = PhobosCore.getDisplayPreferHighRefreshOverride()
@@ -348,7 +349,8 @@ fun EmulatorScreen(viewModel: MainViewModel, systemName: String, romName: String
                     1 -> true
                     else -> systemName == "PlayStation"
                 }
-                DisplayRefresh.preferContentRate(activity, hz, preferHighRefresh)
+                val selected = DisplayRefresh.preferContentRate(activity, hz, preferHighRefresh)
+                surfaceFrameRateHz = DisplayRefresh.surfaceFrameRate(selected, hz, preferHighRefresh)
             }
             delay(200)
         }
@@ -511,7 +513,7 @@ fun EmulatorScreen(viewModel: MainViewModel, systemName: String, romName: String
             settings = settings,
             geometry = videoGeometry,
             systemName = systemName,
-            contentHz = contentHz,
+            surfaceFrameRateHz = surfaceFrameRateHz,
             surfaceEpoch = surfaceEpoch,
             alignTop = settings.showTouchControls,
             bottomReserve = if (isLoaded && showKeyboard && hasKeyboard) keyboardHeight else 0.dp,
@@ -676,7 +678,7 @@ private fun GamePicture(
     settings: EmulatorSettings,
     geometry: VideoGeometry?,
     systemName: String,
-    contentHz: Double,
+    surfaceFrameRateHz: Double,
     surfaceEpoch: Int,
     alignTop: Boolean,
     bottomReserve: Dp,
@@ -684,7 +686,7 @@ private fun GamePicture(
     onTap: () -> Unit,
 ) {
     val currentOnTap by rememberUpdatedState(onTap)
-    val currentContentHz by rememberUpdatedState(contentHz)
+    val currentSurfaceFrameRateHz by rememberUpdatedState(surfaceFrameRateHz)
     val currentSurfaceEpoch by rememberUpdatedState(surfaceEpoch)
     val density = LocalDensity.current
     // In full screen the status bar is hidden, so keep the picture clear of the camera cutout.
@@ -734,11 +736,11 @@ private fun GamePicture(
                         }
                         holder.addCallback(object : SurfaceHolder.Callback {
                             override fun surfaceCreated(h: SurfaceHolder) {
-                                DisplayRefresh.setSurfaceFrameRate(h.surface, currentContentHz)
+                                DisplayRefresh.applySurfaceFrameRate(h.surface, currentSurfaceFrameRateHz)
                                 PhobosCore.attachSurface(h.surface, creationEpoch)
                             }
                             override fun surfaceChanged(h: SurfaceHolder, f: Int, w: Int, h2: Int) {
-                                DisplayRefresh.setSurfaceFrameRate(h.surface, currentContentHz)
+                                DisplayRefresh.applySurfaceFrameRate(h.surface, currentSurfaceFrameRateHz)
                                 PhobosCore.refreshSurface(h.surface, creationEpoch)
                             }
                             override fun surfaceDestroyed(h: SurfaceHolder) {
@@ -754,7 +756,7 @@ private fun GamePicture(
                     }
                 },
                 update = { view ->
-                    view.holder.surface?.takeIf { it.isValid }?.let { DisplayRefresh.setSurfaceFrameRate(it, contentHz) }
+                    view.holder.surface?.takeIf { it.isValid }?.let { DisplayRefresh.applySurfaceFrameRate(it, surfaceFrameRateHz) }
                 },
                 modifier = Modifier
                     .align(if (atTop) Alignment.TopCenter else Alignment.Center)

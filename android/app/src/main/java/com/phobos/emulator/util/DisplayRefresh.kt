@@ -60,22 +60,38 @@ object DisplayRefresh {
         return best
     }
 
-    fun preferContentRate(activity: Activity, contentHz: Double, preferHighRefresh: Boolean = false) {
-        if (contentHz < 20.0 || contentHz > 240.0) return
+    /**
+     * Frame rate to vote on [Surface.setFrameRate] for a chosen [selected] display mode.
+     * When [preferHighRefresh] picks a clean integer multiple (e.g. 120 Hz for 60 Hz PS1), voting
+     * 60 Hz on the surface triggers Qualcomm's Penguin frame-pacer (`penguinQueueBuffer`) to stall
+     * `vkQueuePresentKHR` by ~10-15 ms/frame and adds SurfaceFlinger judder. Returning 0.0 clears
+     * the surface override while `preferredDisplayModeId` holds the panel cleanly at 120 Hz.
+     * On 60 Hz panels, PAL 50 Hz, or when [preferHighRefresh] is off, returns [contentHz].
+     */
+    fun surfaceFrameRate(selected: Mode?, contentHz: Double, preferHighRefresh: Boolean): Double {
+        if (contentHz <= 0.0) return 0.0
+        if (preferHighRefresh && selected != null && selected.refreshRate > contentHz * 1.5) return 0.0
+        return contentHz
+    }
+
+    fun preferContentRate(activity: Activity, contentHz: Double, preferHighRefresh: Boolean = false): Mode? {
+        if (contentHz < 20.0 || contentHz > 240.0) return null
         @Suppress("DEPRECATION")
         val display = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             activity.display
         } else {
             activity.windowManager.defaultDisplay
-        } ?: return
+        } ?: return null
         val modes = display.supportedModes.map { Mode(it.modeId, it.refreshRate.toDouble()) }
-        val best = selectMode(modes, contentHz, preferHighRefresh) ?: return
+        val best = selectMode(modes, contentHz, preferHighRefresh) ?: return null
         val attrs = activity.window.attributes
-        if (attrs.preferredDisplayModeId == best.modeId) return
-        attrs.preferredDisplayModeId = best.modeId
-        activity.window.attributes = attrs
-        Log.i(TAG, "preferredDisplayModeId=${best.modeId} (${best.refreshRate} Hz) for content $contentHz Hz" +
-            if (preferHighRefresh) " (high-refresh integer multiple preferred)" else "")
+        if (attrs.preferredDisplayModeId != best.modeId) {
+            attrs.preferredDisplayModeId = best.modeId
+            activity.window.attributes = attrs
+            Log.i(TAG, "preferredDisplayModeId=${best.modeId} (${best.refreshRate} Hz) for content $contentHz Hz" +
+                if (preferHighRefresh) " (high-refresh integer multiple preferred)" else "")
+        }
+        return best
     }
 
     fun clearPreferredDisplayMode(activity: Activity) {
@@ -84,6 +100,11 @@ object DisplayRefresh {
         attrs.preferredDisplayModeId = 0
         activity.window.attributes = attrs
         Log.i(TAG, "preferredDisplayModeId cleared")
+    }
+
+    /** Applies [rateHz] to [surface], or clears any prior frame-rate vote when [rateHz] <= 0. */
+    fun applySurfaceFrameRate(surface: Surface, rateHz: Double) {
+        if (rateHz > 0.0) setSurfaceFrameRate(surface, rateHz) else clearSurfaceFrameRate(surface)
     }
 
     /** Matches Mupen's SurfaceView vote: DEFAULT compatibility, seamless-or-always. */

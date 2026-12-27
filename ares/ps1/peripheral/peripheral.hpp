@@ -12,9 +12,6 @@ struct PeripheralDevice {
   // Optional runtime feature toggle (e.g. DualShock analog mode). Returns true
   // if the device supports toggling and the state changed.
   virtual auto toggleAnalogMode() -> bool { return false; }
-  // Serve a queued response byte without requiring a host byte first (some
-  // games read the full pad response from SIO RX). Returns -1 if none queued.
-  virtual auto popResponse() -> s32 { return -1; }
   virtual auto serialize(serializer&) -> void {}
   virtual auto selectChanged(bool) -> void {}
   virtual auto step(u32) -> void {}
