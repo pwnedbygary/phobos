@@ -259,11 +259,7 @@ fun EmulationMenu(
                                     )
                                     SettingsDropdownItem(
                                         title = "Internal Resolution",
-                                        description = if (ps1Renderer == Ps1Renderer.VULKAN) {
-                                            "How many times over Vulkan draws each PS1 pixel. 1x (Native) is exact; higher is sharper. Applies live; canonical 1x VRAM and save states stay exact."
-                                        } else {
-                                            "Vulkan renderer only. Software always renders at 1x (Native)."
-                                        },
+                                        description = Ps1InternalResolution.description(ps1Renderer, live = true),
                                         current = Ps1InternalResolution.clamp(settings.ps1InternalResolution),
                                         options = Ps1InternalResolution.choices,
                                         label = Ps1InternalResolution::label,

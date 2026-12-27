@@ -199,6 +199,10 @@ object PhobosCore {
     external fun getBlacklistedPipelineCount(): Int
     external fun getNewLogs(): List<LogEntry>
     external fun setInput(lx: Float, ly: Float, rx: Float, ry: Float, buttons: Int)
+    /** Opt-in input-latency probe: attach Android's eventTime (uptime ms) to the state pushed to the core. */
+    external fun setInputWithEventTime(lx: Float, ly: Float, rx: Float, ry: Float, buttons: Int, eventTimeMs: Long)
+    /** Whether debug.phobos.ps1.input_latency_log is enabled for the loaded game. */
+    external fun ps1InputLatencyEnabled(): Boolean
     external fun setKeyboardKey(label: String, pressed: Boolean)
     /** Lets go of every key the on-screen keyboards and touch controls hold in the core, and a ZX gamepad scheme's. */
     external fun clearOnScreenKeys()

@@ -46,6 +46,7 @@ import com.phobos.emulator.input.AndroidUnbufferedDispatch
 import com.phobos.emulator.input.FallbackKeys
 import com.phobos.emulator.input.GameInputState
 import com.phobos.emulator.input.HotkeyAction
+import com.phobos.emulator.input.InputLatencyLog
 import com.phobos.emulator.input.InputLog
 import com.phobos.emulator.input.KeyHandler
 import com.phobos.emulator.input.ScreensaverKeys
@@ -236,6 +237,9 @@ class MainActivity : ComponentActivity() {
         window.callback = object : android.view.Window.Callback by originalCallback {
             override fun dispatchKeyEvent(event: KeyEvent): Boolean {
                 InputLog.key("window", event)
+                // Opt-in PS1 input-latency probe: only while it is on, carry Android's eventTime (read no clock or
+                // system property per event when off; WindowKeys/GameInputState then take the un-timed path).
+                val latencyEventTime = if (InputLatencyLog.enabled) event.eventTime else 0L
                 // Two keys Android makes up aren't a controller's. A fallback (the Back an unhandled B gives, say,
                 // marked or not: FallbackKeys) follows a key the capture and the hotkeys have had already, and goes to
                 // neither; the navigation bar's or gesture's Back cancels a capture and goes to no hotkey. With no
@@ -254,7 +258,7 @@ class MainActivity : ComponentActivity() {
                 val down = event.action == KeyEvent.ACTION_DOWN
                 val repeatOrRelease = event.action == KeyEvent.ACTION_UP || (down && event.repeatCount > 0)
                 if (repeatOrRelease && !fallback && !systemBack && windowKeys.holds(event.keyCode)) {
-                    windowKeys.onKey(event.keyCode, down, event.repeatCount)
+                    windowKeys.onKey(event.keyCode, down, event.repeatCount, latencyEventTime)
                     val replay = windowKeys.takeReplay() == event.keyCode && !event.isCanceled
                     if (replay && !viewModel.screensaverActive.value) {
                         InputLog.note { "window gives back ${event.keyCode}" }
@@ -288,7 +292,8 @@ class MainActivity : ComponentActivity() {
                 // navigation bar's Back): a key they took and hold isn't pressed alone.
                 if ((fallback || systemBack) && down && event.repeatCount == 0) windowKeys.pressedBeside()
                 if (event.action != KeyEvent.ACTION_MULTIPLE && !fallback && !systemBack &&
-                    windowKeys.onKey(event.keyCode, event.action == KeyEvent.ACTION_DOWN, event.repeatCount)
+                    windowKeys.onKey(event.keyCode, event.action == KeyEvent.ACTION_DOWN, event.repeatCount,
+                        latencyEventTime)
                 ) return true
                 return toPages(event)
             }

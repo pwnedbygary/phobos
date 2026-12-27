@@ -23,7 +23,7 @@ class GameInputStateTest {
     fun start() {
         GameInputState.reset()
         savedCoreInput = GameInputState.coreInput
-        GameInputState.coreInput = GameInputState.CoreInput { lx, ly, rx, ry, buttons ->
+        GameInputState.coreInput = GameInputState.CoreInput { lx, ly, rx, ry, buttons, _ ->
             pushes += Push(lx, ly, rx, ry, buttons)
         }
         pushes.clear()

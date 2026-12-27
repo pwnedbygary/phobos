@@ -57,7 +57,8 @@ auto GPU::Stats::reset() -> void {
   threadSyncRounds.store(0, std::memory_order_relaxed);
   dmaCanSkipWaitCalls.store(0, std::memory_order_relaxed);
   queueFullWaits.store(0, std::memory_order_relaxed);
-  lastReportClock.store(0, std::memory_order_relaxed);
+  periodicReports.store(0, std::memory_order_relaxed);
+  elapsedClocks = 0;
 }
 
 auto GPU::Stats::report(const char* reason) -> void {
@@ -210,19 +211,20 @@ auto GPU::frame() -> void {
   }
 }
 
+auto GPU::statsAdvance(u64 clocks) -> void {
+  if(!stats.enabled.load(std::memory_order_relaxed)) return;
+  stats.elapsedClocks += clocks;
+  if(stats.elapsedClocks >= Thread::Second) {
+    stats.elapsedClocks -= Thread::Second;
+    stats.periodicReports.fetch_add(1, std::memory_order_relaxed);
+    stats.report("periodic");
+  }
+}
+
 auto GPU::step(u32 clocks) -> void {
   static constexpr u32 SyncQuantum = 128;
   const bool statsEnabled = stats.enabled.load(std::memory_order_relaxed);
-  if(unlikely(statsEnabled)) {
-    const u64 now = clock();
-    const u64 last = stats.lastReportClock.load(std::memory_order_relaxed);
-    if(now < last) {
-      stats.lastReportClock.store(now, std::memory_order_relaxed);
-    } else if(now - last >= Thread::Second) {
-      stats.lastReportClock.store(now, std::memory_order_relaxed);
-      stats.report("periodic");
-    }
-  }
+  if(unlikely(statsEnabled)) statsAdvance(clocks);
 
   bool timerDotclock = timer.timers[0].clock == 1;
   const bool needsPixelStepping = timerDotclock || scanout.lineVisible || io.dividerClocks;

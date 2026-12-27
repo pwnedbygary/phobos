@@ -62,7 +62,22 @@ class GameKeys(private val screen: Screen) : KeyHandler {
     }
 
     /** A key event ([down]: a key press, repeats included); true when it's taken. */
-    override fun onKey(keyCode: Int, down: Boolean, repeatCount: Int): Boolean {
+    override fun onKey(keyCode: Int, down: Boolean, repeatCount: Int): Boolean =
+        onKeyInternal(keyCode, down, repeatCount)
+
+    /** A key event with Android's [eventTimeMs] (uptime ms), carried only when input-latency logging is on. */
+    fun onKey(keyCode: Int, down: Boolean, repeatCount: Int, eventTimeMs: Long): Boolean {
+        if (eventTimeMs == 0L) return onKeyInternal(keyCode, down, repeatCount)
+        val previousEventTime = GameInputState.activeEventTimeMs
+        GameInputState.activeEventTimeMs = eventTimeMs
+        try {
+            return onKeyInternal(keyCode, down, repeatCount)
+        } finally {
+            GameInputState.activeEventTimeMs = previousEventTime
+        }
+    }
+
+    private fun onKeyInternal(keyCode: Int, down: Boolean, repeatCount: Int): Boolean {
         // Leave volume keys to the system, and every key to the layout editors.
         if (keyCode in VOLUME_KEYS || screen.editing()) return false
         // A held key's repeats: taken while the game runs, focus navigation in the pause menu.

@@ -307,6 +307,7 @@ struct GPUVulkan {
   VkPipelineLayout scanLayout = VK_NULL_HANDLE;
   VkPipelineLayout presentLayout = VK_NULL_HANDLE;
   VkSampler nearestSampler = VK_NULL_HANDLE;
+  VkSampler linearSampler = VK_NULL_HANDLE;
   VkPipeline drawPipeline[HwBlendCount][HwStencilCount]{};
   VkPipeline drawDualPipeline[HwBlendCount][HwStencilCount]{};
   VkPipeline unpackPipeline = VK_NULL_HANDLE;
@@ -340,6 +341,9 @@ struct GPUVulkan {
     u64 fullUploads = 0, rowUploads = 0, uploadBytes = 0;
     u64 alphaFlushes = 0, swFallbacks = 0, tryExecNs = 0;
     u64 recordNs = 0, submitNs = 0, presentSubmitNs = 0, syncWaitNs = 0;
+    u64 queueSubmitNs = 0, queuePresentNs = 0;
+    u64 maxQueueSubmitNs = 0, maxQueuePresentNs = 0;
+    u64 presentSubmits = 0;
     u64 scanoutSkip = 0, presentSkip = 0;
     u64 swapRebuilds = 0;
     std::chrono::steady_clock::time_point windowStart;
@@ -592,6 +596,7 @@ struct GPUVulkan {
   }
 };
 
+#if !defined(__ANDROID__)
 static auto sameScanParams(const GPUVulkan::HwScanParams& a, const GPUVulkan::HwScanParams& b) -> bool {
   if(!a.valid || !b.valid) return false;
   return a.depth == b.depth && a.dotclock == b.dotclock && a.rangeY1 == b.rangeY1 && a.rangeY2 == b.rangeY2 &&
@@ -606,6 +611,7 @@ static auto sameScanParams(const GPUVulkan::HwScanParams& a, const GPUVulkan::Hw
          a.viewY1 == b.viewY1 && a.viewY2 == b.viewY2 && a.hiScale == b.hiScale &&
          a.hiOutWidth == b.hiOutWidth && a.hiOutHeight == b.hiOutHeight;
 }
+#endif
 
 //-------------------------------------------------------------------------------------------------------------------
 //Backend lifecycle and memory.
@@ -662,7 +668,8 @@ auto GPUVulkan::maybeReportStatsLocked() -> void {
   __android_log_print(ANDROID_LOG_INFO, "PhobosCore",
     "PS1 VK stats: submits=%llu passes=%llu draws=%llu barriers=%llu fenceWaitUs=%llu presentWaitUs=%llu acquireUs=%llu "
     "hostSyncs=%llu hostSyncUs=%llu fullUploads=%llu rowUploads=%llu uploadKB=%llu alphaFlushes=%llu "
-    "swFallbacks=%llu tryExecUs=%llu recordUs=%llu submitUs=%llu presentSubmitUs=%llu syncWaitUs=%llu scanoutSkip=%llu "
+    "swFallbacks=%llu tryExecUs=%llu recordUs=%llu submitUs=%llu presentSubmitUs=%llu queueSubmitUs=%llu "
+    "queuePresentUs=%llu maxQueueSubmitUs=%llu maxQueuePresentUs=%llu presentSubmits=%llu syncWaitUs=%llu scanoutSkip=%llu "
     "presentSkip=%llu swapRebuilds=%llu",
     (unsigned long long)stats.submits, (unsigned long long)stats.passes,
     (unsigned long long)stats.draws, (unsigned long long)stats.barriers,
@@ -672,7 +679,10 @@ auto GPUVulkan::maybeReportStatsLocked() -> void {
     (unsigned long long)uploadKB, (unsigned long long)stats.alphaFlushes,
     (unsigned long long)stats.swFallbacks, (unsigned long long)tryExecUs,
     (unsigned long long)(stats.recordNs / 1000), (unsigned long long)(stats.submitNs / 1000),
-    (unsigned long long)(stats.presentSubmitNs / 1000), (unsigned long long)(stats.syncWaitNs / 1000),
+    (unsigned long long)(stats.presentSubmitNs / 1000), (unsigned long long)(stats.queueSubmitNs / 1000),
+    (unsigned long long)(stats.queuePresentNs / 1000), (unsigned long long)(stats.maxQueueSubmitNs / 1000),
+    (unsigned long long)(stats.maxQueuePresentNs / 1000), (unsigned long long)stats.presentSubmits,
+    (unsigned long long)(stats.syncWaitNs / 1000),
     (unsigned long long)stats.scanoutSkip, (unsigned long long)stats.presentSkip,
     (unsigned long long)stats.swapRebuilds);
   #else
@@ -680,6 +690,7 @@ auto GPUVulkan::maybeReportStatsLocked() -> void {
     "PHOBOS_PS1_VK_STATS: submits=%llu passes=%llu draws=%llu barriers=%llu fenceWaitUs=%llu presentWaitUs=%llu "
     "acquireUs=%llu hostSyncs=%llu hostSyncUs=%llu fullUploads=%llu rowUploads=%llu uploadKB=%llu "
     "alphaFlushes=%llu swFallbacks=%llu tryExecUs=%llu recordUs=%llu submitUs=%llu presentSubmitUs=%llu "
+    "queueSubmitUs=%llu queuePresentUs=%llu maxQueueSubmitUs=%llu maxQueuePresentUs=%llu presentSubmits=%llu "
     "syncWaitUs=%llu scanoutSkip=%llu presentSkip=%llu swapRebuilds=%llu\n",
     (unsigned long long)stats.submits, (unsigned long long)stats.passes,
     (unsigned long long)stats.draws, (unsigned long long)stats.barriers,
@@ -689,7 +700,10 @@ auto GPUVulkan::maybeReportStatsLocked() -> void {
     (unsigned long long)uploadKB, (unsigned long long)stats.alphaFlushes,
     (unsigned long long)stats.swFallbacks, (unsigned long long)tryExecUs,
     (unsigned long long)(stats.recordNs / 1000), (unsigned long long)(stats.submitNs / 1000),
-    (unsigned long long)(stats.presentSubmitNs / 1000), (unsigned long long)(stats.syncWaitNs / 1000),
+    (unsigned long long)(stats.presentSubmitNs / 1000), (unsigned long long)(stats.queueSubmitNs / 1000),
+    (unsigned long long)(stats.queuePresentNs / 1000), (unsigned long long)(stats.maxQueueSubmitNs / 1000),
+    (unsigned long long)(stats.maxQueuePresentNs / 1000), (unsigned long long)stats.presentSubmits,
+    (unsigned long long)(stats.syncWaitNs / 1000),
     (unsigned long long)stats.scanoutSkip, (unsigned long long)stats.presentSkip,
     (unsigned long long)stats.swapRebuilds);
   #endif
@@ -699,6 +713,9 @@ auto GPUVulkan::maybeReportStatsLocked() -> void {
   stats.fullUploads = stats.rowUploads = stats.uploadBytes = 0;
   stats.alphaFlushes = stats.swFallbacks = stats.tryExecNs = 0;
   stats.recordNs = stats.submitNs = stats.presentSubmitNs = stats.syncWaitNs = 0;
+  stats.queueSubmitNs = stats.queuePresentNs = 0;
+  stats.maxQueueSubmitNs = stats.maxQueuePresentNs = 0;
+  stats.presentSubmits = 0;
   stats.scanoutSkip = 0;
   stats.presentSkip = 0;
   stats.swapRebuilds = 0;
@@ -897,7 +914,7 @@ auto GPUVulkan::updateImageDescriptors() -> void {
     vk.vkUpdateDescriptorSets(device, 2, writes, 0, nullptr);
   }
   if(presentSet && rawView && cView) {
-    VkDescriptorImageInfo colInfo{nearestSampler, cView, VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorImageInfo colInfo{linearSampler ? linearSampler : nearestSampler, cView, VK_IMAGE_LAYOUT_GENERAL};
     VkDescriptorImageInfo rawInfo{nearestSampler, rawView, VK_IMAGE_LAYOUT_GENERAL};
     VkWriteDescriptorSet writes[2]{};
     writes[0] = made<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
@@ -1508,6 +1525,16 @@ auto GPUVulkan::createResources() -> bool {
     error = "no sampler";
     return false;
   }
+  auto linearInfo = samplerInfo;
+  linearInfo.magFilter = VK_FILTER_LINEAR;
+  linearInfo.minFilter = VK_FILTER_LINEAR;
+  linearInfo.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+  linearInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+  linearInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+  if(vk.vkCreateSampler(device, &linearInfo, nullptr, &linearSampler) != VK_SUCCESS) {
+    error = "no linear sampler";
+    return false;
+  }
   VkImageUsageFlags rawUsage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                                VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
   if(!createImage(rawImage, rawMemory, rawView, VK_FORMAT_R16_UINT, rawUsage, 1024, 512, VK_IMAGE_ASPECT_COLOR_BIT)) {
@@ -1987,6 +2014,7 @@ auto GPUVulkan::destroy() -> void {
   if(scanSetLayout) { vk.vkDestroyDescriptorSetLayout(device, scanSetLayout, nullptr); scanSetLayout = VK_NULL_HANDLE; }
   if(presentSetLayout) { vk.vkDestroyDescriptorSetLayout(device, presentSetLayout, nullptr); presentSetLayout = VK_NULL_HANDLE; }
   if(nearestSampler) { vk.vkDestroySampler(device, nearestSampler, nullptr); nearestSampler = VK_NULL_HANDLE; }
+  if(linearSampler) { vk.vkDestroySampler(device, linearSampler, nullptr); linearSampler = VK_NULL_HANDLE; }
   destroyTargets();
   destroyFramebuffer(fbResolve);
   destroyImage(rawImage, rawMemory, rawView);
@@ -5130,6 +5158,10 @@ auto GPUVulkan::presentScan(const HwScanParams& params) -> bool {
   std::lock_guard lock(backendMutex);
   if(!canPresent()) return false;
   if(!ensureScanResources()) return false;
+  #if !defined(__ANDROID__)
+  //Desktop may skip presenting a duplicate display frame; Android must present every refresh so
+  //the swapchain keeps a ~60 Hz cadence instead of dropping 30 FPS games to 30 presents/s, where
+  //Qualcomm's penguinQueueBuffer sleeps 16-33 ms in vkQueuePresentKHR.
   const bool pendingBatch = active.open && (!active.draws.empty() || allCpuDirty || hostDirtyRowsAny());
   if(presentingActive.load(std::memory_order_acquire) && !presentPending && !pendingSwapRebuild.load() &&
      sameScanParams(params, lastPresentParams) && !pendingBatch) {
@@ -5138,6 +5170,7 @@ auto GPUVulkan::presentScan(const HwScanParams& params) -> bool {
     stats.presentSkip++;
     return true;
   }
+  #endif
   lastPresentParams.valid = false;
   const u32 slotIndex = presentFrameIndex;
   if(!waitPresentFrame(slotIndex)) { presentingActive.store(false, std::memory_order_release); return false; }
@@ -5230,10 +5263,18 @@ auto GPUVulkan::presentScan(const HwScanParams& params) -> bool {
   submit.signalSemaphoreCount = 1;
   submit.pSignalSemaphores = &frame.rendered;
   vk.vkResetFences(device, 1, &frame.fence);
-  auto submitStart = statsTimeStart();
+  const bool statsNow = stats.enabled.load(std::memory_order_relaxed);
+  auto submitStart = statsNow ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   VkResult submitResult = vk.vkQueueSubmit(queue, 1, &submit, frame.fence);
+  if(statsNow) {
+    const u64 submitNs = (u64)std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::steady_clock::now() - submitStart).count();
+    stats.queueSubmitNs += submitNs;
+    stats.presentSubmitNs += submitNs;
+    if(submitNs > stats.maxQueueSubmitNs) stats.maxQueueSubmitNs = submitNs;
+    stats.presentSubmits++;
+  }
   if(submitResult != VK_SUCCESS) {
-    statsAddTime(stats.presentSubmitNs, submitStart);
     failDevice(true, "the Vulkan queue rejected a present");
     return abortPresent();
   }
@@ -5253,8 +5294,15 @@ auto GPUVulkan::presentScan(const HwScanParams& params) -> bool {
   presentInfo.swapchainCount = 1;
   presentInfo.pSwapchains = &swapchain;
   presentInfo.pImageIndices = &imageIndex;
+  auto presentStart = statsNow ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   VkResult presentResult = vk.vkQueuePresentKHR(queue, &presentInfo);
-  statsAddTime(stats.presentSubmitNs, submitStart);
+  if(statsNow) {
+    const u64 presentNs = (u64)std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::steady_clock::now() - presentStart).count();
+    stats.queuePresentNs += presentNs;
+    stats.presentSubmitNs += presentNs;
+    if(presentNs > stats.maxQueuePresentNs) stats.maxQueuePresentNs = presentNs;
+  }
   if(presentResult == VK_ERROR_DEVICE_LOST) {
     failDevice(true, "the Vulkan device was lost: the software renderer draws from now on");
     return false;
@@ -5605,6 +5653,11 @@ auto GPU::vulkanStats() const -> VulkanStats {
   out.recordUs = v->stats.recordNs / 1000;
   out.submitUs = v->stats.submitNs / 1000;
   out.presentSubmitUs = v->stats.presentSubmitNs / 1000;
+  out.queueSubmitUs = v->stats.queueSubmitNs / 1000;
+  out.queuePresentUs = v->stats.queuePresentNs / 1000;
+  out.maxQueueSubmitUs = v->stats.maxQueueSubmitNs / 1000;
+  out.maxQueuePresentUs = v->stats.maxQueuePresentNs / 1000;
+  out.presentSubmits = v->stats.presentSubmits;
   out.syncWaitUs = v->stats.syncWaitNs / 1000;
   out.scanoutSkip = v->stats.scanoutSkip;
   out.presentSkip = v->stats.presentSkip;
@@ -5622,6 +5675,9 @@ auto GPU::vulkanResetStats() -> void {
   vulkan->stats.fullUploads = vulkan->stats.rowUploads = vulkan->stats.uploadBytes = 0;
   vulkan->stats.alphaFlushes = vulkan->stats.swFallbacks = vulkan->stats.tryExecNs = 0;
   vulkan->stats.recordNs = vulkan->stats.submitNs = vulkan->stats.presentSubmitNs = vulkan->stats.syncWaitNs = 0;
+  vulkan->stats.queueSubmitNs = vulkan->stats.queuePresentNs = 0;
+  vulkan->stats.maxQueueSubmitNs = vulkan->stats.maxQueuePresentNs = 0;
+  vulkan->stats.presentSubmits = 0;
   vulkan->stats.scanoutSkip = 0;
   vulkan->stats.presentSkip = 0;
   vulkan->stats.swapRebuilds = 0;

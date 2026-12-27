@@ -52,7 +52,7 @@ class HeldCrossReplayTest {
     fun start() {
         GameInputState.reset()
         coreInput = GameInputState.coreInput
-        GameInputState.coreInput = GameInputState.CoreInput { lx, ly, rx, ry, buttons ->
+        GameInputState.coreInput = GameInputState.CoreInput { lx, ly, rx, ry, buttons, _ ->
             pushes += buttons
             sticksSent = floatArrayOf(lx, ly, rx, ry)
         }

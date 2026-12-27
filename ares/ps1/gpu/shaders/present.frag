@@ -77,17 +77,13 @@ uint color15(int row, int x) {
   return r5 | (g5 << 5u) | (b5 << 10u);
 }
 
-uint color15Hi(int row, int x, int subX, int subY, int scale) {
-  ivec2 size = ivec2(textureSize(colorImage, 0));
-  int hx = ((x * scale + subX) % (1024 * scale) + 1024 * scale) % (1024 * scale);
-  int hy = ((row * scale + subY) % (512 * scale) + 512 * scale) % (512 * scale);
-  hx = clamp(hx, 0, size.x - 1);
-  hy = clamp(hy, 0, size.y - 1);
-  vec4 c = texelFetch(colorImage, ivec2(hx, hy), 0);
-  uint r5 = uint(decode5(c.r));
-  uint g5 = uint(decode5(c.g));
-  uint b5 = uint(decode5(c.b));
-  return r5 | (g5 << 5u) | (b5 << 10u);
+//Filtered high-resolution resolve: sample the Nx colour target with hardware bilinear filtering
+//(linearSampler, REPEAT) at a texel-centre coordinate [p] strictly clamped inside the display
+//rect [minX, maxX] x [minY, maxY] so adjacent off-screen VRAM never bleeds into border pixels.
+vec4 sampleHiColor(vec2 p, vec2 texSize, float minX, float maxX, float minY, float maxY) {
+  p.x = clamp(p.x, minX, maxX);
+  p.y = clamp(p.y, minY, maxY);
+  return textureLod(colorImage, p / texSize, 0.0);
 }
 
 void main() {
@@ -153,21 +149,19 @@ void main() {
   }
 
   int scale = int(pc.hiScale);
-  int x = ox;
-  int y = oy;
   int firstX = int(pc.viewX1);
   int lastX = int(pc.viewX2);
   int viewLines = int(pc.viewY2) - int(pc.viewY1);
   if(pc.disabled != 0u || firstX >= lastX || viewLines <= 0) { outColor = vec4(0.0, 0.0, 0.0, 1.0); return; }
-  float hclock = float(firstX) + (float(x) + 0.5) * float(lastX - firstX) / float(srcW);
-  float srcReal = hclock / float(divider) - float(startPixel);
-  int srcIndex = int(floor(srcReal));
   int remaining = (((int(pc.rangeX2) - int(pc.rangeX1)) / divider) + 2) & ~3;
-  if(srcIndex < 0 || srcIndex >= remaining) { outColor = vec4(0.0, 0.0, 0.0, 1.0); return; }
-  float frac = max(0.0, srcReal - float(srcIndex));
-  int subX = clamp(int(floor(frac * float(scale))), 0, scale - 1);
+  //Keep the existing 1x texel-grid validity mask (black border outside the view/display range).
+  int x = ox;
+  int y = oy;
+  float hclockOld = float(firstX) + (float(x) + 0.5) * float(lastX - firstX) / float(srcW);
+  float srcRealOld = hclockOld / float(divider) - float(startPixel);
+  int srcIndexOld = int(floor(srcRealOld));
+  if(srcIndexOld < 0 || srcIndexOld >= remaining) { outColor = vec4(0.0, 0.0, 0.0, 1.0); return; }
   int sourceRow;
-  int sourceYSub;
   if(pc.interlace != 0u) {
     //Weave every interlaced native row from VRAM rather than dropping the inactive field.
     float nativeReal = (float(y) + 0.5) / float(scale);
@@ -180,8 +174,6 @@ void main() {
       outColor = vec4(0.0, 0.0, 0.0, 1.0);
       return;
     }
-    float fracV = nativeReal - float(nativeRow);
-    sourceYSub = clamp(int(floor(fracV * float(scale))), 0, scale - 1);
     int rowIndex = signalY - int(pc.rangeY1);
     sourceRow = int(pc.displayStartY) +
       (pc.interleaved != 0u ? rowIndex * 2 + field : rowIndex);
@@ -195,21 +187,85 @@ void main() {
       outColor = vec4(0.0, 0.0, 0.0, 1.0);
       return;
     }
-    float fracV = lineReal - float(lineIndex);
-    sourceYSub = clamp(int(floor(fracV * float(scale))), 0, scale - 1);
     int rowIndex = signalY - int(pc.rangeY1);
     sourceRow = int(pc.displayStartY) +
       (pc.interleaved != 0u ? rowIndex * 2 + int(pc.field) : rowIndex);
     sourceRow &= 511;
   }
-  if(pc.depth == 0u) {
-    int vramX = (int(pc.displayStartX) + srcIndex) & 1023;
-    outColor = from15(color15Hi(sourceRow, vramX, subX, sourceYSub, scale));
-  } else {
-    uint sourceX = (pc.displayStartX * 2u + uint(srcIndex) * 3u) & 2047u;
+  if(pc.depth != 0u) {
+    //24bpp FMV always scans the canonical 1x VRAM (rawImage): keep byte addressing exact.
+    uint sourceX = (pc.displayStartX * 2u + uint(srcIndexOld) * 3u) & 2047u;
     uint color = byteAt(sourceRow, sourceX)
                | (byteAt(sourceRow, sourceX + 1u) << 8)
                | (byteAt(sourceRow, sourceX + 2u) << 16);
     outColor = fromRgb24(color);
+    return;
   }
+
+  //15bpp at internal scale > 1: filtered resolve from the Nx colour target.
+  float fscale = float(scale);
+  float hclock = float(firstX) + nx * float(lastX - firstX);
+  float srcReal = hclock / float(divider) - float(startPixel);
+  float centerX = (float(pc.displayStartX) + srcReal) * fscale;
+
+  int viewY1 = int(pc.viewY1);
+  int rangeY1 = int(pc.rangeY1);
+  bool interlace = pc.interlace != 0u;
+  bool interleaved = pc.interleaved != 0u;
+  int baseNativeY = int(pc.displayStartY) +
+    ((interlace && interleaved) ? 2 * (viewY1 - rangeY1) : (viewY1 - rangeY1));
+  int baseY = baseNativeY * scale;
+  float sy = ny * float(srcH);
+  float centerY;
+  if(interlace && !interleaved) {
+    float nativeReal = sy / fscale;
+    int nativeRow = int(floor(nativeReal));
+    int lineIndex = nativeRow >> 1;
+    centerY = float(baseY) + float(lineIndex) * fscale + (sy - float(nativeRow) * fscale);
+  } else {
+    centerY = float(baseY) + sy;
+  }
+
+  //Strict display-rect clamp in unwrapped Nx target texels: [allowX0, allowX1) x
+  //[allowY0, allowY1), with bilinear sample points kept at texel centres inside it.
+  float viewBaseX = (float(pc.displayStartX) + float(firstX) / float(divider) - float(startPixel)) * fscale;
+  int srcX0 = int(floor(viewBaseX + 0.5));
+  int srcX1 = srcX0 + srcW;
+  int dispX0 = int(pc.displayStartX) * scale;
+  int dispX1 = (int(pc.displayStartX) + remaining) * scale;
+  int allowX0 = max(srcX0, dispX0);
+  int allowX1 = min(srcX1, dispX1);
+  int lineMin = max(0, rangeY1 - viewY1);
+  int lineMaxExcl = min(viewLines, min(int(pc.rangeY2), 512) - viewY1);
+  int rowsPerLine = (interlace && interleaved) ? 2 * scale : scale;
+  int allowY0 = baseY + lineMin * rowsPerLine;
+  int allowY1 = baseY + lineMaxExcl * rowsPerLine;
+  if(allowX1 <= allowX0 || allowY1 <= allowY0) { outColor = vec4(0.0, 0.0, 0.0, 1.0); return; }
+  float minEdgeX = float(allowX0) + 0.5;
+  float maxEdgeX = float(allowX1) - 0.5;
+  float minEdgeY = float(allowY0) + 0.5;
+  float maxEdgeY = float(allowY1) - 0.5;
+
+  //Per-output-pixel footprint in Nx texels. When downsampling, a 2x2 box-equivalent pair of
+  //bilinear taps per axis (offset d = 1 - 1/foot) reproduces the box filter's centre/neighbour
+  //weights; when upsampling, a single bilinear tap at the continuous coordinate.
+  float footX = abs(float(lastX - firstX) * fscale / (float(divider) * float(pc.dstWidth)));
+  float footY = abs(float(srcH) / float(pc.dstHeight));
+  float offX = footX > 1.0 ? 1.0 - 1.0 / footX : 0.0;
+  float offY = footY > 1.0 ? 1.0 - 1.0 / footY : 0.0;
+  vec2 texWH = vec2(textureSize(colorImage, 0));
+  vec4 c;
+  if(offX > 0.0 || offY > 0.0) {
+    c = sampleHiColor(vec2(centerX - offX, centerY - offY), texWH, minEdgeX, maxEdgeX, minEdgeY, maxEdgeY)
+      + sampleHiColor(vec2(centerX + offX, centerY - offY), texWH, minEdgeX, maxEdgeX, minEdgeY, maxEdgeY)
+      + sampleHiColor(vec2(centerX - offX, centerY + offY), texWH, minEdgeX, maxEdgeX, minEdgeY, maxEdgeY)
+      + sampleHiColor(vec2(centerX + offX, centerY + offY), texWH, minEdgeX, maxEdgeX, minEdgeY, maxEdgeY);
+    c *= 0.25;
+  } else {
+    c = sampleHiColor(vec2(centerX, centerY), texWH, minEdgeX, maxEdgeX, minEdgeY, maxEdgeY);
+  }
+  uint r5 = uint(decode5(c.r));
+  uint g5 = uint(decode5(c.g));
+  uint b5 = uint(decode5(c.b));
+  outColor = from15(r5 | (g5 << 5u) | (b5 << 10u));
 }

@@ -1264,6 +1264,7 @@ namespace ares {
     u64 seq = 0;
     s64 arrivalUs = 0;
     s64 pollUs = 0;
+    s64 eventAgeUs = -1;
     u32 buttons = 0;
     f32 lx = 0, ly = 0, rx = 0, ry = 0;
   };
@@ -1296,13 +1297,17 @@ namespace ares {
     ps1InputLatencyNextSeq = 1;
   }
 
-  static auto onPs1InputArrived(f32 lx, f32 ly, f32 rx, f32 ry, s32 buttons) -> void {
+  static auto onPs1InputArrived(f32 lx, f32 ly, f32 rx, f32 ry, s32 buttons, s64 eventTimeMs) -> void {
     if (!ps1InputLatencyLog.load(std::memory_order_acquire)) return;
     const s64 nowUs = monotonicUs();
     std::lock_guard<std::mutex> lock(ps1InputLatencyMutex);
     Ps1InputLatencyEdge edge;
     edge.seq = ps1InputLatencyNextSeq++;
     edge.arrivalUs = nowUs;
+    if (eventTimeMs > 0) {
+      const s64 ageUs = nowUs - eventTimeMs * 1000;
+      edge.eventAgeUs = ageUs > 0 ? ageUs : 0;
+    }
     edge.buttons = (u32)buttons;
     edge.lx = lx; edge.ly = ly; edge.rx = rx; edge.ry = ry;
     pushPs1InputLatencyEdge(ps1InputLatencyPendingPoll, edge);
@@ -1332,9 +1337,9 @@ namespace ares {
       const auto edge = pending.edges[(pending.head + i) % Ps1InputLatencyCapacity];
       const s64 pollUs = std::max<s64>(0, edge.pollUs - edge.arrivalUs);
       const s64 presentUs = std::max<s64>(0, nowUs - edge.arrivalUs);
-      LOGI("PS1 InputLatency: seq=%llu buttons=0x%x axes=%.2f,%.2f,%.2f,%.2f input->poll_us=%lld input->present_us=%lld",
+      LOGI("PS1 InputLatency: seq=%llu buttons=0x%x axes=%.2f,%.2f,%.2f,%.2f eventAgeUs=%lld input->poll_us=%lld input->present_us=%lld",
            (unsigned long long)edge.seq, (unsigned)edge.buttons, (f64)edge.lx, (f64)edge.ly, (f64)edge.rx, (f64)edge.ry,
-           (long long)pollUs, (long long)presentUs);
+           (long long)edge.eventAgeUs, (long long)pollUs, (long long)presentUs);
     }
     if (pending.dropped) LOGI("PS1 InputLatency: dropped %u pending edges", pending.dropped);
     pending.head = pending.count = pending.dropped = 0;
@@ -6088,7 +6093,21 @@ else if (port->type() == "Keyboard") {
   }
   auto setLoadDiskImageToRam(bool enabled) -> void { /* Deprecated */ }
 
+  static auto setInputImpl(f32 lx, f32 ly, f32 rx, f32 ry, s32 buttons, s64 eventTimeMs) -> void;
+
   auto setInput(f32 lx, f32 ly, f32 rx, f32 ry, s32 buttons) -> void {
+    setInputImpl(lx, ly, rx, ry, buttons, 0);
+  }
+
+  auto setInputWithEventTime(f32 lx, f32 ly, f32 rx, f32 ry, s32 buttons, s64 eventTimeMs) -> void {
+    setInputImpl(lx, ly, rx, ry, buttons, eventTimeMs);
+  }
+
+  auto ps1InputLatencyEnabled() -> bool {
+    return ps1InputLatencyLog.load(std::memory_order_acquire);
+  }
+
+  static auto setInputImpl(f32 lx, f32 ly, f32 rx, f32 ry, s32 buttons, s64 eventTimeMs) -> void {
       const f32 previousLx = inputState.lx.load(std::memory_order_relaxed);
       const f32 previousLy = inputState.ly.load(std::memory_order_relaxed);
       const f32 previousRx = inputState.rx.load(std::memory_order_relaxed);
@@ -6101,7 +6120,7 @@ else if (port->type() == "Keyboard") {
       const bool inputChanged = (u32)buttons != previous || lx != previousLx || ly != previousLy ||
                                 rx != previousRx || ry != previousRy;
       if (inputChanged && ps1InputLatencyLog.load(std::memory_order_acquire)) {
-          onPs1InputArrived(lx, ly, rx, ry, buttons);
+          onPs1InputArrived(lx, ly, rx, ry, buttons, eventTimeMs);
       }
       u32 rising = (u32)buttons & ~previous;
       if (rising && !isPausedAtomic.load(std::memory_order_relaxed)) {

@@ -202,6 +202,9 @@ namespace ares {
   auto getNewLogs() -> std::vector<LogEntry>;
   auto isFirstFrameRendered() -> bool;
   auto setInput(f32 lx, f32 ly, f32 rx, f32 ry, s32 buttons) -> void;
+  auto setInputWithEventTime(f32 lx, f32 ly, f32 rx, f32 ry, s32 buttons, s64 eventTimeMs) -> void;
+  /** Whether debug.phobos.ps1.input_latency_log is on for the loaded game (read-only UI gate). */
+  auto ps1InputLatencyEnabled() -> bool;
   auto setKeyboardKey(const char* label, bool pressed) -> void;
   // Lets go of every key setKeyboardKey() holds and every ZX gamepad scheme key, as unloading a game does.
   auto clearOnScreenKeys() -> void;

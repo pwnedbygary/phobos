@@ -40,5 +40,12 @@ class Ps1VideoMenuTest {
         assertEquals(listOf(1, 2, 3, 4), Ps1InternalResolution.choices)
         assertEquals(1, Ps1InternalResolution.clamp(0))
         assertEquals(4, Ps1InternalResolution.clamp(5))
+        val vk = Ps1InternalResolution.description(Ps1Renderer.VULKAN)
+        val sw = Ps1InternalResolution.description(Ps1Renderer.SOFTWARE)
+        assertTrue(vk.contains("3D geometry", ignoreCase = true))
+        assertTrue(vk.contains("Run-Ahead uses 1x Software", ignoreCase = false))
+        assertTrue(sw.contains("Run-Ahead", ignoreCase = true) && sw.contains("1x", ignoreCase = true))
+        assertTrue(Ps1Renderer.description(Ps1Renderer.VULKAN).contains("3D geometry", ignoreCase = true))
+        assertTrue(Ps1Renderer.description(Ps1Renderer.VULKAN).contains("Run-Ahead uses 1x Software"))
     }
 }

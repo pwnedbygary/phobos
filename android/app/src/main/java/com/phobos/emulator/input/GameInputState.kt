@@ -106,7 +106,7 @@ object GameInputState {
         // Never leave the core holding a stale button/stick after a reset: release it explicitly.
         if (hadActiveInput) {
             InputLog.letGoOfAll(sentButtons)
-            coreInput.send(0f, 0f, 0f, 0f, 0)
+            coreInput.send(0f, 0f, 0f, 0f, 0, 0L)
         }
     }
 
@@ -142,7 +142,7 @@ object GameInputState {
     }
 
     /** Set or clear hardware-mapped digital buttons and push the combined state. */
-    fun setButton(bits: Int, down: Boolean) {
+    fun setButton(bits: Int, down: Boolean, eventTimeMs: Long = 0L) {
         if (down) {
             keyButtons = keyButtons or bits
             hwButtons = hwButtons or bits
@@ -153,7 +153,17 @@ object GameInputState {
             hwButtons = (hwButtons and bits.inv()) or (triggerFallbackBits and bits)
         }
         if (down) onPhysicalInput?.invoke()
-        push()
+        if (eventTimeMs == 0L) {
+            push()
+            return
+        }
+        val previousEventTime = activeEventTimeMs
+        activeEventTimeMs = eventTimeMs
+        try {
+            push()
+        } finally {
+            activeEventTimeMs = previousEventTime
+        }
     }
 
     /** Replace the on-screen (touch) button mask and push. */
@@ -180,10 +190,11 @@ object GameInputState {
     fun handleMotionEvent(event: MotionEvent, mappings: Map<Int, String>, systemName: String, pspRightStick: PspRightStick): Boolean {
         if ((event.source and InputDevice.SOURCE_JOYSTICK) != InputDevice.SOURCE_JOYSTICK) return false
         if (event.action != MotionEvent.ACTION_MOVE) return false
+        val eventTimeMs = if (InputLatencyLog.enabled) event.eventTime else 0L
         val outer = EventAxes.event
         EventAxes.event = event
         try {
-            onJoystickMove(EventAxes, mappings, systemName, pspRightStick)
+            onJoystickMove(EventAxes, mappings, systemName, pspRightStick, eventTimeMs)
         } finally {
             EventAxes.event = outer
         }
@@ -241,7 +252,32 @@ object GameInputState {
     }
 
     /** A joystick move, its axes read through [axisValue]: what [handleMotionEvent] does with one. */
-    internal fun onJoystickMove(axisValue: AxisValues, mappings: Map<Int, String>, systemName: String, pspRightStick: PspRightStick) {
+    internal fun onJoystickMove(
+        axisValue: AxisValues,
+        mappings: Map<Int, String>,
+        systemName: String,
+        pspRightStick: PspRightStick,
+        eventTimeMs: Long = 0L,
+    ) {
+        if (eventTimeMs == 0L) {
+            onJoystickMoveInternal(axisValue, mappings, systemName, pspRightStick)
+            return
+        }
+        val previousEventTime = activeEventTimeMs
+        activeEventTimeMs = eventTimeMs
+        try {
+            onJoystickMoveInternal(axisValue, mappings, systemName, pspRightStick)
+        } finally {
+            activeEventTimeMs = previousEventTime
+        }
+    }
+
+    private fun onJoystickMoveInternal(
+        axisValue: AxisValues,
+        mappings: Map<Int, String>,
+        systemName: String,
+        pspRightStick: PspRightStick,
+    ) {
         val bindings = InputBindings.of(mappings)
         val hatActive = updateHatDpad(axisValue)
         updateHotkeyAxes(axisValue)
@@ -383,8 +419,12 @@ object GameInputState {
         if (sentValid && now == sentButtons && lx == sentLx && ly == sentLy && rx == sentRx && ry == sentRy) return
         sentLx = lx; sentLy = ly; sentRx = rx; sentRy = ry; sentButtons = now
         sentValid = true
-        coreInput.send(lx, ly, rx, ry, now)
+        val eventTimeMs = if (InputLatencyLog.enabled) activeEventTimeMs else 0L
+        coreInput.send(lx, ly, rx, ry, now, eventTimeMs)
     }
+
+    /** Android eventTime (uptime ms) of the event being dispatched; 0 outside an event or when logging is off. */
+    internal var activeEventTimeMs: Long = 0L
 
     /** The buttons [push] last sent. */
     private var pushedButtons = 0
@@ -400,11 +440,14 @@ object GameInputState {
 
     /** What [push] sends the sticks and buttons to. */
     internal fun interface CoreInput {
-        fun send(lx: Float, ly: Float, rx: Float, ry: Float, buttons: Int)
+        fun send(lx: Float, ly: Float, rx: Float, ry: Float, buttons: Int, eventTimeMs: Long)
     }
 
     /** Where [push] sends the state: the native core (JVM tests, without the native library, replace it). */
-    internal var coreInput = CoreInput { lx, ly, rx, ry, buttons -> PhobosCore.setInput(lx, ly, rx, ry, buttons) }
+    internal var coreInput = CoreInput { lx, ly, rx, ry, buttons, eventTimeMs ->
+        if (eventTimeMs != 0L) PhobosCore.setInputWithEventTime(lx, ly, rx, ry, buttons, eventTimeMs)
+        else PhobosCore.setInput(lx, ly, rx, ry, buttons)
+    }
 
     /**
      * Latches the D-pad hat (AXIS_HAT_X/Y) into the gameplay D-pad bits and the hotkey key set.

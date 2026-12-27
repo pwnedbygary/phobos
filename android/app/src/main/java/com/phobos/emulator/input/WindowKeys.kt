@@ -77,8 +77,9 @@ class WindowKeys(private val app: App) {
      */
     fun pressedBeside() = tracker.pressedBeside()
 
-    /** A key event ([down]: a key press, repeats included); true when it's taken. */
-    fun onKey(keyCode: Int, down: Boolean, repeatCount: Int): Boolean {
+    /** A key event ([down]: a key press, repeats included); true when it's taken. [eventTimeMs] is Android's event
+     *  time when the input-latency probe is on, otherwise 0. */
+    fun onKey(keyCode: Int, down: Boolean, repeatCount: Int, eventTimeMs: Long = 0L): Boolean {
         replay = null
         if (down && repeatCount == 0) {
             // A new press decides afresh where the key goes: an older press's release may have gone to a dialog.
@@ -88,15 +89,17 @@ class WindowKeys(private val app: App) {
         } else {
             toGame[keyCode]?.let { game ->
                 if (!down) toGame.remove(keyCode)
-                return game.onKey(keyCode, down, repeatCount)
+                return deliver(game, keyCode, down, repeatCount, eventTimeMs)
             }
             if (keyCode in taken) return down || letGoOfTaken(keyCode)
-            app.gameKeysHolding(keyCode)?.let { game -> return game.onKey(keyCode, down, repeatCount) }
+            app.gameKeysHolding(keyCode)?.let { game ->
+                return deliver(game, keyCode, down, repeatCount, eventTimeMs)
+            }
         }
         app.gameKeys()?.let { game ->
             tracker.reset()
             if (down) toGame[keyCode] = game
-            return game.onKey(keyCode, down, repeatCount)
+            return deliver(game, keyCode, down, repeatCount, eventTimeMs)
         }
         val hotkeys = app.hotkeys()
         val watched = watched(hotkeys)
@@ -126,6 +129,11 @@ class WindowKeys(private val app: App) {
         taken += keyCode
         return true
     }
+
+    /** Hands [keyCode]'s event to [game], with Android's eventTime for GameKeys when the latency probe is on. */
+    private fun deliver(game: KeyHandler, keyCode: Int, down: Boolean, repeatCount: Int, eventTimeMs: Long): Boolean =
+        if (eventTimeMs != 0L && game is GameKeys) game.onKey(keyCode, down, repeatCount, eventTimeMs)
+        else game.onKey(keyCode, down, repeatCount)
 
     private fun letGoOfTaken(keyCode: Int): Boolean {
         taken -= keyCode

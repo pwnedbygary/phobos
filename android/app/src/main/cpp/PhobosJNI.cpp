@@ -901,6 +901,17 @@ Java_com_phobos_emulator_PhobosCore_setInput(JNIEnv* env, jobject, jfloat lx, jf
     ares::setInput((f32)lx, (f32)ly, (f32)rx, (f32)ry, (s32)buttons);
 }
 
+extern "C" JNIEXPORT void JNICALL
+Java_com_phobos_emulator_PhobosCore_setInputWithEventTime(JNIEnv* env, jobject, jfloat lx, jfloat ly, jfloat rx, jfloat ry,
+                                                          jint buttons, jlong eventTimeMs) {
+    ares::setInputWithEventTime((f32)lx, (f32)ly, (f32)rx, (f32)ry, (s32)buttons, (s64)eventTimeMs);
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_phobos_emulator_PhobosCore_ps1InputLatencyEnabled(JNIEnv* env, jobject) {
+    return ares::ps1InputLatencyEnabled() ? JNI_TRUE : JNI_FALSE;
+}
+
 extern "C" JNIEXPORT jobject JNICALL
 Java_com_phobos_emulator_PhobosCore_getPerformanceStats(JNIEnv* env, jobject) {
     ares::PerformanceStats stats = ares::getPerformanceStats();

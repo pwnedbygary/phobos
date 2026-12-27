@@ -3,6 +3,7 @@ package com.phobos.emulator.input
 import android.os.SystemClock
 import android.util.Log
 import android.view.KeyEvent
+import com.phobos.emulator.PhobosCore
 
 /**
  * An opt-in log of the controller input a game gets, to see on a device where a held button is let go of or a press
@@ -59,4 +60,22 @@ object InputLog {
     }
 
     private fun hex(value: Int) = Integer.toHexString(value)
+}
+
+/**
+ * Whether native's opt-in PS1 input-latency probe (debug.phobos.ps1.input_latency_log=1) is on for the loaded game.
+ * Off in the JVM tests and for normal play: event dispatch then skips reading event timestamps and uses the original
+ * un-timestamped JNI input call. Read only at game load; no per-event system property or clock work.
+ */
+object InputLatencyLog {
+    @Volatile
+    var enabled: Boolean = false
+
+    fun refresh() {
+        enabled = try {
+            PhobosCore.ps1InputLatencyEnabled()
+        } catch (_: Throwable) {
+            false
+        }
+    }
 }

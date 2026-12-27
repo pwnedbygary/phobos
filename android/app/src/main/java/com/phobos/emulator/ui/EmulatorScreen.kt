@@ -82,6 +82,7 @@ import com.phobos.emulator.data.EmulatorSettings
 import com.phobos.emulator.input.GameInputState
 import com.phobos.emulator.input.GameKeys
 import com.phobos.emulator.input.HotkeyAction
+import com.phobos.emulator.input.InputLatencyLog
 import com.phobos.emulator.input.InputLog
 import com.phobos.emulator.input.KeyHandler
 import com.phobos.emulator.input.VOLUME_KEYS
@@ -364,6 +365,7 @@ fun EmulatorScreen(viewModel: MainViewModel, systemName: String, romName: String
     LaunchedEffect(isLoaded) {
         if (isLoaded && !viewModel.emulatorScreenReplaced(screen)) {
             InputLog.refresh()
+            InputLatencyLog.refresh()
             InputLog.note { "$systemName game, bindings ${controls.mappings}, hotkeys ${controls.hotkeys}" }
             viewModel.setPause(false)
             PhobosCore.setEmulationRunning(true)

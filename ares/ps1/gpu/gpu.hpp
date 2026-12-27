@@ -22,6 +22,11 @@ struct VulkanStats {
   u64 recordUs = 0;
   u64 submitUs = 0;
   u64 presentSubmitUs = 0;
+  u64 queueSubmitUs = 0;
+  u64 queuePresentUs = 0;
+  u64 maxQueueSubmitUs = 0;
+  u64 maxQueuePresentUs = 0;
+  u64 presentSubmits = 0;
   u64 syncWaitUs = 0;
   u64 scanoutSkip = 0;
   u64 presentSkip = 0;
@@ -205,6 +210,7 @@ struct GPU : Thread, Memory::Interface {
   auto nextHtotal() -> u32;
   auto frame() -> void;
   auto step(u32 clocks) -> void;
+  auto statsAdvance(u64 clocks) -> void;
   auto advanceDivider() -> void;
   auto power(bool reset) -> void;
 
@@ -644,7 +650,8 @@ struct GPU : Thread, Memory::Interface {
     std::atomic<u64> threadSyncRounds{0};
     std::atomic<u64> dmaCanSkipWaitCalls{0};
     std::atomic<u64> queueFullWaits{0};
-    std::atomic<u64> lastReportClock{0};
+    std::atomic<u64> periodicReports{0};
+    u64 elapsedClocks = 0;
 
     auto reset() -> void;
     auto report(const char* reason = nullptr) -> void;

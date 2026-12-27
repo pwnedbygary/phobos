@@ -5148,6 +5148,185 @@ auto testVulkanPresentAspect1x() -> void {
   gpu.screen->setOverscan(true);
 }
 
+auto testVulkanPresent1xBitExact() -> void {
+  setRenderer(true);
+  setPs1Scale(1);
+  gpu.screen->setOverscan(false);
+  scanoutGpuSetup(1, false, false, false, false, false, 0);
+  gpu.screen->setOverscan(false);
+  hostVramBeginWrite();
+  for(u32 y = 0; y < 512; y++) {
+    for(u32 x = 0; x < 1024; x++) {
+      u32 v = (x * 0x137u + y * 0x7d3u + ((x ^ y) * 0x5bu)) & 0x7fffu;
+      if(((x * 5 + y * 3) & 1) == 0) v |= 0x8000u;
+      gpu.vram2D[y][x] = u16(v);
+    }
+  }
+  hostVramEndWrite();
+  std::vector<u32> pixels;
+  constexpr u32 extentW = 640, extentH = 480;
+  CHECK(gpu.vulkanPresentOffscreenPixels(pixels, extentW, extentH), "1x bit-exact present render");
+  CHECK(pixels.size() == (size_t)extentW * extentH, "1x bit-exact present size");
+  auto g = gpu.vulkanPresentGeometry(extentW, extentH);
+  const u32 divider = std::max<u32>(1, gpu.dotclockDivider());
+  const u32 startPixel = gpu.io.displayRangeX1 / divider;
+  const bool pal = gpu.io.videoMode != 0;
+  const u32 viewX1 = gpu.screen->overscan() ? 488u : 608u;
+  const u32 viewX2 = gpu.screen->overscan() ? (pal ? 3300u : 3288u) : 3168u;
+  const u32 viewY1 = gpu.screen->overscan() ? (pal ? 20u : 16u) : (pal ? 31u : 24u);
+  const u32 viewY2 = gpu.screen->overscan() ? (pal ? 308u : 256u) : (pal ? 295u : 248u);
+  const u32 activeY1 = pal ? 20u : 16u;
+  const u32 activeY2 = pal ? 308u : 256u;
+  const u32 remaining = (((gpu.io.displayRangeX2 - gpu.io.displayRangeX1) / divider) + 2) & ~3u;
+  auto expand5 = [](u32 v) -> u32 { return (v << 3) | (v >> 2); };
+  u32 mismatches = 0;
+  u32 firstX = 0, firstY = 0, firstGot = 0, firstWant = 0;
+  if(pixels.size() == (size_t)extentW * extentH) {
+    for(u32 py = 0; py < extentH; py++) {
+      for(u32 px = 0; px < extentW; px++) {
+        u32 want = 0;
+        float fragX = (float)px + 0.5f, fragY = (float)py + 0.5f;
+        if(fragX >= (float)g.dstX && fragY >= (float)g.dstY &&
+           fragX < (float)(g.dstX + g.dstWidth) && fragY < (float)(g.dstY + g.dstHeight)) {
+          float nx = (fragX - (float)g.dstX) / (float)g.dstWidth;
+          float ny = (fragY - (float)g.dstY) / (float)g.dstHeight;
+          int ox = std::clamp((int)std::floor(nx * (float)g.srcWidth), 0, (int)g.srcWidth - 1);
+          int oy = std::clamp((int)std::floor(ny * (float)g.srcHeight), 0, (int)g.srcHeight - 1);
+          int hclock = (int)viewX1 + ox;
+          int sourcePixel = hclock / (int)divider - (int)startPixel;
+          int yCanvas = ((int)viewY1 - (int)activeY1) * 2 + oy;
+          int signalY = (int)activeY1 + yCanvas / 2;
+          if(sourcePixel >= 0 && sourcePixel < (int)remaining &&
+             signalY >= (int)gpu.io.displayRangeY1 && signalY < (int)gpu.io.displayRangeY2 &&
+             signalY < 512 && signalY >= (int)activeY1 && signalY < (int)activeY2) {
+            int rowIndex = signalY - (int)gpu.io.displayRangeY1;
+            int sourceRow = (int)gpu.io.displayStartY + rowIndex;
+            sourceRow &= 511;
+            int vramX = ((int)gpu.io.displayStartX + sourcePixel) & 1023;
+            u32 word = gpu.vram2D[sourceRow][vramX] & 0x7fffu;
+            u32 r = expand5(word & 31u), gg = expand5((word >> 5u) & 31u), b = expand5((word >> 10u) & 31u);
+            want = r | (gg << 8) | (b << 16);
+          }
+        }
+        u32 got = pixels[(size_t)py * extentW + px] & 0xffffffu;
+        if(got != want) {
+          if(mismatches == 0) { firstX = px; firstY = py; firstGot = got; firstWant = want; }
+          mismatches++;
+        }
+      }
+    }
+  }
+  CHECK(mismatches == 0, "1x present is bit-exact canonical VRAM (%u mismatches; first at %u,%u got 0x%06x want 0x%06x)",
+        mismatches, firstX, firstY, firstGot, firstWant);
+  setPs1Scale(1);
+  gpu.screen->setOverscan(true);
+}
+
+auto testVulkanPresentHiResFiltered() -> void {
+  const u32 bgRgb = 0x00ff0000u;  // r=0, g=0, b=255 (low byte r, then g, b)
+  const u32 fgRgb = 0x00ffffffu;
+  for(u32 scale : {2u, 3u, 4u}) {
+    setRenderer(true);
+    setPs1Scale(scale);
+    gpu.screen->setOverscan(false);
+    scanoutGpuSetup(3, false, false, false, false, false, 0);
+    gpu.screen->setOverscan(false);
+    clearVram(to16Color(0x00, 0x00, 0xf8));
+    setDrawArea(0, 0, 1023, 511);
+    setDrawOffset(0, 0);
+    setMaskBits(false, false);
+    setDrawMode(0, 0, false);
+    //Diagonal edge across the displayed 640x240 region (non-integer 2560->720 x downsample,
+    //896->540 y upscale at 4x; 2x/3x are also non-integer).
+    submitWords({0x20000000u | colorWord(0xf8, 0xf8, 0xf8),
+                 xyWord(60, 20), xyWord(60, 220), xyWord(560, 220)});
+    pumpIdle();
+    std::vector<u32> pixels;
+    constexpr u32 extentW = 720, extentH = 540;
+    CHECK(gpu.vulkanPresentOffscreenPixels(pixels, extentW, extentH), "%ux filtered present render", scale);
+    CHECK(pixels.size() == (size_t)extentW * extentH, "%ux filtered present size", scale);
+    u32 intermediates = 0, intermediateRows = 0;
+    u32 interiorWrong = 0, exteriorWrong = 0;
+    if(pixels.size() == (size_t)extentW * extentH) {
+      auto px = [&](u32 x, u32 y) -> u32 { return pixels[(size_t)y * extentW + x] & 0xffffffu; };
+      for(u32 y = 20; y < 525; y++) {
+        bool rowHasIntermediate = false;
+        for(u32 x = 30; x < 630; x++) {
+          u32 c = px(x, y);
+          if(c != bgRgb && c != fgRgb) {
+            intermediates++;
+            rowHasIntermediate = true;
+          }
+        }
+        if(rowHasIntermediate) intermediateRows++;
+      }
+      //Interior of the triangle stays exact foreground; exterior stays exact background.
+      for(u32 y = 450; y < 470; y++)
+        for(u32 x = 120; x < 140; x++)
+          if(px(x, y) != fgRgb) interiorWrong++;
+      for(u32 y = 40; y < 60; y++)
+        for(u32 x = 480; x < 520; x++)
+          if(px(x, y) != bgRgb) exteriorWrong++;
+      CHECK(interiorWrong == 0, "%ux triangle interior stays exact (%u wrong)", scale, interiorWrong);
+      CHECK(exteriorWrong == 0, "%ux triangle exterior stays exact (%u wrong)", scale, exteriorWrong);
+      CHECK(intermediates > 80, "%ux diagonal edge resolves intermediate pixels (%u)", scale, intermediates);
+      CHECK(intermediateRows > 60, "%ux diagonal edge smooths across rows (%u rows)", scale, intermediateRows);
+    }
+  }
+  setPs1Scale(1);
+  gpu.screen->setOverscan(true);
+}
+
+auto testVulkanPresentHiResBorderClamp() -> void {
+  setRenderer(true);
+  setPs1Scale(4);
+  gpu.screen->setOverscan(false);
+  scanoutGpuSetup(3, false, false, false, false, false, 0);
+  gpu.screen->setOverscan(false);
+  const u16 bright = to16Color(0xf8, 0xf8, 0x00);
+  const u16 dark = to16Color(0x00, 0x00, 0xf8);
+  clearVram(bright);
+  setDrawArea(0, 0, 1023, 511);
+  setDrawOffset(0, 0);
+  setMaskBits(false, false);
+  setDrawMode(0, 0, false);
+  //The displayed native source rect is x 24..639, y 8..231; adjacent VRAM outside it stays bright.
+  submitWords({0x60000000u | colorWord(0x00, 0x00, 0xf8), xyWord(24, 8),
+               u32(616) | (u32(224) << 16)});
+  pumpIdle();
+  std::vector<u32> hi;
+  CHECK(gpu.vulkanReadHiResPixels(hi), "4x border clamp hi target read");
+  const u32 tw = 4096;
+  if(hi.size() == (size_t)tw * 2048) {
+    auto hw = [&](u32 x, u32 y) -> u32 { return hi[(size_t)y * tw + x] & 0x7fffu; };
+    CHECK(hw(95, 40) == (bright & 0x7fff) && hw(96, 40) == (dark & 0x7fff),
+          "4x border fixture left dark/bright split");
+    CHECK(hw(2559, 40) == (dark & 0x7fff) && hw(2560, 40) == (bright & 0x7fff),
+          "4x border fixture right dark/bright split");
+    CHECK(hw(120, 31) == (bright & 0x7fff) && hw(120, 32) == (dark & 0x7fff),
+          "4x border fixture top dark/bright split");
+    CHECK(hw(120, 927) == (dark & 0x7fff) && hw(120, 928) == (bright & 0x7fff),
+          "4x border fixture bottom dark/bright split");
+  }
+  std::vector<u32> pixels;
+  constexpr u32 extentW = 1440, extentH = 1080;
+  CHECK(gpu.vulkanPresentOffscreenPixels(pixels, extentW, extentH), "4x border clamp present render");
+  CHECK(pixels.size() == (size_t)extentW * extentH, "4x border clamp present size");
+  const u32 darkRgb = 0x00ff0000u; // r=0, g=0, b=255 (low byte r)
+  if(pixels.size() == (size_t)extentW * extentH) {
+    auto px = [&](u32 x, u32 y) -> u32 { return pixels[(size_t)y * extentW + x] & 0xffffffu; };
+    CHECK(px(720, 0) == darkRgb, "4x top border does not bleed bright VRAM (0x%06x)", px(720, 0));
+    CHECK(px(720, extentH - 1) == darkRgb, "4x bottom border does not bleed bright VRAM (0x%06x)",
+          px(720, extentH - 1));
+    CHECK(px(0, 540) == darkRgb, "4x left border does not bleed bright VRAM (0x%06x)", px(0, 540));
+    CHECK(px(1385, 540) == darkRgb, "4x right valid edge does not bleed bright VRAM (0x%06x)",
+          px(1385, 540));
+    CHECK(px(720, 540) == darkRgb, "4x interior stays exact dark (0x%06x)", px(720, 540));
+  }
+  setPs1Scale(1);
+  gpu.screen->setOverscan(true);
+}
+
 auto testVulkanRowUploadTargeted() -> void {
   setRenderer(true);
   setPs1Scale(1);
@@ -6302,6 +6481,30 @@ auto testVulkanPipelineCacheRoundTrip() -> void {
   ares::PlayStation::option("Renderer Check", "Pass");
 }
 
+auto testGpuStatsPeriodic() -> void {
+  const bool wasEnabled = gpu.stats.enabled.load(std::memory_order_relaxed);
+  gpu.stats.reset();
+  gpu.stats.enabled.store(true, std::memory_order_relaxed);
+  gpu.statsAdvance(ares::Thread::Second - 1);
+  CHECK(gpu.stats.periodicReports.load() == 0, "periodic GPU stats: no report before one second of clocks");
+  gpu.statsAdvance(1);
+  CHECK(gpu.stats.periodicReports.load() == 1, "periodic GPU stats: first report after one second of clocks");
+  CHECK(gpu.stats.elapsedClocks == 0, "periodic GPU stats: elapsed clocks reset after report");
+  gpu.statsAdvance(64);
+  gpu.statsAdvance(ares::Thread::Second - 65);
+  CHECK(gpu.stats.periodicReports.load() == 1, "periodic GPU stats: no report before the next full second");
+  gpu.statsAdvance(1);
+  CHECK(gpu.stats.periodicReports.load() == 2, "periodic GPU stats: second report after one more second of clocks");
+  CHECK(gpu.stats.elapsedClocks == 0, "periodic GPU stats: elapsed clocks reset after second report");
+  gpu.stats.enabled.store(false, std::memory_order_relaxed);
+  gpu.stats.elapsedClocks = 123;
+  gpu.statsAdvance(ares::Thread::Second);
+  CHECK(gpu.stats.elapsedClocks == 123 && gpu.stats.periodicReports.load() == 2,
+        "periodic GPU stats: disabled counters do not advance");
+  gpu.stats.enabled.store(wasEnabled, std::memory_order_relaxed);
+  gpu.stats.reset();
+}
+
 int main(int argc, char** argv) {
   for(int index = 1; index < argc; index++) {
     if(!std::strcmp(argv[index], "--dump")) dumpMode = true;
@@ -6352,6 +6555,7 @@ int main(int argc, char** argv) {
   testColorFrom16Exhaustive();
   testTier1bRasterizerDifferential();
   testScanoutWrapAndExpand();
+  testGpuStatsPeriodic();
 
   if(useVulkan && !benchOnly) {
     testVulkanFeatureParity();
@@ -6374,6 +6578,9 @@ int main(int argc, char** argv) {
     testVulkanHiRes24bppAndLiveSwitch();
     testVulkanHiResR2Regressions();
     testVulkanPresentAspect1x();
+    testVulkanPresent1xBitExact();
+    testVulkanPresentHiResFiltered();
+    testVulkanPresentHiResBorderClamp();
     testVulkanRowUploadTargeted();
     testVulkanBatchedAlphaRect();
     testVulkanHazardBarriersAndUnifiedPass();

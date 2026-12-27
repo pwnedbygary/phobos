@@ -605,9 +605,9 @@ fun Ps1InternalResolutionItem(current: Int, enabled: Boolean, onSelect: (Int) ->
     SettingsDropdownItem(
         title = "PlayStation Internal Resolution",
         description = if (enabled) {
-            "How many times over Vulkan draws each PS1 pixel. 1x (Native) is exact; higher is sharper. Canonical 1x VRAM and save states stay exact."
+            Ps1InternalResolution.description(Ps1Renderer.VULKAN)
         } else {
-            "Vulkan renderer only. Software always renders at 1x (Native)."
+            Ps1InternalResolution.description(Ps1Renderer.SOFTWARE)
         },
         current = Ps1InternalResolution.clamp(current),
         options = Ps1InternalResolution.choices,

@@ -21,7 +21,7 @@ object Ps1Renderer {
     }
 
     fun description(renderer: String): String = when (normalize(renderer)) {
-        VULKAN -> "Vulkan draws PS1 primitives on the GPU. The canonical 1x VRAM stays byte-exact; higher internal resolutions are sharper. Falls back to Software if unavailable. Run-Ahead uses Software."
+        VULKAN -> "Vulkan draws PS1 primitives on the GPU and renders 3D geometry at higher internal resolutions (1x-4x) with a filtered resolve; canonical 1x VRAM stays byte-exact. Falls back to Software if unavailable. Run-Ahead uses 1x Software."
         else -> "Software draws every pixel as the PS1 does, the exact reference."
     }
 }
@@ -44,6 +44,15 @@ object Ps1InternalResolution {
         1 -> "1x (Native)"
         else -> "${clamp(scale)}x"
     }
+
+    fun description(renderer: String, live: Boolean = false): String =
+        if (Ps1Renderer.normalize(renderer) == Ps1Renderer.VULKAN) {
+            "How many times over Vulkan renders PS1 3D geometry. 1x (Native) is exact; higher is smoother and sharper." +
+                (if (live) " Applies live;" else "") +
+                " Canonical 1x VRAM and save states stay exact. Run-Ahead uses 1x Software."
+        } else {
+            "Vulkan renderer only. Software and Run-Ahead always render at 1x (Native)."
+        }
 }
 
 /** How a loaded PlayStation surface is presented: by the CPU (Software or Run-Ahead) or by Vulkan's swapchain. */
