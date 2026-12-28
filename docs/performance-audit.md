@@ -1,9 +1,10 @@
 # Phobos performance audit — current
 
-**Reconciled 2026-12-27 against master `091c3d82a` plus branch `feat/ps1-gpu-vulkan` at
-`99c8e8b00` (Tracks 8, 8b, 8c and 8d committed and RP6-validated; Global Low-Latency Phase 1
-committed at `2b18540a1` on `feat/global-low-latency-present` off `99c8e8b00` and
-RP6-validated at `versionCode 216421`).** This document carries the measurement
+**Reconciled 2026-12-28 against master `091c3d82a` plus branch `feat/ps1-gpu-vulkan` at
+`99c8e8b00` and branch `feat/global-low-latency-present` (Global Low-Latency Phase 1 committed
+at `2b18540a1` / `78831fbc2`, RP6-validated at `versionCode 216421`; Milestone A polish/fixes
+and Stage 1 Mario Tennis 4× RP6 profiling staged on this tree, host-verified, RP6 validation
+pending post-commit APK).** This document carries the measurement
 methodology, the accuracy-vs-speed defaults Phobos inherits, the N64 performance history in
 summary, and the open performance items. The superseded September 2026 drafts ("no speedup
 established", the pre-measurement investigation backlog, the per-day follow-up essays) are
@@ -1104,6 +1105,13 @@ at `versionCode 216421`.
   - **Game Boy / 2D (Link's Awakening `state0`):** **59.8 FPS** identical, **0** emu Over20ms, **0/0** audio, `avgFrameDelayUs` **9,948 µs** active, SF ready→actual **39.79 → 14.42 ms** (−25.37 ms SF + 9.95 ms pre-run delay).
   - **Settings → System → Video UI check (read-only):** **Low-Latency High Refresh** visible and `checked="true"` by default; no toggle or setting change performed.
   - **Integrity/cleanup:** full recursive save/state integrity **182 states across 21 system dirs + 365 saves across 29 system dirs 100% byte-identical**; all `debug.phobos.*` props cleared; RP6 left awake/unlocked on Argosy; repo clean.
+
+### 2026-12-28 Milestone A polish, PS1 filtered-shader micro-optimizations and Mario Tennis 4× RP6 profiling
+
+Branch `feat/global-low-latency-present`, base `78831fbc2` (host-verified; independent review, commit, APK and RP6 validation pending).
+- **RP6 `216421` Mario Tennis 4× (`2560×960`) profiling (2026-12-28, Turnip Adreno 740, 120.00001 Hz):** profiled on the owner's `Mario Tennis (USA).zip.state.auto` cinematic intro with `debug.phobos.frame_delay=1` and `debug.phobos.loop_stats=1`; `asyncRDP` was enabled, so `avgFrameDelayUs=0` throughout (ruling out `2b18540a1` as a cause of replay drops). Heavy cinematic seconds held 59.9 FPS at `run=10.68–12.99 ms` with **`readWait=6.40–7.52 ms`**, **`barrier=0.50/0.00/1.69–3.03 ms`** (~6 ms per `hostRdramAccessBarrier` `drainRdp()` hit every 2 frames), `copy=0.69–0.77 ms`, `rdp1x=3.8p/555–867t/110–134k px`, `rdp4x=1.3p/426–738t/1.05–1.42M px`, and `VK_EXT_external_memory_host` fallback; heavier close-up replay frames in the owner's `2560×960` capture pushed GPU utilization to 81% @ 615–680 MHz and dropped to 30.7 FPS / 47.3 ms (`CPU 24%`). All 41 N64 state files restored 100% byte-identical (`state.auto` + `.thumb` restored from backup), saves untouched, all `debug.phobos.*` props cleared, RP6 left on Argosy. `parallel-rdp` left untouched for a dedicated design pass.
+- **Fixes & micro-optimizations:** (1) `PhobosRunner.cpp` PS1 live-switch + Run-Ahead fixes (`std::atomic<s32> ps1RunAheadCoreApplied`, Software→Vulkan `WindowOwner` guard when RA>0, Vulkan→RA pending-suspend guard, `applyPendingPs1RunAhead()` ordered after graphics apply and wired into `frameAdvance()`, adaptive frame-delay reset on RA transition frames); (2) `GPU::setTextureFiltering` / `PlayStation::setTextureFiltering -> bool` + `ps1FilterAllocFailed` storm guard so filtered-target allocation failure resets applied state and retries on the next setting/scale/renderer change without per-frame spam; (3) `EmulatorScreen.kt` unconditional `0.0` initial `surfaceFrameRateHz` (eliminating spurious 60 Hz vote on PAL/WonderSwan when toggle is off) and `DisplayRefresh.kt` clearing stale `preferredDisplayModeId` on null or out-of-range selection (`shouldClearPreferredDisplayMode`); (4) actual panel refresh rate (`120Hz`/`60Hz` via `DisplayRefresh.currentRefreshRate`) appended to the Performance HUD `SYS` row (`hudDisplayRefreshRate`, `HudRefreshRateTest`); (5) mathematically equivalent `ares/ps1/gpu/shaders/draw_filtered.frag` micro-optimizations (`tr <= 1.0` early-out skipping eigen math on magnified pixels, unrolled 4-tap `sampleBilinear`, hoisted `TexParams`; `shaders.hpp` regenerated and validated 15/15 Vulkan 1.0).
+- **Host verification (2026-12-28):** `cmake --build build/linux-x64 -j4` + `ctest` **12 passed, 0 failed, 1 skipped** (`sgb-owner-files`); `ps1-recompiler` **163/163**; `ps1-controller` **111/111**; `ps1-gpu` SW **5,335/5,335** (**63/63 goldens**), VK **8,020/8,020** across default, `PHOBOS_PS1_VK_NO_DUAL_SRC=1`, and Khronos VVL (`VK_LAYER_KHRONOS_validation` + `VK_LAYER_VALIDATE_SYNC=1`, 8 confirmed layer insertions, **0 findings**); `ps1-runahead` **238/238** SW & VK (`4,421,117` B); `.github/scripts/check-ps1-shaders.sh` **15/15** valid Vulkan 1.0 (glslang 16.7.0); Android JVM both flavors (`--continue`): **910 tests / 0 failures / 0 errors / 0 skipped** each (including new `DisplayRefreshTest.nullSelectionClearsPriorPreferredDisplayMode` and `HudRefreshRateTest`); no Gradle daemon left. RP6 validation of the shader/HUD/Run-Ahead changes is pending post-commit APK install (no device speedup claimed from host verification alone).
 
 ### 2026-12-25 Task 64 Tier 2 Phase 2b: 2x–4x dual-resolution Vulkan PS1 GPU and PS1-only UI
 

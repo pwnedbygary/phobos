@@ -104,6 +104,25 @@ class DisplayRefreshTest {
     }
 
     @Test
+    fun nullSelectionClearsPriorPreferredDisplayMode() {
+        // When selectMode returns null, preferContentRate clears any prior game's preferredDisplayModeId
+        // (via shouldClearPreferredDisplayMode) instead of leaving its display mode stuck.
+        assertTrue(DisplayRefresh.shouldClearPreferredDisplayMode(
+            DisplayRefresh.selectMode(emptyList(), 60.0, preferHighRefresh = true)))
+        assertTrue(DisplayRefresh.shouldClearPreferredDisplayMode(
+            DisplayRefresh.selectMode(listOf(mode(2, 120.00001)), 75.0, preferHighRefresh = true)))
+        assertTrue(DisplayRefresh.shouldClearPreferredDisplayMode(
+            DisplayRefresh.selectMode(listOf(mode(3, 90.0)), 50.0, preferHighRefresh = true)))
+        assertTrue(DisplayRefresh.shouldClearPreferredDisplayMode(
+            DisplayRefresh.selectMode(listOf(mode(4, 144.0)), 60.0, preferHighRefresh = false)))
+        assertTrue(DisplayRefresh.shouldClearPreferredDisplayMode(
+            DisplayRefresh.selectMode(rp6, 10.0, preferHighRefresh = true)))
+        val kept = DisplayRefresh.selectMode(rp6, 60.0, preferHighRefresh = true)
+        assertNotNull(kept)
+        assertTrue(!DisplayRefresh.shouldClearPreferredDisplayMode(kept))
+    }
+
+    @Test
     fun lowLatencyHighRefreshSafetyForNonMultipleContentRates() {
         // Clean-multiple ~60 Hz content (PS1/NTSC and other 60 Hz cores) keeps 120 Hz and clears the conflict vote.
         for (hz in listOf(60.0, 59.940052, 59.826098)) {

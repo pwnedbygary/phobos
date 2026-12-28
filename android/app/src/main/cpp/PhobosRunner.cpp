@@ -1108,7 +1108,7 @@ namespace ares {
   // and is changed live at the next frame boundary by setPs1RunAhead().
   static std::atomic<s32> ps1RunAheadSetting{0};
   static std::atomic<s32> ps1RunAheadAtomic{0};
-  static s32 ps1RunAheadCoreApplied{-1};
+  static std::atomic<s32> ps1RunAheadCoreApplied{-1};
   // PS1 DualShock controller feel settings synced from Kotlin, applied live to the core.
   static std::atomic<s32> ps1AnalogSensitivitySetting{133};
   static std::atomic<s32> ps1AnalogDeadzoneSetting{0};
@@ -1136,6 +1136,9 @@ namespace ares {
   static s32 ps1CoreResolutionApplied{1};
   static s32 ps1CoreTextureFilterApplied{0};
   static s32 ps1CoreAnisotropyApplied{0};
+  // Set when a live Vulkan filter-target allocation fails; suppresses per-frame retries until the
+  // user changes a setting, the resolution changes or the renderer switches.
+  static bool ps1FilterAllocFailed{false};
   // Load-time debug.phobos.ps1.analog_* override presence per field: preserved when another feel
   // control changes live, cleared on unload and re-read at the next PlayStation load.
   static std::atomic<bool> ps1AnalogSensitivityOverridden{false};
@@ -1480,12 +1483,23 @@ namespace ares {
   // swapchain; excludes Software, Run-Ahead>0, CPU-scanout Pixel Accuracy, and a clean fallback.
   static auto ps1PresentationWantsVulkanSurface() -> bool {
     if (!root || root->name() != "PlayStation") return false;
-    if (!ps1SettingsWantVulkanSurface()) return false;
+    if (!ps1SettingsWantVulkanSurface()) {
+      // Vulkan is still active while Run-Ahead was just turned on and has not yet been applied
+      // on the emulation thread: keep the CPU present path off ANativeWindow_lock() until the
+      // emulation thread suspends Vulkan at the frame boundary.
+      if (ps1CoreRendererVulkanApplied.load(std::memory_order_relaxed) &&
+          ps1RunAheadCoreApplied.load(std::memory_order_acquire) == 0 &&
+          ps1RunAheadAtomic.load(std::memory_order_relaxed) > 0 &&
+          ::ares::PlayStation::rendererVulkanWantsWindow())
+        return true;
+      return false;
+    }
     const bool appliedVulkan = ps1CoreRendererVulkanApplied.load(std::memory_order_relaxed);
     if (!appliedVulkan) return true;  // pending Software -> Vulkan switch
     if (::ares::PlayStation::rendererVulkanWantsWindow()) return true;
     // Core still has Run-Ahead applied while the setting just turned it off: pending resume.
-    if (ps1RunAheadCoreApplied > 0 && ps1RunAheadAtomic.load(std::memory_order_relaxed) == 0) return true;
+    if (ps1RunAheadCoreApplied.load(std::memory_order_acquire) > 0 &&
+        ps1RunAheadAtomic.load(std::memory_order_relaxed) == 0) return true;
     return false;
   }
 
@@ -1501,6 +1515,24 @@ namespace ares {
     #else
     (void)claimWindow;
     #endif
+  }
+
+  // Applies a pending live PlayStation Run-Ahead change at a frame boundary (runMutex held).
+  // Returns true if the core's Run-Ahead setting actually changed.
+  static auto applyPendingPs1RunAhead(s32 targetFrames) -> bool {
+    if (!root || root->name() != "PlayStation") return false;
+    if (ps1RunAheadCoreApplied.load(std::memory_order_acquire) == targetFrames) return false;
+    {
+      std::lock_guard<std::mutex> windowLock(windowMutex);
+      if (targetFrames == 0 && ps1SettingsWantVulkanSurface())
+        ps1DetachCoreWindowForVulkanLocked(true);
+      ps1RunAheadCoreApplied.store(targetFrames, std::memory_order_release);
+      ::ares::PlayStation::setRunAhead((u32)targetFrames);
+      #if defined(__ANDROID__)
+      if (targetFrames > 0) phobos::host::setWindowOwner(phobos::host::WindowOwner::None);
+      #endif
+    }
+    return true;
   }
 
   // Applies pending live PlayStation renderer/internal-resolution changes at a frame boundary on the emulation
@@ -1529,15 +1561,21 @@ namespace ares {
     const s32 appliedResolution = ps1CoreResolutionApplied;
     const bool resolutionChanged = wantResolution != appliedResolution;
     const bool filterChanged = wantFilter != ps1CoreTextureFilterApplied || effectiveAniso != ps1CoreAnisotropyApplied;
-    if (!rendererChanged && !resolutionChanged && !filterChanged &&
-        !ps1GraphicsDirty.exchange(false, std::memory_order_acq_rel))
-      return;
-    ps1GraphicsDirty.store(false, std::memory_order_release);
+    const bool dirty = ps1GraphicsDirty.exchange(false, std::memory_order_acq_rel);
+    if (rendererChanged || resolutionChanged || dirty) ps1FilterAllocFailed = false;
+    // After a failed filter-target allocation the applied filter is cleared to -1 so any later
+    // choice (including Nearest 0) forces a re-sync, while ps1FilterAllocFailed ensures retries
+    // happen only on a user setting change, resolution change or renderer switch, never every frame.
+    const bool allowFilterRetry = !ps1FilterAllocFailed || dirty || rendererChanged || resolutionChanged;
+    const bool filterNeedsApply = (filterChanged && allowFilterRetry) || rendererChanged;
+    if (!rendererChanged && !resolutionChanged && !filterNeedsApply && !dirty) return;
+    bool filterOk = true;
     {
       std::lock_guard<std::mutex> windowLock(windowMutex);
       if (rendererChanged) {
         if (wantVulkan) {
-          ps1DetachCoreWindowForVulkanLocked(true);
+          // Only claim the window for Vulkan when Run-Ahead is not suspending it.
+          if (ps1SettingsWantVulkanSurface()) ps1DetachCoreWindowForVulkanLocked(true);
           phobos::host::forgetWindowGeometry();
           ::ares::PlayStation::option("Renderer", "Vulkan");
         } else {
@@ -1551,21 +1589,39 @@ namespace ares {
         ::ares::PlayStation::option("Internal Resolution", nall::string{wantResolution});
         ps1CoreResolutionApplied = wantResolution;
       }
-      if (filterChanged || rendererChanged) {
-        ::ares::PlayStation::setTextureFiltering((u32)wantFilter, (u32)effectiveAniso);
-        ps1CoreTextureFilterApplied = wantFilter;
-        ps1CoreAnisotropyApplied = effectiveAniso;
+      if (filterNeedsApply) {
+        filterOk = ::ares::PlayStation::setTextureFiltering((u32)wantFilter, (u32)effectiveAniso);
+        if (filterOk) {
+          ps1FilterAllocFailed = false;
+          ps1CoreTextureFilterApplied = wantFilter;
+          ps1CoreAnisotropyApplied = effectiveAniso;
+        } else {
+          // Use -1 sentinels so a later switch back to Nearest (0) still forces a core re-sync
+          // if a Vulkan resume path silently succeeded in the meantime; ps1FilterAllocFailed
+          // continues to suppress per-frame retries.
+          ps1FilterAllocFailed = true;
+          ps1CoreTextureFilterApplied = -1;
+          ps1CoreAnisotropyApplied = -1;
+        }
       }
     }
     if (rendererChanged)
       LOGI("PlayStation: renderer switched live to %s", wantVulkan ? "Vulkan" : "Software");
     if (resolutionChanged)
       LOGI("PlayStation: internal resolution switched live to %dx", (int)wantResolution);
-    if (filterChanged)
-      LOGI("PlayStation: texture filtering switched live to %s (anisotropy %s)",
-           wantFilter == 0 ? "Nearest" : (wantFilter == 1 ? "Bilinear" : "Bilinear (3D Only)"),
-           effectiveAniso == 0 ? "Off" : (effectiveAniso == 2 ? "2x" : (effectiveAniso == 4 ? "4x" :
-             (effectiveAniso == 8 ? "8x" : "16x"))));
+    if (filterNeedsApply) {
+      if (filterOk) {
+        LOGI("PlayStation: texture filtering switched live to %s (anisotropy %s)",
+             wantFilter == 0 ? "Nearest" : (wantFilter == 1 ? "Bilinear" : "Bilinear (3D Only)"),
+             effectiveAniso == 0 ? "Off" : (effectiveAniso == 2 ? "2x" : (effectiveAniso == 4 ? "4x" :
+               (effectiveAniso == 8 ? "8x" : "16x"))));
+      } else {
+        LOGW("PlayStation: texture filtering %s (anisotropy %s) couldn't allocate its target; keeping Nearest until the next setting change",
+             wantFilter == 0 ? "Nearest" : (wantFilter == 1 ? "Bilinear" : "Bilinear (3D Only)"),
+             effectiveAniso == 0 ? "Off" : (effectiveAniso == 2 ? "2x" : (effectiveAniso == 4 ? "4x" :
+               (effectiveAniso == 8 ? "8x" : "16x"))));
+      }
+    }
   }
 
   // Applies pending live PSP graphics changes at a frame boundary, on the emulation thread (runMutex held), only
@@ -2417,17 +2473,7 @@ namespace ares {
         }
         emuThreadCore.store((s32)sched_getcpu(), std::memory_order_relaxed);
         #endif
-        if(ps1Session && ps1RunAheadCoreApplied != ps1RunAheadFrames) {
-          std::lock_guard<std::mutex> windowLock(windowMutex);
-          if (ps1RunAheadFrames == 0 && ps1SettingsWantVulkanSurface()) {
-            ps1DetachCoreWindowForVulkanLocked(true);
-          }
-          ps1RunAheadCoreApplied = ps1RunAheadFrames;
-          ::ares::PlayStation::setRunAhead((u32)ps1RunAheadFrames);
-          #if defined(__ANDROID__)
-          if (ps1RunAheadFrames > 0) phobos::host::setWindowOwner(phobos::host::WindowOwner::None);
-          #endif
-        }
+        bool ps1RunAheadChangedThisFrame = false;
         bool ps1AudioFlushedInsideLock = false;
         {
             std::lock_guard<std::recursive_mutex> lock(*runMutex);
@@ -2444,7 +2490,12 @@ namespace ares {
                 applyPendingVideoSettings();
                 if (isN64Session()) applyPendingN64Settings();
                 if (localRoot->name() == "PlayStation Portable") applyPendingPspGraphicsSettings();
-            if (localRoot->name() == "PlayStation") applyPendingPs1GraphicsSettings();
+                if (localRoot->name() == "PlayStation") {
+                  // Graphics first: a combined Vulkan RA=1 -> Software RA=0 switch suspends Vulkan
+                  // instead of resuming it just to suspend again in applyPendingPs1RunAhead().
+                  applyPendingPs1GraphicsSettings();
+                  ps1RunAheadChangedThisFrame = applyPendingPs1RunAhead(ps1RunAheadFrames);
+                }
                 const auto runStart = std::chrono::steady_clock::now();
                 if (ps1UseRunAhead) {
                   // Real frame: video suppressed via runAhead(), audio still produced once (the
@@ -2551,7 +2602,8 @@ namespace ares {
           const bool n64DelayBlockedNow = n64Session && (n64AsyncRdp.load(std::memory_order_relaxed) ||
                                                          busyWaitPacing.load(std::memory_order_relaxed));
           const bool delayEligible = frameDelayEnabled.load(std::memory_order_relaxed) && !n64DelayBlockedNow &&
-                                     !ps1UseRunAhead && !fastForwardNow && slowSpeed == 1.0 && !loadBoostAtFrameStart;
+                                     !ps1UseRunAhead && !ps1RunAheadChangedThisFrame &&
+                                     !fastForwardNow && slowSpeed == 1.0 && !loadBoostAtFrameStart;
           f64 costUs = 0.0;
           if (ps1StatsNow || loopStatsNow || delayEligible) {
             costUs = (f64)std::chrono::duration_cast<std::chrono::microseconds>(end - start).count();
@@ -2566,8 +2618,10 @@ namespace ares {
             statLoopRunUs += (u64)costUs;
           }
           if (!delayEligible) {
-            // Fast-forward, slow motion, load boost, Run-Ahead, async N64 RDP, busy-wait pacing or
-            // debug.phobos.frame_delay=0: drop the estimate so the next steady run re-warms cleanly.
+            // Fast-forward, slow motion, load boost, Run-Ahead (including the frame its setting
+            // changed, whose one-time resume/sync cost must not pollute the estimate), async N64
+            // RDP, busy-wait pacing or debug.phobos.frame_delay=0: drop the estimate so the next
+            // steady run re-warms cleanly.
             resetFrameDelayState();
           } else {
             double frameRate = refreshRateAtomic.load(std::memory_order_relaxed);
@@ -4242,7 +4296,8 @@ namespace ares {
         ::ares::PlayStation::window(nullptr);
         root->unload();
         root.reset();
-        ps1RunAheadCoreApplied = -1;
+        ps1RunAheadCoreApplied.store(-1, std::memory_order_release);
+        ps1FilterAllocFailed = false;
         ps1RendererOverridden.store(false, std::memory_order_release);
         ps1ResolutionOverridden.store(false, std::memory_order_release);
         ps1TextureFilterOverridden.store(false, std::memory_order_release);
@@ -5209,7 +5264,8 @@ else if (port->type() == "Keyboard") {
       ::ares::PlayStation::option("Anisotropic Filtering", string{ps1EffectiveAniso});
       // Always supply the host loader: a live Software -> Vulkan switch later needs it too.
       ::ares::PlayStation::vulkanLoader(phobos::host::vulkanLoader());
-      ps1RunAheadCoreApplied = ps1RunAhead;
+      ps1RunAheadCoreApplied.store(ps1RunAhead, std::memory_order_release);
+      ps1FilterAllocFailed = false;
       ps1StatsEnabled.store(ps1Stats, std::memory_order_relaxed);
       resetPs1StatsPrev();
       #if defined(__ANDROID__)
@@ -5877,7 +5933,10 @@ else if (port->type() == "Keyboard") {
       applyPendingPspGraphicsSettings();
       ::ares::PlayStationPortable::system.exactFrame = true;
     }
-    if (root->name() == "PlayStation") applyPendingPs1GraphicsSettings();
+    if (root->name() == "PlayStation") {
+      applyPendingPs1GraphicsSettings();
+      applyPendingPs1RunAhead(ps1RunAheadAtomic.load(std::memory_order_relaxed));
+    }
     root->run();
     if (psp) ::ares::PlayStationPortable::system.exactFrame = false;
   }

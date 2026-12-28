@@ -34,7 +34,7 @@ auto enumerate() -> std::vector<string>;
   auto setInternalResolution(u32 scale) -> void;
   // PS1 optional display-space texture filtering: mode 0 Nearest, 1 Bilinear, 2 Bilinear (3D only);
   // aniso cap 1/2/4/8/16 (0 means 1/Off). Canonical 1x VRAM/save states are unaffected.
-  auto setTextureFiltering(u32 mode, u32 aniso) -> void;
+  auto setTextureFiltering(u32 mode, u32 aniso) -> bool;
   // The host's vkGetInstanceProcAddr (a custom libadrenotools driver on Android included); none for the
   // system loader. Set before power.
   auto vulkanLoader(void* getInstanceProcAddr) -> void;

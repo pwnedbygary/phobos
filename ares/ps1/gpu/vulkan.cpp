@@ -6055,13 +6055,14 @@ auto GPUVulkan::setTextureFiltering(u32 mode, u32 aniso) -> bool {
   return true;
 }
 
-auto GPU::setTextureFiltering(u32 mode, u32 aniso) -> void {
+auto GPU::setTextureFiltering(u32 mode, u32 aniso) -> bool {
   if(mode > 2) mode = 0;
   u32 cap = 1;
   if(aniso == 2 || aniso == 4 || aniso == 8 || aniso == 16) cap = aniso;
   textureFilterMode = mode;
   anisotropyCap = cap;
-  if(vulkan && rendererVulkanActive()) vulkan->setTextureFiltering(mode, cap);
+  if(vulkan && rendererVulkanActive()) return vulkan->setTextureFiltering(mode, cap);
+  return true;
 }
 
 auto GPU::vulkanFilterTargetActive() const -> bool {

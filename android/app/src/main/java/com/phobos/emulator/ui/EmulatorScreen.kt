@@ -89,6 +89,7 @@ import com.phobos.emulator.input.VOLUME_KEYS
 import com.phobos.emulator.launch.LaunchSystems
 import com.phobos.emulator.ui.hud.PerformanceHudOverlay
 import com.phobos.emulator.ui.hud.hudConfig
+import com.phobos.emulator.ui.hud.hudDisplayRefreshRate
 import com.phobos.emulator.ui.hud.hudPlacement
 import com.phobos.emulator.ui.hud.hudRenderResolution
 import com.phobos.emulator.ui.touch.ButtonCluster
@@ -334,16 +335,13 @@ fun EmulatorScreen(viewModel: MainViewModel, systemName: String, romName: String
     // hint (not polled perfStats), which unload resets and the core updates ASAP.
     val activity = view.context as? Activity
     var surfaceFrameRateHz by remember(systemName) {
-        // Cores using the high-refresh path start with no surface frame-rate vote (0.0 clears it)
-        // so the first attached surface never emits a spurious 60 Hz vote before the effect below
-        // has read the core's live refresh-rate hint and Kotlin's DisplayRefresh applies it.
-        val preferHighRefresh = when (PhobosCore.getDisplayPreferHighRefreshOverride()) {
-            0 -> false
-            1 -> true
-            else -> settings.lowLatencyHighRefresh
-        }
-        mutableStateOf(if (preferHighRefresh) 0.0 else 60.0)
+        // Always start with no surface frame-rate vote (0.0 clears it) so the first attached surface
+        // never emits a spurious 60 Hz vote (e.g. PAL 50 Hz or WonderSwan 75 Hz, even with
+        // lowLatencyHighRefresh off) before the effect below has read the core's live refresh-rate
+        // hint and Kotlin's DisplayRefresh applies it.
+        mutableStateOf(0.0)
     }
+    var activeDisplayHz by remember(systemName) { mutableStateOf<Double?>(null) }
     LaunchedEffect(isLoaded, settings.lowLatencyHighRefresh) {
         if (!isLoaded || activity == null || viewModel.emulatorScreenReplaced(screen)) return@LaunchedEffect
         while (true) {
@@ -360,6 +358,8 @@ fun EmulatorScreen(viewModel: MainViewModel, systemName: String, romName: String
                 }
                 val selected = DisplayRefresh.preferContentRate(activity, hz, preferHighRefresh)
                 surfaceFrameRateHz = DisplayRefresh.surfaceFrameRate(selected, hz, preferHighRefresh)
+                // Report the panel's actual active display mode rather than the requested mode.
+                activeDisplayHz = DisplayRefresh.currentRefreshRate(activity) ?: selected?.refreshRate
             }
             delay(200)
         }
@@ -604,6 +604,7 @@ fun EmulatorScreen(viewModel: MainViewModel, systemName: String, romName: String
                 placement = settings.hudPlacement(),
                 systemName = viewModel.loadedSystemName,
                 resolution = hudRenderResolution(perfStats.renderWidth, perfStats.renderHeight),
+                refreshRate = hudDisplayRefreshRate(activeDisplayHz),
                 editing = editingHud,
                 onEditRequest = {
                     if (!isPaused) {

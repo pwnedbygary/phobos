@@ -126,47 +126,50 @@ int decode5(float value) {
   return clamp(int(floor(value * 31.0 + 0.2)), 0, 31);
 }
 
+struct TexParams {
+  int pageX;
+  int pageY;
+  int paletteX;
+  int paletteY;
+  int maskX;
+  int maskY;
+  int wOffsetX;
+  int wOffsetY;
+  int depth;
+};
+
 //Fetch one logical texture tap for filtering. Bounds are checked in the unwrapped parameter
 //space BEFORE the 8-bit wrap and PS1 texture window; pixel == 0 (fully transparent black) is
 //invalid so it contributes no weight (no dark transparency fringes).
 bool fetchTapRGB(int tx, int ty, int minU, int maxU, int minV, int maxV,
-                 out vec3 rgb8, out vec3 rgbMod) {
+                 TexParams tp, out vec3 rgb8, out vec3 rgbMod) {
   rgb8 = vec3(0.0);
   rgbMod = vec3(0.0);
   if(tx < minU || tx > maxU || ty < minV || ty > maxV) return false;
-  int pageX = vTex0.x;
-  int pageY = vTex0.y;
-  int paletteX = vTex0.z;
-  int paletteY = vTex0.w;
-  int maskX = vTex1.x;
-  int maskY = vTex1.y;
-  int wOffsetX = vTex1.z;
-  int wOffsetY = vTex1.w;
-  int depth = int((uint(vState.x) >> 9u) & 3u);
 
   int txx = tx & 0xff;
-  int tyy = ((ty & 0xff) & maskY) | wOffsetY;
+  int tyy = ((ty & 0xff) & tp.maskY) | tp.wOffsetY;
   tyy &= 0xff;
-  txx = (txx & maskX | wOffsetX) & 0xff;
+  txx = (txx & tp.maskX | tp.wOffsetX) & 0xff;
 
   uint pixel = 0u;
-  if(depth == 0) {
-    int byteX = ((txx >> 1) + (pageX << 1)) & 2047;
-    int rowY = tyy + pageY;
+  if(tp.depth == 0) {
+    int byteX = ((txx >> 1) + (tp.pageX << 1)) & 2047;
+    int rowY = tyy + tp.pageY;
     uint word = 0x7fffu;
     if(rowY < 512) word = texelFetch(rawImage, ivec2((byteX >> 1) & 1023, rowY & 511), 0).r & 0xffffu;
     uint index = (word >> uint((byteX & 1) * 8) >> uint((txx & 1) * 4)) & 15u;
-    pixel = texelFetch(rawImage, ivec2((paletteX + int(index)) & 1023, paletteY & 511), 0).r & 0xffffu;
-  } else if(depth == 1) {
-    int byteX = (txx + (pageX << 1)) & 2047;
-    int rowY = tyy + pageY;
+    pixel = texelFetch(rawImage, ivec2((tp.paletteX + int(index)) & 1023, tp.paletteY & 511), 0).r & 0xffffu;
+  } else if(tp.depth == 1) {
+    int byteX = (txx + (tp.pageX << 1)) & 2047;
+    int rowY = tyy + tp.pageY;
     uint word = 0x7fffu;
     if(rowY < 512) word = texelFetch(rawImage, ivec2((byteX >> 1) & 1023, rowY & 511), 0).r & 0xffffu;
     uint index = (word >> uint((byteX & 1) * 8)) & 255u;
-    pixel = texelFetch(rawImage, ivec2((paletteX + int(index)) & 1023, paletteY & 511), 0).r & 0xffffu;
+    pixel = texelFetch(rawImage, ivec2((tp.paletteX + int(index)) & 1023, tp.paletteY & 511), 0).r & 0xffffu;
   } else {
-    int byteX = ((txx + pageX) << 1) & 2047;
-    int rowY = tyy + pageY;
+    int byteX = ((txx + tp.pageX) << 1) & 2047;
+    int rowY = tyy + tp.pageY;
     if(rowY < 512) pixel = texelFetch(rawImage, ivec2((byteX >> 1) & 1023, rowY & 511), 0).r & 0xffffu;
     else pixel = 0x7fffu;
   }
@@ -186,7 +189,7 @@ bool fetchTapRGB(int tx, int ty, int minU, int maxU, int minV, int maxV,
 //i + 0.5). Accumulates RGB*weight for valid taps only; totalWeight carries the sum of valid
 //weights scaled by baseWeight so callers can renormalise.
 void sampleBilinear(vec2 uv, int minU, int maxU, int minV, int maxV, float baseWeight,
-                    inout vec3 accum, inout vec3 accumMod, inout float totalWeight) {
+                    TexParams tp, inout vec3 accum, inout vec3 accumMod, inout float totalWeight) {
   //uv uses the shader's texel-centre space: texel i has its centre at uv = i + 0.5.
   vec2 center = uv - vec2(0.5);
   float fx = floor(center.x);
@@ -195,18 +198,33 @@ void sampleBilinear(vec2 uv, int minU, int maxU, int minV, int maxV, float baseW
   int y0 = int(fy);
   float tx = center.x - fx;
   float ty = center.y - fy;
-  float w[4] = float[4]((1.0 - tx) * (1.0 - ty), tx * (1.0 - ty), (1.0 - tx) * ty, tx * ty);
-  ivec2 pos[4] = ivec2[4](ivec2(x0, y0), ivec2(x0 + 1, y0), ivec2(x0, y0 + 1), ivec2(x0 + 1, y0 + 1));
-  for(int i = 0; i < 4; i++) {
-    float weight = w[i] * baseWeight;
-    if(weight <= 0.0) continue;
-    vec3 tap;
-    vec3 tapMod;
-    if(fetchTapRGB(pos[i].x, pos[i].y, minU, maxU, minV, maxV, tap, tapMod)) {
-      accum += tap * weight;
-      accumMod += tapMod * weight;
-      totalWeight += weight;
-    }
+  float tx0 = 1.0 - tx;
+  float ty0 = 1.0 - ty;
+  vec3 tap;
+  vec3 tapMod;
+  float weight = tx0 * ty0 * baseWeight;
+  if(weight > 0.0 && fetchTapRGB(x0, y0, minU, maxU, minV, maxV, tp, tap, tapMod)) {
+    accum += tap * weight;
+    accumMod += tapMod * weight;
+    totalWeight += weight;
+  }
+  weight = tx * ty0 * baseWeight;
+  if(weight > 0.0 && fetchTapRGB(x0 + 1, y0, minU, maxU, minV, maxV, tp, tap, tapMod)) {
+    accum += tap * weight;
+    accumMod += tapMod * weight;
+    totalWeight += weight;
+  }
+  weight = tx0 * ty * baseWeight;
+  if(weight > 0.0 && fetchTapRGB(x0, y0 + 1, minU, maxU, minV, maxV, tp, tap, tapMod)) {
+    accum += tap * weight;
+    accumMod += tapMod * weight;
+    totalWeight += weight;
+  }
+  weight = tx * ty * baseWeight;
+  if(weight > 0.0 && fetchTapRGB(x0 + 1, y0 + 1, minU, maxU, minV, maxV, tp, tap, tapMod)) {
+    accum += tap * weight;
+    accumMod += tapMod * weight;
+    totalWeight += weight;
   }
 }
 
@@ -221,6 +239,16 @@ void main() {
   int subY = pixY - rawY * scale;
 
   uint flags = uint(vState.x);
+  TexParams tp;
+  tp.pageX = vTex0.x;
+  tp.pageY = vTex0.y;
+  tp.paletteX = vTex0.z;
+  tp.paletteY = vTex0.w;
+  tp.maskX = vTex1.x;
+  tp.maskY = vTex1.y;
+  tp.wOffsetX = vTex1.z;
+  tp.wOffsetY = vTex1.w;
+  tp.depth = int((flags >> 9u) & 3u);
   int flatColor = vState.y;
   int baseX = vState.z;
   int baseY = vState.w;
@@ -283,7 +311,7 @@ void main() {
   bool alpha = (flags & F_ALPHA) != 0u;
   bool forceMask = (flags & F_FORCE) != 0u;
   int semi = int((flags >> 7u) & 3u);
-  int depth = int((flags >> 9u) & 3u);
+  int depth = tp.depth;
   bool rect = (flags & F_RECT) != 0u;
 
   ivec3 rgb8;
@@ -336,45 +364,37 @@ void main() {
                   float(v) + float(int(vv.lo & 0xfffu)) / 4096.0);
     if(rect) baseUV += vec2(0.5, 0.5);
 
-    int pageX = vTex0.x;
-    int pageY = vTex0.y;
-    int paletteX = vTex0.z;
-    int paletteY = vTex0.w;
-    int maskX = vTex1.x;
-    int maskY = vTex1.y;
-    int wOffsetX = vTex1.z;
-    int wOffsetY = vTex1.w;
     int errorMask = vTex2.x;
 
     int tx = u & 0xff;
-    int ty = ((v & 0xff) & maskY) | wOffsetY;
+    int ty = ((v & 0xff) & tp.maskY) | tp.wOffsetY;
     ty &= 0xff;
     if((flags & F_ERROR) != 0u && errorMask != 0 && (tx & errorMask) == 0) {
       tx = (tx - 1) & 0xff;
-      tx = (tx & maskX | wOffsetX) & 0xff;
+      tx = (tx & tp.maskX | tp.wOffsetX) & 0xff;
       if(depth == 0 && (tx & 8) == 0) tx = (tx + 1) & 0xff;
     } else {
-      tx = (tx & maskX | wOffsetX) & 0xff;
+      tx = (tx & tp.maskX | tp.wOffsetX) & 0xff;
     }
 
     uint pixel = 0u;
     if(depth == 0) {
-      int byteX = ((tx >> 1) + (pageX << 1)) & 2047;
-      int rowY = ty + pageY;
+      int byteX = ((tx >> 1) + (tp.pageX << 1)) & 2047;
+      int rowY = ty + tp.pageY;
       uint word = 0x7fffu;
       if(rowY < 512) word = texelFetch(rawImage, ivec2((byteX >> 1) & 1023, rowY & 511), 0).r & 0xffffu;
       uint index = (word >> uint((byteX & 1) * 8) >> uint((tx & 1) * 4)) & 15u;
-      pixel = texelFetch(rawImage, ivec2((paletteX + int(index)) & 1023, paletteY & 511), 0).r & 0xffffu;
+      pixel = texelFetch(rawImage, ivec2((tp.paletteX + int(index)) & 1023, tp.paletteY & 511), 0).r & 0xffffu;
     } else if(depth == 1) {
-      int byteX = (tx + (pageX << 1)) & 2047;
-      int rowY = ty + pageY;
+      int byteX = (tx + (tp.pageX << 1)) & 2047;
+      int rowY = ty + tp.pageY;
       uint word = 0x7fffu;
       if(rowY < 512) word = texelFetch(rawImage, ivec2((byteX >> 1) & 1023, rowY & 511), 0).r & 0xffffu;
       uint index = (word >> uint((byteX & 1) * 8)) & 255u;
-      pixel = texelFetch(rawImage, ivec2((paletteX + int(index)) & 1023, paletteY & 511), 0).r & 0xffffu;
+      pixel = texelFetch(rawImage, ivec2((tp.paletteX + int(index)) & 1023, tp.paletteY & 511), 0).r & 0xffffu;
     } else {
-      int byteX = ((tx + pageX) << 1) & 2047;
-      int rowY = ty + pageY;
+      int byteX = ((tx + tp.pageX) << 1) & 2047;
+      int rowY = ty + tp.pageY;
       if(rowY < 512) pixel = texelFetch(rawImage, ivec2((byteX >> 1) & 1023, rowY & 511), 0).r & 0xffffu;
       else pixel = 0x7fffu;
     }
@@ -460,38 +480,41 @@ void main() {
       float b = dux * duy + dvx * dvy;
       float c = duy * duy + dvy * dvy;
       float tr = a + c;
-      float diff = a - c;
-      float disc = sqrt(max(0.0, diff * diff + 4.0 * b * b));
-      float l1 = 0.5 * (tr + disc);
-      float l2 = max(0.0, 0.5 * (tr - disc));
-      float r1 = sqrt(max(l1, 0.0));
-      float r2 = sqrt(l2);
-      if(r1 > 1.0 && r1 > 1.05 * max(r2, 1e-5)) {
-        vec2 e1;
-        float bv = l1 - a;
-        float len = sqrt(b * b + bv * bv);
-        if(len > 1e-7) e1 = vec2(b, bv) / len;
-        else e1 = a >= c ? vec2(1.0, 0.0) : vec2(0.0, 1.0);
-        vec2 jv = vec2(dux * e1.x + duy * e1.y, dvx * e1.x + dvy * e1.y);
-        float jlen = length(jv);
-        if(jlen > 1e-7) {
-          vec2 dir = jv / jlen;
-          int taps = clamp(int(ceil(r1 / max(r2, 1e-5))), 1, anisoCap);
-          if(taps > 1) {
-            anisotropic = true;
-            for(int i = 0; i < 16; i++) {
-              if(i >= taps) break;
-              float t = float(i) * 2.0 / float(taps - 1) - 1.0;
-              float gw = exp(-2.0 * t * t);
-              sampleBilinear(filteredUV + dir * (t * (0.5 * r1)), minU, maxU, minV, maxV, gw,
-                             accum, accumMod, totalWeight);
+      // l1 <= tr, so tr <= 1 already implies r1 <= 1: skip the eigen math entirely.
+      if(tr > 1.0) {
+        float diff = a - c;
+        float disc = sqrt(max(0.0, diff * diff + 4.0 * b * b));
+        float l1 = 0.5 * (tr + disc);
+        float l2 = max(0.0, 0.5 * (tr - disc));
+        float r1 = sqrt(max(l1, 0.0));
+        float r2 = sqrt(l2);
+        if(r1 > 1.0 && r1 > 1.05 * max(r2, 1e-5)) {
+          vec2 e1;
+          float bv = l1 - a;
+          float len = sqrt(b * b + bv * bv);
+          if(len > 1e-7) e1 = vec2(b, bv) / len;
+          else e1 = a >= c ? vec2(1.0, 0.0) : vec2(0.0, 1.0);
+          vec2 jv = vec2(dux * e1.x + duy * e1.y, dvx * e1.x + dvy * e1.y);
+          float jlen = length(jv);
+          if(jlen > 1e-7) {
+            vec2 dir = jv / jlen;
+            int taps = clamp(int(ceil(r1 / max(r2, 1e-5))), 1, anisoCap);
+            if(taps > 1) {
+              anisotropic = true;
+              for(int i = 0; i < 16; i++) {
+                if(i >= taps) break;
+                float t = float(i) * 2.0 / float(taps - 1) - 1.0;
+                float gw = exp(-2.0 * t * t);
+                sampleBilinear(filteredUV + dir * (t * (0.5 * r1)), minU, maxU, minV, maxV, gw,
+                               tp, accum, accumMod, totalWeight);
+              }
             }
           }
         }
       }
     }
     if(!anisotropic) {
-      sampleBilinear(filteredUV, minU, maxU, minV, maxV, 1.0, accum, accumMod, totalWeight);
+      sampleBilinear(filteredUV, minU, maxU, minV, maxV, 1.0, tp, accum, accumMod, totalWeight);
     }
 
     vec3 filteredTex = centerRGB8;

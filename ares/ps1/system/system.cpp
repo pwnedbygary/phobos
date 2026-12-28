@@ -24,8 +24,8 @@ auto setInternalResolution(u32 scale) -> void {
   gpu.vulkanSetInternalResolution(scale);
 }
 
-auto setTextureFiltering(u32 mode, u32 aniso) -> void {
-  gpu.setTextureFiltering(mode, aniso);
+auto setTextureFiltering(u32 mode, u32 aniso) -> bool {
+  return gpu.setTextureFiltering(mode, aniso);
 }
 
 auto vulkanLoader(void* getInstanceProcAddr) -> void {
