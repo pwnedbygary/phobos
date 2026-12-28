@@ -89,6 +89,35 @@ static auto slowOp(const char* what, s64 microseconds) -> void {
   std::fprintf(stderr, "PSP GPU slow: %s %lld us\n", what, (long long)microseconds);
 }
 
+static auto pspAsciiEqualIgnoreCase(const char* a, const char* b) -> bool {
+  if(!a || !b) return false;
+  while(*a && *b) {
+    char ca = (*a >= 'A' && *a <= 'Z') ? *a + ('a' - 'A') : *a;
+    char cb = (*b >= 'A' && *b <= 'Z') ? *b + ('a' - 'A') : *b;
+    if(ca != cb) return false;
+    a++;
+    b++;
+  }
+  return *a == *b;
+}
+
+auto pspDisplayTimingModeFromEnv(const char* value) -> u32 {
+  if(!value || !value[0]) return 1;
+  if(!std::strcmp(value, "0") || pspAsciiEqualIgnoreCase(value, "off") ||
+     pspAsciiEqualIgnoreCase(value, "false")) return 0;
+  return 1;
+}
+
+auto pspDisplayTimingDesiredPresentTimeNs(u64 nowNs, bool enabled) -> u64 {
+  return enabled ? nowNs + PspDisplayTimingMinLookaheadNs : 0;
+}
+
+auto pspNextDisplayTimingPresentId(u32& current) -> u32 {
+  current++;
+  if(current == 0) current = 1;
+  return current;
+}
+
 struct VulkanBackend : GPU::Backend {
   struct Buffer {
     VkBuffer buffer = VK_NULL_HANDLE;
@@ -375,6 +404,18 @@ struct VulkanBackend : GPU::Backend {
     VkSemaphore rendered = VK_NULL_HANDLE;
   };
   bool canPresent = false, failed = false, rebuild = false;
+  //(VK_GOOGLE_display_timing on Android: enabled only when advertised beside swapchain, timestamp active unless
+  //PHOBOS_PSP_VK_DISPLAY_TIMING is 0/off/false; presentID is a non-zero wrapping u32)
+  bool displayTimingEnabled = false, displayTimingActive = false;
+  u32 presentTimingId = 0;
+  //(opt-in Vulkan timing counters: PHOBOS_PSP_VK_STATS=1, or PHOBOS_GPU_STATS for the existing gpustats path;
+  //zero cost when off. Per-second log keeps queuePresentUs/maxQueuePresentUs measurable on a device)
+  bool vkStats = false;
+  std::chrono::steady_clock::time_point vkStatsWindowStart{};
+  u64 vkSubmitCount = 0, vkPresentCount = 0;
+  u64 vkQueueSubmitNs = 0, vkQueuePresentNs = 0;
+  u64 vkMaxQueueSubmitNs = 0, vkMaxQueuePresentNs = 0;
+  u64 vkPrevRecording = 0, vkPrevSubmitting = 0, vkPrevWaiting = 0;
   //The render pass's subpass, and so every pipeline, asks for rasterization order (readsInOrder as the device was
   //made: the renderer may stop counting on it later, splitting draws again, while the pass stays as it was)
   bool orderedPass = false;
@@ -1618,6 +1659,38 @@ struct VulkanBackend : GPU::Backend {
 
   static auto aligned(u64 offset) -> u64 { return (offset + 15) & ~u64(15); }
 
+  //(opt-in Vulkan timing report: once a second while PHOBOS_PSP_VK_STATS or PHOBOS_GPU_STATS is set)
+  auto reportVkStats() -> void {
+    if(!vkStats) return;
+    auto now = std::chrono::steady_clock::now();
+    if(now - vkStatsWindowStart < std::chrono::seconds(1)) return;
+    vkStatsWindowStart = now;
+    const u64 recUs = (recording >= vkPrevRecording ? recording - vkPrevRecording : recording) / 1000;
+    const u64 subUs = (submitting >= vkPrevSubmitting ? submitting - vkPrevSubmitting : submitting) / 1000;
+    const u64 waitUs = (waiting >= vkPrevWaiting ? waiting - vkPrevWaiting : waiting) / 1000;
+    vkPrevRecording = recording, vkPrevSubmitting = submitting, vkPrevWaiting = waiting;
+    #if defined(__ANDROID__)
+    __android_log_print(ANDROID_LOG_INFO, "PhobosCore",
+      "PSP VK stats: submits=%llu presents=%llu queueSubmitUs=%llu queuePresentUs=%llu maxQueueSubmitUs=%llu "
+      "maxQueuePresentUs=%llu recordingUs=%llu submittingUs=%llu waitingUs=%llu",
+      (unsigned long long)vkSubmitCount, (unsigned long long)vkPresentCount,
+      (unsigned long long)(vkQueueSubmitNs / 1000), (unsigned long long)(vkQueuePresentNs / 1000),
+      (unsigned long long)(vkMaxQueueSubmitNs / 1000), (unsigned long long)(vkMaxQueuePresentNs / 1000),
+      (unsigned long long)recUs, (unsigned long long)subUs, (unsigned long long)waitUs);
+    #else
+    std::fprintf(stderr,
+      "PSP VK stats: submits=%llu presents=%llu queueSubmitUs=%llu queuePresentUs=%llu maxQueueSubmitUs=%llu "
+      "maxQueuePresentUs=%llu recordingUs=%llu submittingUs=%llu waitingUs=%llu\n",
+      (unsigned long long)vkSubmitCount, (unsigned long long)vkPresentCount,
+      (unsigned long long)(vkQueueSubmitNs / 1000), (unsigned long long)(vkQueuePresentNs / 1000),
+      (unsigned long long)(vkMaxQueueSubmitNs / 1000), (unsigned long long)(vkMaxQueuePresentNs / 1000),
+      (unsigned long long)recUs, (unsigned long long)subUs, (unsigned long long)waitUs);
+    #endif
+    vkSubmitCount = vkPresentCount = 0;
+    vkQueueSubmitNs = vkQueuePresentNs = 0;
+    vkMaxQueueSubmitNs = vkMaxQueuePresentNs = 0;
+  }
+
   //A run: the recorded commands in a slot's command buffer, submitted; with wait, waited for, its read-backs then
   //readable (read()).
   auto run(const GPU::Recorded& r, bool waits) -> bool {
@@ -2336,7 +2409,13 @@ struct VulkanBackend : GPU::Backend {
       submitInfo.pWaitDstStageMask = &drawn;
       submitInfo.signalSemaphoreCount = 1, submitInfo.pSignalSemaphores = &swapImages[image].rendered;
     }
+    auto submitStart = vkStats ? Clock::now() : Clock::time_point{};
     if(vk.vkQueueSubmit(queue, 1, &submitInfo, slot.fence) != VK_SUCCESS) return lost = true, false;
+    if(vkStats) {
+      const u64 ns = nanoseconds(submitStart);
+      vkQueueSubmitNs += ns, vkSubmitCount++;
+      if(ns > vkMaxQueueSubmitNs) vkMaxQueueSubmitNs = ns;
+    }
     submitting += nanoseconds(began);
     slot.busy = true, slot.serial = ++submitted;
     next = (next + 1) % Slots;
@@ -2344,7 +2423,32 @@ struct VulkanBackend : GPU::Backend {
       auto info = made<VkPresentInfoKHR>(VK_STRUCTURE_TYPE_PRESENT_INFO_KHR);
       info.waitSemaphoreCount = 1, info.pWaitSemaphores = &swapImages[image].rendered;
       info.swapchainCount = 1, info.pSwapchains = &swapchain, info.pImageIndices = &image;
+      #if defined(__ANDROID__) && defined(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME)
+      VkPresentTimeGOOGLE presentTime{};
+      VkPresentTimesInfoGOOGLE presentTimes{};
+      if(displayTimingEnabled && displayTimingActive) {
+        //Raw immediate timestamp: now + 0.5 ms is a future desiredPresentTime, so Qualcomm's Penguin
+        //frame pacer skips its queueBuffer sleep, without delaying the present to a future VSync phase.
+        timespec ts{};
+        if(clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+          const u64 nowNs = (u64)ts.tv_sec * 1000000000ull + (u64)ts.tv_nsec;
+          presentTime.presentID = pspNextDisplayTimingPresentId(presentTimingId);
+          presentTime.desiredPresentTime = pspDisplayTimingDesiredPresentTimeNs(nowNs, displayTimingActive);
+          presentTimes = made<VkPresentTimesInfoGOOGLE>(VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE);
+          presentTimes.swapchainCount = 1;
+          presentTimes.pTimes = &presentTime;
+          info.pNext = &presentTimes;
+        }
+      }
+      #endif
+      auto presentStart = vkStats ? Clock::now() : Clock::time_point{};
       VkResult shown = vk.vkQueuePresentKHR(queue, &info);
+      if(vkStats) {
+        const u64 ns = nanoseconds(presentStart);
+        vkQueuePresentNs += ns, vkPresentCount++;
+        if(ns > vkMaxQueuePresentNs) vkMaxQueuePresentNs = ns;
+        reportVkStats();
+      }
       presented = shown == VK_SUCCESS || shown == VK_SUBOPTIMAL_KHR;
       if(shown == VK_ERROR_OUT_OF_DATE_KHR) rebuild = true;  //(made again before the next run: it can't be shown)
       else if(shown == VK_ERROR_SURFACE_LOST_KHR) dropSurface();
@@ -3072,6 +3176,20 @@ struct VulkanBackend : GPU::Backend {
         deviceExtensions.push_back("VK_EXT_shader_stencil_export"), stencilExport = true;
       }
     }
+    #if defined(__ANDROID__) && defined(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME)
+    //Present-time timestamp (VK_GOOGLE_display_timing): enable the extension only where it's advertised beside a
+    //swapchain surface, and gate the actual +0.5 ms timestamp with PHOBOS_PSP_VK_DISPLAY_TIMING.
+    if(surfaces && canPresent) {
+      for(auto& extension : extensions) {
+        if(!std::strcmp(extension.extensionName, VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME)) {
+          deviceExtensions.push_back(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
+          displayTimingEnabled = true;
+          displayTimingActive = pspDisplayTimingModeFromEnv(std::getenv("PHOBOS_PSP_VK_DISPLAY_TIMING")) != 0;
+          break;
+        }
+      }
+    }
+    #endif
     //Shader blending (docs/psp-gpu-renderers.md): the target's pixel read through an input attachment, which every
     //Vulkan GPU has. Where the GPU offers rasterization order (EXT's, or ARM's before it) every blend reads, in
     //order; else each draw that reads waits for the ones before (a barrier) and holds no overlapping primitives
@@ -3142,6 +3260,13 @@ struct VulkanBackend : GPU::Backend {
       #undef F
     }
     vk.vkGetDeviceQueue(device, family, 0, &queue);
+    #if defined(__ANDROID__) && defined(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME)
+    displayTimingActive = displayTimingActive && canPresent;
+    __android_log_print(ANDROID_LOG_INFO, "PhobosCore",
+      "PSP Vulkan: VK_GOOGLE_display_timing=%s displayTimingTimestamp=%s",
+      displayTimingEnabled ? "enabled" : "disabled",
+      displayTimingActive ? "active" : "inactive");
+    #endif
 
     //(the render passes: the reads family with shader blending's input attachment (and rasterization order where the
     //GPU has it), the no-reads family without; each with load ops LOAD or DONT_CARE (store is STORE throughout))
@@ -3325,6 +3450,14 @@ struct VulkanBackend : GPU::Backend {
     timing = stamping && std::string_view(stats) == "time";
     drawTiming = stamping && std::string_view(stats) == "draws";
     recordDraws = drawTiming;
+    {
+      const char* vkStatsSetting = std::getenv("PHOBOS_PSP_VK_STATS");
+      vkStats = stamping || (vkStatsSetting && vkStatsSetting[0] && vkStatsSetting[0] != '0');
+      if(vkStats) {
+        vkStatsWindowStart = std::chrono::steady_clock::now();
+        vkPrevRecording = recording, vkPrevSubmitting = submitting, vkPrevWaiting = waiting;
+      }
+    }
     if(recordDraws) drawRecords.reserve(200000);
     poolStamps = timing || drawTiming;  //(either needs the timestamp pool; only "time" makes the kinds' ms real)
     if(timing && !(chosen.limits.timestampPeriod > 0)) {  //(no timestamps' period: the times would be nonsense)

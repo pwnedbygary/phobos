@@ -334,20 +334,29 @@ fun EmulatorScreen(viewModel: MainViewModel, systemName: String, romName: String
     // hint (not polled perfStats), which unload resets and the core updates ASAP.
     val activity = view.context as? Activity
     var surfaceFrameRateHz by remember(systemName) {
-        mutableStateOf(if (systemName == "PlayStation") 0.0 else 60.0)
+        // Cores using the high-refresh path start with no surface frame-rate vote (0.0 clears it)
+        // so the first attached surface never emits a spurious 60 Hz vote before the effect below
+        // has read the core's live refresh-rate hint and Kotlin's DisplayRefresh applies it.
+        val preferHighRefresh = when (PhobosCore.getDisplayPreferHighRefreshOverride()) {
+            0 -> false
+            1 -> true
+            else -> settings.lowLatencyHighRefresh
+        }
+        mutableStateOf(if (preferHighRefresh) 0.0 else 60.0)
     }
-    LaunchedEffect(isLoaded) {
+    LaunchedEffect(isLoaded, settings.lowLatencyHighRefresh) {
         if (!isLoaded || activity == null || viewModel.emulatorScreenReplaced(screen)) return@LaunchedEffect
         while (true) {
             val hz = PhobosCore.getRefreshRateHint()
             if (hz > 1.0) {
-                // PS1 defaults to the high-refresh integer-multiple path (120 Hz for 60 Hz);
-                // debug.phobos.display.prefer_high_refresh=0|1 overrides for A/B benchmarks.
+                // The global Low-Latency High Refresh setting defaults to the high-refresh
+                // integer-multiple path (120 Hz for 60 Hz); debug.phobos.display.prefer_high_refresh=0|1
+                // stays the authoritative A/B override.
                 val override = PhobosCore.getDisplayPreferHighRefreshOverride()
                 val preferHighRefresh = when (override) {
                     0 -> false
                     1 -> true
-                    else -> systemName == "PlayStation"
+                    else -> settings.lowLatencyHighRefresh
                 }
                 val selected = DisplayRefresh.preferContentRate(activity, hz, preferHighRefresh)
                 surfaceFrameRateHz = DisplayRefresh.surfaceFrameRate(selected, hz, preferHighRefresh)

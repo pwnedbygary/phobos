@@ -8,8 +8,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
+#include <time.h>
 #include <map>
 #include <string_view>
+#if defined(__ANDROID__)
+  #include <android/log.h>
+#endif
 
 //Vulkan's types only: every function comes through vkGetInstanceProcAddr (vulkan.cpp)
 #if !defined(VK_NO_PROTOTYPES)

@@ -102,4 +102,42 @@ class DisplayRefreshTest {
         // A clean integer multiple (90 Hz for 45 Hz) still clears the vote.
         assertEquals(0.0, DisplayRefresh.surfaceFrameRate(m90, 45.0, preferHighRefresh = true), 0.0)
     }
+
+    @Test
+    fun lowLatencyHighRefreshSafetyForNonMultipleContentRates() {
+        // Clean-multiple ~60 Hz content (PS1/NTSC and other 60 Hz cores) keeps 120 Hz and clears the conflict vote.
+        for (hz in listOf(60.0, 59.940052, 59.826098)) {
+            val selected = DisplayRefresh.selectMode(rp6, hz, preferHighRefresh = true)
+            assertEquals("clean multiple $hz selects 120", 2, selected?.modeId)
+            assertEquals(0.0, DisplayRefresh.surfaceFrameRate(selected, hz, preferHighRefresh = true), 0.0)
+        }
+        // Neo Geo CD ~59.19 Hz is 1.36% from 2x 120 Hz (outside the 0.5% clean-multiple tolerance): it
+        // must fall back to 60 Hz and keep its exact content-rate surface vote instead of clearing it.
+        for (hz in listOf(59.19, 59.185, 59.2)) {
+            val selected = DisplayRefresh.selectMode(rp6, hz, preferHighRefresh = true)
+            assertEquals("Neo Geo $hz falls back to 60 Hz", 1, selected?.modeId)
+            assertTrue("Neo Geo $hz must never select 120 Hz", selected?.modeId != 2)
+            assertEquals(hz, DisplayRefresh.surfaceFrameRate(selected, hz, preferHighRefresh = true), 1e-6)
+        }
+        // WonderSwan ~75 Hz is not a clean multiple of 120 Hz (25% off): never select 120; with only 120
+        // offered there is no usable mode, and on RP6 it falls back to 60 Hz with the 75 Hz content vote.
+        val ws = DisplayRefresh.selectMode(rp6, 75.0, preferHighRefresh = true)
+        assertEquals(1, ws?.modeId)
+        assertTrue(ws?.modeId != 2)
+        assertEquals(75.0, DisplayRefresh.surfaceFrameRate(ws, 75.0, preferHighRefresh = true), 0.0)
+        assertNull(DisplayRefresh.selectMode(listOf(mode(2, 120.00001)), 75.0, preferHighRefresh = true))
+        // PAL 50 Hz keeps its 60 Hz fallback (never 120) and exact content vote on every toggle state.
+        for (prefer in listOf(true, false)) {
+            val pal = DisplayRefresh.selectMode(rp6, 50.0, preferHighRefresh = prefer)
+            assertEquals(1, pal?.modeId)
+            assertEquals(50.0, DisplayRefresh.surfaceFrameRate(pal, 50.0, preferHighRefresh = prefer), 0.0)
+        }
+        // Toggling the setting off downshifts clean-multiple 60 Hz content to the 60 Hz mode and restores
+        // its exact content-rate surface vote (no 120 Hz retention, no cleared vote).
+        for (hz in listOf(60.0, 59.940052, 59.826098)) {
+            val selected = DisplayRefresh.selectMode(rp6, hz, preferHighRefresh = false)
+            assertEquals(1, selected?.modeId)
+            assertEquals(hz, DisplayRefresh.surfaceFrameRate(selected, hz, preferHighRefresh = false), 1e-6)
+        }
+    }
 }
