@@ -487,10 +487,11 @@ namespace ares {
   }
 
   // Lock order: windowMutex is taken alone by video() (Screen::refresh releases Screen::_mutex
-  // before platform->video()), setSurface(), captureScreenshot(), and unloadSystem() (under
-  // systemMutex only). No windowMutex holder waits on runMutex/systemMutex, so synchronous PS1
-  // presentation calling video() on the emulation thread (holding runMutex) cannot deadlock
-  // with unloadSystem(), pause, surface replacement or rotation.
+  // before platform->video()), setSurface(), captureScreenshot(), unloadSystem() (under
+  // systemMutex only), and PSP Vulkan startup's releasePresenterSurface(). No windowMutex holder
+  // waits on runMutex/systemMutex, so synchronous PS1 presentation calling video() on the
+  // emulation thread (holding runMutex) cannot deadlock with unloadSystem(), pause, surface
+  // replacement or rotation.
   static std::mutex windowMutex;
   static bool windowChanged = false;
   static u32 bufferWidth = 0;
@@ -1508,7 +1509,9 @@ namespace ares {
   // CPU-connected BufferQueue; optionally claim the window for Vulkan so CPU present is skipped.
   static auto ps1DetachCoreWindowForVulkanLocked(bool claimWindow) -> void {
     #if defined(__ANDROID__)
-    if (phobos::host::windowOwner() == phobos::host::WindowOwner::Cpu) {
+    const auto owner = phobos::host::windowOwner();
+    if (owner == phobos::host::WindowOwner::Cpu || owner == phobos::host::WindowOwner::HostVulkan) {
+      if (owner == phobos::host::WindowOwner::HostVulkan) phobos::host::releasePresenterSurface();
       ::ares::PlayStation::window(nullptr, 0);
       if (claimWindow) phobos::host::setWindowOwner(phobos::host::WindowOwner::Vulkan);
     }
@@ -3369,9 +3372,18 @@ namespace ares {
       // A PSP game whose Vulkan renderer presents on the window itself (its swapchain): nothing to draw here, and
       // the window mustn't be locked, which would take it from the swapchain.
       if (psp && ::ares::PlayStationPortable::presenting()) {
+          #if defined(__ANDROID__)
+          phobos::host::setWindowOwner(phobos::host::WindowOwner::Vulkan);
+          #endif
           windowChanged = false, bufferWidth = 0;
           return;
       }
+      #if defined(__ANDROID__)
+      if (psp && phobos::host::windowOwner() == phobos::host::WindowOwner::Vulkan) {
+          // The PSP's Vulkan renderer stopped presenting (fallback/teardown) and dropped its surface.
+          phobos::host::setWindowOwner(phobos::host::WindowOwner::None);
+      }
+      #endif
       // A PS1 game whose Vulkan renderer presents directly on its own swapchain: nothing to draw or lock here;
       // the present-completion hook still feeds the input-latency probe.
       #if defined(__ANDROID__)
@@ -4293,7 +4305,11 @@ namespace ares {
             LOGI("Saves: exported bios.rom (64KB) for %s", (const char*)root->name());
           }
         }
-        ::ares::PlayStation::window(nullptr);
+        {
+          std::lock_guard<std::mutex> windowLock(windowMutex);
+          phobos::host::releasePresenterSurface();
+          ::ares::PlayStation::window(nullptr);
+        }
         root->unload();
         root.reset();
         ps1RunAheadCoreApplied.store(-1, std::memory_order_release);
@@ -5405,6 +5421,14 @@ else if (port->type() == "Keyboard") {
       const char* rendererName = renderer == 2 ? "Vulkan" : renderer == 1 ? "Vulkan (accurate)" : "Software";
       LOGI("PSP: renderer %s%s", rendererName, renderer == 1 ? " (the accurate mode, a developer property)" : "");
       ::ares::PlayStationPortable::vulkanLoader(renderer ? phobos::host::vulkanLoader() : nullptr);
+      #if defined(__ANDROID__)
+      if (renderer) {
+        // Starting directly in Vulkan: let go of any shared host presenter surface so the core's
+        // swapchain connects to a clean BufferQueue.
+        std::lock_guard<std::mutex> windowLock(windowMutex);
+        phobos::host::releasePresenterSurface();
+      }
+      #endif
       ::ares::PlayStationPortable::option("Renderer", rendererName);
       LOGI("PSP: resolution %dx", resolution);
       ::ares::PlayStationPortable::option("Resolution", string{resolution});

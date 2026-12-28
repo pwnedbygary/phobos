@@ -1,4 +1,5 @@
 #include "PhobosHost.hpp"
+#include "PhobosVulkanPresenter.hpp"
 
 #include <aaudio/AAudio.h>
 #include <adrenotools/driver.h>
@@ -25,6 +26,11 @@ namespace phobos::host {
 static ANativeWindow* window = nullptr;
 static std::int64_t windowGeneration = 0;
 static WindowOwner owner = WindowOwner::None;
+static PhobosVulkanPresenter hostVkPresenter;
+// Leaf mutex: serializes every call into hostVkPresenter (and inFlightHostVk) against loadVulkan() on the
+// loader thread. Lock order is windowMutex -> hostVkMutex; loadVulkan() takes only hostVkMutex.
+static std::mutex hostVkMutex;
+static bool inFlightHostVk = false;
 // Geometry last requested from the window; 0 x 0 forces the next lockFrame() to set it again.
 static std::uint32_t geometryWidth = 0;
 static std::uint32_t geometryHeight = 0;
@@ -47,6 +53,15 @@ static std::int64_t lastUnderruns = 0;
 
 auto setWindow(ANativeWindow* next, std::int64_t generation) -> void {
   const bool fresh = !next || !window || next != window || generation != windowGeneration;
+  {
+    std::lock_guard<std::mutex> hostVkLock(hostVkMutex);
+    if (fresh) {
+      hostVkPresenter.onWindowChanged();
+      inFlightHostVk = false;
+    } else {
+      hostVkPresenter.onWindowResized();
+    }
+  }
   if (window) ANativeWindow_release(window);
   window = next;
   windowGeneration = generation;
@@ -59,6 +74,11 @@ auto setWindow(ANativeWindow* next, std::int64_t generation) -> void {
 
 auto setWindowOwner(WindowOwner next) -> void {
   if (owner == next) return;
+  if (owner == WindowOwner::HostVulkan && next != WindowOwner::HostVulkan) {
+    std::lock_guard<std::mutex> hostVkLock(hostVkMutex);
+    hostVkPresenter.releaseSurface();
+    inFlightHostVk = false;
+  }
   owner = next;
   geometryWidth = 0;
   geometryHeight = 0;
@@ -68,11 +88,40 @@ auto setWindowOwner(WindowOwner next) -> void {
 
 auto windowOwner() -> WindowOwner { return owner; }
 
+auto releasePresenterSurface() -> void {
+  {
+    std::lock_guard<std::mutex> hostVkLock(hostVkMutex);
+    hostVkPresenter.releaseSurface();
+    inFlightHostVk = false;
+  }
+  if (owner == WindowOwner::HostVulkan) {
+    owner = WindowOwner::None;
+    geometryWidth = 0;
+    geometryHeight = 0;
+    held = false;
+    locked = false;
+  }
+}
+
 auto surfaceReady() -> bool { return window != nullptr; }
 
 auto lockFrame(std::uint32_t width, std::uint32_t height, Frame& frame) -> LockResult {
   if (!window) return LockResult::NoSurface;
   if (owner == WindowOwner::Vulkan) return LockResult::NoSurface;
+  if (owner != WindowOwner::Cpu) {
+    bool hostVkLocked = false;
+    {
+      std::lock_guard<std::mutex> hostVkLock(hostVkMutex);
+      if (hostVkPresenter.tryLockFrame(window, windowGeneration, width, height, frame)) {
+        owner = WindowOwner::HostVulkan;
+        inFlightHostVk = true;
+        hostVkLocked = true;
+      } else {
+        inFlightHostVk = false;
+      }
+    }
+    if (hostVkLocked) return LockResult::Locked;
+  }
   if (width != geometryWidth || height != geometryHeight) {
     ANativeWindow_setBuffersGeometry(window, (int32_t)width, (int32_t)height, WINDOW_FORMAT_RGBA_8888);
     geometryWidth = width;
@@ -84,6 +133,10 @@ auto lockFrame(std::uint32_t width, std::uint32_t height, Frame& frame) -> LockR
     geometryWidth = 0;
     geometryHeight = 0;
     held = false;
+    {
+      std::lock_guard<std::mutex> hostVkLock(hostVkMutex);
+      inFlightHostVk = false;
+    }
     owner = WindowOwner::None;
     return LockResult::NoSurface;
   }
@@ -101,16 +154,37 @@ auto lockFrame(std::uint32_t width, std::uint32_t height, Frame& frame) -> LockR
     ANativeWindow_unlockAndPost(window);
     geometryWidth = 0;
     geometryHeight = 0;
+    {
+      std::lock_guard<std::mutex> hostVkLock(hostVkMutex);
+      inFlightHostVk = false;
+    }
     return LockResult::Rejected;
   }
   frame.pixels = (std::uint32_t*)buffer.bits;
   frame.stride = (std::uint32_t)buffer.stride;
   locked = true;
   owner = WindowOwner::Cpu;
+  {
+    std::lock_guard<std::mutex> hostVkLock(hostVkMutex);
+    inFlightHostVk = false;
+  }
   return LockResult::Locked;
 }
 
 auto unlockFrame() -> void {
+  bool hostVkFrame = false;
+  {
+    std::lock_guard<std::mutex> hostVkLock(hostVkMutex);
+    if (inFlightHostVk) {
+      hostVkPresenter.unlockFrame();
+      inFlightHostVk = false;
+      hostVkFrame = true;
+    }
+  }
+  if (hostVkFrame) {
+    locked = false;
+    return;
+  }
   if (locked && window) ANativeWindow_unlockAndPost(window);
   locked = false;
 }
@@ -332,7 +406,15 @@ auto audioUnderruns() -> std::int64_t {
 }
 
 auto loadVulkan(const char* customDriverPath, const char* nativeLibraryDir, const char* tempPath) -> bool {
-  if (!customDriverPath || !customDriverPath[0]) return ::Vulkan::Context::init_loader(nullptr, true);
+  auto syncLoader = [&]() {
+    std::lock_guard<std::mutex> hostVkLock(hostVkMutex);
+    hostVkPresenter.onLoaderChanged(vulkanLoader());
+  };
+  if (!customDriverPath || !customDriverPath[0]) {
+    const bool ok = ::Vulkan::Context::init_loader(nullptr, true);
+    syncLoader();
+    return ok;
+  }
 
   std::string path = customDriverPath;
   auto lastSlash = path.find_last_of('/');
@@ -351,16 +433,19 @@ auto loadVulkan(const char* customDriverPath, const char* nativeLibraryDir, cons
   if (!vulkanModule) {
     __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, "adrenotools: Failed to load custom driver! dlerror: %s", dlerror());
     ::Vulkan::Context::init_loader(nullptr, true);
+    syncLoader();
     return false;
   }
   auto gipa = (PFN_vkGetInstanceProcAddr)dlsym(vulkanModule, "vkGetInstanceProcAddr");
   if (!gipa) {
     __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, "adrenotools: Failed to resolve vkGetInstanceProcAddr from custom driver! dlerror: %s", dlerror());
     ::Vulkan::Context::init_loader(nullptr, true);
+    syncLoader();
     return false;
   }
   __android_log_print(ANDROID_LOG_INFO, LOG_TAG, "adrenotools: Successfully resolved vkGetInstanceProcAddr");
   ::Vulkan::Context::init_loader(gipa, true);
+  syncLoader();
   return true;
 }
 

@@ -3,8 +3,10 @@
 **Reconciled 2026-12-28 against master `091c3d82a` plus branch `feat/ps1-gpu-vulkan` at
 `99c8e8b00` and branch `feat/global-low-latency-present` (Global Low-Latency Phase 1 committed
 at `2b18540a1` / `78831fbc2`, RP6-validated at `versionCode 216421`; Milestone A polish/fixes
-and Stage 1 Mario Tennis 4× RP6 profiling committed at `d45559d71`, RP6-validated at
-`versionCode 216423`).** This document carries the measurement
+and Stage 1 Mario Tennis 4× RP6 profiling committed at `d45559d71` / `2327fb472`, RP6-validated
+at `versionCode 216423`; Global Low-Latency Phase 2 shared Android Vulkan blit presenter
+implemented and host/build-verified on base `2327fb472`, RP6 validation pending post-commit
+APK).** This document carries the measurement
 methodology, the accuracy-vs-speed defaults Phobos inherits, the N64 performance history in
 summary, and the open performance items. The superseded September 2026 drafts ("no speedup
 established", the pre-measurement investigation backlog, the per-day follow-up essays) are
@@ -1117,6 +1119,13 @@ Branch `feat/global-low-latency-present`, base `78831fbc2`, committed `d45559d71
   - **Pass 2 (`debug.phobos.display.prefer_high_refresh=0`, 60 Hz):** `PhobosDisplay: preferredDisplayModeId=1 (60.000003814697266 Hz)`, `mActiveModeId=1` (`60.000004 Hz`), screenshot visually confirmed **`SYS PS1 2560×448 60Hz`**, **59.9–60.0 FPS**, **0** steady `Over20ms`.
   - **Pass 3 (Vulkan 4× Bilinear + Aniso 16× setting persisted + `debug.phobos.ps1.runahead=1`):** clean Software suspension (`runAheadFrames=60`), **60.0 FPS**, **0** steady `Over20ms`, `avgSerializeUs` **301–374 µs** / `avgUnserializeUs` **271–351 µs**, `swFallbacks=0`, zero crashes/ANRs/surface-owner errors.
   - **Integrity/cleanup:** `Ape Escape.chd.state.auto` (+ `.thumb`) restored; all **17** PS1 state files + **3** PS1 save files **100% byte-identical**; all `debug.phobos.*` props cleared; RP6 awake/unlocked on Argosy.
+
+### 2026-12-28 Global Low-Latency Phase 2: shared Android Vulkan blit presenter (`VK_GOOGLE_display_timing`)
+
+Branch `feat/global-low-latency-present`, base `2327fb472`; host/build-verified, **RP6 multi-core A/B validation pending post-commit APK**.
+- **Shared Android host presenter (`PhobosVulkanPresenter.hpp/.cpp`, `PhobosVulkanPresenterPolicy.hpp`, `PhobosHost.hpp`, `PhobosHostAndroid.cpp`, `PhobosRunner.cpp`, `desktop/PhobosHostDesktop.cpp`):** replaces `ANativeWindow_lock` / `unlockAndPost` for all 33 non-Vulkan-presenting cores (2D systems, N64 CPU/parallel-RDP readback scanout, PS1 Software, PSP Software) with a shared Vulkan blit presenter using `VK_NO_PROTOTYPES` runtime-resolved symbols (zero direct `vk*` imports). Keeps CPU-owned frame writes into a triple-buffered host-visible staging ring (`HostMaxFramesInFlight=3`, non-coherent flush aligned to `nonCoherentAtomSize`, automatic shrink heuristic), uploads into per-slot `VK_FORMAT_R8G8B8A8_UNORM` optimal images (so no in-flight submission's upload image is reused), and `vkCmdBlitImage` scales to a `MAILBOX`-preferred (`FIFO` fallback) swapchain with `preTransform=IDENTITY`, `HostSuboptimalPolicy` transform-only latch, and `VK_GOOGLE_display_timing` (`CLOCK_MONOTONIC now + 500'000` ns, non-zero wrapping `presentID`) when advertised.
+- **Safety, ownership & controls:** `WindowOwner::HostVulkan` and `releasePresenterSurface()` release the swapchain and `VkSurfaceKHR` synchronously before `ANativeWindow_release`, `unloadSystem()`, or PS1/PSP Vulkan handoff; leaf `hostVkMutex` (`windowMutex` → `hostVkMutex`) serializes `loadVulkan()` dynamic Turnip/system driver switches against surface callbacks; `onWindowResized()` resets suboptimal state and marks stale swapchains dirty on same-window `surfaceChanged` resizes; pending `acquireSem` slots are recreated on surface teardown to preserve unsignaled semaphore invariants; any setup/present failure automatically falls back to `ANativeWindow_lock` for that window. Runtime A/B switches (read on surface attach/handoff): `debug.phobos.host_vk_present=0|1` (default `1`), `debug.phobos.host_vk_display_timing=0|1` (default `1`), `debug.phobos.host_vk_stats=1` (per-second `Host VK stats:`). Desktop keeps a no-op `releasePresenterSurface()`.
+- **Host & Android verification (2026-12-28, no adb):** `cmake --build build/linux-x64 -j4` + `ctest --test-dir build/linux-x64 --output-on-failure` **14 tests (13 passed, 1 skipped `sgb-owner-files`, 0 failed)**; `host-vk-presenter` **144/144 checks** (ASan+UBSan); `ps1-recompiler` **163/163**; `ps1-controller` **111/111**; `ps1-runahead` **238/238** SW & VK; `ps1-gpu` SW **5,335/5,335**; Android JVM both flavors (`--no-daemon`) **910/910 tests each** + `:app:assembleModernRelease --no-daemon` **BUILD SUCCESSFUL**; `nm -u` on `PhobosVulkanPresenter.cpp.o` confirms **zero direct `vk*` symbols**; `git diff --check` clean; no Gradle daemon left.
 
 ### 2026-12-25 Task 64 Tier 2 Phase 2b: 2x–4x dual-resolution Vulkan PS1 GPU and PS1-only UI
 
