@@ -44,384 +44,61 @@ namespace RDP
 {
 PhobosRendererPerf phobosRendererPerf;
 
-// 16-byte RDRAM cache-line hazard tracking. RDRAM is 8 MiB (524288 lines,
-// 8192 u64 words); hidden RDRAM is 4 MiB (4096 words). Marks are grouped into
-// generations that are sealed with a GPU timeline signal and retired once that
-// timeline completes, so stale marks do not force drains after GPU completion.
-static constexpr uint32_t kPhobosBusyLineBytes = 16u;
-static constexpr uint32_t kPhobosBusyWords = 8192u;
-static constexpr uint32_t kPhobosBusyBanks = 8u;
-static constexpr uint32_t kPhobosBusyStateFree = 0u;
-static constexpr uint32_t kPhobosBusyStateWriter = 1u;
-static constexpr uint32_t kPhobosBusyStateClosed = 2u;
-static constexpr uint32_t kPhobosBusyStateSealed = 3u;
-static constexpr uint32_t kPhobosBusyStateRetiring = 4u;
-
-struct PhobosBusyBank
-{
-	std::atomic<uint64_t> write_rdram[kPhobosBusyWords];
-	std::atomic<uint64_t> write_hidden[kPhobosBusyWords];
-	std::atomic<uint64_t> read_rdram[kPhobosBusyWords];
-	std::atomic<uint64_t> read_hidden[kPhobosBusyWords];
-	std::atomic<uint64_t> timeline{0};
-	std::atomic<uint32_t> state{0};
-	std::atomic<uint32_t> used{0};
-};
-
-static PhobosBusyBank phobosBusyBanks[kPhobosBusyBanks];
-static std::atomic<uint32_t> phobosBusyWriter{0};
-static std::mutex phobosBusyLock;
-// Aggregate OR of all active generations for fast lock-free barrier queries.
-static std::atomic<uint64_t> phobosAggWriteRdram[kPhobosBusyWords];
-static std::atomic<uint64_t> phobosAggWriteHidden[kPhobosBusyWords];
-static std::atomic<uint64_t> phobosAggReadRdram[kPhobosBusyWords];
-static std::atomic<uint64_t> phobosAggReadHidden[kPhobosBusyWords];
-static std::atomic<uint32_t> phobosAggDirty{0};
 std::atomic<uint64_t> phobosGpuBusyEpoch{0};
 
-static inline std::atomic<uint64_t> *phobosBusyMapBits(PhobosBusyBank &bank, PhobosBusyMap map)
+static void phobosNotifyGpuWorkPending(void *)
 {
-	switch (map)
-	{
-	case PhobosBusyMap::WriteRdram: return bank.write_rdram;
-	case PhobosBusyMap::WriteHidden: return bank.write_hidden;
-	case PhobosBusyMap::ReadRdram: return bank.read_rdram;
-	case PhobosBusyMap::ReadHidden: return bank.read_hidden;
-	}
-	return bank.write_rdram;
-}
-
-static inline std::atomic<uint64_t> *phobosBusyAggBits(PhobosBusyMap map)
-{
-	switch (map)
-	{
-	case PhobosBusyMap::WriteRdram: return phobosAggWriteRdram;
-	case PhobosBusyMap::WriteHidden: return phobosAggWriteHidden;
-	case PhobosBusyMap::ReadRdram: return phobosAggReadRdram;
-	case PhobosBusyMap::ReadHidden: return phobosAggReadHidden;
-	}
-	return phobosAggWriteRdram;
-}
-
-static void phobosClearBusyBankBits(PhobosBusyBank &bank)
-{
-	for (uint32_t w = 0; w < kPhobosBusyWords; w++)
-	{
-		bank.write_rdram[w].store(0, std::memory_order_relaxed);
-		bank.write_hidden[w].store(0, std::memory_order_relaxed);
-		bank.read_rdram[w].store(0, std::memory_order_relaxed);
-		bank.read_hidden[w].store(0, std::memory_order_relaxed);
-	}
-	bank.timeline.store(0, std::memory_order_relaxed);
-	bank.used.store(0, std::memory_order_relaxed);
-}
-
-static void phobosRebuildBusyAggregatesLocked()
-{
-	PhobosBusyBank *active[kPhobosBusyBanks];
-	uint32_t active_count = 0;
-	for (uint32_t i = 0; i < kPhobosBusyBanks; i++)
-	{
-		PhobosBusyBank &b = phobosBusyBanks[i];
-		uint32_t state = b.state.load(std::memory_order_acquire);
-		if (state == kPhobosBusyStateWriter || state == kPhobosBusyStateClosed ||
-		    state == kPhobosBusyStateSealed)
-			active[active_count++] = &b;
-	}
-	for (uint32_t w = 0; w < kPhobosBusyWords; w++)
-	{
-		uint64_t awr = 0, awh = 0, arr = 0, arh = 0;
-		for (uint32_t k = 0; k < active_count; k++)
-		{
-			PhobosBusyBank &b = *active[k];
-			awr |= b.write_rdram[w].load(std::memory_order_relaxed);
-			arr |= b.read_rdram[w].load(std::memory_order_relaxed);
-			if (w < 4096u)
-			{
-				awh |= b.write_hidden[w].load(std::memory_order_relaxed);
-				arh |= b.read_hidden[w].load(std::memory_order_relaxed);
-			}
-		}
-		phobosAggWriteRdram[w].store(awr, std::memory_order_relaxed);
-		phobosAggReadRdram[w].store(arr, std::memory_order_relaxed);
-		if (w < 4096u)
-		{
-			phobosAggWriteHidden[w].store(awh, std::memory_order_relaxed);
-			phobosAggReadHidden[w].store(arh, std::memory_order_relaxed);
-		}
-	}
-}
-
-void phobosClearGpuBusy()
-{
-	std::lock_guard<std::mutex> holder{phobosBusyLock};
-	for (uint32_t i = 0; i < kPhobosBusyBanks; i++)
-	{
-		phobosBusyBanks[i].state.store(kPhobosBusyStateFree, std::memory_order_release);
-		phobosClearBusyBankBits(phobosBusyBanks[i]);
-	}
-	for (uint32_t w = 0; w < kPhobosBusyWords; w++)
-	{
-		phobosAggWriteRdram[w].store(0, std::memory_order_relaxed);
-		phobosAggReadRdram[w].store(0, std::memory_order_relaxed);
-	}
-	for (uint32_t w = 0; w < 4096u; w++)
-	{
-		phobosAggWriteHidden[w].store(0, std::memory_order_relaxed);
-		phobosAggReadHidden[w].store(0, std::memory_order_relaxed);
-	}
-	phobosBusyWriter.store(0, std::memory_order_release);
-	phobosBusyBanks[0].state.store(kPhobosBusyStateWriter, std::memory_order_release);
-	phobosAggDirty.store(0, std::memory_order_release);
-}
-
-void phobosRotateGpuBusyGeneration()
-{
-	std::lock_guard<std::mutex> holder{phobosBusyLock};
-	uint32_t current = phobosBusyWriter.load(std::memory_order_acquire);
-	if (current >= kPhobosBusyBanks)
-		return;
-	PhobosBusyBank &cur = phobosBusyBanks[current];
-	if (cur.state.load(std::memory_order_acquire) != kPhobosBusyStateWriter)
-		return;
-	if (!cur.used.load(std::memory_order_acquire))
-		return;
-	uint32_t next = kPhobosBusyBanks;
-	for (uint32_t i = 0; i < kPhobosBusyBanks; i++)
-	{
-		if (i == current)
-			continue;
-		if (phobosBusyBanks[i].state.load(std::memory_order_acquire) == kPhobosBusyStateFree)
-		{
-			next = i;
-			break;
-		}
-	}
-	// If every bank is still in flight, keep accumulating in the writer bank.
-	// A later seal will cover everything once a bank frees up; marks are never
-	// dropped early.
-	if (next == kPhobosBusyBanks)
-		return;
-	PhobosBusyBank &nb = phobosBusyBanks[next];
-	nb.state.store(kPhobosBusyStateWriter, std::memory_order_release);
-	phobosBusyWriter.store(next, std::memory_order_release);
-	cur.state.store(kPhobosBusyStateClosed, std::memory_order_release);
-}
-
-void phobosSealGpuBusyGeneration(uint64_t timeline_value, bool seal_writer)
-{
-	if (!timeline_value)
-		return;
-	std::lock_guard<std::mutex> holder{phobosBusyLock};
-	for (uint32_t i = 0; i < kPhobosBusyBanks; i++)
-	{
-		PhobosBusyBank &bank = phobosBusyBanks[i];
-		uint32_t expected = kPhobosBusyStateClosed;
-		if (bank.state.compare_exchange_strong(expected, kPhobosBusyStateSealed,
-		                                       std::memory_order_acq_rel, std::memory_order_acquire))
-			bank.timeline.store(timeline_value, std::memory_order_release);
-	}
-	if (seal_writer)
-	{
-		uint32_t current = phobosBusyWriter.load(std::memory_order_acquire);
-		if (current < kPhobosBusyBanks)
-		{
-			PhobosBusyBank &cur = phobosBusyBanks[current];
-			if (cur.state.load(std::memory_order_acquire) == kPhobosBusyStateWriter &&
-			    cur.used.load(std::memory_order_acquire))
-			{
-				uint32_t next = kPhobosBusyBanks;
-				for (uint32_t i = 0; i < kPhobosBusyBanks; i++)
-				{
-					if (i == current)
-						continue;
-					if (phobosBusyBanks[i].state.load(std::memory_order_acquire) == kPhobosBusyStateFree)
-					{
-						next = i;
-						break;
-					}
-				}
-				if (next < kPhobosBusyBanks)
-				{
-					PhobosBusyBank &nb = phobosBusyBanks[next];
-					nb.state.store(kPhobosBusyStateWriter, std::memory_order_release);
-					phobosBusyWriter.store(next, std::memory_order_release);
-					cur.timeline.store(timeline_value, std::memory_order_release);
-					cur.state.store(kPhobosBusyStateSealed, std::memory_order_release);
-				}
-			}
-		}
-	}
-}
-
-uint32_t phobosGpuBusyBankCount()
-{
-	return kPhobosBusyBanks;
-}
-
-uint64_t phobosGpuBusyBankTimeline(uint32_t bank)
-{
-	if (bank >= kPhobosBusyBanks)
-		return 0;
-	if (phobosBusyBanks[bank].state.load(std::memory_order_acquire) != kPhobosBusyStateSealed)
-		return 0;
-	return phobosBusyBanks[bank].timeline.load(std::memory_order_acquire);
-}
-
-void phobosGpuBusyRetireBank(uint32_t bank)
-{
-	if (bank >= kPhobosBusyBanks)
-		return;
-	std::lock_guard<std::mutex> holder{phobosBusyLock};
-	PhobosBusyBank &b = phobosBusyBanks[bank];
-	uint32_t expected = kPhobosBusyStateSealed;
-	if (!b.state.compare_exchange_strong(expected, kPhobosBusyStateRetiring,
-	                                     std::memory_order_acq_rel, std::memory_order_acquire))
-		return;
-	phobosClearBusyBankBits(b);
-	b.state.store(kPhobosBusyStateFree, std::memory_order_release);
-	phobosAggDirty.store(1, std::memory_order_release);
-}
-
-bool phobosGpuBusyAny()
-{
-	for (uint32_t i = 0; i < kPhobosBusyBanks; i++)
-	{
-		uint32_t state = phobosBusyBanks[i].state.load(std::memory_order_acquire);
-		if (state == kPhobosBusyStateClosed || state == kPhobosBusyStateSealed)
-			return true;
-		if (state == kPhobosBusyStateWriter &&
-		    phobosBusyBanks[i].used.load(std::memory_order_acquire))
-			return true;
-	}
-	return false;
-}
-
-static inline uint64_t phobosLowMask(uint32_t last_bit)
-{
-	return last_bit >= 63u ? ~0ull : ((1ull << (last_bit + 1u)) - 1ull);
-}
-
-static inline void phobosMarkLineSpan(std::atomic<uint64_t> *bits, uint32_t line0, uint32_t line1)
-{
-	uint32_t w0 = line0 >> 6u;
-	uint32_t w1 = line1 >> 6u;
-	uint32_t b0 = line0 & 63u;
-	uint32_t b1 = line1 & 63u;
-	if (w0 == w1) {
-		bits[w0].fetch_or((~0ull << b0) & phobosLowMask(b1), std::memory_order_relaxed);
-		return;
-	}
-	bits[w0].fetch_or(~0ull << b0, std::memory_order_relaxed);
-	for (uint32_t w = w0 + 1u; w < w1; w++)
-		bits[w].fetch_or(~0ull, std::memory_order_relaxed);
-	bits[w1].fetch_or(phobosLowMask(b1), std::memory_order_relaxed);
-}
-
-static inline bool phobosTestLineSpan(const std::atomic<uint64_t> *bits, uint32_t line0, uint32_t line1)
-{
-	uint32_t w0 = line0 >> 6u;
-	uint32_t w1 = line1 >> 6u;
-	uint32_t b0 = line0 & 63u;
-	uint32_t b1 = line1 & 63u;
-	if (w0 == w1)
-		return (bits[w0].load(std::memory_order_relaxed) & (~0ull << b0) & phobosLowMask(b1)) != 0;
-	if (bits[w0].load(std::memory_order_relaxed) & (~0ull << b0))
-		return true;
-	for (uint32_t w = w0 + 1u; w < w1; w++)
-		if (bits[w].load(std::memory_order_relaxed) != 0)
-			return true;
-	return (bits[w1].load(std::memory_order_relaxed) & phobosLowMask(b1)) != 0;
-}
-
-static inline uint32_t phobosBusyNumLines(uint32_t total_size)
-{
-	if (total_size < kPhobosBusyLineBytes)
-		return 0;
-	uint32_t lines = total_size / kPhobosBusyLineBytes;
-	if (lines > kPhobosBusyWords * 64u)
-		lines = kPhobosBusyWords * 64u;
-	return lines;
-}
-
-static void phobosApplyRangeBits(std::atomic<uint64_t> *bits, uint32_t addr, uint32_t bytes, uint32_t total_size,
-                                 uint32_t num_lines, uint64_t (*lowMask)(uint32_t))
-{
-	uint32_t mask = total_size - 1u;
-	if (bytes >= total_size) {
-		uint32_t words = (num_lines + 63u) >> 6u;
-		for (uint32_t w = 0; w < words; w++) {
-			uint64_t m = (w + 1u == words) ? lowMask((num_lines - 1u) & 63u) : ~0ull;
-			bits[w].fetch_or(m, std::memory_order_relaxed);
-		}
-	} else {
-		uint32_t start = addr & mask;
-		uint32_t last = (addr + bytes - 1u) & mask;
-		uint32_t l0 = start / kPhobosBusyLineBytes;
-		uint32_t l1 = last / kPhobosBusyLineBytes;
-		if (l0 <= l1) {
-			phobosMarkLineSpan(bits, l0, l1);
-		} else {
-			phobosMarkLineSpan(bits, l0, num_lines - 1u);
-			phobosMarkLineSpan(bits, 0, l1);
-		}
-	}
-}
-
-void phobosMarkGpuBusyRange(PhobosBusyMap map, uint32_t addr, uint32_t bytes, uint32_t total_size)
-{
-	uint32_t num_lines = phobosBusyNumLines(total_size);
-	if (!bytes || !num_lines)
-		return;
-	{
-		std::lock_guard<std::mutex> holder{phobosBusyLock};
-		uint32_t writer = phobosBusyWriter.load(std::memory_order_acquire);
-		if (writer >= kPhobosBusyBanks)
-			return;
-		PhobosBusyBank &bank = phobosBusyBanks[writer];
-		if (bank.state.load(std::memory_order_acquire) != kPhobosBusyStateWriter)
-			return;
-		phobosApplyRangeBits(phobosBusyMapBits(bank, map), addr, bytes, total_size, num_lines, phobosLowMask);
-		phobosApplyRangeBits(phobosBusyAggBits(map), addr, bytes, total_size, num_lines, phobosLowMask);
-		bank.used.store(1, std::memory_order_release);
-		phobosGpuBusyEpoch.fetch_add(1, std::memory_order_relaxed);
-	}
+	phobosGpuBusyEpoch.fetch_add(1, std::memory_order_relaxed);
 	// Publish the pending-work flag only after the map bits are visible, so a
 	// CPU/RSP barrier that observes the flag also observes every marked line.
 	::ares::Nintendo64::n64MarkGpuWorkPending();
 }
 
-static bool phobosTestRangeBits(const std::atomic<uint64_t> *bits, uint32_t addr, uint32_t bytes, uint32_t total_size)
+static PhobosGpuBusy phobosBusy(&phobosNotifyGpuWorkPending, nullptr);
+
+void phobosClearGpuBusy()
 {
-	uint32_t num_lines = phobosBusyNumLines(total_size);
-	if (!bytes || !num_lines)
-		return false;
-	if (bytes >= total_size) {
-		uint32_t words = (num_lines + 63u) >> 6u;
-		for (uint32_t w = 0; w < words; w++)
-			if (bits[w].load(std::memory_order_relaxed) != 0)
-				return true;
-		return false;
-	}
-	uint32_t mask = total_size - 1u;
-	uint32_t start = addr & mask;
-	uint32_t last = (addr + bytes - 1u) & mask;
-	uint32_t l0 = start / kPhobosBusyLineBytes;
-	uint32_t l1 = last / kPhobosBusyLineBytes;
-	if (l0 <= l1)
-		return phobosTestLineSpan(bits, l0, l1);
-	return phobosTestLineSpan(bits, l0, num_lines - 1u) || phobosTestLineSpan(bits, 0, l1);
+	phobosBusy.clear();
+}
+
+void phobosRotateGpuBusyGeneration()
+{
+	phobosBusy.rotateGeneration();
+}
+
+void phobosSealGpuBusyGeneration(uint64_t timeline_value, bool seal_writer)
+{
+	phobosBusy.sealGeneration(timeline_value, seal_writer);
+}
+
+uint32_t phobosGpuBusyBankCount()
+{
+	return phobosBusy.bankCount();
+}
+
+uint64_t phobosGpuBusyBankTimeline(uint32_t bank)
+{
+	return phobosBusy.bankTimeline(bank);
+}
+
+void phobosGpuBusyRetireBank(uint32_t bank)
+{
+	phobosBusy.retireBank(bank);
+}
+
+bool phobosGpuBusyAny()
+{
+	return phobosBusy.any();
+}
+
+void phobosMarkGpuBusyRange(PhobosBusyMap map, uint32_t addr, uint32_t bytes, uint32_t total_size)
+{
+	phobosBusy.markRange(map, addr, bytes, total_size);
 }
 
 bool phobosGpuBusyRangeHit(PhobosBusyMap map, uint32_t addr, uint32_t bytes, uint32_t total_size)
 {
-	if (phobosAggDirty.load(std::memory_order_acquire))
-	{
-		std::lock_guard<std::mutex> holder{phobosBusyLock};
-		if (phobosAggDirty.exchange(0, std::memory_order_acq_rel))
-			phobosRebuildBusyAggregatesLocked();
-	}
-	return phobosTestRangeBits(phobosBusyAggBits(map), addr, bytes, total_size);
+	return phobosBusy.rangeHit(map, addr, bytes, total_size);
 }
 
 Renderer::Renderer(CommandProcessor &processor_)
@@ -2609,8 +2286,23 @@ void Renderer::submit_depth_blend(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &tm
 	cmd.set_specialization_constant(4, ImplementationConstants::TileHeight);
 	cmd.set_specialization_constant(5, Limits::MaxPrimitives);
 	cmd.set_specialization_constant(6, upscaled ? caps.max_width : Limits::MaxWidth);
+	bool no_depth_access = !caps.ubershader && fb.addr != fb.depth_addr;
+	if (no_depth_access)
+	{
+		const auto *blends = stream.depth_blend_state_cache.data();
+		const unsigned blend_count = stream.depth_blend_state_cache.size();
+		for (unsigned i = 0; i < blend_count; i++)
+		{
+			if ((blends[i].flags & (DEPTH_BLEND_DEPTH_TEST_BIT | DEPTH_BLEND_DEPTH_UPDATE_BIT)) != 0)
+			{
+				no_depth_access = false;
+				break;
+			}
+		}
+	}
 	cmd.set_specialization_constant(7, uint32_t(force_write_mask || (!is_host_coherent && !upscaled)) |
-	                                   ((upscaled ? Util::trailing_zeroes(caps.upscaling) : 0u) << 1u));
+	                                   ((upscaled ? Util::trailing_zeroes(caps.upscaling) : 0u) << 1u) |
+	                                   (no_depth_access ? 16u : 0u));
 
 	if (upscaled)
 		cmd.set_storage_buffer(0, 0, *upscaling_multisampled_rdram);
@@ -3499,7 +3191,6 @@ void Renderer::mark_pending_framebuffer_writes()
 	    (color_addr != busy_mark_color_addr || color_bytes > busy_mark_color_bytes))
 	{
 		phobosMarkGpuBusyRange(PhobosBusyMap::WriteRdram, fb.addr, color_bytes, uint32_t(rdram_size));
-		phobosMarkGpuBusyRange(PhobosBusyMap::WriteHidden, fb.addr >> 1u, (color_bytes + 1u) >> 1u, uint32_t(rdram_size >> 1u));
 		busy_mark_color_addr = color_addr;
 		busy_mark_color_bytes = color_bytes;
 	}
@@ -3507,7 +3198,6 @@ void Renderer::mark_pending_framebuffer_writes()
 	    (depth_addr != busy_mark_depth_addr || depth_bytes > busy_mark_depth_bytes))
 	{
 		phobosMarkGpuBusyRange(PhobosBusyMap::WriteRdram, fb.depth_addr, depth_bytes, uint32_t(rdram_size));
-		phobosMarkGpuBusyRange(PhobosBusyMap::WriteHidden, fb.depth_addr >> 1u, (depth_bytes + 1u) >> 1u, uint32_t(rdram_size >> 1u));
 		busy_mark_depth_addr = depth_addr;
 		busy_mark_depth_bytes = depth_bytes;
 	}
@@ -3533,12 +3223,10 @@ void Renderer::flush_queues()
 		if (fb.color_write_pending)
 		{
 			phobosMarkGpuBusyRange(PhobosBusyMap::WriteRdram, orig_fb_addr, color_bytes, uint32_t(rdram_size));
-			phobosMarkGpuBusyRange(PhobosBusyMap::WriteHidden, orig_fb_addr >> 1u, (color_bytes + 1u) >> 1u, uint32_t(rdram_size >> 1u));
 		}
 		if (fb.depth_write_pending)
 		{
 			phobosMarkGpuBusyRange(PhobosBusyMap::WriteRdram, orig_depth_addr, depth_bytes, uint32_t(rdram_size));
-			phobosMarkGpuBusyRange(PhobosBusyMap::WriteHidden, orig_depth_addr >> 1u, (depth_bytes + 1u) >> 1u, uint32_t(rdram_size >> 1u));
 		}
 	}
 

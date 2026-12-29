@@ -155,6 +155,8 @@ layout(set = 1, binding = 0, std430) readonly buffer TileWorkList
     uvec4 elems[];
 } tile_work_list;
 
+shared uvec3 s_dedup[32];
+
 void main()
 {
     uvec4 work = tile_work_list.elems[gl_WorkGroupID.x];
@@ -163,29 +165,105 @@ void main()
     uint tile_instance = work.z;
     uint primitive_index = work.w;
 
-    ShadedData shaded;
-    i8 coverage_value;
     uint index = tile_instance * (gl_WorkGroupSize.x * gl_WorkGroupSize.y) + gl_LocalInvocationIndex;
 
-    if (shade_pixel(x, y, primitive_index, shaded))
-    {
-        coverage_value = i8(shaded.coverage_count);
+    bool dedup = SCALING_FACTOR > 1 && SCALING_FACTOR <= 8 &&
+                 (uint(triangle_setup.elems[primitive_index].flags) & TRIANGLE_SETUP_DISABLE_UPSCALING_BIT) != 0u;
 
-        if (coverage_value <= I8_C(8))
+    if (dedup)
+    {
+        uint bx = gl_LocalInvocationID.x >> uint(SCALING_LOG2);
+        uint by = gl_LocalInvocationID.y >> uint(SCALING_LOG2);
+        uint blocks_x = gl_WorkGroupSize.x >> uint(SCALING_LOG2);
+        uint bidx = by * blocks_x + bx;
+        bool leader = ((gl_LocalInvocationID.x & uint(SCALING_FACTOR - 1)) == 0u) &&
+                      ((gl_LocalInvocationID.y & uint(SCALING_FACTOR - 1)) == 0u);
+
+        if (leader)
         {
-            // Workaround curious bug with glslang, need to cast manually to uvec4 first.
-            color.elems[index] = mem_u8x4(uvec4(shaded.combined));
-            shade_alpha.elems[index] = mem_u8(shaded.shade_alpha);
-            depth.elems[index] = shaded.z_dith;
+            ShadedData shaded;
+            if (shade_pixel(x, y, primitive_index, shaded))
+            {
+                i8 coverage_value = i8(shaded.coverage_count);
+                uint packed_cov = uint(int(coverage_value)) & 0xffu;
+                uint combined32 = 0u;
+                uint z_word = 0u;
+                uint shade_alpha_word = 0u;
+                if (coverage_value <= I8_C(8))
+                {
+                    uvec4 c = uvec4(shaded.combined);
+                    combined32 = ((c.r & 0xffu) << 24u) |
+                                 ((c.g & 0xffu) << 16u) |
+                                 ((c.b & 0xffu) << 8u) |
+                                 (c.a & 0xffu);
+                    z_word = uint(shaded.z_dith);
+                    shade_alpha_word = uint(shaded.shade_alpha) & 0xffu;
+                }
+                else if ((coverage_value & COVERAGE_COPY_BIT) != 0)
+                {
+                    z_word = uint(shaded.z_dith);
+                }
+                s_dedup[bidx] = uvec3(combined32, z_word,
+                                      shade_alpha_word | (packed_cov << 8u));
+            }
+            else
+                s_dedup[bidx] = uvec3(0u, 0u, 0x10000u);
         }
-        else if ((coverage_value & COVERAGE_COPY_BIT) != 0)
+
+        memoryBarrierShared();
+        barrier();
+
+        uvec3 packed = s_dedup[bidx];
+        i8 coverage_value;
+        if ((packed.z & 0x10000u) != 0u)
+            coverage_value = I8_C(-1);
+        else
         {
-            // For copy pipe, we use a raw 32-bit word to represent the loaded texel.
-            raw_color.elems[index] = shaded.z_dith;
+            uvec4 c = uvec4((packed.x >> 24u) & 0xffu,
+                            (packed.x >> 16u) & 0xffu,
+                            (packed.x >> 8u) & 0xffu,
+                            packed.x & 0xffu);
+            int cov_u = int((packed.z >> 8u) & 0xffu);
+            int cov_s = (cov_u & 0x80) != 0 ? cov_u - 256 : cov_u;
+            coverage_value = i8(cov_s);
+            if (coverage_value <= I8_C(8))
+            {
+                color.elems[index] = mem_u8x4(c);
+                shade_alpha.elems[index] = mem_u8(u8(packed.z & 0xffu));
+                depth.elems[index] = int(packed.y);
+            }
+            else if ((coverage_value & COVERAGE_COPY_BIT) != 0)
+            {
+                raw_color.elems[index] = packed.y;
+            }
         }
+        coverage.elems[index] = mem_i8(coverage_value);
     }
     else
-        coverage_value = I8_C(-1);
+    {
+        ShadedData shaded;
+        i8 coverage_value;
 
-    coverage.elems[index] = mem_i8(coverage_value);
+        if (shade_pixel(x, y, primitive_index, shaded))
+        {
+            coverage_value = i8(shaded.coverage_count);
+
+            if (coverage_value <= I8_C(8))
+            {
+                // Workaround curious bug with glslang, need to cast manually to uvec4 first.
+                color.elems[index] = mem_u8x4(uvec4(shaded.combined));
+                shade_alpha.elems[index] = mem_u8(shaded.shade_alpha);
+                depth.elems[index] = shaded.z_dith;
+            }
+            else if ((coverage_value & COVERAGE_COPY_BIT) != 0)
+            {
+                // For copy pipe, we use a raw 32-bit word to represent the loaded texel.
+                raw_color.elems[index] = shaded.z_dith;
+            }
+        }
+        else
+            coverage_value = I8_C(-1);
+
+        coverage.elems[index] = mem_i8(coverage_value);
+    }
 }

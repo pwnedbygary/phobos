@@ -27,7 +27,7 @@
 #include "clamping.h"
 #include "perspective.h"
 
-u8x4 interpolate_rgba(ivec4 rgba, ivec4 drgba_dx, ivec4 drgba_dy, int dx, int coverage)
+u8x4 interpolate_rgba_with_offset(ivec4 rgba, ivec4 drgba_dx, ivec4 drgba_dy, int dx, int yoff, int xoff)
 {
 	rgba += ((drgba_dx & ~0x1f) >> SCALING_LOG2) * dx;
 
@@ -37,6 +37,14 @@ u8x4 interpolate_rgba(ivec4 rgba, ivec4 drgba_dx, ivec4 drgba_dy, int dx, int co
 	// Keep 2 sign bits of precision before we complete the centroid interpolation.
 	i16x4 snapped_rgba = i16x4(rgba >> 14);
 
+	snapped_rgba <<= I16_C(2 + SCALING_LOG2);
+	snapped_rgba += i16(xoff) * i16x4(drgba_dx >> 14) + i16(yoff) * i16x4(drgba_dy >> 14);
+	snapped_rgba >>= I16_C(4 + SCALING_LOG2);
+	return clamp_9bit(snapped_rgba);
+}
+
+u8x4 interpolate_rgba(ivec4 rgba, ivec4 drgba_dx, ivec4 drgba_dy, int dx, int coverage)
+{
 	// Centroid clipping is based on the first coverage bit, and we interpolate at the first subpixel in scanline order.
 	// With this layout we can just use findLSB to get correct result.
 	// 0x01        0x02
@@ -44,18 +52,25 @@ u8x4 interpolate_rgba(ivec4 rgba, ivec4 drgba_dx, ivec4 drgba_dy, int dx, int co
 	// 0x10        0x20
 	//       0x40        0x80
 	int first_coverage = findLSB(coverage);
-	i16 yoff = i16(first_coverage >> 1);
-	i16 xoff = i16((first_coverage & 1) << 1) + (yoff & I16_C(1));
-	snapped_rgba <<= I16_C(2 + SCALING_LOG2);
-	snapped_rgba += xoff * i16x4(drgba_dx >> 14) + yoff * i16x4(drgba_dy >> 14);
-	snapped_rgba >>= I16_C(4 + SCALING_LOG2);
-	return clamp_9bit(snapped_rgba);
+	int yoff = first_coverage >> 1;
+	int xoff = ((first_coverage & 1) << 1) + (yoff & I16_C(1));
+	return interpolate_rgba_with_offset(rgba, drgba_dx, drgba_dy, dx, yoff, xoff);
 }
 
-void interpolate_st_copy(SpanSetup span, ivec4 dstzw_dx, int x, bool perspective, bool flip,
-                         out ivec2 st, out int s_offset)
+int interpolate_alpha_with_offset(int rgba_a, int drgba_dx_a, int drgba_dy_a, int dx, int yoff, int xoff)
 {
-	int dx = flip ? (x - span.start_x) : (span.end_x - x);
+	rgba_a += ((drgba_dx_a & ~0x1f) >> SCALING_LOG2) * dx;
+	i16 snapped_alpha = i16(rgba_a >> 14);
+	snapped_alpha <<= I16_C(2 + SCALING_LOG2);
+	snapped_alpha += i16(xoff) * i16(drgba_dx_a >> 14) + i16(yoff) * i16(drgba_dy_a >> 14);
+	snapped_alpha >>= I16_C(4 + SCALING_LOG2);
+	return clamp_9bit(int(snapped_alpha));
+}
+
+void interpolate_st_copy_fields(ivec3 stzw_xyw, ivec3 dstzw_dx_xyw, int start_x, int end_x, int x,
+                                bool perspective, bool flip, out ivec2 st, out int s_offset)
+{
+	int dx = flip ? (x - start_x) : (end_x - x);
 
 	// For copy pipe, we should duplicate pixels when scaling, there is no filtering we can (or should!) do.
 	dx >>= SCALING_LOG2;
@@ -64,7 +79,7 @@ void interpolate_st_copy(SpanSetup span, ivec4 dstzw_dx, int x, bool perspective
 	int snapped_dx = dx & global_constants.fb_info.dx_mask;
 	s_offset = dx - snapped_dx;
 	int lerp_dx = (dx >> global_constants.fb_info.dx_shift) * (flip ? 1 : -1);
-	ivec3 stw = span.stzw.xyw + (dstzw_dx.xyw & ~0x1f) * lerp_dx;
+	ivec3 stw = stzw_xyw + (dstzw_dx_xyw & ~0x1f) * lerp_dx;
 
 	if (perspective)
 	{
@@ -75,9 +90,16 @@ void interpolate_st_copy(SpanSetup span, ivec4 dstzw_dx, int x, bool perspective
 		st = no_perspective_divide(stw >> 16);
 }
 
-ivec2 interpolate_st_single(ivec4 stzw, ivec4 dstzw_dx, int dx, bool perspective)
+void interpolate_st_copy(SpanSetup span, ivec4 dstzw_dx, int x, bool perspective, bool flip,
+                         out ivec2 st, out int s_offset)
 {
-	ivec3 stw = stzw.xyw + ((dstzw_dx.xyw & ~0x1f) >> SCALING_LOG2) * dx;
+	interpolate_st_copy_fields(span.stzw.xyw, dstzw_dx.xyw, span.start_x, span.end_x, x,
+	                           perspective, flip, st, s_offset);
+}
+
+ivec2 interpolate_st_single_fields(ivec3 stzw_xyw, ivec3 dstzw_dx_xyw, int dx, bool perspective)
+{
+	ivec3 stw = stzw_xyw + ((dstzw_dx_xyw & ~0x1f) >> SCALING_LOG2) * dx;
 	stw >>= 16;
 	ivec2 st;
 
@@ -92,19 +114,25 @@ ivec2 interpolate_st_single(ivec4 stzw, ivec4 dstzw_dx, int dx, bool perspective
 	return st;
 }
 
-void interpolate_stz(ivec4 stzw, ivec4 dstzw_dx, ivec4 dstzw_dy, int dx, int coverage, bool perspective, bool uses_lod,
-                     int flip_direction, out ivec2 st, out ivec2 st_dx, out ivec2 st_dy, out int z, inout bool st_overflow)
+ivec2 interpolate_st_single(ivec4 stzw, ivec4 dstzw_dx, int dx, bool perspective)
 {
-	ivec3 stw = stzw.xyw + ((dstzw_dx.xyw & ~0x1f) >> SCALING_LOG2) * dx;
+	return interpolate_st_single_fields(stzw.xyw, dstzw_dx.xyw, dx, perspective);
+}
+
+void interpolate_st_only(ivec3 stzw_xyw, ivec3 dstzw_dx_xyw, ivec3 dstzw_dy_xyw, int dx,
+                         bool perspective, bool uses_lod, int flip_direction,
+                         out ivec2 st, out ivec2 st_dx, out ivec2 st_dy, inout bool st_overflow)
+{
+	ivec3 stw = stzw_xyw + ((dstzw_dx_xyw & ~0x1f) >> SCALING_LOG2) * dx;
 	ivec3 stw_dx, stw_dy;
 
 	if (uses_lod)
 	{
-		stw_dx = stw + flip_direction * ((dstzw_dx.xyw & ~0x1f) >> SCALING_LOG2);
+		stw_dx = stw + flip_direction * ((dstzw_dx_xyw & ~0x1f) >> SCALING_LOG2);
 		if (SCALING_FACTOR > 1)
-			stw_dy = stw + abs(flip_direction) * ((dstzw_dy.xyw & ~0x7fff) >> SCALING_LOG2);
+			stw_dy = stw + abs(flip_direction) * ((dstzw_dy_xyw & ~0x7fff) >> SCALING_LOG2);
 		else
-			stw_dy = stw + ((dstzw_dy.xyw & ~0x7fff) >> SCALING_LOG2);
+			stw_dy = stw + ((dstzw_dy_xyw & ~0x7fff) >> SCALING_LOG2);
 	}
 
 	if (perspective)
@@ -125,20 +153,32 @@ void interpolate_stz(ivec4 stzw, ivec4 dstzw_dx, ivec4 dstzw_dy, int dx, int cov
 			st_dy = no_perspective_divide(stw_dy >> 16);
 		}
 	}
+}
 
+int interpolate_z_with_offset(int stzw_z, int dstzw_dx_z, int dstzw_dy_z, int dx, int yoff, int xoff)
+{
 	// Ensure that interpolation snaps as we expect on every "main" pixel,
 	// for subpixels, interpolate with quantized step factor.
-	z = stzw.z + dstzw_dx.z * (dx >> SCALING_LOG2) + (dstzw_dx.z >> SCALING_LOG2) * (dx & (SCALING_FACTOR - 1));
+	int z = stzw_z + dstzw_dx_z * (dx >> SCALING_LOG2) + (dstzw_dx_z >> SCALING_LOG2) * (dx & (SCALING_FACTOR - 1));
 
 	int snapped_z = z >> 10;
+	snapped_z <<= 2 + SCALING_LOG2;
+	snapped_z += xoff * (dstzw_dx_z >> 10) + yoff * (dstzw_dy_z >> 10);
+	snapped_z >>= 5 + SCALING_LOG2;
+
+	return clamp_z(snapped_z);
+}
+
+void interpolate_stz(ivec4 stzw, ivec4 dstzw_dx, ivec4 dstzw_dy, int dx, int coverage, bool perspective, bool uses_lod,
+                     int flip_direction, out ivec2 st, out ivec2 st_dx, out ivec2 st_dy, out int z, inout bool st_overflow)
+{
+	interpolate_st_only(stzw.xyw, dstzw_dx.xyw, dstzw_dy.xyw, dx, perspective, uses_lod,
+	                    flip_direction, st, st_dx, st_dy, st_overflow);
+
 	int first_coverage = findLSB(coverage);
 	int yoff = first_coverage >> 1;
 	int xoff = ((first_coverage & 1) << 1) + (yoff & I16_C(1));
-	snapped_z <<= 2 + SCALING_LOG2;
-	snapped_z += xoff * (dstzw_dx.z >> 10) + yoff * (dstzw_dy.z >> 10);
-	snapped_z >>= 5 + SCALING_LOG2;
-
-	z = clamp_z(snapped_z);
+	z = interpolate_z_with_offset(stzw.z, dstzw_dx.z, dstzw_dy.z, dx, yoff, xoff);
 }
 
 #if 0

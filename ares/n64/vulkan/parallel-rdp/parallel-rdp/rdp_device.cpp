@@ -33,6 +33,8 @@
 #include "shaders/rasterizer_patched.hpp"
 #include "shaders/rasterizer_native.hpp"
 #include "shaders/tmem_update_native.hpp"
+#include "shaders/depth_blend_native.hpp"
+#include "shaders/upscaled_domain_native.hpp"
 #endif
 
 
@@ -249,6 +251,57 @@ void CommandProcessor::init_renderer()
 		layout.unserialize(reflection_bank + rasterizer_native_layout_offset, rasterizer_native_layout_size);
 		shader_bank->rasterizer = device.request_program(rasterizer_native_spirv,
 		                                                 sizeof(rasterizer_native_spirv), &layout);
+	}
+	// The native shaders use the coalesced 32-bit-word-interleaved upscaled
+	// RDRAM layout and the optimized depth_blend/rasterizer programs. The
+	// ubershader and debug variants keep the bank's original planar programs.
+	if (resolver("tile_binning_combined", "UBERSHADER") == 0 &&
+	    resolver("depth_blend", "DEBUG_ENABLE") == 0)
+	{
+		const int subgroup = resolver("depth_blend", "SUBGROUP");
+		const int small_types = resolver("depth_blend", "SMALL_TYPES");
+		if (subgroup == 0 && small_types == 0)
+		{
+			layout.unserialize(reflection_bank + depth_blend_native_layout_offset_subgroup0_small0,
+			                   depth_blend_native_layout_size);
+			shader_bank->depth_blend = device.request_program(depth_blend_native_spirv_subgroup0_small0,
+			                                                  sizeof(depth_blend_native_spirv_subgroup0_small0), &layout);
+		}
+		else if (subgroup == 1 && small_types == 0)
+		{
+			layout.unserialize(reflection_bank + depth_blend_native_layout_offset_subgroup1_small0,
+			                   depth_blend_native_layout_size);
+			shader_bank->depth_blend = device.request_program(depth_blend_native_spirv_subgroup1_small0,
+			                                                  sizeof(depth_blend_native_spirv_subgroup1_small0), &layout);
+		}
+		else if (subgroup == 0 && small_types == 1)
+		{
+			layout.unserialize(reflection_bank + depth_blend_native_layout_offset_subgroup0_small1,
+			                   depth_blend_native_layout_size);
+			shader_bank->depth_blend = device.request_program(depth_blend_native_spirv_subgroup0_small1,
+			                                                  sizeof(depth_blend_native_spirv_subgroup0_small1), &layout);
+		}
+		else if (subgroup == 1 && small_types == 1)
+		{
+			layout.unserialize(reflection_bank + depth_blend_native_layout_offset_subgroup1_small1,
+			                   depth_blend_native_layout_size);
+			shader_bank->depth_blend = device.request_program(depth_blend_native_spirv_subgroup1_small1,
+			                                                  sizeof(depth_blend_native_spirv_subgroup1_small1), &layout);
+		}
+
+		layout.unserialize(reflection_bank + extract_vram_native_layout_offset, upscaled_domain_native_layout_size);
+		shader_bank->extract_vram = device.request_program(extract_vram_native_spirv,
+		                                                   sizeof(extract_vram_native_spirv), &layout);
+		layout.unserialize(reflection_bank + update_upscaled_domain_pre_native_layout_offset,
+		                   upscaled_domain_native_layout_size);
+		shader_bank->update_upscaled_domain_pre =
+				device.request_program(update_upscaled_domain_pre_native_spirv,
+				                       sizeof(update_upscaled_domain_pre_native_spirv), &layout);
+		layout.unserialize(reflection_bank + update_upscaled_domain_resolve_native_layout_offset,
+		                   upscaled_domain_native_layout_size);
+		shader_bank->update_upscaled_domain_resolve =
+				device.request_program(update_upscaled_domain_resolve_native_spirv,
+				                       sizeof(update_upscaled_domain_resolve_native_spirv), &layout);
 	}
 	renderer.set_shader_bank(shader_bank.get());
 	vi.set_shader_bank(shader_bank.get());

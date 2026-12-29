@@ -579,13 +579,14 @@ else()
   # wait/cancellation and on-demand CHD sector decoding, overlays, data() materialization and DVD rejection;
   # tests/ps1-runahead: the PS1 state snapshot -> look-ahead -> restore continuation parity and timing;
   # tests/ps1-controller: the PS1 DualShock sensitivity/deadzone mapping and digital-mode stick D-pad;
-  # tests/host-vk-presenter: the Android host Vulkan blit presenter's pure policy header),
+  # tests/host-vk-presenter: the Android host Vulkan blit presenter's pure policy header;
+  # tests/n64-gpu-busy: the N64 parallel-rdp deferred-SyncFull RDRAM hazard ring),
   # built only when asked for with -DPHOBOS_DESKTOP_TESTS=ON; then `cmake --build <folder> --target
   # phobos-desktop-tests gb-boot-rom s3511a-rtc scheduler-threads sgb-cores ps1-recompiler ps1-gpu ps1-runahead
-  # ps1-controller video-screen vfs-cdrom host-vk-presenter phobos` (on Windows, phobos's build copies FFmpeg's DLLs, which sgb-cores needs) and
+  # ps1-controller video-screen vfs-cdrom host-vk-presenter n64-gpu-busy phobos` (on Windows, phobos's build copies FFmpeg's DLLs, which sgb-cores needs) and
   # `ctest --test-dir <folder>`.
   option(PHOBOS_DESKTOP_TESTS
-    "Build the desktop's host tests (tests/desktop, tests/gb-boot-rom, tests/s3511a-rtc, tests/sgb-scheduler, tests/ps1-recompiler, tests/ps1-gpu, tests/ps1-runahead, tests/ps1-controller, tests/video-screen, tests/cdrom, tests/host-vk-presenter)" OFF)
+    "Build the desktop's host tests (tests/desktop, tests/gb-boot-rom, tests/s3511a-rtc, tests/sgb-scheduler, tests/ps1-recompiler, tests/ps1-gpu, tests/ps1-runahead, tests/ps1-controller, tests/video-screen, tests/cdrom, tests/host-vk-presenter, tests/n64-gpu-busy)" OFF)
   if(PHOBOS_DESKTOP_TESTS)
     enable_testing()
     add_executable(phobos-desktop-tests tests/desktop/hotkeys.cpp desktop/Hotkeys.cpp desktop/Input.cpp
@@ -638,6 +639,13 @@ else()
     set_target_properties(host-vk-presenter PROPERTIES
       COMPILE_OPTIONS "-Wall;-Wextra;-Werror"
       INCLUDE_DIRECTORIES ${CMAKE_CURRENT_SOURCE_DIR}/android/app/src/main/cpp)
+    # tests/n64-gpu-busy: the N64 parallel-rdp deferred-SyncFull RDRAM hazard
+    # ring (phobos_gpu_busy.hpp): 16-byte line boundaries, wrap-around, and
+    # generation sealing/retirement.
+    add_executable(n64-gpu-busy tests/n64-gpu-busy/n64-gpu-busy.cpp)
+    set_target_properties(n64-gpu-busy PROPERTIES
+      COMPILE_OPTIONS "-Wall;-Wextra;-Werror"
+      INCLUDE_DIRECTORIES ${CMAKE_CURRENT_SOURCE_DIR}/ares/n64/vulkan/parallel-rdp/parallel-rdp)
     foreach(core_test gb-boot-rom s3511a-rtc scheduler-threads sgb-cores ps1-recompiler ps1-gpu ps1-runahead ps1-controller video-screen vfs-cdrom)
       target_link_libraries(${core_test} PRIVATE phobos_core Threads::Threads ${CMAKE_DL_LIBS})
       # nall needs shlwapi and Winsock on Windows, as the program does, and CoreFoundation on macOS, as tests/ngcd does
@@ -662,6 +670,9 @@ else()
       target_compile_options(host-vk-presenter PRIVATE -fsanitize=address,undefined -fno-sanitize-recover=undefined
                              -fno-omit-frame-pointer)
       target_link_options(host-vk-presenter PRIVATE -fsanitize=address,undefined)
+      target_compile_options(n64-gpu-busy PRIVATE -fsanitize=address,undefined -fno-sanitize-recover=undefined
+                             -fno-omit-frame-pointer)
+      target_link_options(n64-gpu-busy PRIVATE -fsanitize=address,undefined)
     endif()
     # sgb-cores loads a Game Boy game through mia, as the runner does, and mia's objects reach the PSP core's, which
     # decode with FFmpeg's two libraries: linked as the program links them (on Windows it finds their DLLs where the
@@ -692,8 +703,9 @@ else()
     add_test(NAME video-screen COMMAND video-screen)
     add_test(NAME vfs-cdrom COMMAND vfs-cdrom)
     add_test(NAME host-vk-presenter COMMAND host-vk-presenter)
+    add_test(NAME n64-gpu-busy COMMAND n64-gpu-busy)
     set_tests_properties(gb-boot-rom s3511a-rtc scheduler-threads gb-save-state sgb-smoke sgb-owner-files
-      ps1-recompiler ps1-gpu ps1-runahead ps1-controller video-screen vfs-cdrom host-vk-presenter
+      ps1-recompiler ps1-gpu ps1-runahead ps1-controller video-screen vfs-cdrom host-vk-presenter n64-gpu-busy
       PROPERTIES TIMEOUT 120)
     set_tests_properties(sgb-owner-files PROPERTIES SKIP_RETURN_CODE 77)
   endif()

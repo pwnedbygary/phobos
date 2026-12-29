@@ -34,14 +34,39 @@ layout(constant_id = 0) const uint RDRAM_SIZE = 0;
 
 layout(constant_id = 7) const int RDRAM_INCOHERENT_SCALING = 0;
 const bool RDRAM_INCOHERENT = (RDRAM_INCOHERENT_SCALING & 1) != 0;
-const int SCALING_LOG2 = RDRAM_INCOHERENT_SCALING >> 1;
+const int SCALING_LOG2 = (RDRAM_INCOHERENT_SCALING >> 1) & 7;
 const int SCALING_FACTOR = 1 << SCALING_LOG2;
+const int SCALING_SAMPLE_SHIFT = SCALING_LOG2 * 2;
 const bool RDRAM_UNSCALED_WRITE_MASK = RDRAM_INCOHERENT && SCALING_LOG2 == 0;
 const bool RDRAM_SCALED_WRITE_MASK = RDRAM_INCOHERENT && SCALING_LOG2 != 0;
+const bool DEPTH_BLEND_NO_DEPTH_ACCESS = (RDRAM_INCOHERENT_SCALING & 16) != 0;
 
 const uint RDRAM_MASK_8 = RDRAM_SIZE - 1u;
 const uint RDRAM_MASK_16 = RDRAM_MASK_8 >> 1u;
 const uint RDRAM_MASK_32 = RDRAM_MASK_8 >> 2u;
+
+// Coalesced 32-bit-word-interleaved upscaled RDRAM layout. Each single-sampled
+// RDRAM word/byte/halfword owns NUM_SAMPLES = 1 << SCALING_SAMPLE_SHIFT
+// adjacent sample entries; SCALING_LOG2 == 0 is the identity layout.
+uint upscaled_vram8_index(uint raw_idx8, uint slice)
+{
+	return (((raw_idx8 >> 2u) << SCALING_SAMPLE_SHIFT) | slice) * 4u + (raw_idx8 & 3u);
+}
+
+uint upscaled_vram16_index(uint raw_idx16, uint slice)
+{
+	return (((raw_idx16 >> 1u) << SCALING_SAMPLE_SHIFT) | slice) * 2u + (raw_idx16 & 1u);
+}
+
+uint upscaled_vram32_index(uint raw_idx32, uint slice)
+{
+	return (raw_idx32 << SCALING_SAMPLE_SHIFT) | slice;
+}
+
+uint upscaled_hidden_index(uint h_idx, uint slice)
+{
+	return (h_idx << SCALING_SAMPLE_SHIFT) | slice;
+}
 
 layout(constant_id = 1) const int FB_FMT = 0;
 layout(constant_id = 2) const bool FB_COLOR_DEPTH_ALIAS = false;
@@ -61,27 +86,30 @@ void load_vram_color(uint index, uint slice)
 	case FB_FMT_I8:
 	{
 		index &= RDRAM_MASK_8;
-		index += slice * RDRAM_SIZE;
-		u8 word = u8(vram8.data[index ^ 3u]);
-		current_color = u8x4(word, word, word, u8(hidden_vram.data[index >> 1]));
+		uint raw_idx8 = index ^ 3u;
+		u8 word = u8(vram8.data[upscaled_vram8_index(raw_idx8, slice)]);
+		current_color = u8x4(word, word, word,
+				u8(hidden_vram.data[upscaled_hidden_index(index >> 1u, slice)]));
 		break;
 	}
 
 	case FB_FMT_RGBA5551:
 	{
 		index &= RDRAM_MASK_16;
-		index += slice * (RDRAM_SIZE >> 1);
-		uint word = uint(vram16.data[index ^ 1u]);
+		uint raw_idx16 = index ^ 1u;
+		uint word = uint(vram16.data[upscaled_vram16_index(raw_idx16, slice)]);
 		uvec3 rgb = uvec3(word >> 8u, word >> 3u, word << 2u) & 0xf8u;
-		current_color = u8x4(rgb, (u8(hidden_vram.data[index]) << U8_C(5)) | u8((word & 1) << 7));
+		current_color = u8x4(rgb,
+				(u8(hidden_vram.data[upscaled_hidden_index(index, slice)]) << U8_C(5)) |
+				u8((word & 1) << 7));
 		break;
 	}
 
 	case FB_FMT_IA88:
 	{
 		index &= RDRAM_MASK_16;
-		index += slice * (RDRAM_SIZE >> 1);
-		uint word = uint(vram16.data[index ^ 1u]);
+		uint raw_idx16 = index ^ 1u;
+		uint word = uint(vram16.data[upscaled_vram16_index(raw_idx16, slice)]);
 		current_color = u8x4(u8x3(word >> 8u), word & 0xff);
 		break;
 	}
@@ -89,8 +117,7 @@ void load_vram_color(uint index, uint slice)
 	case FB_FMT_RGBA8888:
 	{
 		index &= RDRAM_MASK_32;
-		index += slice * (RDRAM_SIZE >> 2);
-		uint word = vram32.data[index];
+		uint word = vram32.data[upscaled_vram32_index(index, slice)];
 		current_color = u8x4((uvec4(word) >> uvec4(24, 16, 8, 0)) & uvec4(0xff));
 		break;
 	}
@@ -153,10 +180,11 @@ void alias_depth_to_color()
 void load_vram_depth(uint index, uint slice)
 {
 	index &= RDRAM_MASK_16;
-	index += slice * (RDRAM_SIZE >> 1);
-	u16 word = u16(vram16.data[index ^ 1u]);
+	uint raw_idx16 = index ^ 1u;
+	u16 word = u16(vram16.data[upscaled_vram16_index(raw_idx16, slice)]);
 	current_depth = word >> U16_C(2);
-	current_dz = u8(hidden_vram.data[index]) | u8((word & U16_C(3)) << U16_C(2));
+	current_dz = u8(hidden_vram.data[upscaled_hidden_index(index, slice)]) |
+	             u8((word & U16_C(3)) << U16_C(2));
 }
 
 void store_unscaled_write_mask(uint index)
@@ -191,57 +219,52 @@ void store_vram_color(uint index, uint slice)
 		case FB_FMT_I4:
 		{
 			index &= RDRAM_MASK_8;
-			index += slice * RDRAM_SIZE;
-			vram8.data[index ^ 3u] = mem_u8(0);
+			vram8.data[upscaled_vram8_index(index ^ 3u, slice)] = mem_u8(0);
 			if ((index & 1u) != 0u)
-				hidden_vram.data[index >> 1u] = mem_u8(current_color.a);
+				hidden_vram.data[upscaled_hidden_index(index >> 1u, slice)] = mem_u8(current_color.a);
 			break;
 		}
 
 		case FB_FMT_I8:
 		{
 			index &= RDRAM_MASK_8;
-			index += slice * RDRAM_SIZE;
 			uint col = (index & 1) != 0 ? current_color.g : current_color.r;
-			vram8.data[index ^ 3u] = mem_u8(col);
+			vram8.data[upscaled_vram8_index(index ^ 3u, slice)] = mem_u8(col);
 			if ((index & 1u) != 0u)
-				hidden_vram.data[index >> 1u] = mem_u8((col & 1) * 3);
+				hidden_vram.data[upscaled_hidden_index(index >> 1u, slice)] = mem_u8((col & 1) * 3);
 			break;
 		}
 
 		case FB_FMT_RGBA5551:
 		{
 			index &= RDRAM_MASK_16;
-			index += slice * (RDRAM_SIZE >> 1);
 			uvec4 c = uvec4(current_color);
 			c.rgb &= 0xf8u;
 			uint cov = c.w >> 5u;
 			uint word = (c.x << 8u) | (c.y << 3u) | (c.z >> 2u) | (cov >> 2u);
-			vram16.data[index ^ 1u] = mem_u16(word);
-			hidden_vram.data[index] = mem_u8(cov & U8_C(3));
+			vram16.data[upscaled_vram16_index(index ^ 1u, slice)] = mem_u16(word);
+			hidden_vram.data[upscaled_hidden_index(index, slice)] = mem_u8(cov & U8_C(3));
 			break;
 		}
 
 		case FB_FMT_IA88:
 		{
 			index &= RDRAM_MASK_16;
-			index += slice * (RDRAM_SIZE >> 1);
 			uvec2 col = current_color.ra;
 			uint word = (col.x << 8u) | col.y;
-			vram16.data[index ^ 1u] = mem_u16(word);
-			hidden_vram.data[index] = mem_u8((col.y & 1) * 3);
+			vram16.data[upscaled_vram16_index(index ^ 1u, slice)] = mem_u16(word);
+			hidden_vram.data[upscaled_hidden_index(index, slice)] = mem_u8((col.y & 1) * 3);
 			break;
 		}
 
 		case FB_FMT_RGBA8888:
 		{
 			index &= RDRAM_MASK_32;
-			index += slice * (RDRAM_SIZE >> 2);
 			uvec4 col = current_color;
 			uint word = (col.r << 24u) | (col.g << 16u) | (col.b << 8u) | (col.a << 0u);
-			vram32.data[index] = word;
-			hidden_vram.data[2u * index] = mem_u8((current_color.g & 1) * 3);
-			hidden_vram.data[2u * index + 1u] = mem_u8((current_color.a & 1) * 3);
+			vram32.data[upscaled_vram32_index(index, slice)] = word;
+			hidden_vram.data[upscaled_hidden_index(2u * index, slice)] = mem_u8((current_color.g & 1) * 3);
+			hidden_vram.data[upscaled_hidden_index(2u * index + 1u, slice)] = mem_u8((current_color.a & 1) * 3);
 			break;
 		}
 		}
@@ -259,14 +282,14 @@ void store_vram_color(uint index, uint slice)
 
 void store_vram_depth(uint index, uint slice)
 {
-	if (!FB_COLOR_DEPTH_ALIAS)
+	if (!FB_COLOR_DEPTH_ALIAS && !DEPTH_BLEND_NO_DEPTH_ACCESS)
 	{
+		index &= RDRAM_MASK_16;
 		if (current_depth_dirty)
 		{
-			index &= RDRAM_MASK_16;
-			index += slice * (RDRAM_SIZE >> 1);
-			vram16.data[index ^ 1u] = mem_u16((current_depth << U16_C(2)) | (current_dz >> U16_C(2)));
-			hidden_vram.data[index] = mem_u8(current_dz & U16_C(3));
+			vram16.data[upscaled_vram16_index(index ^ 1u, slice)] =
+					mem_u16((current_depth << U16_C(2)) | (current_dz >> U16_C(2)));
+			hidden_vram.data[upscaled_hidden_index(index, slice)] = mem_u8(current_dz & U16_C(3));
 		}
 
 		if (RDRAM_UNSCALED_WRITE_MASK)
@@ -282,24 +305,73 @@ void store_vram_depth(uint index, uint slice)
 }
 
 uint color_fb_index;
+uint depth_fb_index;
+uint tile_slice;
+bool current_color_loaded;
+bool current_depth_loaded;
+bool tile_in_bounds;
 
-void init_tile(uvec2 coord, uint fb_width, uint fb_height, uint fb_addr_index, uint fb_depth_addr_index)
+void init_tile_lazy(uvec2 coord, uint fb_width, uint fb_height, uint fb_addr_index, uint fb_depth_addr_index)
 {
 	current_color_dirty = false;
 	current_depth_dirty = false;
+	current_color_loaded = false;
+	current_depth_loaded = false;
+	tile_in_bounds = false;
+	color_fb_index = 0u;
+	depth_fb_index = 0u;
+	tile_slice = 0u;
 	if (all(lessThan(coord, uvec2(fb_width, fb_height))))
 	{
+		tile_in_bounds = true;
 		uvec2 slice2d = coord & (SCALING_FACTOR - 1);
 		coord >>= SCALING_LOG2;
 		uint slice = slice2d.y * SCALING_FACTOR + slice2d.x;
+		uint unscaled_fb_width = fb_width >> SCALING_LOG2;
 
-		uint index = fb_addr_index + (fb_width >> SCALING_LOG2) * coord.y + coord.x;
-		color_fb_index = index;
-		load_vram_color(index, slice);
-
-		index = fb_depth_addr_index + (fb_width >> SCALING_LOG2) * coord.y + coord.x;
-		load_vram_depth(index, slice);
+		color_fb_index = fb_addr_index + unscaled_fb_width * coord.y + coord.x;
+		depth_fb_index = fb_depth_addr_index + unscaled_fb_width * coord.y + coord.x;
+		tile_slice = slice;
 	}
+}
+
+void ensure_vram_color_loaded()
+{
+	if (current_color_loaded)
+		return;
+	if (tile_in_bounds)
+	{
+		load_vram_color(color_fb_index, tile_slice);
+		current_color_loaded = true;
+		if (FB_COLOR_DEPTH_ALIAS)
+		{
+			alias_color_to_depth();
+			current_depth_loaded = true;
+		}
+	}
+}
+
+void ensure_vram_depth_loaded()
+{
+	if (current_depth_loaded)
+		return;
+	if (tile_in_bounds)
+	{
+		load_vram_depth(depth_fb_index, tile_slice);
+		current_depth_loaded = true;
+	}
+}
+
+void init_tile(uvec2 coord, uint fb_width, uint fb_height, uint fb_addr_index, uint fb_depth_addr_index)
+{
+	init_tile_lazy(coord, fb_width, fb_height, fb_addr_index, fb_depth_addr_index);
+	if (tile_in_bounds)
+	{
+		ensure_vram_color_loaded();
+		ensure_vram_depth_loaded();
+	}
+	current_color_loaded = true;
+	current_depth_loaded = true;
 }
 
 void emit_scaled_write_masks(uvec2 unscaled_coord, uint unscaled_fb_width)
@@ -410,6 +482,9 @@ void copy_pipeline(uint word, uint primitive_index)
 	{
 		current_color = u8x4(0);
 		current_color_dirty = true;
+		current_color_loaded = true;
+		if (FB_COLOR_DEPTH_ALIAS)
+			current_depth_loaded = true;
 		break;
 	}
 
@@ -419,6 +494,9 @@ void copy_pipeline(uint word, uint primitive_index)
 		// I don't think alpha testing is supposed to be used at all with 8-bit FB ...
 		word &= 0xffu;
 		write_color(u8x4(word));
+		current_color_loaded = true;
+		if (FB_COLOR_DEPTH_ALIAS)
+			current_depth_loaded = true;
 		break;
 	}
 
@@ -429,6 +507,17 @@ void copy_pipeline(uint word, uint primitive_index)
 		uint b = (word << 2) & 0xf8u;
 		uint a = (word & 1) * 0xe0u;
 		write_color(u8x4(r, g, b, a));
+		current_color_loaded = true;
+		if (FB_COLOR_DEPTH_ALIAS)
+			current_depth_loaded = true;
+		break;
+	}
+
+	case FB_FMT_IA88:
+	case FB_FMT_RGBA8888:
+	{
+		if (FB_COLOR_DEPTH_ALIAS)
+			ensure_vram_color_loaded();
 		break;
 	}
 	}
@@ -481,6 +570,13 @@ void fill_color(uint col)
 	}
 	}
 
+	if (FB_FMT != FB_FMT_I4)
+	{
+		current_color_loaded = true;
+		if (FB_COLOR_DEPTH_ALIAS)
+			current_depth_loaded = true;
+	}
+
 	if (FB_COLOR_DEPTH_ALIAS)
 		alias_color_to_depth();
 }
@@ -494,7 +590,17 @@ void depth_blend(int x, int y, uint primitive_index, ShadedData shaded)
 	u8 shade_alpha = shaded.shade_alpha;
 
 	uint blend_state_index = uint(state_indices.elems[primitive_index].static_depth_tmem.y);
-	DerivedSetup derived = load_derived_setup(primitive_index);
+#if SMALL_TYPES
+	u8x4 fog_color = derived_setup.elems[primitive_index].fog_color;
+	u8x4 blend_color = derived_setup.elems[primitive_index].blend_color;
+	u16 dz = derived_setup.elems[primitive_index].dz;
+	u8 dz_compressed = derived_setup.elems[primitive_index].dz_compressed;
+#else
+	u8x4 fog_color = u8x4(derived_setup.elems[primitive_index].fog_color);
+	u8x4 blend_color = u8x4(derived_setup.elems[primitive_index].blend_color);
+	u16 dz = u16(derived_setup.elems[primitive_index].dz);
+	u8 dz_compressed = u8(derived_setup.elems[primitive_index].dz_compressed);
+#endif
 	DepthBlendState depth_blend = load_depth_blend_state(blend_state_index);
 
 	bool force_blend = (depth_blend.flags & DEPTH_BLEND_FORCE_BLEND_BIT) != 0;
@@ -510,10 +616,21 @@ void depth_blend(int x, int y, uint primitive_index, ShadedData shaded)
 	bool coverage_wrap;
 	u8x2 blend_shift;
 
-	u8x4 memory_color = decode_memory_color(image_read_enable);
-	u8 memory_coverage = memory_color.a >> U8_C(5);
+	if (FB_COLOR_DEPTH_ALIAS)
+		ensure_vram_color_loaded();
+	else
+	{
+		if (z_compare)
+			ensure_vram_depth_loaded();
+		if (image_read_enable)
+			ensure_vram_color_loaded();
+	}
 
-	bool z_pass = depth_test(z, derived.dz, derived.dz_compressed,
+	u8 memory_coverage = (FB_FMT == FB_FMT_I4 || FB_FMT == FB_FMT_I8 || !image_read_enable)
+			? U8_C(7)
+			: (current_color.a >> U8_C(5));
+
+	bool z_pass = depth_test(z, dz, dz_compressed,
 	                         current_depth, current_dz,
 	                         coverage_count, memory_coverage,
 	                         z_compare, depth_blend.z_mode,
@@ -525,10 +642,42 @@ void depth_blend(int x, int y, uint primitive_index, ShadedData shaded)
 	// Pixel tests.
 	if (z_pass && (!aa_enable || coverage_count != 0))
 	{
+		if (!current_color_loaded)
+		{
+			bool need_memory_color = false;
+			if (blend_multicycle)
+			{
+				if (int(depth_blend.blend_modes0.x) == BLEND_MODE_1A_MEMORY_COLOR ||
+				    int(depth_blend.blend_modes0.z) == BLEND_MODE_2A_MEMORY_COLOR ||
+				    int(depth_blend.blend_modes0.w) == BLEND_MODE_2B_MEMORY_ALPHA)
+					need_memory_color = true;
+			}
+			u8x4 final_modes = blend_multicycle ? depth_blend.blend_modes1 : depth_blend.blend_modes0;
+			if (int(final_modes.z) == BLEND_MODE_2A_MEMORY_COLOR)
+				need_memory_color = true;
+			if (color_on_coverage && !coverage_wrap)
+			{
+				// Final cycle returns rgb1 before reading rgb0/alpha.
+			}
+			else
+			{
+				if (int(final_modes.x) == BLEND_MODE_1A_MEMORY_COLOR)
+					need_memory_color = true;
+				if (blend_en && int(final_modes.w) == BLEND_MODE_2B_MEMORY_ALPHA)
+					need_memory_color = true;
+			}
+			if (FB_FMT == FB_FMT_I4 || need_memory_color)
+				ensure_vram_color_loaded();
+		}
+
+		u8x4 memory_color = current_color_loaded
+				? decode_memory_color(image_read_enable)
+				: u8x4(U8_C(0), U8_C(0), U8_C(0), U8_C(0xe0));
+
 		// Blending
 		BlendInputs blender_inputs =
 				BlendInputs(combined, memory_color,
-							derived.fog_color, derived.blend_color, shade_alpha);
+							fog_color, blend_color, shade_alpha);
 
 		u8x4 blend_modes = depth_blend.blend_modes0;
 		if (blend_multicycle)
@@ -554,19 +703,25 @@ void depth_blend(int x, int y, uint primitive_index, ShadedData shaded)
 
 		// Writeback
 		write_color(u8x4(rgb, new_coverage << 5));
+		if (FB_FMT != FB_FMT_I4)
+			current_color_loaded = true;
 
 		// Z-writeback.
 		if (z_update)
 		{
 			current_depth = z_compress(z);
-			current_dz = u8(derived.dz_compressed);
+			current_dz = u8(dz_compressed);
 			current_depth_dirty = true;
+			current_depth_loaded = true;
 
 			if (FB_COLOR_DEPTH_ALIAS)
 				alias_depth_to_color();
 		}
 		else if (FB_COLOR_DEPTH_ALIAS)
+		{
 			alias_color_to_depth();
+			current_depth_loaded = true;
+		}
 	}
 }
 
