@@ -61,10 +61,13 @@ generation was touched.
   controlling subagents), delegate investigation, coding, builds, tests, device benchmarks and
   other execution grunt work to DeepSeek, DeepSeek free, or a smaller free worker model; keep the
   lead focused on planning, decomposition, prompting, inspecting verified artifacts/diffs/visuals,
-  and gating reviews and commits. Before creating any new subagent or child session (especially
-  after an interrupted tool call), scan existing sessions (`children: true, withStatus: true`) to
-  confirm no session is already doing the same work. Individual solo sessions that are not acting
-  as an orchestrator or being controlled by another session may do all of the work directly.
+  and gating reviews and commits. Always dispatch workers through OpenChamber **lead dispatch**
+  (`lead.brief` + `lead.digest` tracks + `session.create` with `ownWork: true` and `directionId`)
+  instead of the legacy `subagent` tool so every worker and track is visible and managed in the UI.
+  Before creating any new child session (especially after an interrupted tool call), scan existing
+  sessions (`mine: true` and `children: true`, `withStatus: true`) to confirm no session is already
+  doing the same work. Individual solo sessions that are not acting as an orchestrator or being
+  controlled by another session may do all of the work directly.
 - **Low-quota local fallback & cross-family review.** When cloud token/quota usage is running low,
   route delegated grunt work to local worker models to preserve quota: prefer Nemochonk Nano
   (smarter, slower) for multi-step investigation, non-trivial edits and verification, or Qwen4
