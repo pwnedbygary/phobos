@@ -369,7 +369,7 @@ struct GPUVulkan {
   bool allCpuDirty = true;
   bool forceFullUpload = true;
   std::atomic<bool> gpuVramDirty{false};
-  bool stencilValid = false;
+  HwTileMask stencilDirtyPages{};  //pages whose stencil bits must be resynced from colour alpha
   bool cpuCachesAuthoritative = true;
   bool hostStateNeedsReset = false;
 
@@ -505,7 +505,7 @@ struct GPUVulkan {
   static constexpr VkDeviceSize UploadBytes = RawBytes + 64ull;
   static constexpr VkDeviceSize TransferBytes = RawBytes + 8ull * 1024ull;
 
-  explicit GPUVulkan(GPU& gpu) : gpu(gpu) {}
+  explicit GPUVulkan(GPU& gpu) : gpu(gpu) { stencilDirtyPages.fill(~0ull); }
   ~GPUVulkan() { destroy(); }
 
   auto create(void* getInstanceProcAddr, std::string& errorOut) -> bool;
@@ -592,9 +592,11 @@ struct GPUVulkan {
   auto dirtyPagesAny() const -> bool;
   auto dirtyRowsAny() const -> bool;
   auto hostDirtyRowsAny() const -> bool;
+  auto invalidateAllStencilDirty() -> void;
+  auto markStencilDirtyRect(s32 x, s32 y, u32 width, u32 height) -> void;
   auto recordResolvePagesLocked(VkCommandBuffer command, const HwTileMask& pages) -> bool;
   auto recordResolveAllLocked(VkCommandBuffer command) -> bool;
-  auto recordStencilSyncLocked(VkCommandBuffer command) -> bool;
+  auto recordStencilSyncLocked(VkCommandBuffer command, const HwTileMask& pages) -> bool;
   auto recordHostUploadLocked(VkCommandBuffer command, Buffer& staging, bool& unpackedAny) -> bool;
   auto readbackRowsLocked(const std::array<u64, 8>& rowMask, bool countSync) -> bool;
   auto readbackAllLocked(bool countSync) -> bool;
@@ -940,6 +942,7 @@ auto GPUVulkan::destroyFilterResourcesLocked() -> void {
 
 auto GPUVulkan::destroyTargets() -> void {
   if(!device) return;
+  invalidateAllStencilDirty();
   destroyFilterResourcesLocked();
   destroyFramebuffer(fbDraw);
   destroyFramebuffer(fbUnpack);
@@ -1046,8 +1049,9 @@ auto GPUVulkan::createFilterResourcesLocked() -> bool {
     }
     attachments[2].format = dsFormat;
     attachments[2].samples = VK_SAMPLE_COUNT_1_BIT;
-    attachments[2].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-    attachments[2].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    //Depth test/write are always disabled; only the stencil aspect carries mask-bit state.
+    attachments[2].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    attachments[2].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
     attachments[2].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
     attachments[2].stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE;
     attachments[2].initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
@@ -1306,7 +1310,7 @@ auto GPUVulkan::createTargets(u32 scale, bool initial) -> bool {
     return false;
   }
   vk.vkResetFences(device, 1, &transferFence);
-  stencilValid = false;
+  invalidateAllStencilDirty();
   lastPresentParams.valid = false;
   presentPending = true;
   (void)initial;
@@ -1365,8 +1369,9 @@ auto GPUVulkan::createRenderPasses() -> bool {
     attachments[0].finalLayout = VK_IMAGE_LAYOUT_GENERAL;
     attachments[1].format = dsFormat;
     attachments[1].samples = VK_SAMPLE_COUNT_1_BIT;
-    attachments[1].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-    attachments[1].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    //Depth test/write are always disabled; only the stencil aspect carries mask-bit state.
+    attachments[1].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    attachments[1].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
     attachments[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
     attachments[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE;
     attachments[1].initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
@@ -1430,10 +1435,16 @@ auto GPUVulkan::createRenderPasses() -> bool {
     VkSubpassDependency dep{};
     dep.srcSubpass = VK_SUBPASS_EXTERNAL;
     dep.dstSubpass = 0;
-    dep.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
-    dep.dstStageMask = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
-    dep.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
-    dep.dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    dep.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
+                       VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+    dep.dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                       VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+    dep.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT |
+                        VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
+                        VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    dep.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                        VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
     auto info = made<VkRenderPassCreateInfo>(VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO);
     info.attachmentCount = 1;
     info.pAttachments = &attachment;
@@ -2291,7 +2302,7 @@ auto GPUVulkan::create(void* getInstanceProcAddr, std::string& errorOut) -> bool
   cpuDirtyRows.fill(0);
   gpuDirtyRows.fill(0);
   gpuDirtyPages.fill(0);
-  stencilValid = false;
+  invalidateAllStencilDirty();
   gpuVramDirty.store(false, std::memory_order_release);
   cpuCachesAuthoritative = true;
   errorOut.clear();
@@ -2467,7 +2478,7 @@ auto GPUVulkan::selfCheck() -> bool {
   gpuDirtyRows.fill(0);
   gpuDirtyPages.fill(0);
   gpuVramDirty.store(false, std::memory_order_release);
-  stencilValid = false;
+  invalidateAllStencilDirty();
   active = {};
   return ok;
 }
@@ -3526,6 +3537,16 @@ auto GPUVulkan::hostDirtyRowsAny() const -> bool {
   return false;
 }
 
+auto GPUVulkan::invalidateAllStencilDirty() -> void {
+  stencilDirtyPages.fill(~0ull);
+}
+
+auto GPUVulkan::markStencilDirtyRect(s32 x, s32 y, u32 width, u32 height) -> void {
+  if(!width || !height) return;
+  auto pages = pageMaskForRect(x, y, width, height);
+  for(u32 i = 0; i < 64; i++) stencilDirtyPages[i] |= pages[i];
+}
+
 auto GPUVulkan::markWriteRect(s32 x, s32 y, u32 width, u32 height, bool markRows) -> void {
   if(!width || !height) return;
   auto pages = pageMaskForRect(x, y, width, height);
@@ -3542,6 +3563,8 @@ auto GPUVulkan::markWriteRect(s32 x, s32 y, u32 width, u32 height, bool markRows
 auto GPUVulkan::recordResolvePagesLocked(VkCommandBuffer command, const HwTileMask& pages) -> bool {
   s32 rx0, ry0, rx1, ry1;
   if(!pageRectFromMask(pages, rx0, ry0, rx1, ry1)) return true;
+  //The page bounding rect may include clean pages between dirty ones; re-resolving them is safe
+  //because the colour target's 5-bit decode/encode round-trips exactly.
   auto passInfo = made<VkRenderPassBeginInfo>(VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO);
   passInfo.renderPass = resolvePass;
   passInfo.framebuffer = fbResolve;
@@ -3568,26 +3591,35 @@ auto GPUVulkan::recordResolveAllLocked(VkCommandBuffer command) -> bool {
   return recordResolvePagesLocked(command, pages);
 }
 
-auto GPUVulkan::recordStencilSyncLocked(VkCommandBuffer command) -> bool {
+auto GPUVulkan::recordStencilSyncLocked(VkCommandBuffer command, const HwTileMask& pages) -> bool {
   if(!fbStencil || !stencilSet) return false;
-  u32 width = colorWidth;
-  u32 height = colorHeight;
-  emitBarrier(command, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+  s32 rx0, ry0, rx1, ry1;
+  if(!pageRectFromMask(pages, rx0, ry0, rx1, ry1)) return true;
+  const u32 scale = internalScale > 1 ? internalScale : 1u;
+  const s32 x0 = rx0 * (s32)scale, y0 = ry0 * (s32)scale;
+  const u32 width = (u32)(rx1 - rx0) * scale, height = (u32)(ry1 - ry0) * scale;
+  if(!width || !height) return true;
+  emitBarrier(command,
+              VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
+              VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
               VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
               VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
-              VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT,
-              VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+              VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+              VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+              VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+              VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
   auto passInfo = made<VkRenderPassBeginInfo>(VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO);
   passInfo.renderPass = stencilPass;
   passInfo.framebuffer = fbStencil;
-  passInfo.renderArea = {{0, 0}, {width, height}};
+  passInfo.renderArea = {{x0, y0}, {width, height}};
   VkClearValue stencilClear{};
   passInfo.clearValueCount = 1;
   passInfo.pClearValues = &stencilClear;
   vk.vkCmdBeginRenderPass(command, &passInfo, VK_SUBPASS_CONTENTS_INLINE);
   stats.passes++;
-  VkViewport viewport{0.0f, 0.0f, (f32)width, (f32)height, 0.0f, 1.0f};
-  VkRect2D scissor{{0, 0}, {width, height}};
+  VkViewport viewport{0.0f, 0.0f, (f32)colorWidth, (f32)colorHeight, 0.0f, 1.0f};
+  VkRect2D scissor{{x0, y0}, {width, height}};
   vk.vkCmdSetViewport(command, 0, 1, &viewport);
   vk.vkCmdSetScissor(command, 0, 1, &scissor);
   vk.vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, stencilPipeline);
@@ -3598,6 +3630,7 @@ auto GPUVulkan::recordStencilSyncLocked(VkCommandBuffer command) -> bool {
               VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
               VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
               VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+  for(u32 i = 0; i < 64; i++) stencilDirtyPages[i] &= ~pages[i];
   return true;
 }
 
@@ -3622,6 +3655,11 @@ auto GPUVulkan::recordHostUploadLocked(VkCommandBuffer command, Buffer& staging,
     }
   }
   if(runs.empty()) return true;
+  //Host uploads change colour alpha (the canonical mask bit), so their stencil pages must resync.
+  if(allCpuDirty) invalidateAllStencilDirty();
+  else {
+    for(auto run : runs) markStencilDirtyRect(0, (s32)run.start, 1024, run.end - run.start);
+  }
 
   //Stage all host rows into the host-visible staging buffer.
   VkDeviceSize stageOffset = 0;
@@ -3833,7 +3871,8 @@ auto GPUVulkan::appendFillOpLocked(s32 x, s32 y, u32 width, u32 height, u32 colo
   draw.rawColor = color;
   active.draws.push_back(draw);
   gpuVramDirty.store(true, std::memory_order_release);
-  stencilValid = false;
+  //Stencil dirty pages are marked when this fill draw is recorded (recordBatchLocked), in exact
+  //command order with later draws; no early consumer reads stencilDirtyPages before then.
   cpuCachesAuthoritative = false;
   return true;
 }
@@ -3893,6 +3932,48 @@ auto GPUVulkan::recordBatchLocked(VkCommandBuffer command, Buffer& vertexBuffer,
   u32 lastPushKey = ~0u;
   VkRect2D lastScissor{};
   bool lastScissorValid = false;
+  const s32 scale = (s32)(internalScale > 1 ? internalScale : 1u);
+  const VkRect2D fullTargetArea{{0, 0}, {colorWidth, colorHeight}};
+  //Conservative draw renderArea from the pending batch's clipped 1x write bounds. Any invalid,
+  //empty, full-screen, wrapped or out-of-bounds operation falls back to the full target.
+  //draw.frag discards fragments outside exact PS1 coverage, so the clipped vertex/write bbox union
+  //is a safe superset of every written pixel.
+  VkRect2D drawRenderArea = fullTargetArea;
+  {
+    s32 minX = 1024, minY = 512, maxX = 0, maxY = 0;
+    bool any = false, fallback = false;
+    for(const auto& d : active.draws) {
+      if(!d.count) continue;
+      s32 x0, y0, x1, y1;
+      if(d.fill || d.copy) {
+        if(!d.copyWidth || !d.copyHeight) { fallback = true; break; }
+        const u64 xe = (u64)d.copyDstX + d.copyWidth;
+        const u64 ye = (u64)d.copyDstY + d.copyHeight;
+        if(xe > 1024 || ye > 512) { fallback = true; break; }
+        x0 = (s32)d.copyDstX; y0 = (s32)d.copyDstY;
+        x1 = (s32)xe; y1 = (s32)ye;
+      } else {
+        x0 = d.bbox[0]; y0 = d.bbox[1]; x1 = d.bbox[2]; y1 = d.bbox[3];
+      }
+      if(x0 < 0 || y0 < 0 || x1 > 1024 || y1 > 512 || x0 >= x1 || y0 >= y1) {
+        fallback = true;
+        break;
+      }
+      if(x0 == 0 && y0 == 0 && x1 == 1024 && y1 == 512) { fallback = true; break; }
+      any = true;
+      minX = std::min(minX, x0); minY = std::min(minY, y0);
+      maxX = std::max(maxX, x1); maxY = std::max(maxY, y1);
+    }
+    if(!fallback && any) {
+      s64 sx0 = s64(minX) * scale, sy0 = s64(minY) * scale;
+      s64 sx1 = s64(maxX) * scale, sy1 = s64(maxY) * scale;
+      sx0 = std::clamp<s64>(sx0, 0, colorWidth); sy0 = std::clamp<s64>(sy0, 0, colorHeight);
+      sx1 = std::clamp<s64>(sx1, 0, colorWidth); sy1 = std::clamp<s64>(sy1, 0, colorHeight);
+      if(sx0 < sx1 && sy0 < sy1 && !(sx0 == 0 && sy0 == 0 && sx1 == colorWidth && sy1 == colorHeight)) {
+        drawRenderArea = {{(s32)sx0, (s32)sy0}, {(u32)(sx1 - sx0), (u32)(sy1 - sy0)}};
+      }
+    }
+  }
 
   auto endDrawPass = [&]() {
     if(drawPassOpen) {
@@ -3911,7 +3992,7 @@ auto GPUVulkan::recordBatchLocked(VkCommandBuffer command, Buffer& vertexBuffer,
     auto passInfo = made<VkRenderPassBeginInfo>(VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO);
     passInfo.renderPass = useFilterPass ? drawFilterPass : drawPass;
     passInfo.framebuffer = useFilterPass ? fbDrawFiltered : fbDraw;
-    passInfo.renderArea = {{0, 0}, {colorWidth, colorHeight}};
+    passInfo.renderArea = drawRenderArea;
     vk.vkCmdBeginRenderPass(command, &passInfo, VK_SUBPASS_CONTENTS_INLINE);
     stats.passes++;
     VkViewport viewport{0.0f, 0.0f, (f32)colorWidth, (f32)colorHeight, 0.0f, 1.0f};
@@ -3980,15 +4061,29 @@ auto GPUVulkan::recordBatchLocked(VkCommandBuffer command, Buffer& vertexBuffer,
       }
     }
   };
-  const s32 scale = (s32)(internalScale > 1 ? internalScale : 1u);
   auto computeScissor = [&](const HwDraw& d, VkRect2D& out) -> bool {
     s32 sx0 = std::clamp(d.scissor[0] * scale, 0, (s32)colorWidth);
     s32 sy0 = std::clamp(d.scissor[1] * scale, 0, (s32)colorHeight);
     s32 sx1 = std::clamp(d.scissor[2] * scale, 0, (s32)colorWidth);
     s32 sy1 = std::clamp(d.scissor[3] * scale, 0, (s32)colorHeight);
+    //Every pixel in the scissor must lie inside the bounded render area.
+    s32 ax0 = drawRenderArea.offset.x, ay0 = drawRenderArea.offset.y;
+    s32 ax1 = ax0 + (s32)drawRenderArea.extent.width;
+    s32 ay1 = ay0 + (s32)drawRenderArea.extent.height;
+    sx0 = std::max(sx0, ax0); sy0 = std::max(sy0, ay0);
+    sx1 = std::min(sx1, ax1); sy1 = std::min(sy1, ay1);
     if(sx0 >= sx1 || sy0 >= sy1) return false;
     out = {{sx0, sy0}, {(u32)(sx1 - sx0), (u32)(sy1 - sy0)}};
     return true;
+  };
+  auto stencilPagesForDraw = [&](const HwDraw& d) -> HwTileMask {
+    if(d.fill || d.copy)
+      return pageMaskForRect((s32)d.copyDstX, (s32)d.copyDstY, d.copyWidth, d.copyHeight);
+    if(d.bbox[0] < d.bbox[2] && d.bbox[1] < d.bbox[3])
+      return pageMaskForRect(d.bbox[0], d.bbox[1], (u32)(d.bbox[2] - d.bbox[0]),
+                             (u32)(d.bbox[3] - d.bbox[1]));
+    return pageMaskForRect(d.scissor[0], d.scissor[1], (u32)std::max(0, d.scissor[2] - d.scissor[0]),
+                           (u32)std::max(0, d.scissor[3] - d.scissor[1]));
   };
   auto runPass = [&](u32 first, u32 count, const PassSpec& spec, const VkRect2D& scissor) {
     if(!drawSetBound) {
@@ -4070,15 +4165,23 @@ auto GPUVulkan::recordBatchLocked(VkCommandBuffer command, Buffer& vertexBuffer,
         if(any) {
           flushPending();
           endDrawPass();
-          if(!recordResolveAllLocked(command)) return false;
+          if(!recordResolvePagesLocked(command, overlap)) return false;
           if(lost.load() || failed) return false;
         }
       }
-      if(d.checkMask && !d.fill && !stencilValid) {
-        flushPending();
-        endDrawPass();
-        if(!recordStencilSyncLocked(command)) return false;
-        stencilValid = true;
+      if(d.checkMask && !d.fill) {
+        auto drawPages = stencilPagesForDraw(d);
+        HwTileMask need{};
+        bool any = false;
+        for(u32 i = 0; i < 64; i++) {
+          need[i] = drawPages[i] & stencilDirtyPages[i];
+          any |= need[i] != 0;
+        }
+        if(any) {
+          flushPending();
+          endDrawPass();
+          if(!recordStencilSyncLocked(command, need)) return false;
+        }
       }
       if(!beginDrawPass()) return false;
       if(twoPass) {
@@ -4100,13 +4203,20 @@ auto GPUVulkan::recordBatchLocked(VkCommandBuffer command, Buffer& vertexBuffer,
       }
       if(d.fill) {
         markWriteRect((s32)d.copyDstX, (s32)d.copyDstY, d.copyWidth, d.copyHeight, true);
+        markStencilDirtyRect((s32)d.copyDstX, (s32)d.copyDstY, d.copyWidth, d.copyHeight);
       } else if(d.copy) {
         markWriteRect((s32)d.copyDstX, (s32)d.copyDstY, d.copyWidth, d.copyHeight, true);
+        if(!d.checkMask)
+          markStencilDirtyRect((s32)d.copyDstX, (s32)d.copyDstY, d.copyWidth, d.copyHeight);
       } else if(d.bbox[0] < d.bbox[2] && d.bbox[1] < d.bbox[3]) {
         markWriteRect(d.bbox[0], d.bbox[1], (u32)(d.bbox[2] - d.bbox[0]),
                       (u32)(d.bbox[3] - d.bbox[1]), true);
+        if(!d.checkMask)
+          markStencilDirtyRect(d.bbox[0], d.bbox[1], (u32)(d.bbox[2] - d.bbox[0]),
+                               (u32)(d.bbox[3] - d.bbox[1]));
+      } else if(!d.checkMask) {
+        invalidateAllStencilDirty();
       }
-      if(d.fill || !d.checkMask) stencilValid = false;
     }
     flushPending();
     endDrawPass();
@@ -4348,7 +4458,7 @@ auto GPUVulkan::noteHostWriteLocked() -> void {
   gpuDirtyRows.fill(0);
   gpuDirtyPages.fill(0);
   gpuVramDirty.store(false, std::memory_order_release);
-  stencilValid = false;
+  invalidateAllStencilDirty();
 }
 
 auto GPUVulkan::markHostWriteLockedRect(s32 x, s32 y, u32 width, u32 height) -> void {
@@ -4361,7 +4471,7 @@ auto GPUVulkan::markHostWriteLockedRect(s32 x, s32 y, u32 width, u32 height) -> 
   }
   bool remaining = dirtyRowsAny() || dirtyPagesAny();
   gpuVramDirty.store(remaining, std::memory_order_release);
-  stencilValid = false;
+  markStencilDirtyRect(x, y, width, height);
 }
 
 auto GPUVulkan::prepareForSoftware() -> void {
@@ -4382,7 +4492,7 @@ auto GPUVulkan::prepareForSoftware() -> void {
   gpuDirtyRows.fill(0);
   gpuDirtyPages.fill(0);
   gpuVramDirty.store(false, std::memory_order_release);
-  stencilValid = false;
+  invalidateAllStencilDirty();
   hiResOwned.fill(0);
   presentPending = true;
 }
@@ -4399,7 +4509,7 @@ auto GPUVulkan::noteSoftwareRender() -> void {
   gpuDirtyRows.fill(0);
   gpuDirtyPages.fill(0);
   gpuVramDirty.store(false, std::memory_order_release);
-  stencilValid = false;
+  invalidateAllStencilDirty();
   hiResOwned.fill(0);
 }
 
@@ -4419,7 +4529,7 @@ auto GPUVulkan::resetFromCpu() -> void {
   gpuDirtyRows.fill(0);
   gpuDirtyPages.fill(0);
   gpuVramDirty.store(false, std::memory_order_release);
-  stencilValid = false;
+  invalidateAllStencilDirty();
   cpuCachesAuthoritative = true;
   completedBlend.clear();
   hiResOwned.fill(0);
@@ -5662,7 +5772,7 @@ auto GPUVulkan::presentScan(const HwScanParams& params) -> bool {
   const bool savedAllCpuDirty = allCpuDirty;
   const auto savedGpuDirtyRows = gpuDirtyRows;
   const auto savedGpuDirtyPages = gpuDirtyPages;
-  const bool savedStencilValid = stencilValid;
+  const auto savedStencilDirtyPages = stencilDirtyPages;
   const bool savedGpuVramDirty = gpuVramDirty.load(std::memory_order_acquire);
   bool recording = false;
   auto abortPresent = [&]() -> bool {
@@ -5676,7 +5786,7 @@ auto GPUVulkan::presentScan(const HwScanParams& params) -> bool {
     cpuDirtyRows = savedCpuDirtyRows;
     gpuDirtyRows = savedGpuDirtyRows;
     gpuDirtyPages = savedGpuDirtyPages;
-    stencilValid = savedStencilValid;
+    stencilDirtyPages = savedStencilDirtyPages;
     gpuVramDirty.store(savedGpuVramDirty, std::memory_order_release);
     presentingActive.store(false, std::memory_order_release);
     return false;
@@ -5988,7 +6098,7 @@ auto GPUVulkan::setInternalResolution(u32 scale) -> bool {
   gpuDirtyRows.fill(0);
   gpuDirtyPages.fill(0);
   gpuVramDirty.store(false, std::memory_order_release);
-  stencilValid = false;
+  invalidateAllStencilDirty();
   destroyTargets();
   if(!createTargets(desired, false)) {
     setPendingNotice("the Vulkan renderer's high-resolution target couldn't be allocated: staying at 1x");
@@ -6008,7 +6118,7 @@ auto GPUVulkan::setInternalResolution(u32 scale) -> bool {
   gpuDirtyRows.fill(0);
   gpuDirtyPages.fill(0);
   gpuVramDirty.store(false, std::memory_order_release);
-  stencilValid = false;
+  invalidateAllStencilDirty();
   return true;
 }
 
@@ -6298,6 +6408,7 @@ auto GPU::vulkanRunAhead(u32 frames) -> void {
     vulkan->resumeFullSync.store(true);
     vulkan->forceFullUpload = true;
     vulkan->allCpuDirty = true;
+    vulkan->invalidateAllStencilDirty();
     vulkan->cpuCachesAuthoritative = true;
     vulkan->hiResOwned.fill(0);
     vulkan->presentingActive = false;
@@ -6337,6 +6448,7 @@ auto GPU::vulkanCaptureCachesBeforeReset() -> void {
     vulkan->gpuDirtyRows.fill(0);
     vulkan->gpuDirtyPages.fill(0);
     vulkan->gpuVramDirty.store(false, std::memory_order_release);
+    vulkan->invalidateAllStencilDirty();
     return;
   }
   if(vulkan->device) vulkan->vk.vkQueueWaitIdle(vulkan->queue);
@@ -6345,7 +6457,7 @@ auto GPU::vulkanCaptureCachesBeforeReset() -> void {
   vulkan->gpuDirtyPages.fill(0);
   vulkan->cpuDirtyRows.fill(0);
   vulkan->gpuVramDirty.store(false, std::memory_order_release);
-  vulkan->stencilValid = false;
+  vulkan->invalidateAllStencilDirty();
 }
 
 auto GPU::vulkanBeforeSerialize() -> void {
@@ -6378,7 +6490,7 @@ auto GPU::vulkanAfterRestore() -> void {
   vulkan->gpuDirtyRows.fill(0);
   vulkan->gpuDirtyPages.fill(0);
   vulkan->gpuVramDirty.store(false, std::memory_order_release);
-  vulkan->stencilValid = false;
+  vulkan->invalidateAllStencilDirty();
   vulkan->cpuCachesAuthoritative = true;
   vulkan->hiResOwned.fill(0);
   vulkan->presentPending = true;
@@ -6512,6 +6624,7 @@ auto GPU::vulkanResumeForRenderer() -> void {
     vulkan->resumeFullSync.store(true);
     vulkan->forceFullUpload = true;
     vulkan->allCpuDirty = true;
+    vulkan->invalidateAllStencilDirty();
     vulkan->cpuCachesAuthoritative = true;
     vulkan->hiResOwned.fill(0);
     vulkan->presentingActive = false;

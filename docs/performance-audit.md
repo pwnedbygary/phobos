@@ -1,14 +1,15 @@
 # Phobos performance audit — current
 
-**Reconciled 2026-12-28 against master `091c3d82a` plus branch `feat/ps1-gpu-vulkan` at
+**Reconciled 2026-12-29 against master `091c3d82a` plus branch `feat/ps1-gpu-vulkan` at
 `99c8e8b00` and branch `feat/global-low-latency-present` (Global Low-Latency Phase 1 committed
 at `2b18540a1` / `78831fbc2`, RP6-validated at `versionCode 216421`; Milestone A polish/fixes
 and Stage 1 Mario Tennis 4× RP6 profiling committed at `d45559d71` / `2327fb472`, RP6-validated
 at `versionCode 216423`; Global Low-Latency Phase 2 shared Android Vulkan blit presenter
 committed at `f04b48db4`, RP6-validated at `versionCode 216425`; N64 4× optimization pass
 committed at `ee332a831` (base `240b12c12`), RP6-validated at `versionCode 216426` and
-post-commit `versionCode 216428`; `AGENTS.md` orchestrator rules committed separately at
-`801d61c7f`).** This document carries the measurement
+post-commit `versionCode 216428`; PS1 Vulkan Wave 1 baseline `216428` (`ee332a831` + docs
+`940d723ce`) vs Wave 1 `216429` (`2.4.0-718-g940d723ce`, pre-M1 run), M1/m1/m3 fixes pending
+commit on `940d723ce`; `AGENTS.md` orchestrator rules committed separately at `801d61c7f`).** This document carries the measurement
 methodology, the accuracy-vs-speed defaults Phobos inherits, the N64 performance history in
 summary, and the open performance items. The superseded September 2026 drafts ("no speedup
 established", the pre-measurement investigation backlog, the per-day follow-up essays) are
@@ -1160,6 +1161,27 @@ Branch `feat/global-low-latency-present`, base `240b12c12`, committed `ee332a831
   - **M3 (control-flow portability):** the early return in `depth_blend.comp:106-107` makes `memoryBarrierBuffer()` under `RDRAM_UNSCALED_WRITE_MASK` (1x incoherent path only) reachable from non-uniform control flow (Metal/MoltenVK portability risk; Vulkan/Adreno unaffected).
   - **M6 (invariants):** `s_dedup[32]` (`rasterizer.comp:158`) lacks a `static_assert` for the 16×8 workgroup (exact fit at 2x), and `phobos_gpu_busy.hpp` assumes `total_size` is a power of two `<= 8 MiB`.
   - **M7 (test coverage):** `tests/n64-gpu-busy` lacks `bytes >= total_size` full-sweep and concurrency test cases.
+
+### 2026-12-29 PS1 Vulkan Wave 1: bounded draw render areas, partial hazard/stencil tracking and M1 sync edges (`Ape Escape` Slot 1 `216428` → `216429`, fixes pending commit)
+
+Branch `feat/global-low-latency-present`, baseline `216428` (`ee332a831` + docs `940d723ce`) vs Wave 1 `216429` (`2.4.0-718-g940d723ce`, pre-M1 APK SHA-256 `a424b7afad9d9ef0da917cb8766a0d05fae5481797dfd5354d48a3c1ab203512`). M1/m1/m3 fixes are pending commit on `940d723ce` in `ares/ps1/gpu/vulkan.cpp` and `tests/ps1-gpu/ps1-gpu.cpp`.
+- **Wave 1 changes:** bounded draw `renderArea` union + `DONT_CARE` unused depth attachment; partial `overlap`-only texture-hazard resolves; page-granular `stencilDirtyPages`; M1 stencil-sync barrier/dependency edges covering compute/transfer/early-late-fragment-tests; expanded `testVulkanPartialStencilDirtySync` covering clean-page-between-dirty, masked copy, and GP0(A0h) upload words followed immediately by a `checkMask` draw without an intervening pump (batch count not asserted; noted as follow-up); removed the redundant append-time mark in `appendFillOpLocked`.
+- **Open follow-up (`m1b`):** masked-copy bit-15 Software parity question — `gp0.cpp:690,835` ORs `forceMaskBit`; not yet cross-checked on Software.
+- **Host checks after M1/m1/m3 fixes:** `ctest` 15 tests: 14 passed, 1 skipped (`sgb-owner-files`); `ps1-gpu` Software **5,335/5,335** (**63/63 goldens**); Vulkan default / `NO_DUAL_SRC` / Khronos VVL + `VK_LAYER_VALIDATE_SYNC=1`: **8,137/8,137** (**0 errors/warnings/hazards**); `ps1-runahead` SW + VK 1x/2x/4x **238/238** (`4,421,117` B).
+- **RP6 `216428` → `216429` *Ape Escape* Slot 1 protocol:** identical pause-menu Slot 1 load, 3 s settle + 20 s window, 120 Hz, `recompiler=1`, `runahead=0`, `sync_video=1`, `Use the fastest CPU core=OFF`; all 15 `debug.phobos.*` properties cleared afterward; 20/20 PS1 State/Save restored byte-identical (17 states + 3 saves); no crashes/fallbacks/xruns; startup logs confirmed exact renderer/resolution/filter/anisotropy/recompiler/runahead for all 5 modes.
+- **Aggregation rule:** every per-sample cell below is the **full-log arithmetic mean over all matching sample lines in each `.log` file** (startup + measurement, no filtering/windowing); exact `n=` is stated per cell. `finishWait` is **final cumulative ms** from the last `PHOBOS_PS1_GPU_STATS` sample (`n_gpu` stated). `cbUnderruns` is the **final cumulative total** from the last `AudioDiag` sample (`n_audio` stated). `GPU busy %` is the mean over all `*_kgsl.txt` samples (`n=18` each; avg/max MHz also noted for `vk4x_bilin_a16`). `SF missed` is the single SurfaceFlinger dump's legacy `missedFrames` (`n=1`). The earlier `recordUs` 44836 was a measurement-only slice mean over 21 `PS1 VK stats` lines (after the `=== MEASUREMENT LOG ===` marker), not a full-log mean; all values below replace it.
+
+| mode | FPS (n_emu) | avgRun µs (n_loop) | recordUs (n_vk) | submitUs (n_vk) | finishWait final cumulative ms (n_gpu) | queuePresentUs (n_vk) | GPU busy % (n=18) | cbUnderruns final cumulative (n_audio) | SF missed (n=1) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| sw1x | 56.84 (n=30) → 56.65 (n=31) | 11327.57 (n=30) → 11385.42 (n=31) | – | – | 113.1 (n=30) → 106.1 (n=28) | – | 2.06 → 2.07 | 10 (n=30) → 5 (n=30) | 0 → 0 |
+| vk1x_near | 55.59 (n=30) → 55.54 (n=30) | 12738.87 (n=30) → 12910.13 (n=30) | 35499.03 (n=30) → 33425.32 (n=28) | 4006.83 (n=30) → 3723.57 (n=28) | 2029.7 (n=28) → 1863.2 (n=27) | 12050.57 (n=30) → 11504.86 (n=28) | 7.40 → 8.00 | 211 (n=29) → 189 (n=29) | 0 → 2 |
+| vk4x_near | 52.82 (n=31) → 52.41 (n=31) | 14024.61 (n=31) → 14330.35 (n=31) | 31775.45 (n=31) → 32692.97 (n=29) | 3613.19 (n=31) → 3798.00 (n=29) | 1726.6 (n=26) → 1838.6 (n=27) | 10975.00 (n=31) → 11098.79 (n=29) | 21.99 → 23.36 | 664 (n=30) → 730 (n=30) | 3 → 2 |
+| vk4x_bilin3d | 47.84 (n=31) → 46.95 (n=30) | 17682.29 (n=31) → 22207.67 (n=30) | 24036.14 (n=29) → 21323.87 (n=30) | 3219.07 (n=29) → 2829.30 (n=30) | 397.1 (n=24) → 404.9 (n=24) | 64734.59 (n=29) → 70722.53 (n=30) | 42.21 → 45.22 | 1373 (n=30) → 1523 (n=29) | 42 → 43 |
+| vk4x_bilin_a16 | 46.06 (n=31) → 45.13 (n=31) | 18921.48 (n=31) → 19767.35 (n=31) | 20100.45 (n=29) → 17295.47 (n=30) | 2935.97 (n=29) → 2571.57 (n=30) | 62.1 (n=23) → 60.9 (n=23) | 101425.14 (n=29) → 109910.60 (n=30) | 49.38 → 51.66 (416.50/680 → 405.11/475 MHz avg/max) | 1639 (n=30) → 1769 (n=30) | 114 → 141 |
+
+- **Sample-count summary (base → w1, `emu/loop/vk/kgsl/audio`):** `sw1x` `30/30/0/18/30 → 31/31/0/18/30`; `vk1x_near` `30/30/30/18/29 → 30/30/28/18/29`; `vk4x_near` `31/31/31/18/30 → 31/31/29/18/30`; `vk4x_bilin3d` `31/31/29/18/30 → 30/30/30/18/29`; `vk4x_bilin_a16` `31/31/29/18/30 → 31/31/30/18/30`. `avgRun` at `vk4x_bilin3d` includes the w1 first-sample startup outlier (156,911 µs) under the full-log rule.
+- **Conclusion:** full-log means show Wave 1 lowered `recordUs` by **5.8% at `vk1x_near`**, **11.3% at `vk4x_bilin3d`** and **14.0% at `vk4x_bilin_a16`**, and `submitUs` by **7.1%/12.1%/12.4%** on those same modes; `vk4x_near` rose slightly (**+2.9% `recordUs`**, **+5.1% `submitUs`**). Zero visual regressions on stationary surfaces; horizontal shifts on Natalie's moving arms in `ae_w1_vk4x_bilin3d` are authentic 480i interlaced combing. FPS did not improve because the two real walls remain for Wave 2: (1) `GPU::finishPendingRender()` blocking ~15k times/s (`214,188` final cumulative waits / `1,863.2 ms` final cumulative at 1x Near) solely to read analytical `textureCycles`/`textureBlendPixels`, and (2) filtered MRT + 2-pass alpha + `draw_filtered.frag` (42–52% GPU busy, 70.7–109.9 ms full-log mean per 1 s stats window `queuePresentUs`). At `vk4x_bilin_a16`, `finishWait` final cumulative is only 60.9 ms because the GPU thread stalls in `queuePresentUs` enough for the renderer worker to complete queued work before the timing sync. Phase 5 (GP0 A0h 24bpp upload sync/mirror) is deferred to Wave 3.
+- **M1 timing note:** Wave 1's M1 barrier fix landed **after** the `216429` APK (`a424b7afad9d9ef0da917cb8766a0d05fae5481797dfd5354d48a3c1ab203512`) was benchmarked; the host checks above are on the post-M1/m1/m3 tree. A fresh APK rebuild/re-check follows the Wave 1 commit (or Wave 2 validation).
 
 ### 2026-12-25 Task 64 Tier 2 Phase 2b: 2x–4x dual-resolution Vulkan PS1 GPU and PS1-only UI
 

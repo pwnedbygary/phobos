@@ -7411,6 +7411,327 @@ auto testGpuStatsPeriodic() -> void {
   gpu.stats.reset();
 }
 
+//Wave 1 regressions: bounded draw renderArea, partial texture-hazard resolves and partial stencil sync.
+auto testVulkanBoundedDrawRenderArea() -> void {
+  for(u32 scale : {1u, 4u}) {
+    for(u32 filter : {0u, 1u}) {
+      setRenderer(true);
+      setPs1Scale(scale);
+      ps1SetFilter(filter, 0);
+      resetGpu();
+      const u16 bg = to16Color(0x20, 0x40, 0x60);
+      clearVram(bg);
+      setDrawArea(0, 0, 1023, 511);
+      setDrawOffset(0, 0);
+      setMaskBits(false, false);
+      setDrawMode(0, 0, false);
+      //Consume the full host upload and seed every attachment with the background sentinel.
+      submitWords({0x60000000u | colorWord(0x20, 0x40, 0x60), xyWord(0, 0), u32(1) | (u32(1) << 16)});
+      pumpIdle();
+      auto makeRect = [&](s32 x, s32 y, u32 w, u32 h, u32 r, u32 g, u32 b) {
+        auto render = benchCaptureRender(0x60);
+        render.v0 = ares::PlayStation::GPU::Vertex().setColor(r, g, b).setPoint(x, y);
+        render.size = ares::PlayStation::GPU::Size().setSize(w, h);
+        return render;
+      };
+      gpu.vulkanResetStats();
+      //Two disjoint rectangles in one batch: the renderArea is their clamped union, not full.
+      auto firstRect = makeRect(40, 30, 32, 24, 0xf8, 0x20, 0x20);
+      auto secondRect = makeRect(700, 400, 24, 16, 0x20, 0xf8, 0x40);
+      gpu.renderer.queue(firstRect);
+      gpu.renderer.queue(secondRect);
+      gpu.renderer.synchronize();
+      auto st = gpu.vulkanStats();
+      CHECK(st.submits == 1, "bounded renderArea batch submits once (%llu)", (unsigned long long)st.submits);
+      CHECK(st.renderPasses == 1, "bounded renderArea batch uses one pass (%llu)",
+            (unsigned long long)st.renderPasses);
+      gpu.vramSyncToHostIfDirty();
+      const u16 red = to16Color(0xf8, 0x20, 0x20);
+      const u16 green = to16Color(0x20, 0xf8, 0x40);
+      CHECK(readVramPixel(0, 0) == bg && readVramPixel(1023, 511) == bg,
+            "bounded renderArea preserves canvas corners at %ux filter %u", scale, filter);
+      CHECK(readVramPixel(500, 250) == bg && readVramPixel(950, 200) == bg,
+            "bounded renderArea preserves outside pixels at %ux filter %u", scale, filter);
+      bool insideOk = true;
+      for(s32 y = 30; y < 54; y++) for(s32 x = 40; x < 72; x++)
+        if(readVramPixel((u32)x, (u32)y) != red) insideOk = false;
+      for(s32 y = 400; y < 416; y++) for(s32 x = 700; x < 724; x++)
+        if(readVramPixel((u32)x, (u32)y) != green) insideOk = false;
+      CHECK(insideOk, "bounded renderArea union covers both disjoint draws at %ux filter %u",
+            scale, filter);
+      if(filter != 0) {
+        std::vector<u32> fp;
+        CHECK(ps1FilterPixels(fp), "bounded renderArea filtered read %ux", scale);
+        const u32 stride = 1024 * scale;
+        if(fp.size() == (size_t)stride * (512 * scale)) {
+          auto at = [&](u32 rawX, u32 rawY, u32 sx, u32 sy) -> u32 {
+            return ps1Px(fp, stride, rawX * scale + sx, rawY * scale + sy);
+          };
+          auto checkPixel = [&](u32 rawX, u32 rawY, u32 r, u32 g, u32 b) -> bool {
+            for(u32 sy = 0; sy < scale; sy++) for(u32 sx = 0; sx < scale; sx++) {
+              u32 p = at(rawX, rawY, sx, sy);
+              if(ps1R(p) != r || ps1G(p) != g || ps1B(p) != b) return false;
+            }
+            return true;
+          };
+          const u32 bgR = ps1Expand5(0x20 >> 3), bgG = ps1Expand5(0x40 >> 3), bgB = ps1Expand5(0x60 >> 3);
+          CHECK(checkPixel(500, 250, bgR, bgG, bgB) &&
+                checkPixel(950, 200, bgR, bgG, bgB) &&
+                checkPixel(0, 0, bgR, bgG, bgB),
+                "filtered MRT preserves outside-area pixels at %ux (%u,%u,%u)",
+                scale, bgR, bgG, bgB);
+          CHECK(checkPixel(50, 40, ps1Expand5(0xf8 >> 3), ps1Expand5(0x20 >> 3), ps1Expand5(0x20 >> 3)) &&
+                checkPixel(710, 405, ps1Expand5(0x20 >> 3), ps1Expand5(0xf8 >> 3), ps1Expand5(0x40 >> 3)),
+                "filtered MRT draws both bounded rectangles at %ux", scale);
+        }
+      }
+      //Clamped edge draw (rect extends past the canvas): scissor/renderArea must clip cleanly.
+      auto edgeRect = makeRect(1000, 490, 40, 40, 0xf8, 0xf8, 0x20);
+      gpu.renderer.queue(edgeRect);
+      gpu.renderer.synchronize();
+      const u16 yellow = to16Color(0xf8, 0xf8, 0x20);
+      CHECK(readVramPixel(1000, 490) == yellow && readVramPixel(1023, 511) == yellow,
+            "clamped renderArea draws to the bottom-right edge at %ux", scale);
+      CHECK(readVramPixel(999, 511) == bg && readVramPixel(1000, 489) == bg,
+            "clamped renderArea leaves neighboring pixels untouched at %ux", scale);
+    }
+  }
+  ps1SetFilter(0, 0);
+  setPs1Scale(1);
+  resetGpu();
+}
+
+auto testVulkanPartialTextureHazardResolve() -> void {
+  setRenderer(true);
+  setPs1Scale(1);
+  ps1SetFilter(0, 0);
+  resetGpu();
+  clearVram(0);
+  //Seed page B (400..415,300..315) with a known 15bpp word; page B stays clean.
+  hostVramBeginWrite();
+  for(u32 y = 300; y < 316; y++) for(u32 x = 400; x < 416; x++) gpu.vram2D[y][x] = u16(0x03e0);
+  hostVramEndWrite();
+  setDrawArea(0, 0, 1023, 511);
+  setDrawOffset(0, 0);
+  setMaskBits(false, false);
+  setDrawMode(0, 2, false);
+  //GPU-dirty page A (red) and unrelated GPU-dirty page C (blue).
+  submitWords({0x60000000u | colorWord(0xf8, 0x00, 0x00), xyWord(64, 64), u32(16) | (u32(16) << 16)});
+  submitWords({0x60000000u | colorWord(0x00, 0x00, 0xf8), xyWord(800, 400), u32(16) | (u32(16) << 16)});
+  auto sampleRaw = [&](s32 srcX, s32 srcY, s32 dstX, s32 dstY) {
+    const u32 pageX = (u32)srcX >> 6;
+    const u32 pageY = ((u32)srcY >> 8) & 1u;
+    setDrawMode(0, 2, false, false, false, false, pageX, pageY);
+    const u32 u = (u32)srcX & 63u, v = (u32)srcY & 255u;
+    submitWords({0x65000000u | colorWord(0xff, 0xff, 0xff), xyWord(dstX, dstY), texWord(u, v, 0, 0),
+                 u32(16) | (u32(16) << 16)});
+  };
+  //Sample A: resolves only A. Sample B: clean, no resolve. Sample C: C must still be pending and
+  //resolve correctly (a wrong all-page clear or resolve-all-but-clear-all would leave C stale).
+  sampleRaw(64, 64, 200, 200);
+  sampleRaw(400, 300, 250, 200);
+  sampleRaw(800, 400, 300, 200);
+  bool destOk = true;
+  for(u32 y = 0; y < 16; y++) for(u32 x = 0; x < 16; x++) {
+    if(readVramPixel(200 + x, 200 + y) != 0x001f) destOk = false;
+    if(readVramPixel(250 + x, 200 + y) != 0x03e0) destOk = false;
+    if(readVramPixel(300 + x, 200 + y) != 0x7c00) destOk = false;
+  }
+  CHECK(destOk, "partial texture-hazard resolve samples A, clean B and pending C exactly");
+  const u16 gotA = readVramPixel(72, 72), gotC = readVramPixel(810, 410);
+  CHECK(gotA == 0x001f && gotC == 0x7c00,
+        "partial texture-hazard resolve preserves dirty source pages A and C (got 0x%04x,0x%04x)",
+        gotA, gotC);
+
+  //Wraparound: dirty pages on the vertical wrap (column page 63, rows 63 and 0), then a GPU copy
+  //whose wrapped source spans x=1008..1023,0..15 and y=504..511,0..7.
+  resetGpu();
+  clearVram(0);
+  setDrawArea(0, 0, 1023, 511);
+  setDrawOffset(0, 0);
+  setMaskBits(false, false);
+  setDrawMode(0, 2, false);
+  submitWords({0x60000000u | colorWord(0xf8, 0x20, 0x20), xyWord(1008, 504), u32(16) | (u32(8) << 16)});
+  submitWords({0x60000000u | colorWord(0x20, 0x20, 0xf8), xyWord(1008, 0), u32(16) | (u32(8) << 16)});
+  submitWords({0x80000000u, xyWord(1008, 504), xyWord(200, 200), u32(32) | (u32(16) << 16)});
+  bool wrapOk = true;
+  u32 badX = 0, badY = 0;
+  u16 badGot = 0, badWant = 0;
+  const u16 wrapRed = to16Color(0xf8, 0x20, 0x20);
+  const u16 wrapBlue = to16Color(0x20, 0x20, 0xf8);
+  for(u32 y = 0; y < 16; y++) for(u32 x = 0; x < 32; x++) {
+    u16 want = 0;
+    if(x < 16) want = y < 8 ? wrapRed : wrapBlue;
+    u16 got = readVramPixel(200 + x, 200 + y);
+    if(got != want) { wrapOk = false; badX = x; badY = y; badGot = got; badWant = want; }
+  }
+  CHECK(wrapOk, "partial texture-hazard resolve with wrapped source pages copies the wrap exactly (at %u,%u got 0x%04x want 0x%04x)",
+        badX, badY, badGot, badWant);
+  resetGpu();
+}
+
+auto testVulkanPartialStencilDirtySync() -> void {
+  auto checkPixel = [&](u32 x, u32 y, u16 want, const char* label, u32 scale, u32 kind) {
+    const u16 got = readVramPixel(x, y);
+    CHECK(got == want, "%s (scale %u kind %u at %u,%u: got 0x%04x want 0x%04x)",
+          label, scale, kind, x, y, got, want);
+  };
+  const u16 red = to16Color(0xf8, 0x20, 0x20);
+  const u16 green = to16Color(0x20, 0xf8, 0x20);
+  const u16 bg = to16Color(0x20, 0x40, 0x60);
+  for(u32 scale : {1u, 4u}) {
+    for(u32 kind = 0; kind < 3; kind++) {
+      setRenderer(true);
+      setPs1Scale(scale);
+      ps1SetFilter(0, 0);
+      resetGpu();
+      clearVram(0);
+      setDrawArea(0, 0, 1023, 511);
+      setDrawOffset(0, 0);
+      setDrawMode(0, 2, false);
+      //Force+check mask red rectangles in disjoint regions A and B (sets stencil=1 and color mask=1).
+      setMaskBits(true, true);
+      submitWords({0x60000000u | colorWord(0xf8, 0x20, 0x20), xyWord(64, 64), u32(32) | (u32(32) << 16)});
+      submitWords({0x60000000u | colorWord(0xf8, 0x20, 0x20), xyWord(400, 300), u32(32) | (u32(32) << 16)});
+      checkPixel(80, 80, red | 0x8000, "force-mask A initially red+masked", scale, kind);
+      checkPixel(416, 316, red | 0x8000, "force-mask B initially red+masked", scale, kind);
+      //Invalidate only B's stencil over its pages:
+      //kind 0: GP0(02h) fill (clears colour + mask bit), kind 1: non-mask GPO rectangle,
+      //kind 2: host GP0(A0h) upload with mask bit clear.
+      if(kind == 0) {
+        submitWords({0x02000000u | colorWord(0x20, 0x40, 0x60), xyWord(400, 300),
+                     u32(32) | (u32(32) << 16)});
+      } else if(kind == 1) {
+        setMaskBits(false, false);
+        submitWords({0x60000000u | colorWord(0x20, 0x40, 0x60), xyWord(400, 300),
+                     u32(32) | (u32(32) << 16)});
+      } else {
+        setMaskBits(false, false);
+        upload(400, 300, 16, 16, std::vector<u16>(16 * 16, bg));
+      }
+      //Check-mask-only green draw over B: must sync B's dirty stencil pages from colour alpha,
+      //clearing B's mask so green writes, while leaving A's valid stencil (mask=1) intact.
+      setMaskBits(false, true);
+      submitWords({0x60000000u | colorWord(0x20, 0xf8, 0x20), xyWord(400, 300),
+                   u32(32) | (u32(32) << 16)});
+      if(kind == 2) {
+        //Only the uploaded 16x16 subregion cleared its mask bit; the rest of B stays masked.
+        checkPixel(408, 308, green, "upload-dirty B subregion accepts check-mask green", scale, kind);
+        checkPixel(424, 308, red | 0x8000, "upload-clean B area still blocks check-mask green", scale, kind);
+        checkPixel(408, 324, red | 0x8000, "upload-clean lower B area still blocks green", scale, kind);
+      } else {
+        checkPixel(416, 316, green, "dirty B accepts check-mask green after partial sync", scale, kind);
+        checkPixel(408, 308, green, "dirty B upper-left accepts check-mask green", scale, kind);
+      }
+      //A must still reject the check-mask draw (stencil=1 preserved outside B's sync renderArea).
+      submitWords({0x60000000u | colorWord(0x20, 0xf8, 0x20), xyWord(64, 64), u32(32) | (u32(32) << 16)});
+      checkPixel(80, 80, red | 0x8000, "disjoint A keeps its mask-bit stencil after B resync", scale, kind);
+      checkPixel(68, 70, red | 0x8000, "disjoint A corner keeps its mask-bit stencil", scale, kind);
+    }
+
+    //m1a: a clean masked page between two dirty pages inside the sync bounding rect must survive.
+    {
+      setRenderer(true);
+      setPs1Scale(scale);
+      ps1SetFilter(0, 0);
+      resetGpu();
+      clearVram(0);
+      setDrawArea(0, 0, 1023, 511);
+      setDrawOffset(0, 0);
+      setDrawMode(0, 2, false);
+      const u16 blue = to16Color(0x20, 0x20, 0xf8);
+      setMaskBits(true, true);
+      //Three page-aligned 16x8 rows: L col4, clean C col6, R col8.
+      submitWords({0x60000000u | colorWord(0xf8, 0x20, 0x20), xyWord(64, 96), u32(16) | (u32(8) << 16)});
+      submitWords({0x60000000u | colorWord(0x20, 0x20, 0xf8), xyWord(96, 96), u32(16) | (u32(8) << 16)});
+      submitWords({0x60000000u | colorWord(0xf8, 0x20, 0x20), xyWord(128, 96), u32(16) | (u32(8) << 16)});
+      checkPixel(104, 100, blue | 0x8000, "clean middle page starts masked blue", scale, 10);
+      //Invalidate only L and R colour+mask via non-mask background draws; C stays valid.
+      setMaskBits(false, false);
+      submitWords({0x60000000u | colorWord(0x20, 0x40, 0x60), xyWord(64, 96), u32(16) | (u32(8) << 16)});
+      submitWords({0x60000000u | colorWord(0x20, 0x40, 0x60), xyWord(128, 96), u32(16) | (u32(8) << 16)});
+      //One check-mask draw spans L..R, so its dirty-page bbox also covers clean C.
+      setMaskBits(false, true);
+      submitWords({0x60000000u | colorWord(0x20, 0xf8, 0x20), xyWord(64, 96), u32(80) | (u32(8) << 16)});
+      checkPixel(72, 100, green, "dirty left page accepts check-mask green", scale, 10);
+      checkPixel(136, 100, green, "dirty right page accepts check-mask green", scale, 10);
+      checkPixel(104, 100, blue | 0x8000,
+                 "clean page between dirty pages keeps its mask stencil inside sync bbox", scale, 10);
+      checkPixel(100, 98, blue | 0x8000, "clean middle page corner keeps mask stencil", scale, 10);
+    }
+
+    //m1b: masked copy (checkMask on, forceMask off) whose source has bit 15 set, with the
+    //destination pages invalidated by a host upload that must resync partial stencil first.
+    {
+      setRenderer(true);
+      setPs1Scale(scale);
+      ps1SetFilter(0, 0);
+      resetGpu();
+      clearVram(0);
+      setDrawArea(0, 0, 1023, 511);
+      setDrawOffset(0, 0);
+      setDrawMode(0, 2, false);
+      const u16 blue = to16Color(0x20, 0x20, 0xf8);
+      //Source 16x16 all masked red.
+      upload(32, 32, 16, 16, std::vector<u16>(16 * 16, u16(red | 0x8000)));
+      //Destination 16x16 at (208,200): left half masked blue; right half cleared by host upload.
+      setMaskBits(true, true);
+      submitWords({0x60000000u | colorWord(0x20, 0x20, 0xf8), xyWord(208, 200), u32(8) | (u32(16) << 16)});
+      setMaskBits(false, false);
+      upload(216, 200, 8, 16, std::vector<u16>(8 * 16, 0));
+      setMaskBits(false, true);
+      //GPU copy 80h from masked source over destination; masked destination left must stay blue.
+      submitWords({0x80000000u, xyWord(32, 32), xyWord(208, 200), u32(16) | (u32(16) << 16)});
+      checkPixel(210, 208, blue | 0x8000, "masked copy preserves pre-masked destination left", scale, 11);
+      checkPixel(220, 208, red | 0x8000, "masked copy applies bit-15 source to unmasked destination", scale, 11);
+      checkPixel(210, 214, blue | 0x8000, "masked copy preserves masked destination bottom left", scale, 11);
+      checkPixel(220, 214, red | 0x8000, "masked copy writes unmasked destination bottom right", scale, 11);
+      //A later check-mask draw is blocked across the whole destination (both halves mask=1).
+      setMaskBits(false, true);
+      submitWords({0x60000000u | colorWord(0x20, 0xf8, 0x20), xyWord(208, 200), u32(16) | (u32(16) << 16)});
+      checkPixel(210, 208, blue | 0x8000, "masked copy destination left still blocks check-mask", scale, 11);
+      checkPixel(220, 208, red | 0x8000, "masked copy destination right blocks check-mask", scale, 11);
+    }
+
+    //m1c: GP0(A0h) upload immediately followed by a check-mask draw in the same batch.
+    {
+      setRenderer(true);
+      setPs1Scale(scale);
+      ps1SetFilter(0, 0);
+      resetGpu();
+      clearVram(0);
+      setDrawArea(0, 0, 1023, 511);
+      setDrawOffset(0, 0);
+      setDrawMode(0, 2, false);
+      setMaskBits(true, true);
+      submitWords({0x60000000u | colorWord(0xf8, 0x20, 0x20), xyWord(400, 300), u32(32) | (u32(32) << 16)});
+      submitWords({0x60000000u | colorWord(0xf8, 0x20, 0x20), xyWord(64, 64), u32(32) | (u32(32) << 16)});
+      //Feed A0h upload words directly (no pump), then the checkMask draw words, then one pump.
+      setMaskBits(false, false);
+      gpu.writeGP0(0xa0000000u);
+      gpu.writeGP0(u32(400) | (u32(300) << 16));
+      gpu.writeGP0(u32(16) | (u32(16) << 16));
+      const std::vector<u16> uploadPixels(16 * 16, bg);
+      for(size_t i = 0; i < uploadPixels.size(); i += 2) {
+        const u32 low = uploadPixels[i];
+        const u32 high = i + 1 < uploadPixels.size() ? uploadPixels[i + 1] : 0;
+        gpu.writeGP0(low | (high << 16));
+      }
+      setMaskBits(false, true);
+      gpu.writeGP0(0x60000000u | colorWord(0x20, 0xf8, 0x20));
+      gpu.writeGP0(xyWord(400, 300));
+      gpu.writeGP0(u32(32) | (u32(32) << 16));
+      pumpIdle();
+      checkPixel(408, 308, green, "same-batch A0 upload subregion accepts check-mask green", scale, 12);
+      checkPixel(424, 308, red | 0x8000, "same-batch A0 unmodified region stays masked", scale, 12);
+      checkPixel(408, 324, red | 0x8000, "same-batch A0 lower unmodified region stays masked", scale, 12);
+      checkPixel(80, 80, red | 0x8000, "same-batch A0 disjoint masked region survives resync", scale, 12);
+    }
+  }
+  setPs1Scale(1);
+  resetGpu();
+}
+
 int main(int argc, char** argv) {
   for(int index = 1; index < argc; index++) {
     if(!std::strcmp(argv[index], "--dump")) dumpMode = true;
@@ -7620,6 +7941,9 @@ int main(int argc, char** argv) {
     testVulkanRowUploadTargeted();
     testVulkanBatchedAlphaRect();
     testVulkanHazardBarriersAndUnifiedPass();
+    testVulkanBoundedDrawRenderArea();
+    testVulkanPartialTextureHazardResolve();
+    testVulkanPartialStencilDirtySync();
     testVulkanFillRectNoReadback();
     testVulkanFillRestrictedPartialAndCancel();
     testVulkanFillAfterUploadDisjointRows();
