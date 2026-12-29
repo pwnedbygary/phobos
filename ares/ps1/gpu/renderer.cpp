@@ -65,9 +65,84 @@ auto GPU::queueTextureCacheInvalidation() -> void {
 }
 
 auto GPU::queueCacheInvalidation() -> void {
+  invalidateVulkanTimingClut();
   Render render;
   render.command = 0x103;
   renderer.queue(render);
+}
+
+auto GPU::computeVulkanTexturedTiming(const Render& render, u32 command,
+                                      u32& clutTag4, u32& clutTag8,
+                                      u32& cyclesOut, u32& blendOut) -> void {
+  cyclesOut = 0;
+  blendOut = 0;
+  bool textured = false;
+  if(command >= 0x20 && command <= 0x3f) textured = (command & 4u) != 0;
+  else if(command >= 0x60 && command <= 0x7f) textured = (command & 4u) != 0;
+  if(!textured) return;
+  //Software calls Render::loadCLUTCache() at the top of every textured triangle/rectangle,
+  //before degenerate/clipping early-outs, so update the CLUT tags unconditionally here too.
+  u64 estimate = 0;
+  if(render.textureDepth < 2) {
+    u32 tag = (render.texturePaletteY << 6 | render.texturePaletteX >> 4) & 0x7fff;
+    if(render.textureDepth == 0 && clutTag4 != tag) {
+      clutTag4 = tag;
+      estimate += (u64)(16.0 * CpuToGpuClocks);
+    } else if(render.textureDepth == 1 && clutTag8 != tag) {
+      clutTag8 = tag;
+      clutTag4 = tag;
+      estimate += (u64)(256.0 * CpuToGpuClocks);
+    } else if(render.textureDepth == 1 && clutTag4 != tag) {
+      clutTag4 = tag;
+      estimate += (u64)(16.0 * CpuToGpuClocks);
+    }
+  }
+  //Estimate real PS1 texture-cache miss cycles from clipped primitive pixel area rather than raw
+  //bounding-box * 2 (which inflated io.pcounter 4-10x above Software and caused GPU-bound games to
+  //drop extra internal frames under Vulkan).
+  u64 pixels = 0;
+  if(command >= 0x60 && command <= 0x7f) {
+    s32 x0 = i11(render.v0.x + render.drawingAreaOffsetX);
+    s32 y0 = i11(render.v0.y + render.drawingAreaOffsetY);
+    s32 x1 = x0 + render.size.w;
+    s32 y1 = y0 + render.size.h;
+    u32 cw = max(0, min(x1, (s32)render.drawingAreaOriginX2 + 1) - max(x0, (s32)render.drawingAreaOriginX1));
+    u32 ch = max(0, min(y1, (s32)render.drawingAreaOriginY2 + 1) - max(y0, (s32)render.drawingAreaOriginY1));
+    pixels = (u64)cw * ch;
+  } else {
+    s32 first = render.drawableArea(render.v0, render.v1, render.v2);
+    s32 second = (command & 8u) ? render.drawableArea(render.v1, render.v2, render.v3) : 0;
+    if(first || second) {
+      pixels = ((u64)std::abs(first) >> 1) + ((u64)std::abs(second) >> 1);
+      s32 ox = render.drawingAreaOffsetX, oy = render.drawingAreaOffsetY;
+      GPU::Point origin = first ? (GPU::Point)render.v0 : (GPU::Point)render.v1;
+      s32 x0 = origin.x + ox, x1 = x0, y0 = origin.y + oy, y1 = y0;
+      auto extend = [&](const GPU::Vertex& v) {
+        x0 = min(x0, v.x + ox); x1 = max(x1, v.x + ox);
+        y0 = min(y0, v.y + oy); y1 = max(y1, v.y + oy);
+      };
+      extend(render.v1); extend(render.v2);
+      if(second) extend(render.v3);
+      s64 full = (s64)(x1 - x0 + 1) * (y1 - y0 + 1);
+      s32 cx0 = max(x0, (s32)render.drawingAreaOriginX1), cx1 = min(x1, (s32)render.drawingAreaOriginX2);
+      s32 cy0 = max(y0, (s32)render.drawingAreaOriginY1), cy1 = min(y1, (s32)render.drawingAreaOriginY2);
+      s64 clipped = (s64)max(0, cx1 - cx0 + 1) * max(0, cy1 - cy0 + 1);
+      if(!clipped) pixels = 0;
+      else if(full > 0) pixels = (u64)((s64)pixels * clipped / full);
+    }
+  }
+  if(render.interlacedRendering) pixels /= 2;
+  if(pixels > 0) {
+    //8-byte PS1 texture cache line holds 16 texels (4bpp), 8 (8bpp), or 4 (15bpp), costing
+    //13 GPU clocks per miss; ~1.5x line reuse yields realistic Software-parity miss rates.
+    u64 divisor = render.textureDepth == 0 ? 24ull : (render.textureDepth == 1 ? 12ull : 6ull);
+    estimate += std::max<u64>(13ull, (pixels * 13ull + divisor - 1ull) / divisor);
+  }
+  cyclesOut = (u32)std::min<u64>(estimate, 0x3fffffffull);
+  //Software only counts textureBlendPixels on textured semi-transparent rectangles (0x60..0x7f).
+  if(command >= 0x60 && command <= 0x7f && (command & 2u) && pixels > 0) {
+    blendOut = (u32)std::min<u64>(pixels / 2ull + 1ull, 0x3fffffffull);
+  }
 }
 
 auto GPU::Render::loadCLUTCache() const -> void {
@@ -75,7 +150,7 @@ auto GPU::Render::loadCLUTCache() const -> void {
 
   u32 tag = (texturePaletteY << 6 | texturePaletteX >> 4) & 0x7fff;
   auto load = [&](u32 count) -> void {
-    gpu.renderer.textureCycles += (u32)(count * CpuToGpuClocks);
+    if(!timingPrecomputed) gpu.renderer.textureCycles += (u32)(count * CpuToGpuClocks);
     for(u32 index : range(count)) {
       gpu.clutCache[index] = gpu.vram2D[texturePaletteY & 511][texturePaletteX + index & 1023];
     }
@@ -129,7 +204,7 @@ auto GPU::Render::texel(Point p) const -> u16 {
     u32 tag = (y << 11) | (byteX & 0x7f8);
 
     if(entry.tag != tag) {
-      gpu.renderer.textureCycles += 13;
+      if(!timingPrecomputed) gpu.renderer.textureCycles += 13;
       u32 base = byteX >> 1 & ~3u;
       if(tag >= 0x100000) {
         entry.data[0] = 0x7fff;
@@ -237,7 +312,7 @@ auto GPU::Render::pixel(Point point, Color rgb, Point uv, u16* destination) -> v
 
     transparent = pixel >> 15;
     if constexpr((Flags & Alpha) && (Flags & Rectangle)) {
-      if(transparent) gpu.renderer.textureBlendPixels++;
+      if(transparent && !timingPrecomputed) gpu.renderer.textureBlendPixels++;
     }
     maskBit |= transparent;
     if constexpr(Flags & Raw) {
@@ -348,12 +423,12 @@ struct RenderTexelState {
   u32 errorMask;
 };
 
-static alwaysinline auto makeRenderTexelState(const GPU::Render& render) -> RenderTexelState {
+static alwaysinline auto makeRenderTexelState(const GPU::Render& render, u32& dummyCycles) -> RenderTexelState {
   RenderTexelState state;
   state.clut = gpu.clutCache;
   state.cache = gpu.textureCache;
   state.vramRows = gpu.vram2D;
-  state.textureCycles = &gpu.renderer.textureCycles;
+  state.textureCycles = render.timingPrecomputed ? &dummyCycles : &gpu.renderer.textureCycles;
   state.baseX = render.texturePageBaseX;
   state.baseY = render.texturePageBaseY;
   state.maskX = render.texelMaskX;
@@ -442,6 +517,7 @@ struct TriangleSpanState {
   bool checkMask = false;
   bool forceMask = false;
   RenderTexelState texel{};
+  u32* textureBlendPixels = nullptr;
 };
 
 template<u32 Flags, u32 Depth, u32 Semi, bool DitherOn, bool MaskFast, bool CheckErrorMask = false>
@@ -452,6 +528,7 @@ struct TriangleSpanPainter {
   GPU::Color flatColor;
   bool checkMask, forceMask;
   RenderTexelState texel;
+  u32* textureBlendPixels;
   const u8* ditherBase;
 
   alwaysinline TriangleSpanPainter(const TriangleSpanState& state)
@@ -462,6 +539,7 @@ struct TriangleSpanPainter {
     , flatColor(state.flatColor)
     , checkMask(state.checkMask), forceMask(state.forceMask)
     , texel(state.texel)
+    , textureBlendPixels(state.textureBlendPixels)
     , ditherBase(nullptr) {
     if constexpr(DitherOn) ditherBase = &gpu.ditherTable[state.screenY & 3][0][0];
   }
@@ -483,7 +561,7 @@ struct TriangleSpanPainter {
       if(!pixel) return;
       transparent = pixel >> 15;
       if constexpr((Flags & GPU::Alpha) && (Flags & GPU::Rectangle)) {
-        if(transparent) gpu.renderer.textureBlendPixels++;
+        if(transparent) (*textureBlendPixels)++;
       }
       if constexpr(MaskFast) maskBit = transparent;
       else maskBit = maskBit || transparent;
@@ -983,8 +1061,11 @@ auto GPU::Render::triangle() -> void {
     span.screenY = screenY;
     span.checkMask = checkMaskBit;
     span.forceMask = forceMaskBit;
+    u32 dummyCycles = 0;
+    u32 dummyBlend = 0;
     if constexpr(Flags & Texture) {
-      span.texel = makeRenderTexelState(*this);
+      span.texel = makeRenderTexelState(*this, dummyCycles);
+      span.textureBlendPixels = timingPrecomputed ? &dummyBlend : &gpu.renderer.textureBlendPixels;
       drawTexturedTriangleSpan<DrawFlags>(*this, span, screenX, width, textureDepth, semiTransparency, dithering);
     } else {
       drawUntexturedTriangleSpan<DrawFlags>(*this, span, screenX, width, semiTransparency, dithering);
@@ -1130,8 +1211,11 @@ auto GPU::Render::rectangle() -> void {
     span.screenY = y;
     span.checkMask = checkMaskBit;
     span.forceMask = forceMaskBit;
+    u32 dummyCycles = 0;
+    u32 dummyBlend = 0;
     if constexpr(Flags & Texture) {
-      span.texel = makeRenderTexelState(*this);
+      span.texel = makeRenderTexelState(*this, dummyCycles);
+      span.textureBlendPixels = timingPrecomputed ? &dummyBlend : &gpu.renderer.textureBlendPixels;
       span.uPoint = s64(u8(u)) << 12;
       span.vPoint = s64(u8(v)) << 12;
       span.dux = uinc << 12;
