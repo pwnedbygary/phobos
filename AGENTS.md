@@ -65,6 +65,13 @@ generation was touched.
   after an interrupted tool call), scan existing sessions (`children: true, withStatus: true`) to
   confirm no session is already doing the same work. Individual solo sessions that are not acting
   as an orchestrator or being controlled by another session may do all of the work directly.
+- **Low-quota local fallback & cross-family review.** When cloud token/quota usage is running low,
+  route delegated grunt work to local worker models to preserve quota: prefer Nemochonk Nano
+  (smarter, slower) for multi-step investigation, non-trivial edits and verification, or Qwen4
+  (fast) only for tightly scoped, well-specified tasks with strict guidance. Avoid running
+  different local models concurrently so local VRAM is not thrashed. Always pair weaker/local
+  worker outputs (especially Qwen4) with an independent clean-context cross-family and adversarial
+  review before committing.
 
 ## Quick build & test commands
 
