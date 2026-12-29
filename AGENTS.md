@@ -57,6 +57,14 @@ generation was touched.
 - **No push without authorization**; no force-push; preserve unrelated work and never reset it.
 - **Measure before changing a hot path.** Never claim a speedup from source inspection, FPS
   anecdotes or an unpaced run alone.
+- **Orchestrator / lead session delegation.** In a lead or orchestrator session (managing or
+  controlling subagents), delegate investigation, coding, builds, tests, device benchmarks and
+  other execution grunt work to DeepSeek, DeepSeek free, or a smaller free worker model; keep the
+  lead focused on planning, decomposition, prompting, inspecting verified artifacts/diffs/visuals,
+  and gating reviews and commits. Before creating any new subagent or child session (especially
+  after an interrupted tool call), scan existing sessions (`children: true, withStatus: true`) to
+  confirm no session is already doing the same work. Individual solo sessions that are not acting
+  as an orchestrator or being controlled by another session may do all of the work directly.
 
 ## Quick build & test commands
 
