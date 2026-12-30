@@ -76,6 +76,7 @@ object PhobosCore {
     external fun setN64FasterSync(enabled: Boolean)
     external fun setN64SkipCaches(enabled: Boolean)
     external fun setN64RspTaskMode(enabled: Boolean)
+    external fun setN64RspOverclock(factor: Int)
     external fun setPinFastestCore(enabled: Boolean)
     external fun setBusyWaitPacing(enabled: Boolean)
     /** Settings > Video; applies to the loaded game immediately. */

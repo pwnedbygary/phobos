@@ -317,6 +317,7 @@ data class EmulatorSettings(
     val n64FasterSync: Boolean = false,
     val n64SkipCaches: Boolean = false,
     val n64RspTaskMode: Boolean = false,
+    val n64RspOverclock: Int = 1,
     val pinFastestCore: Boolean = true,
     /** How much faster than real time Neo Geo CD games run while the drive loads; 1 = real time. */
     val ngcdLoadSpeed: Int = 1,
@@ -501,6 +502,7 @@ class SettingsStore(private val dataStore: DataStore<Preferences>) {
         val N64_FASTER_SYNC = booleanPreferencesKey("n64_faster_sync")
         val N64_SKIP_CACHES = booleanPreferencesKey("n64_skip_caches")
         val N64_RSP_TASK_MODE = booleanPreferencesKey("n64_rsp_task_mode")
+        val N64_RSP_OVERCLOCK = intPreferencesKey("n64_rsp_overclock")
         val PIN_FASTEST_CORE = booleanPreferencesKey("pin_fastest_core")
         val NGCD_LOAD_SPEED = intPreferencesKey("ngcd_load_speed")
         val ZX_LOAD_SPEED = intPreferencesKey("zx_load_speed")
@@ -762,6 +764,7 @@ class SettingsStore(private val dataStore: DataStore<Preferences>) {
             n64FasterSync = safeGet(N64_FASTER_SYNC, false),
             n64SkipCaches = safeGet(N64_SKIP_CACHES, false),
             n64RspTaskMode = safeGet(N64_RSP_TASK_MODE, false),
+            n64RspOverclock = safeGet(N64_RSP_OVERCLOCK, 1).coerceIn(1, 4),
             pinFastestCore = safeGet(PIN_FASTEST_CORE, true),
             ngcdLoadSpeed = safeGet(NGCD_LOAD_SPEED, 1),
             zxLoadSpeed = safeGet(ZX_LOAD_SPEED, 1),
@@ -1062,6 +1065,7 @@ class SettingsStore(private val dataStore: DataStore<Preferences>) {
     suspend fun setN64FasterSync(enabled: Boolean) = dataStore.edit { it[N64_FASTER_SYNC] = enabled }
     suspend fun setN64SkipCaches(enabled: Boolean) = dataStore.edit { it[N64_SKIP_CACHES] = enabled }
     suspend fun setN64RspTaskMode(enabled: Boolean) = dataStore.edit { it[N64_RSP_TASK_MODE] = enabled }
+    suspend fun setN64RspOverclock(factor: Int) = dataStore.edit { it[N64_RSP_OVERCLOCK] = factor.coerceIn(1, 4) }
     suspend fun setPinFastestCore(enabled: Boolean) = dataStore.edit { it[PIN_FASTEST_CORE] = enabled }
     suspend fun setNgcdLoadSpeed(speed: Int) = dataStore.edit { it[NGCD_LOAD_SPEED] = speed }
     suspend fun setZxLoadSpeed(speed: Int) = dataStore.edit { it[ZX_LOAD_SPEED] = speed }

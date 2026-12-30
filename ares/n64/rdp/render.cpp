@@ -616,6 +616,7 @@ auto RDP::syncTile() -> void {
 //0x29
 auto RDP::syncFull() -> void {
   if(!command.crashed) {
+    statSyncFullCount.fetch_add(1, std::memory_order_relaxed);
     mi.raise(MI::IRQ::DP);
     command.bufferBusy = 0;
     command.pipeBusy = 0;

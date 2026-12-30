@@ -320,6 +320,9 @@ struct RSP : Thread, Memory::RCP<RSP> {
   // frame) instead of slicing against the CPU interleave. Mupen-style "whole
   // task" approximation; default off.
   std::atomic<bool> taskMode{false};
+  // Scales only RSP execution clocks (1..4, default 1), opt-in for RSP-bound
+  // 60 FPS ROM hacks without altering CPU/VI/AI/RDP cadence.
+  std::atomic<s32> overclockFactor{1};
 
   struct Profile {
     s64 cycles;

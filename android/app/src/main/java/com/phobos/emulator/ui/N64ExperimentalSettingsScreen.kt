@@ -184,6 +184,25 @@ fun N64ExperimentalSettingsScreen(viewModel: MainViewModel, onBack: () -> Unit) 
                             }
                         }
                     )
+                    var rspOverclockExpanded by remember { mutableStateOf(false) }
+                    ListItem(
+                        colors = transparentListItemColors(),
+                        headlineContent = { Text("RSP Overclock") },
+                        supportingContent = { Text("Scales RSP clocks only for RSP-bound 60 FPS ROM hacks. Default 1x. Applies immediately.") },
+                        trailingContent = {
+                            Box {
+                                TextButton(onClick = { rspOverclockExpanded = true }) { Text("${settings.n64RspOverclock}x") }
+                                PhobosDropdownMenu(expanded = rspOverclockExpanded, onDismissRequest = { rspOverclockExpanded = false }) {
+                                    listOf(1, 2, 3, 4).forEach { factor ->
+                                        DropdownMenuItem(
+                                            text = { Text("${factor}x") },
+                                            onClick = { viewModel.setN64RspOverclock(factor); rspOverclockExpanded = false }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    )
                 }
             }
             item {

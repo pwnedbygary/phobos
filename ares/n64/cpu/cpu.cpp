@@ -1,4 +1,5 @@
 #include <nall/gdb/server.hpp>
+#include "../rsp/overclock.hpp"
 
 namespace ares::Nintendo64 {
 
@@ -94,7 +95,7 @@ auto CPU::synchronize() -> void {
 
    vi.clock -= peripheralClocks;
    ai.clock -= peripheralClocks;
-  rsp.clock -= peripheralClocks;
+  rsp.clock -= scaleRspClocks(peripheralClocks, rsp.overclockFactor.load(std::memory_order_relaxed));
   rdp.clock -= peripheralClocks;
   pif.clock -= peripheralClocks;
   vi.main();

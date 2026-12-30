@@ -90,6 +90,7 @@ class EmulationSettingsTest {
             assertEquals("n64FasterSync", false, s.n64FasterSync)
             assertEquals("n64SkipCaches", false, s.n64SkipCaches)
             assertEquals("n64RspTaskMode", false, s.n64RspTaskMode)
+            assertEquals("n64RspOverclock", 1, s.n64RspOverclock)
             assertEquals("pinFastestCore", true, s.pinFastestCore)
             assertEquals("ngcdLoadSpeed", 1, s.ngcdLoadSpeed)
             assertEquals("zxLoadSpeed", 1, s.zxLoadSpeed)
@@ -187,6 +188,7 @@ class EmulationSettingsTest {
             store.setN64FasterSync(true)
             store.setN64SkipCaches(true)
             store.setN64RspTaskMode(true)
+            store.setN64RspOverclock(4)
             store.setPinFastestCore(false)
             store.setNgcdLoadSpeed(4)
             store.setZxLoadSpeed(8)
@@ -284,6 +286,7 @@ class EmulationSettingsTest {
             assertEquals(true, s.n64FasterSync)
             assertEquals(true, s.n64SkipCaches)
             assertEquals(true, s.n64RspTaskMode)
+            assertEquals(4, s.n64RspOverclock)
             assertEquals(false, s.pinFastestCore)
             assertEquals(4, s.ngcdLoadSpeed)
             assertEquals(8, s.zxLoadSpeed)
@@ -371,6 +374,11 @@ class EmulationSettingsTest {
             assertEquals(0.2f, store.settings.first().zxKeyboardOpacity, 0f)
             store.setZxKeyboardOpacity(9f)
             assertEquals(1.0f, store.settings.first().zxKeyboardOpacity, 0f)
+
+            store.setN64RspOverclock(0)
+            assertEquals(1, store.settings.first().n64RspOverclock)
+            store.setN64RspOverclock(9)
+            assertEquals(4, store.settings.first().n64RspOverclock)
 
             store.updateTouchPrefs {
                 it.copy(
