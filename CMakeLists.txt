@@ -640,6 +640,12 @@ else()
     set_target_properties(host-vk-presenter PROPERTIES
       COMPILE_OPTIONS "-Wall;-Wextra;-Werror"
       INCLUDE_DIRECTORIES ${CMAKE_CURRENT_SOURCE_DIR}/android/app/src/main/cpp)
+    # tests/save-import: the bounded save-file import policy (SaveImportPolicy.hpp):
+    # declared-size-bounded writes, resize only for zero-size nodes, truncation.
+    add_executable(save-import tests/save-import/save-import.cpp)
+    set_target_properties(save-import PROPERTIES
+      COMPILE_OPTIONS "-Wall;-Wextra;-Werror"
+      INCLUDE_DIRECTORIES ${CMAKE_CURRENT_SOURCE_DIR}/android/app/src/main/cpp)
     # tests/n64-gpu-busy: the N64 parallel-rdp deferred-SyncFull RDRAM hazard
     # ring (phobos_gpu_busy.hpp): 16-byte line boundaries, wrap-around, and
     # generation sealing/retirement.
@@ -687,6 +693,9 @@ else()
       target_compile_options(host-vk-presenter PRIVATE -fsanitize=address,undefined -fno-sanitize-recover=undefined
                              -fno-omit-frame-pointer)
       target_link_options(host-vk-presenter PRIVATE -fsanitize=address,undefined)
+      target_compile_options(save-import PRIVATE -fsanitize=address,undefined -fno-sanitize-recover=undefined
+                             -fno-omit-frame-pointer)
+      target_link_options(save-import PRIVATE -fsanitize=address,undefined)
       target_compile_options(n64-gpu-busy PRIVATE -fsanitize=address,undefined -fno-sanitize-recover=undefined
                              -fno-omit-frame-pointer)
       target_link_options(n64-gpu-busy PRIVATE -fsanitize=address,undefined)
@@ -723,11 +732,12 @@ else()
     add_test(NAME video-screen COMMAND video-screen)
     add_test(NAME vfs-cdrom COMMAND vfs-cdrom)
     add_test(NAME host-vk-presenter COMMAND host-vk-presenter)
+    add_test(NAME save-import COMMAND save-import)
     add_test(NAME n64-gpu-busy COMMAND n64-gpu-busy)
     add_test(NAME n64-rsp-overclock COMMAND n64-rsp-overclock)
     add_test(NAME n64-tmem-update COMMAND n64-tmem-update)
     set_tests_properties(gb-boot-rom s3511a-rtc scheduler-threads gb-save-state sgb-smoke sgb-owner-files
-      ps1-recompiler ps1-gpu ps1-runahead ps1-controller video-screen vfs-cdrom host-vk-presenter n64-gpu-busy n64-rsp-overclock n64-tmem-update
+      ps1-recompiler ps1-gpu ps1-runahead ps1-controller video-screen vfs-cdrom host-vk-presenter save-import n64-gpu-busy n64-rsp-overclock n64-tmem-update
       PROPERTIES TIMEOUT 120)
     set_tests_properties(sgb-owner-files PROPERTIES SKIP_RETURN_CODE 77)
   endif()
