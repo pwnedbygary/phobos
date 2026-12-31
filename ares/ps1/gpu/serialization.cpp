@@ -134,6 +134,7 @@ auto GPU::serialize(serializer& s) -> void {
   s(refreshed);
   if(s.reading()) {
     pendingTextureTiming = false;
+    pendingTextureSequence = 0;
     scanout.accurate = pixelAccuracySetting->value();
     scanout.disabled = io.displayDisable;
     scanout.rangeX1 = io.displayRangeX1;

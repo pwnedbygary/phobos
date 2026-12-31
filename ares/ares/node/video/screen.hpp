@@ -120,6 +120,7 @@ protected:
   std::shared_ptr<u32[]> _rotate;
   std::unique_ptr<u32[]> _palette;
   std::unique_ptr<u32[]> _deinterlaceHistory;
+  std::unique_ptr<u32[]> _interframeHistory;
   std::vector<n1> _lineOverrideActive;
   std::vector<const u32*> _lineOverride;
   std::vector<Node::Video::Sprite> _sprites;
@@ -139,6 +140,7 @@ protected:
   bool _passthrough = false;
   string _deinterlace = "Weave";
   bool _deinterlaceHistoryValid = false;
+  bool _interframeHistoryValid = false;
   u32  _viewportX = 0;
   u32  _viewportY = 0;
   u32  _viewportWidth = 0;

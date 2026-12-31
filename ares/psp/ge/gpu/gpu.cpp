@@ -1073,7 +1073,10 @@ alwaysinline auto GPU::kept(const GE::Look& look) -> bool {
               (textureExtent ^ k.textureExtent);
   //(fast mode's reads16 needs no field of its own: the frame buffer's format is in the pixel state the bytes above
   //compare, and the rest of its condition (fast, the resolution) doesn't change between two PRIMs)
-  u32 flags = u32(look.textured != k.textured) | u32(t.clampU != k.clampU) | u32(t.clampV != k.clampV) |
+  //(depthRange and fog are the PRIM's own, set after pixelKept() without changing pixelVersion: compared here so a
+  //pipeline with the last PRIM's depth range or fog is never kept)
+  u32 flags = u32(p.depthRange != k.pixel.depthRange) | u32(p.fog != k.pixel.fog) |
+              u32(look.textured != k.textured) | u32(t.clampU != k.clampU) | u32(t.clampV != k.clampV) |
               u32(look.withAlpha != k.withAlpha) | u32(look.doubled != k.doubled) | u32(backend->reads != k.reads) |
               u32(backend->readsBlending != k.readsBlending) | u32(backend->dualSource != k.dualSource) |
               u32(backend->logicOps != k.logicOps);
@@ -1940,8 +1943,12 @@ auto GPU::transformed(const GE::Transform& t) -> u32 {
   auto& transforms = recorded.transforms;
   u32 taken = textured ? takenFlags : 0;
   if(transforms.empty()) lastTransformSerial = 0;
+  //(the PRIM sets its own weights, texture size and vertex color after transformKept() without changing the serial:
+  //compare them here too)
   if(!transforms.empty() && t.serial != 0 && t.serial == lastTransformSerial && column == lastColumn &&
-     row == lastRow && taken == lastTaken) {
+     row == lastRow && taken == lastTaken && t.weights == lastTransform.weights &&
+     t.textureWidth == lastTransform.textureWidth && t.textureHeight == lastTransform.textureHeight &&
+     t.vertexColor == lastTransform.vertexColor) {
     return transforms.size() - 1;
   }
   if(!transforms.empty() && sameTransform(t, lastTransform) && column == lastColumn && row == lastRow &&

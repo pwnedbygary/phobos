@@ -129,6 +129,7 @@ auto GE::pixelState() const -> PixelState {
   return p;  //depthRange and fog: the primitive says (3D only)
 }
 
+//Every command pixelState() reads: depthRange and fog are the PRIM's own (drawVertices()), compared by GPU::kept().
 static constexpr u8 PixelCommands[] = {
   GE::ClearMode, GE::FrameBufferPointer, GE::FrameBufferWidth, GE::FrameBufferPixelFormat,
   GE::DepthBufferPointer, GE::DepthBufferWidth, GE::AlphaTestEnable, GE::ColorTestEnable,

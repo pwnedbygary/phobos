@@ -354,6 +354,11 @@ Java_com_phobos_emulator_PhobosCore_setN64Recompiler(JNIEnv* env, jobject, jbool
 }
 
 extern "C" JNIEXPORT void JNICALL
+Java_com_phobos_emulator_PhobosCore_setPs1Recompiler(JNIEnv* env, jobject, jboolean enabled) {
+    ares::setPs1Recompiler(enabled);
+}
+
+extern "C" JNIEXPORT void JNICALL
 Java_com_phobos_emulator_PhobosCore_setLogLevel(JNIEnv* env, jobject, jint level) {
     ares::setLogLevel((s32)level);
 }
@@ -537,6 +542,11 @@ Java_com_phobos_emulator_PhobosCore_setBusyWaitPacing(JNIEnv* env, jobject, jboo
 extern "C" JNIEXPORT void JNICALL
 Java_com_phobos_emulator_PhobosCore_setVideoSettings(JNIEnv* env, jobject, jboolean overscan, jboolean colorEmulation, jboolean interframeBlending) {
     ares::setVideoSettings(overscan == JNI_TRUE, colorEmulation == JNI_TRUE, interframeBlending == JNI_TRUE);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_phobos_emulator_PhobosCore_setPixelAccuracy(JNIEnv* env, jobject, jboolean enabled) {
+    ares::setPixelAccuracy(enabled == JNI_TRUE);
 }
 
 extern "C" JNIEXPORT void JNICALL

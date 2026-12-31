@@ -20,6 +20,13 @@ auto load(Node::System& node, string name) -> bool {
 auto option(string name, string value) -> bool {
   if(name == "Homebrew Mode") system.homebrewMode = value.boolean();
   if(name == "Pixel Accuracy") gpu.pixelAccuracy = value.boolean();
+  if(name == "Recompiler") {
+    if constexpr(Accuracy::CPU::Recompiler) {
+      //off until asked for; turning it on (or off) drops whatever was compiled, as a power-on does
+      cpu.recompiler.enabled = value.boolean();
+      cpu.recompiler.reset();
+    }
+  }
   return true;
 }
 

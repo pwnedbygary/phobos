@@ -195,6 +195,44 @@ data class DiscNotReadable(val system: String, val location: String)
 /** A game [name] that the [system]'s core couldn't start, or whose file couldn't be opened ([reason]). */
 data class GameLoadFailed(val system: String, val name: String, val reason: String? = null)
 
+/** File name of a save-state [slot]; any negative slot is the Auto slot. */
+internal fun stateSlotFileName(romName: String, slot: Int): String =
+    if (slot < 0) "$romName.state.auto" else "$romName.state$slot"
+
+/** A save-state [slot]'s name in toasts and dialogs ("Auto", "Slot 1"). */
+internal fun stateSlotLabel(slot: Int): String = if (slot < 0) "Auto" else "Slot $slot"
+
+/** A save-state [slot]'s name in the pause menu and the slot cycler's toast ("Slot Auto", "Slot 1"). */
+internal fun stateSlotDisplayLabel(slot: Int): String = if (slot < 0) "Slot Auto" else "Slot $slot"
+
+/** The preview file stored beside a save-state file. PNG data under a non-image extension. */
+internal fun stateThumbnailFileName(stateFileName: String): String = "$stateFileName.thumb"
+
+/** The disc note stored beside a multi-disc game's save-state file. */
+internal fun stateDiscFileName(stateFileName: String): String = "$stateFileName.disc"
+
+/** The disc index a state's note names ("2" for disc 2), or null for empty or malformed notes. */
+internal fun parseStateDiscNote(text: String?): Int? =
+    text?.trim()?.toIntOrNull()?.minus(1)?.takeIf { it >= 0 }
+
+/** The next slot cycling Forward: 0..9 -> Auto -> 0. */
+internal fun nextStateSlot(slot: Int): Int = when (slot) {
+    9 -> MainViewModel.AUTO_STATE_SLOT
+    MainViewModel.AUTO_STATE_SLOT -> 0
+    else -> slot + 1
+}
+
+/** The previous slot cycling Backward: 0 -> Auto -> 9..0. */
+internal fun previousStateSlot(slot: Int): Int = when (slot) {
+    MainViewModel.AUTO_STATE_SLOT -> 9
+    0 -> MainViewModel.AUTO_STATE_SLOT
+    else -> slot - 1
+}
+
+/** A ZX game's control scheme: the game's own, else its system's, else Kempston (0). */
+internal fun resolveZxControlScheme(settings: EmulatorSettings, system: String, game: String): Int =
+    settings.zxControlScheme["$system/$game"] ?: settings.zxControlScheme[system] ?: 0
+
 /** Where an update of Phobos itself stands (Settings → About). */
 sealed interface AppUpdateState {
     data object Idle : AppUpdateState
@@ -526,7 +564,7 @@ class MainViewModel(
 
     /** A ZX game's control scheme: the game's own, else its system's, else Kempston. */
     fun zxControlScheme(settings: EmulatorSettings, system: String, game: String): Int =
-        settings.zxControlScheme["$system/$game"] ?: settings.zxControlScheme[system] ?: 0
+        resolveZxControlScheme(settings, system, game)
 
     // ZX control scheme per game, rebinds per core (Layer 2.5 — the CUSTOM scheme).
     fun setZxControlScheme(system: String, game: String, scheme: Int) = viewModelScope.launch(Dispatchers.IO) {
@@ -597,6 +635,10 @@ class MainViewModel(
     fun setFastForwardSpeed(speed: Float) = viewModelScope.launch {
         settingsStore.setFastForwardSpeed(speed)
         PhobosCore.setFastForwardSpeed(speed)
+    }
+    fun setPixelAccuracy(enabled: Boolean) = viewModelScope.launch {
+        settingsStore.setPixelAccuracy(enabled)
+        PhobosCore.setPixelAccuracy(enabled)
     }
     fun setNgcdLoadSpeed(speed: Int) = viewModelScope.launch {
         settingsStore.setNgcdLoadSpeed(speed)
@@ -1003,14 +1045,13 @@ class MainViewModel(
     }
 
     /** File name of a state slot; slot < 0 is the Auto slot (Task 17). */
-    private fun stateFileName(romName: String, slot: Int) =
-        if (slot < 0) "$romName.state.auto" else "$romName.state$slot"
+    private fun stateFileName(romName: String, slot: Int) = stateSlotFileName(romName, slot)
 
-    private fun slotLabel(slot: Int) = if (slot < 0) "Auto" else "Slot $slot"
+    private fun slotLabel(slot: Int) = stateSlotLabel(slot)
 
     // Task 50 preview stored next to its state. PNG data under a non-image
     // extension so gallery apps don't index save-state folders on shared storage.
-    private fun thumbnailName(stateFileName: String) = "$stateFileName.thumb"
+    private fun thumbnailName(stateFileName: String) = stateThumbnailFileName(stateFileName)
 
     // Bumped after a state is saved or deleted so slot previews reload.
     private val _stateRevision = MutableStateFlow(0)
@@ -1187,7 +1228,7 @@ class MainViewModel(
     }
 
     // The disc a multi-disc game's state was saved on, as "2" for disc 2.
-    private fun discName(stateFileName: String) = "$stateFileName.disc"
+    private fun discName(stateFileName: String) = stateDiscFileName(stateFileName)
 
     /** The disc (index) a multi-disc game's state in [slot] was saved on, or null. */
     private fun stateDisc(systemName: String, romName: String, slot: Int): Int? {
@@ -1202,7 +1243,7 @@ class MainViewModel(
                 File(context.filesDir, "states/$sanitizedName/$name").takeIf { it.exists() }?.readText()
             }
         }.getOrNull()
-        return text?.trim()?.toIntOrNull()?.minus(1)?.takeIf { it >= 0 }
+        return parseStateDiscNote(text)
     }
 
     /** The state in [slot] with its preview, or null when the slot is empty. */
@@ -2137,7 +2178,7 @@ class MainViewModel(
         slotToastJob = viewModelScope.launch {
             delay(350)
             withContext(Dispatchers.Main) {
-                val label = if (_currentSlot.value < 0) "Slot Auto" else "Slot ${_currentSlot.value}"
+                val label = stateSlotDisplayLabel(_currentSlot.value)
                 Toast.makeText(context, "Selected $label", Toast.LENGTH_SHORT).show()
             }
         }
@@ -2146,20 +2187,12 @@ class MainViewModel(
     // Slot cycler wraps 0-9 -> Auto (AUTO_STATE_SLOT = -1) -> 0, so the Auto
     // slot is reachable after slot 9 (and before slot 0) like other emulators.
     fun incrementSlot() {
-        _currentSlot.value = when (val v = _currentSlot.value) {
-            9 -> AUTO_STATE_SLOT
-            AUTO_STATE_SLOT -> 0
-            else -> v + 1
-        }
+        _currentSlot.value = nextStateSlot(_currentSlot.value)
         showSlotToast()
     }
 
     fun decrementSlot() {
-        _currentSlot.value = when (val v = _currentSlot.value) {
-            AUTO_STATE_SLOT -> 9
-            0 -> AUTO_STATE_SLOT
-            else -> v - 1
-        }
+        _currentSlot.value = previousStateSlot(_currentSlot.value)
         showSlotToast()
     }
 
@@ -2173,6 +2206,14 @@ class MainViewModel(
         settingsStore.setN64Recompiler(enabled)
         PhobosCore.setN64Recompiler(enabled)
         noticeN64SettingDeferred(APPLIES_ON_RESET)
+    }
+
+    fun setPs1Recompiler(enabled: Boolean) = viewModelScope.launch(Dispatchers.IO) {
+        settingsStore.setPs1Recompiler(enabled)
+        PhobosCore.setPs1Recompiler(enabled)
+        if (_isLoaded.value && currentSystemName == "PlayStation") {
+            noticeSettingDeferred(N64_APPLIES_ON_RELOAD)
+        }
     }
 
     fun setSkipBootRom(enabled: Boolean) = viewModelScope.launch {
@@ -2255,6 +2296,16 @@ class MainViewModel(
                     .collect { (overscan, colorEmulation, interframeBlending) ->
                         PhobosCore.setVideoSettings(overscan, colorEmulation, interframeBlending)
                     }
+            }
+
+            // Settings > Video "Pixel Accuracy" applies on the next game load: push it whenever it
+            // changes, and again right before every load (see loadLocked), so native always matches
+            // the persisted setting at emulation start.
+            launch(Dispatchers.IO) {
+                settingsStore.settings
+                    .map { it.pixelAccuracy }
+                    .distinctUntilChanged()
+                    .collect { PhobosCore.setPixelAccuracy(it) }
             }
             
             withContext(Dispatchers.IO) {
@@ -3284,11 +3335,12 @@ class MainViewModel(
                 }
                 if (copied) Log.i("Phobos", "aleck64.zip ready in mia_temp")
             }
-            Log.d("Phobos", "Syncing settings to native: Driver='${currentSettings.customDriverPath}', Recompiler=${currentSettings.n64Recompiler}")
+            Log.d("Phobos", "Syncing settings to native: Driver='${currentSettings.customDriverPath}', Recompiler=${currentSettings.n64Recompiler}, Ps1Recompiler=${currentSettings.ps1Recompiler}")
             
             PhobosCore.setFastBoot(currentSettings.fastBoot)
             PhobosCore.setSkipBootRom(currentSettings.skipBootRom)
             PhobosCore.setN64Recompiler(currentSettings.n64Recompiler)
+            PhobosCore.setPs1Recompiler(currentSettings.ps1Recompiler)
             PhobosCore.setN64Upscale(currentSettings.n64Upscale)
             PhobosCore.setRegion(currentSettings.regionPreference.ordinal)
             PhobosCore.setFastForwardSpeed(currentSettings.fastForwardSpeed)
@@ -3312,6 +3364,9 @@ class MainViewModel(
             PhobosCore.setPinFastestCore(currentSettings.pinFastestCore)
             PhobosCore.setBusyWaitPacing(currentSettings.busyWaitPacing)
             PhobosCore.setVideoSettings(currentSettings.overscan, currentSettings.colorEmulation, currentSettings.interframeBlending)
+            // Pixel Accuracy applies at the core's load, so push the persisted setting right before
+            // the load: the collector above may not have emitted for this session yet.
+            PhobosCore.setPixelAccuracy(currentSettings.pixelAccuracy)
             PhobosCore.setN64Pak(currentSettings.n64Pak)
             // Push the persisted N64 debug-logging toggle on EVERY load so native
             // matches DataStore at emulation start. The init block pushes the

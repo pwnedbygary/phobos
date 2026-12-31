@@ -54,10 +54,15 @@ auto DMA::requestChanged(u64 time) -> void {
 }
 
 auto DMA::canSkipWait() const -> bool {
+  if(unlikely(gpu.stats.enabled)) gpu.stats.dmaCanSkipWaitCalls.fetch_add(1, std::memory_order_relaxed);
   if(!blocked || runningMask) return false;
   if(cpu.busAccess) return true;
-  if(enabledMask == (1 << 2)) return !channels[2].trigger && !gpu.canWriteDMA();
   if(!enabledMask) return false;
+  if(!(enabledMask & (enabledMask - 1))) {
+    if(enabledMask == (1 << 2)) return !channels[2].trigger && !gpu.canWriteDMA();
+    const u32 id = __builtin_ctz((u32)enabledMask);
+    return !channels[id].dmaRequest();
+  }
   for(u32 id : range(7)) {
     if((enabledMask & (1 << id)) && channels[id].dmaRequest()) return false;
   }

@@ -127,13 +127,13 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
-  # The app's JVM unit tests, each flavor's (the debug variants, as run locally:
-  # cd android && ./gradlew :app:testLegacyDebugUnitTest :app:testModernDebugUnitTest --continue).
-  # They load no native library, so no APK or NDK build is needed; --continue
-  # runs the second flavor's even when the first fails. The XML and HTML reports
-  # are kept as an artifact, failing or not. No APK is uploaded from this job.
+  # The app's JVM unit tests (cd android && ./gradlew :app:testModernDebugUnitTest), as run locally.
+  # The legacy and modern flavors share identical Kotlin sources and tests, differing only in C++
+  # -march flags, so running one flavor's JVM tests covers both. They load no native library, so no
+  # APK or NDK build is needed. The XML and HTML reports are kept as an artifact, failing or not.
+  # No APK is uploaded from this job.
   unit-tests:
-    name: Unit tests (legacy + modern)
+    name: Unit tests
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -176,7 +176,7 @@ jobs:
 
       - name: Run the unit tests
         working-directory: android
-        run: ./gradlew :app:testLegacyDebugUnitTest :app:testModernDebugUnitTest --continue --no-daemon --stacktrace
+        run: ./gradlew :app:testModernDebugUnitTest --no-daemon --stacktrace
 
       - name: Upload the test reports
         if: ${{ !cancelled() }}

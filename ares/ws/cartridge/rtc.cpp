@@ -28,6 +28,12 @@ auto Cartridge::RTC::load() -> void {
   time_t now = time(0);
   time_t saved = (time_t)timestamp;
   if(now > saved) {
+    // [Phobos] Bound the catch-up, as the GBA's S3511A::load() does: the 8 timestamp bytes are
+    // raw save data, so a negative or ancient "saved" time would spin ~2^64 ticks (effectively
+    // forever). No legitimate WonderSwan save is more than ~30 years old (the system launched in
+    // 1996); one claiming more is left at its saved date rather than ticked second by second.
+    static constexpr time_t maxCatchup = time_t(60) * 60 * 24 * 365 * 31;
+    if(saved < now - maxCatchup) return;
     timestamp = now - saved;
     while(timestamp--) tickSecond();
   }
@@ -64,21 +70,45 @@ auto Cartridge::RTC::tickSecond() -> void {
     if((bcdIncrement(hour()) & 0x7F) < 0x12) return;
     hour().bit(0,5) = 0;
     hour().bit(7) ^= 1;
+    // [Phobos] The hour counter wraps at both the noon and the midnight 12-hour boundary, but
+    // the calendar advances only at midnight (PM -> AM, bit 7 clearing to 0): noon (AM -> PM)
+    // must not advance the day. The old code aged the date at both, running a 12-hour clock
+    // twice as fast through the calendar.
+    if(hour().bit(7)) return;
   }
 
   weekday() += 1;
   weekday() %= 7;
 
-  u32 bcdDaysInMonth[12] = {0x31, 0x28, 0x31, 0x30, 0x31, 0x30, 0x31, 0x31, 0x30, 0x31, 0x30, 0x31};
-  if(year() && !(year() & 3)) bcdDaysInMonth[1]++;
+  // [Phobos] month() is BCD 0x01..0x12 -- one-based, not a zero-based index: decode it before
+  // indexing the days-in-month table. The old code indexed bcdDaysInMonth[month()] directly,
+  // which was off by one for January..September (January cut to February's 28 days, February
+  // run to March's 31, ...) and read past the end of the 12-element array for October
+  // (month() == 0x10 == 16), November (0x11) and December (0x12) -- the same bug the GBA's
+  // S3511A::tickSecond() carried. A month outside 0x01..0x12 (a corrupted save)
+  // falls back to 31 days; its next rollover resets it to January.
+  // The S-3511A's auto calendar is exact through 2099, and the only century year in the BCD
+  // year range 00..99 is 2000, itself a leap year (divisible by 400), so "decoded year
+  // divisible by 4" is exactly the leap-year rule for every year this chip can hold; the old
+  // `year() && !(year() & 3)` tested the BCD byte itself and misjudged 2000/2010/2012/2018.
+  // daysInMonth is decimal, so the incremented BCD day is decoded for the comparison.
+  u8 monthNumber = BCD::decode(month());
+  u8 daysOfMonth = 31;
+  if(monthNumber >= 1 && monthNumber <= 12) {
+    static const u8 days[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    daysOfMonth = days[monthNumber - 1];
+    if(monthNumber == 2 && (BCD::decode(year()) % 4) == 0) daysOfMonth = 29;
+  }
 
-  if(bcdIncrement(day()) <= bcdDaysInMonth[month()]) return;
+  if(BCD::decode(bcdIncrement(day())) <= daysOfMonth) return;
   day() = 1;
 
   if(bcdIncrement(month()) <= 0x12) return;
   month() = 1;
 
-  bcdIncrement(year());
+  // [Phobos] Wrap the BCD year past 0x99 (the chip's calendar runs 2000..2099, as the uPD4990A's
+  // does); the old code left 0xA0, an invalid BCD byte.
+  if(bcdIncrement(year()) > 0x99) year() = 0;
 }
 
 auto Cartridge::RTC::checkAlarm() -> void {

@@ -3,7 +3,17 @@ project(phobos LANGUAGES C CXX)
 
 # Android builds libphobos_android.so for the Gradle app. Everywhere else this builds the
 # desktop program, phobos, which runs the same cores and runner under SDL.
-set(PHOBOS_DEFINITIONS BUILD_RELEASE VULKAN VK_NO_PROTOTYPES MIA_LIBRARY SLJIT_HAVE_CONFIG_PRE=1 SLJIT_HAVE_CONFIG_POST=1 SLJIT_DEBUG=0 ARES_ENABLE_ZIP ARES_ENABLE_CHD CORE_A26 CORE_CV CORE_FC CORE_GB CORE_GBA CORE_MD CORE_MS CORE_MSX CORE_N64 CORE_NG CORE_NGP CORE_PCE CORE_PS1 CORE_PSP CORE_SATURN CORE_SFC CORE_SG CORE_SPEC CORE_WS PHOBOS_TAPE_SPEED PROFILE_PERFORMANCE)
+set(PHOBOS_DEFINITIONS BUILD_RELEASE VULKAN VK_NO_PROTOTYPES MIA_LIBRARY SLJIT_HAVE_CONFIG_PRE=1 SLJIT_HAVE_CONFIG_POST=1 SLJIT_DEBUG=0 ARES_ENABLE_ZIP ARES_ENABLE_CHD CORE_A26 CORE_CV CORE_FC CORE_GB CORE_GBA CORE_MD CORE_MS CORE_MSX CORE_N64 CORE_NG CORE_NGP CORE_PCE CORE_PS1 CORE_PSP CORE_SATURN CORE_SFC CORE_SG CORE_SPEC CORE_WS PHOBOS_TAPE_SPEED)
+# The cores' speed/accuracy profile: PROFILE_PERFORMANCE (the default, exactly as on master) or, with
+# -DPHOBOS_PROFILE_ACCURACY=ON, PROFILE_ACCURACY. Exactly one is always defined: ares/pce/psg/psg.cpp
+# compiles an empty PSG::main() when neither is (the PC Engine's audio never starts), and
+# ares/sfc/cpu/timing.cpp synchronizes the S-CPU's coprocessors after every step without PROFILE_PERFORMANCE.
+option(PHOBOS_PROFILE_ACCURACY "Build with PROFILE_ACCURACY instead of PROFILE_PERFORMANCE" OFF)
+if(PHOBOS_PROFILE_ACCURACY)
+  list(APPEND PHOBOS_DEFINITIONS PROFILE_ACCURACY)
+else()
+  list(APPEND PHOBOS_DEFINITIONS PROFILE_PERFORMANCE)
+endif()
 
 if(ANDROID)
   add_compile_definitions(${PHOBOS_DEFINITIONS} SLJIT_CONFIG_ARM_64=1)
@@ -560,13 +570,16 @@ else()
   endif()
 
   # The desktop's host tests (tests/desktop: the hotkeys' rules, and settings.ini reading their keys back;
-  # tests/gb-boot-rom: the Game Boy Color's boot ROM as the core loads and maps it; tests/sgb-scheduler: the cores'
-  # schedulers, the Game Boy's its own, and the Super Game Boy), built only when asked for with
-  # -DPHOBOS_DESKTOP_TESTS=ON; then `cmake --build <folder> --target phobos-desktop-tests gb-boot-rom scheduler-threads
-  # sgb-cores phobos` (on Windows, phobos's build copies FFmpeg's DLLs, which sgb-cores needs) and
-  # `ctest --test-dir <folder>`.
+  # tests/gb-boot-rom: the Game Boy Color's boot ROM as the core loads and maps it; tests/s3511a-rtc: the
+  # GBA's S-3511A real-time clock and the WonderSwan's copy of its algorithm; tests/sgb-scheduler: the
+  # cores' schedulers, the Game Boy's its own, and the Super Game Boy; tests/ps1-recompiler: the PS1's R3000A
+  # recompiler against its interpreter; tests/ps1-gpu: the PS1 GPU's golden parity and Tier 1 checks;
+  # tests/video-screen: the shared screen's interframe blending), built only when asked for with
+  # -DPHOBOS_DESKTOP_TESTS=ON; then `cmake --build <folder> --target phobos-desktop-tests gb-boot-rom
+  # s3511a-rtc scheduler-threads sgb-cores ps1-recompiler ps1-gpu video-screen phobos` (on Windows,
+  # phobos's build copies FFmpeg's DLLs, which sgb-cores needs) and `ctest --test-dir <folder>`.
   option(PHOBOS_DESKTOP_TESTS
-    "Build the desktop's host tests (tests/desktop, tests/gb-boot-rom, tests/sgb-scheduler)" OFF)
+    "Build the desktop's host tests (tests/desktop, tests/gb-boot-rom, tests/s3511a-rtc, tests/sgb-scheduler, tests/ps1-recompiler, tests/ps1-gpu, tests/video-screen)" OFF)
   if(PHOBOS_DESKTOP_TESTS)
     enable_testing()
     add_executable(phobos-desktop-tests tests/desktop/hotkeys.cpp desktop/Hotkeys.cpp desktop/Input.cpp
@@ -589,7 +602,23 @@ else()
     add_executable(gb-boot-rom tests/gb-boot-rom/gb-boot-rom.cpp)
     add_executable(scheduler-threads tests/sgb-scheduler/threads.cpp)
     add_executable(sgb-cores tests/sgb-scheduler/cores.cpp)
-    foreach(core_test gb-boot-rom scheduler-threads sgb-cores)
+    # tests/s3511a-rtc: the GBA's S-3511A real-time clock -- its month-boundary arithmetic, its
+    # 12-hour midnight-only calendar advance, load()'s self-healing of corrupted saves (the RP6's
+    # Pokemon Unbound time.rtc counted to October 81, 2026) and its bounded catch-up loop -- and the
+    # WonderSwan core's copy of the same algorithm, against independent Gregorian calendar math.
+    # s3511a.cpp is compiled into the test itself, with the sanitizers, so AddressSanitizer
+    # instruments the code under test; phobos_core supplies the rest (nall, libco, the node globals)
+    # and the WonderSwan core. The s3511a.cpp copy also picks up the -include and the ares dialect
+    # flags set for the file above.
+    add_executable(s3511a-rtc tests/s3511a-rtc/s3511a-rtc.cpp ares/component/rtc/s3511a/s3511a.cpp)
+    # tests/ps1-recompiler: the PS1's R3000A recompiler against its interpreter, on phobos_core's own objects
+    add_executable(ps1-recompiler tests/ps1-recompiler/ps1-recompiler.cpp)
+    # tests/ps1-gpu: the PS1 GPU's golden parity harness, differential rasterizer and scanout checks
+    add_executable(ps1-gpu tests/ps1-gpu/ps1-gpu.cpp)
+    # tests/video-screen: the shared screen's interframe blending (true two-frame averaging,
+    # exact pixel assertions, history invalidation).
+    add_executable(video-screen tests/video-screen/video-screen.cpp)
+    foreach(core_test gb-boot-rom s3511a-rtc scheduler-threads sgb-cores ps1-recompiler ps1-gpu video-screen)
       target_link_libraries(${core_test} PRIVATE phobos_core Threads::Threads ${CMAKE_DL_LIBS})
       # nall needs shlwapi and Winsock on Windows, as the program does, and CoreFoundation on macOS, as tests/ngcd does
       # (the program and phobos-desktop-tests get Apple's frameworks through SDL)
@@ -599,23 +628,41 @@ else()
         target_link_libraries(${core_test} PRIVATE "-framework CoreFoundation")
       endif()
     endforeach()
+    # The sanitizers, as tests/intro and phobos-desktop-tests have them: the code under test is
+    # compiled into this target, so AddressSanitizer and undefined-behavior sanitizer instrument it
+    # themselves (failing-before: the old month-index bug reads past the days-in-month array for
+    # October..December; passing-after: 0 errors).
+    if(NOT WIN32)
+      target_compile_options(s3511a-rtc PRIVATE -fsanitize=address,undefined -fno-sanitize-recover=undefined
+                             -fno-omit-frame-pointer)
+      target_link_options(s3511a-rtc PRIVATE -fsanitize=address,undefined)
+    endif()
     # sgb-cores loads a Game Boy game through mia, as the runner does, and mia's objects reach the PSP core's, which
     # decode with FFmpeg's two libraries: linked as the program links them (on Windows it finds their DLLs where the
     # program's build copies them, the folder they share)
     if(PHOBOS_FFMPEG)
       target_link_libraries(sgb-cores PRIVATE avcodec avutil)
     endif()
-    set_property(SOURCE tests/gb-boot-rom/gb-boot-rom.cpp tests/sgb-scheduler/threads.cpp tests/sgb-scheduler/cores.cpp
+    set_property(SOURCE tests/gb-boot-rom/gb-boot-rom.cpp tests/s3511a-rtc/s3511a-rtc.cpp
+                     tests/sgb-scheduler/threads.cpp tests/sgb-scheduler/cores.cpp
+                     tests/ps1-recompiler/ps1-recompiler.cpp tests/ps1-gpu/ps1-gpu.cpp
+                     tests/video-screen/video-screen.cpp
       APPEND PROPERTY COMPILE_OPTIONS ${ARES_DIALECT_OPTIONS})
     set(GB_BOOT_ROMS "${CMAKE_CURRENT_SOURCE_DIR}/android/app/src/main/assets/System/Game Boy Color")
     add_test(NAME gb-boot-rom COMMAND gb-boot-rom "${GB_BOOT_ROMS}/boot.cgb-0.rom" "${GB_BOOT_ROMS}/boot.cgb-1.rom")
+    add_test(NAME s3511a-rtc COMMAND s3511a-rtc)
     add_test(NAME scheduler-threads COMMAND scheduler-threads)
+    add_test(NAME ps1-recompiler COMMAND ps1-recompiler)
     add_test(NAME gb-save-state COMMAND sgb-cores gb-save-state
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/sgb-scheduler/gb-state-v144.bst")
     add_test(NAME sgb-smoke COMMAND sgb-cores sgb-smoke)
+    add_test(NAME ps1-gpu COMMAND ps1-gpu)
     add_test(NAME sgb-owner-files
       COMMAND sgb-cores sgb-owner-files "${CMAKE_CURRENT_SOURCE_DIR}/ares/System/Super Famicom")
-    set_tests_properties(gb-boot-rom scheduler-threads gb-save-state sgb-smoke sgb-owner-files PROPERTIES TIMEOUT 120)
+    add_test(NAME video-screen COMMAND video-screen)
+    set_tests_properties(gb-boot-rom s3511a-rtc scheduler-threads gb-save-state sgb-smoke sgb-owner-files
+      ps1-recompiler ps1-gpu video-screen
+      PROPERTIES TIMEOUT 120)
     set_tests_properties(sgb-owner-files PROPERTIES SKIP_RETURN_CODE 77)
   endif()
 endif()

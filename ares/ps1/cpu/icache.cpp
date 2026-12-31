@@ -59,11 +59,31 @@ inline auto CPU::InstructionCache::writeTag(u32 address, u32 data) -> void {
   auto& line = lines[address >> 4 & 0xff];
   line.tag = (address & TagMask) | (line.tag & 2);
   line.valid = data & 0x0f;
+  //Cache-isolate tag mutation can change what fetch() reads for any cached section (RAM or BIOS).
+  //Normal BIOS FlushCache() only writes zero tags to invalidate lines; skip full JIT wipes unless
+  //a non-zero tag is written or icache was previously poisoned (by writeData, non-zero writeTag, or
+  //a RAM write/DMA overlapping a valid icache line).
+  if constexpr(Accuracy::CPU::Recompiler) {
+    if(data != 0 || cpu.recompiler.icachePoisoned) {
+      if(!cpu.recompiler.sections.empty()) {
+        ++cpu.recompiler.icacheClears;
+        cpu.recompiler.clearSections();
+      }
+      cpu.recompiler.icachePoisoned = (data != 0);
+    }
+  }
 }
 
 inline auto CPU::InstructionCache::writeData(u32 address, u32 data) -> void {
   auto& line = lines[address >> 4 & 0xff];
   line.words[address >> 2 & 3] = data;
+  if constexpr(Accuracy::CPU::Recompiler) {
+    if(!cpu.recompiler.sections.empty()) {
+      ++cpu.recompiler.icacheClears;
+      cpu.recompiler.clearSections();
+    }
+    cpu.recompiler.icachePoisoned = true;
+  }
 }
 
 auto CPU::InstructionCache::enable(bool enable) -> void {
@@ -71,6 +91,12 @@ auto CPU::InstructionCache::enable(bool enable) -> void {
     for(auto& line : lines) line.tag |=  2;
   } else {
     for(auto& line : lines) line.tag &= ~2;
+  }
+  if constexpr(Accuracy::CPU::Recompiler) {
+    if(cpu.recompiler.icachePoisoned && !cpu.recompiler.sections.empty()) {
+      ++cpu.recompiler.icacheClears;
+      cpu.recompiler.clearSections();
+    }
   }
 }
 

@@ -177,6 +177,8 @@ struct GE {
     bool directionalOnly;        //every enabled light is directional: light() takes the faster path
     Light lights[4];
     u32 shadeU, shadeV;          //TEXTURE_SHADE_MAPPING: the lights environment mapping takes u and v from
+    //(A PRIM sets weights, textureWidth, textureHeight and vertexColor on the kept Transform after transformKept(),
+    //without changing serial: GPU::transformed() compares them too.)
     u64 serial;                  //(zero-initialized with Transform{}); goes up whenever any of the above changes (transformKept())
   };
 
