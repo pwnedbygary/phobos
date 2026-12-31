@@ -352,10 +352,15 @@ struct CPU : Thread {
     //recompiler.cpp
     auto reset() -> void;
     auto resetStats() -> void;
+    auto resetLifetimeState() -> void;
+    auto initSectionTables() -> void;
+    auto rebuildWritePages() -> void;
     auto recycleCache() -> void;
     //Drops every compiled section and clears sectionTable/writePages with it, so no table entry can
     //outlive the Section it points at. icache.cpp and MemoryControl::updateConfiguration() call this.
     auto clearSections() -> void;
+    auto beginLookAhead() -> void;
+    auto endLookAhead(bool restoredOk) -> void;
     auto updateWritePage(u32 ramPage) -> void;
     auto invalidate(u32 address) -> bool;
     auto holds(u32 index) const -> bool { return index < sections.size() && sections[index]; }
@@ -398,6 +403,30 @@ struct CPU : Thread {
     //Flat lookup table mirroring sections[], for patch-free tail-chaining across RAM and BIOS blocks.
     std::vector<Section*> sectionTable;
     Section** sectionTableData = nullptr;
+    //Transient (non-serialized) JIT/run-ahead lifetime state. Compiled code must never have its
+    //allocator released or its sectionTable/writePages storage moved while a libco stack may hold a
+    //raw return address into a compiled block (inCompiledCode), or while Run-Ahead's libco stack
+    //snapshot may be restored (codePoolPinned during look-ahead frames).
+    bool inCompiledCode = false;
+    bool codePoolPinned = false;
+    bool recyclePending = false;
+    bool recycleCapacityPending = false;
+    bool writePagesRebuildPending = false;
+    bool lookAheadActive = false;
+    bool lookAheadSnapshotInCompiledCode = false;
+    bool lookAheadBaseFastBooted = false;
+    bool lookAheadBaseIcachePoisoned = false;
+    bool lookAheadBaseWriteQueueStalled = false;
+    bool lookAheadForceDropEmitted = false;
+    u32 lookAheadBaseRamLimit = 0;
+    struct LookAheadEmit {
+      u32 sectionIndex;
+      u32 wordIndex;
+      u32 address;
+      u32 virtualBase;
+      std::vector<u32> words;
+    };
+    std::vector<LookAheadEmit> lookAheadEmits;
     //Non-serialized scratch values and runtime diagnostics (read by parity tests and stats log).
     u32 fastLoadValue = 0;
     u32 fastGteValue = 0;

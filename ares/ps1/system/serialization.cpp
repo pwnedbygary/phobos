@@ -1,8 +1,13 @@
 static const string SerializerVersion = "v165";
 
 auto System::serialize(bool synchronize) -> serializer {
-  if(synchronize) scheduler.enter(Scheduler::Mode::Synchronize);
   serializer s;
+  serializeInto(s, synchronize);
+  return s;
+}
+
+auto System::serializeInto(serializer& s, bool synchronize) -> void {
+  if(synchronize) scheduler.enter(Scheduler::Mode::Synchronize);
 
   u32  signature = SerializerSignature;
   char version[16] = {};
@@ -19,7 +24,6 @@ auto System::serialize(bool synchronize) -> serializer {
   s(controllers);
 
   serialize(s, synchronize);
-  return s;
 }
 
 auto System::unserialize(serializer& s) -> bool {

@@ -574,12 +574,16 @@ else()
   # GBA's S-3511A real-time clock and the WonderSwan's copy of its algorithm; tests/sgb-scheduler: the
   # cores' schedulers, the Game Boy's its own, and the Super Game Boy; tests/ps1-recompiler: the PS1's R3000A
   # recompiler against its interpreter; tests/ps1-gpu: the PS1 GPU's golden parity and Tier 1 checks;
-  # tests/video-screen: the shared screen's interframe blending), built only when asked for with
-  # -DPHOBOS_DESKTOP_TESTS=ON; then `cmake --build <folder> --target phobos-desktop-tests gb-boot-rom
-  # s3511a-rtc scheduler-threads sgb-cores ps1-recompiler ps1-gpu video-screen phobos` (on Windows,
-  # phobos's build copies FFmpeg's DLLs, which sgb-cores needs) and `ctest --test-dir <folder>`.
+  # tests/video-screen: the shared screen's interframe blending; tests/cdrom: the VFS CD-ROM's CUE preload
+  # wait/cancellation and on-demand CHD sector decoding, overlays, data() materialization and DVD rejection;
+  # tests/ps1-runahead: the PS1 state snapshot -> look-ahead -> restore continuation parity and timing;
+  # tests/ps1-controller: the PS1 DualShock sensitivity/deadzone mapping and digital-mode stick D-pad),
+  # built only when asked for with -DPHOBOS_DESKTOP_TESTS=ON; then `cmake --build <folder> --target
+  # phobos-desktop-tests gb-boot-rom s3511a-rtc scheduler-threads sgb-cores ps1-recompiler ps1-gpu ps1-runahead
+  # ps1-controller video-screen vfs-cdrom phobos` (on Windows, phobos's build copies FFmpeg's DLLs, which sgb-cores needs) and
+  # `ctest --test-dir <folder>`.
   option(PHOBOS_DESKTOP_TESTS
-    "Build the desktop's host tests (tests/desktop, tests/gb-boot-rom, tests/s3511a-rtc, tests/sgb-scheduler, tests/ps1-recompiler, tests/ps1-gpu, tests/video-screen)" OFF)
+    "Build the desktop's host tests (tests/desktop, tests/gb-boot-rom, tests/s3511a-rtc, tests/sgb-scheduler, tests/ps1-recompiler, tests/ps1-gpu, tests/ps1-runahead, tests/ps1-controller, tests/video-screen, tests/cdrom)" OFF)
   if(PHOBOS_DESKTOP_TESTS)
     enable_testing()
     add_executable(phobos-desktop-tests tests/desktop/hotkeys.cpp desktop/Hotkeys.cpp desktop/Input.cpp
@@ -615,10 +619,17 @@ else()
     add_executable(ps1-recompiler tests/ps1-recompiler/ps1-recompiler.cpp)
     # tests/ps1-gpu: the PS1 GPU's golden parity harness, differential rasterizer and scanout checks
     add_executable(ps1-gpu tests/ps1-gpu/ps1-gpu.cpp)
+    # tests/ps1-runahead: PS1 snapshot -> look-ahead frames -> restore parity (JIT/interpreter) and timing
+    add_executable(ps1-runahead tests/ps1-runahead/ps1-runahead.cpp)
+    # tests/ps1-controller: PS1 DualShock sensitivity/deadzone mapping and digital-mode stick D-pad
+    add_executable(ps1-controller tests/ps1-controller/ps1-controller.cpp)
     # tests/video-screen: the shared screen's interframe blending (true two-frame averaging,
     # exact pixel assertions, history invalidation).
     add_executable(video-screen tests/video-screen/video-screen.cpp)
-    foreach(core_test gb-boot-rom s3511a-rtc scheduler-threads sgb-cores ps1-recompiler ps1-gpu video-screen)
+    # tests/cdrom: the VFS CD-ROM's CUE background-load wait/cancellation paths and on-demand CHD decoding
+    # (generated uncompressed CHD fixture: multi-track byteswap/MODE1/ECC/gaps, overlays, materialization).
+    add_executable(vfs-cdrom tests/cdrom/cdrom.cpp)
+    foreach(core_test gb-boot-rom s3511a-rtc scheduler-threads sgb-cores ps1-recompiler ps1-gpu ps1-runahead ps1-controller video-screen vfs-cdrom)
       target_link_libraries(${core_test} PRIVATE phobos_core Threads::Threads ${CMAKE_DL_LIBS})
       # nall needs shlwapi and Winsock on Windows, as the program does, and CoreFoundation on macOS, as tests/ngcd does
       # (the program and phobos-desktop-tests get Apple's frameworks through SDL)
@@ -636,6 +647,9 @@ else()
       target_compile_options(s3511a-rtc PRIVATE -fsanitize=address,undefined -fno-sanitize-recover=undefined
                              -fno-omit-frame-pointer)
       target_link_options(s3511a-rtc PRIVATE -fsanitize=address,undefined)
+      target_compile_options(vfs-cdrom PRIVATE -fsanitize=address,undefined -fno-sanitize-recover=undefined
+                             -fno-omit-frame-pointer)
+      target_link_options(vfs-cdrom PRIVATE -fsanitize=address,undefined)
     endif()
     # sgb-cores loads a Game Boy game through mia, as the runner does, and mia's objects reach the PSP core's, which
     # decode with FFmpeg's two libraries: linked as the program links them (on Windows it finds their DLLs where the
@@ -646,7 +660,9 @@ else()
     set_property(SOURCE tests/gb-boot-rom/gb-boot-rom.cpp tests/s3511a-rtc/s3511a-rtc.cpp
                      tests/sgb-scheduler/threads.cpp tests/sgb-scheduler/cores.cpp
                      tests/ps1-recompiler/ps1-recompiler.cpp tests/ps1-gpu/ps1-gpu.cpp
-                     tests/video-screen/video-screen.cpp
+                     tests/ps1-runahead/ps1-runahead.cpp
+                     tests/ps1-controller/ps1-controller.cpp
+                     tests/video-screen/video-screen.cpp tests/cdrom/cdrom.cpp
       APPEND PROPERTY COMPILE_OPTIONS ${ARES_DIALECT_OPTIONS})
     set(GB_BOOT_ROMS "${CMAKE_CURRENT_SOURCE_DIR}/android/app/src/main/assets/System/Game Boy Color")
     add_test(NAME gb-boot-rom COMMAND gb-boot-rom "${GB_BOOT_ROMS}/boot.cgb-0.rom" "${GB_BOOT_ROMS}/boot.cgb-1.rom")
@@ -657,11 +673,14 @@ else()
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/sgb-scheduler/gb-state-v144.bst")
     add_test(NAME sgb-smoke COMMAND sgb-cores sgb-smoke)
     add_test(NAME ps1-gpu COMMAND ps1-gpu)
+    add_test(NAME ps1-runahead COMMAND ps1-runahead)
+    add_test(NAME ps1-controller COMMAND ps1-controller)
     add_test(NAME sgb-owner-files
       COMMAND sgb-cores sgb-owner-files "${CMAKE_CURRENT_SOURCE_DIR}/ares/System/Super Famicom")
     add_test(NAME video-screen COMMAND video-screen)
+    add_test(NAME vfs-cdrom COMMAND vfs-cdrom)
     set_tests_properties(gb-boot-rom s3511a-rtc scheduler-threads gb-save-state sgb-smoke sgb-owner-files
-      ps1-recompiler ps1-gpu video-screen
+      ps1-recompiler ps1-gpu ps1-runahead ps1-controller video-screen vfs-cdrom
       PROPERTIES TIMEOUT 120)
     set_tests_properties(sgb-owner-files PROPERTIES SKIP_RETURN_CODE 77)
   endif()

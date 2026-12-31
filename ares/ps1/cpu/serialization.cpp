@@ -233,6 +233,14 @@ auto CPU::serialize(serializer& s) -> void {
   s(gte.sf);
 
   //anything compiled came from memory as it was before this load; the load replaces it, RAM and
-  //instruction cache alike, so the compiled code starts afresh (the interpreter runs until it recompiles)
-  if constexpr(Accuracy::CPU::Recompiler) if(s.reading()) recompiler.reset();
+  //instruction cache alike, so the compiled code starts afresh (the interpreter runs until it recompiles).
+  //Run-ahead restores a snapshot taken in the same run and keeps the cache instead; endLookAhead()
+  //then drops only blocks compiled from look-ahead RAM/icache that changed.
+  if(s.reading()) {
+    ioPoll = {};
+    if(!(writeQueue.count | writeQueue.remaining)) writeQueue.stalled = false;
+  }
+  if constexpr(Accuracy::CPU::Recompiler) if(s.reading()) {
+    if(!system.preserveRecompilerCacheOnUnserialize) recompiler.reset();
+  }
 }

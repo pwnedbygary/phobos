@@ -164,6 +164,66 @@ namespace ares {
     if (equalsIgnoreCase(value, "off") || equalsIgnoreCase(value, "false")) return false;
     return fallback;
   }
+  // An override whose default is ON: unset/empty keeps it on, an explicit "0"/off/false turns it
+  // off (unlike propertyOverride, where "0" means "unset" for settings that default off).
+  static auto propertyDefaultOn(const char* name) -> bool {
+    char value[PROP_VALUE_MAX] = {};
+    if (__system_property_get(name, value) <= 0 || !value[0]) return true;
+    if (!strcmp(value, "0") || equalsIgnoreCase(value, "off")
+        || equalsIgnoreCase(value, "false")) return false;
+    return true;
+  }
+  // A bounded numeric override ("0" is a valid value); invalid/unset returns [fallback].
+  static auto propertyNumber(const char* name, s32 low, s32 high, s32 fallback) -> s32 {
+    char value[PROP_VALUE_MAX] = {};
+    if (__system_property_get(name, value) <= 0 || !value[0]) return fallback;
+    char* end = nullptr;
+    long parsed = strtol(value, &end, 10);
+    if (end == value || (end && *end != 0) || parsed < low || parsed > high) return fallback;
+    return (s32)parsed;
+  }
+  // Explicit boolean override honoring [fallback] when unset/empty: "1"/on/true forces true,
+  // "0"/off/false forces false (unlike propertyOverride, where a bare "0" means unset).
+  static auto propertyBool(const char* name, bool fallback) -> bool {
+    char value[PROP_VALUE_MAX] = {};
+    if (__system_property_get(name, value) <= 0 || !value[0]) return fallback;
+    if (!strcmp(value, "1") || equalsIgnoreCase(value, "on") || equalsIgnoreCase(value, "true")) return true;
+    if (!strcmp(value, "0") || equalsIgnoreCase(value, "off") || equalsIgnoreCase(value, "false")) return false;
+    return fallback;
+  }
+  // Same parsers, reporting whether a valid explicit property was present (for per-field feels).
+  static auto propertyNumberWithPresence(const char* name, s32 low, s32 high, s32 fallback, bool& present) -> s32 {
+    present = false;
+    char value[PROP_VALUE_MAX] = {};
+    if (__system_property_get(name, value) <= 0 || !value[0]) return fallback;
+    char* end = nullptr;
+    long parsed = strtol(value, &end, 10);
+    if (end == value || (end && *end != 0) || parsed < low || parsed > high) return fallback;
+    present = true;
+    return (s32)parsed;
+  }
+  static auto propertyBoolWithPresence(const char* name, bool fallback, bool& present) -> bool {
+    present = false;
+    char value[PROP_VALUE_MAX] = {};
+    if (__system_property_get(name, value) <= 0 || !value[0]) return fallback;
+    if (!strcmp(value, "1") || equalsIgnoreCase(value, "on") || equalsIgnoreCase(value, "true")) {
+      present = true;
+      return true;
+    }
+    if (!strcmp(value, "0") || equalsIgnoreCase(value, "off") || equalsIgnoreCase(value, "false")) {
+      present = true;
+      return false;
+    }
+    return fallback;
+  }
+  // Tri-state override for display refresh: -1 unset/empty, 0 off, 1 on.
+  static auto propertyTriState(const char* name) -> s32 {
+    char value[PROP_VALUE_MAX] = {};
+    if (__system_property_get(name, value) <= 0 || !value[0]) return -1;
+    if (!strcmp(value, "1") || equalsIgnoreCase(value, "on") || equalsIgnoreCase(value, "true")) return 1;
+    if (!strcmp(value, "0") || equalsIgnoreCase(value, "off") || equalsIgnoreCase(value, "false")) return 0;
+    return -1;
+  }
 #endif
   // Slow motion's speed, below 1 (1 is off): the frames come further apart, and each audio stream makes 1/speed output
   // samples of each emulated one, so the sound keeps coming, slowed with the picture.
@@ -255,28 +315,74 @@ namespace ares {
   // Why the last load failed, when the game's medium said (lastLoadProblem()); empty otherwise.
   static string loadProblem;
 
-  // ── Dedicated audio thread + ring buffer ────────────────────────────────
-  // The emulation thread NEVER blocks on AAudioStream_write, and never does
-  // O(n) work on a growing queue. Samples go into a FIXED-CAPACITY ring
-  // buffer (O(1) push/pop, no memmove) capped at ~125ms; the dedicated audio
-  // thread drains it into AAudio with a bounded blocking write. This removes
-  // the synchronous-write churn (underrun→restart) that throttled run() to
-  // 50-57 FPS, and the small cap keeps latency low (GBA UI "dings" were
-  // delayed ~0.5s by an earlier 1s-cap vector queue). Oldest samples are
-  // dropped (overwritten) when the emulator out-produces the DAC, so a
-  // fast-forward burst can't leave a backlog that keeps playing after you
-  // drop back to 60.
-  static std::mutex audioMutex;
-  static std::condition_variable audioCV;
-  static constexpr size_t audioRingCapacity = 48000 * 2 / 8;  // ~125ms stereo floats
-  static std::vector<f32> audioRing;        // fixed capacity, used as a ring
-  static size_t audioRingHead = 0;          // oldest sample index
-  static size_t audioRingSize = 0;          // samples currently buffered
-  static std::atomic<size_t> audioRingFill{0};  // audioRingSize, readable without audioMutex
+  // ── Lock-free SPSC audio ring + device callback ─────────────────────────
+  // The emulation thread (producer) pushes mixed stereo float samples into a fixed ring;
+  // the Android AAudio real-time data callback (consumer) pulls them with atomics only —
+  // no mutex and no allocation on the callback path. Monotonic sample positions are
+  // owned by one side each: only the producer advances writePos, only the consumer advances
+  // readPos. 64 ms at 48 kHz, with the rate-control target at one third (~21 ms): low enough
+  // latency for normal 60 Hz play, while a fast-forward burst still cannot build the old
+  // 125 ms backlog (the consumer skips old samples when the producer laps it). On desktop the
+  // dedicated audio thread remains the consumer and calls the blocking writeAudio().
+  static_assert(std::atomic<f32>::is_always_lock_free, "AAudio callback ring requires lock-free float atomics");
+  static constexpr size_t audioRingCapacity = 48000 * 2 * 64 / 1000;  // 6144 floats = 64 ms stereo
+  static std::array<std::atomic<f32>, audioRingCapacity> audioRing{};
+  static std::atomic<u64> audioWritePos{0};
+  static std::atomic<u64> audioReadPos{0};
+  static std::mutex audioMutex;  // producer side serialization (push, clear, open/pause)
+  static std::condition_variable audioCV;  // desktop audio thread wake
   static std::atomic<f64> audioRateTrim{1.0};   // last dynamic rate control trim, for AudioDiag
+  static std::atomic<f64> audioSmoothedFill{0.0}; // rate control's smoothed ring fill, for AudioDiag
+  static std::atomic<bool> audioNeedsStart{false}; // Android: stream stopped at unload; restart on next audio
   static std::thread audioThread;
   static std::atomic<bool> audioThreadRunning{false};
   static std::atomic<bool> audioThreadStop{false};
+
+  static auto audioRingAvailable() -> u64 {
+    // Load read before write so a concurrent consumer advance cannot underflow (write - read)
+    // and falsely clamp a drained ring to 100% full.
+    u64 read = audioReadPos.load(std::memory_order_acquire);
+    u64 write = audioWritePos.load(std::memory_order_acquire);
+    s64 available = (s64)(write - read);
+    if (available <= 0) return 0;
+    return (u64)available <= (u64)audioRingCapacity ? (u64)available : (u64)audioRingCapacity;
+  }
+  static auto audioRingFillFraction() -> f64 {
+    return (f64)audioRingAvailable() / (f64)audioRingCapacity;
+  }
+  // Only called while producer and consumer are both stopped/serialized (unload/pause).
+  static auto clearAudioRingLocked() -> void {
+    audioWritePos.store(0, std::memory_order_release);
+    audioReadPos.store(0, std::memory_order_release);
+  }
+  // Consumer side: pops up to [frames] stereo frames into [samples], lock-free and allocation-free.
+  static auto pullAudioRaw(f32* samples, size_t frames) -> size_t {
+    if (frames == 0) return 0;
+    u64 read = audioReadPos.load(std::memory_order_relaxed);
+    u64 write = audioWritePos.load(std::memory_order_acquire);
+    u64 available = write - read;
+    if (available > (u64)audioRingCapacity) {
+      // Producer lapped the consumer: drop the overwritten oldest samples.
+      read = write - (u64)audioRingCapacity;
+      available = audioRingCapacity;
+    }
+    size_t want = frames * 2;
+    size_t take = (size_t)std::min<u64>(available, (u64)want) & ~(size_t)1;
+    for (size_t i = 0; i < take; i++) {
+      samples[i] = audioRing[(size_t)((read + i) % audioRingCapacity)].load(std::memory_order_relaxed);
+    }
+    read += take;
+    audioReadPos.store(read, std::memory_order_release);
+    return take / 2;
+  }
+  static auto pullAudioSamples(f32* samples, size_t frames) -> size_t {
+    if (isPausedAtomic.load(std::memory_order_relaxed)) return 0;
+    return pullAudioRaw(samples, frames);
+  }
+  static auto audioPullForHost(float* samples, int frames) -> int {
+    if (!samples || frames <= 0) return 0;
+    return (int)pullAudioSamples(samples, (size_t)frames);
+  }
 
   // ── Audio stream registry (lockstep mixing) ────────────────────────────
   // Ares exposes one Node::Audio::Stream per sound source (Mega Drive:
@@ -299,44 +405,35 @@ namespace ares {
   static std::atomic<u64> audioStreamsVersion{0};
 
   static auto audioThreadMain() -> void {
-    // [Phobos] Audio diagnostics (Task 46 investigation, 2026-08-18): log ring
-    // fill + AAudio xrun count once/sec while playing, so we can distinguish
-    // CLOCK-DRIFT UNDERRUNS (ring → 0, xrun increments) from CD-DA GAP POPS
-    // (ring healthy, xrun flat, pops coincide with CD track boundaries).
-    auto diagStart = std::chrono::steady_clock::now();
-    s64 lastXruns = 0;
+    // Desktop consumer: drains the lock-free ring and blocks in writeAudio().
+    std::vector<f32> chunk(1024 * 2);
     while (!audioThreadStop.load()) {
-      std::vector<f32> chunk;
       {
         std::unique_lock<std::mutex> lock(audioMutex);
-        audioCV.wait_for(lock, std::chrono::milliseconds(20),
-            []{ return audioRingSize > 0 || audioThreadStop.load(); });
-        if (audioThreadStop.load() && audioRingSize == 0) break;
-        if (audioRingSize == 0) continue;
-        // Drain up to ~2048 floats (1024 stereo frames) per iteration.
-        size_t take = std::min<size_t>(audioRingSize, 2048);
-        chunk.resize(take);
-        size_t first = std::min(take, audioRingCapacity - audioRingHead);
-        memcpy(chunk.data(), audioRing.data() + audioRingHead, first * sizeof(f32));
-        memcpy(chunk.data() + first, audioRing.data(), (take - first) * sizeof(f32));
-        audioRingHead = (audioRingHead + take) % audioRingCapacity;
-        audioRingSize -= take;
-        audioRingFill.store(audioRingSize, std::memory_order_relaxed);
-        // Wake the emulation thread's audio-pacing wait so it can resume
-        // running frames as soon as the DAC has drained enough.
-        audioCV.notify_one();
+        audioCV.wait_for(lock, std::chrono::milliseconds(20), [] {
+          return audioThreadStop.load()
+              || isPausedAtomic.load(std::memory_order_relaxed)
+              || audioRingAvailable() > 0;
+        });
       }
-      if (chunk.empty()) continue;
-
-      bool open;
-      {
-        std::lock_guard<std::mutex> lock(audioMutex);
-        open = phobos::host::audioOpen();
+      if (audioThreadStop.load()) break;
+      if (isPausedAtomic.load(std::memory_order_relaxed)) {
+        // Paused: drop queued samples so stale audio never pops on resume.
+        while (pullAudioRaw(chunk.data(), 1024) > 0) {}
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        continue;
       }
-      // Paused/closed: drop queued audio so stale samples never pop on resume.
-      if (!open || isPausedAtomic.load()) continue;
-
-      s32 total = (s32)chunk.size() / 2;
+      if (!phobos::host::audioOpen()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        continue;
+      }
+      size_t got = pullAudioSamples(chunk.data(), 1024);
+      if (got == 0) {
+        // The wake may have been a pause/stop race or an empty ring; wait briefly.
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        continue;
+      }
+      s32 total = (s32)got;
       s32 written = 0;
       // Blocking write is fine here (dedicated thread); the host caps each call
       // at 20ms so a wedged stream can't hang the thread forever.
@@ -344,21 +441,6 @@ namespace ares {
         s32 result = phobos::host::writeAudio(chunk.data() + written * 2, total - written);
         if (result > 0) written += result;
         else break; // stream stopped or error: drop the remainder
-      }
-
-      // [Phobos] Audio diagnostics (Task 46): 1x/sec log ring fill + xruns.
-      auto nowDiag = std::chrono::steady_clock::now();
-      auto diagElapsed = std::chrono::duration_cast<std::chrono::milliseconds>(nowDiag - diagStart).count();
-      if (diagElapsed >= 1000) {
-        diagStart = nowDiag;
-        s64 xruns = phobos::host::audioUnderruns();
-        s64 newXruns = xruns - lastXruns;
-        lastXruns = xruns;
-        LOGI("AudioDiag: ring=%zu/%zu (%.0f%%) xruns+%lld (total %lld) trim=%+.3f%%",
-             audioRingSize, (size_t)audioRingCapacity,
-             (f64)audioRingSize * 100.0 / (f64)audioRingCapacity,
-             (long long)newXruns, (long long)xruns,
-             (audioRateTrim.load(std::memory_order_relaxed) - 1.0) * 100.0);
       }
     }
   }
@@ -400,6 +482,11 @@ namespace ares {
     videoDisplayHeight.store((f32)displayHeight, std::memory_order_relaxed);
   }
 
+  // Lock order: windowMutex is taken alone by video() (Screen::refresh releases Screen::_mutex
+  // before platform->video()), setSurface(), captureScreenshot(), and unloadSystem() (under
+  // systemMutex only). No windowMutex holder waits on runMutex/systemMutex, so synchronous PS1
+  // presentation calling video() on the emulation thread (holding runMutex) cannot deadlock
+  // with unloadSystem(), pause, surface replacement or rotation.
   static std::mutex windowMutex;
   static bool windowChanged = false;
   static u32 bufferWidth = 0;
@@ -865,13 +952,13 @@ namespace ares {
       return -1;
   }
 
-  static bool muteAudioAtomic = false;
+  static std::atomic<bool> muteAudioAtomic{false};
 
   // Per-emulation-thread audio state, in one thread_local: with minSdk < 29
   // every thread_local access is an emulated-TLS call, and audio() runs once
   // per output sample.
-  //   pending: mixed samples not yet handed to the audio thread. Each hand-off
-  //   can wake that thread with a futex syscall, so samples go over in blocks
+  //   pending: mixed samples not yet handed to the audio ring. Each hand-off
+  //   can wake the desktop audio thread with a futex syscall, so samples go over in blocks
   //   of audioPushSamples and at the end of each emulated frame.
   struct AudioThreadState {
     u64 streamsVersion = 0;
@@ -881,6 +968,10 @@ namespace ares {
     f64 smoothedFill = 0.0;
     f64 appliedTrim = 1.0;
     u64 trimmedVersion = 0;
+    // AudioDiag once-per-second state (emulation thread).
+    std::chrono::steady_clock::time_point diagStart = std::chrono::steady_clock::now();
+    s64 diagLastXruns = 0;
+    s64 diagLastCallbackUnderruns = 0;
   };
   static constexpr size_t audioPushSamples = 256 * 2;  // 256 stereo frames, ~5 ms
   static auto audioThreadState() -> AudioThreadState& {
@@ -890,45 +981,46 @@ namespace ares {
 
   static auto pushAudio(std::vector<f32>& samples) -> void {
     if (samples.empty()) return;
-    if (muteAudioAtomic) std::fill(samples.begin(), samples.end(), 0.0f);
-    bool wasEmpty;
+    if (muteAudioAtomic.load(std::memory_order_relaxed)) {
+      std::fill(samples.begin(), samples.end(), 0.0f);
+    }
+    bool pushed = false;
     {
       std::lock_guard<std::mutex> lock(audioMutex);
-      if (audioRing.empty()) audioRing.resize(audioRingCapacity);
+      if (isPausedAtomic.load(std::memory_order_relaxed)) {
+        samples.clear();
+        return;
+      }
       const f32* source = samples.data();
-      size_t count = samples.size();
+      size_t count = samples.size() & ~(size_t)1;  // whole stereo frames only
       if (count > audioRingCapacity) {
         source += count - audioRingCapacity;
         count = audioRingCapacity;
       }
-      // Overwrite the oldest samples when the emulator out-produces the DAC.
-      size_t overflow = audioRingSize + count > audioRingCapacity ? audioRingSize + count - audioRingCapacity : 0;
-      audioRingHead = (audioRingHead + overflow) % audioRingCapacity;
-      audioRingSize -= overflow;
-      wasEmpty = audioRingSize == 0;
-      size_t tail = (audioRingHead + audioRingSize) % audioRingCapacity;
-      size_t first = std::min(count, audioRingCapacity - tail);
-      memcpy(audioRing.data() + tail, source, first * sizeof(f32));
-      memcpy(audioRing.data(), source + first, (count - first) * sizeof(f32));
-      audioRingSize += count;
-      audioRingFill.store(audioRingSize, std::memory_order_relaxed);
+      u64 write = audioWritePos.load(std::memory_order_relaxed);
+      for (size_t i = 0; i < count; i++) {
+        audioRing[(size_t)((write + i) % audioRingCapacity)].store(source[i], std::memory_order_relaxed);
+      }
+      audioWritePos.store(write + count, std::memory_order_release);
+      pushed = count > 0;
+      samples.clear();
     }
-    // The audio thread only waits while the ring is empty.
-    if (wasEmpty) audioCV.notify_one();
-    samples.clear();
+    if (pushed) audioCV.notify_one();
   }
 
   // Dynamic rate control. Emulated audio and the DAC run on different clocks that frame pacing
   // can't match exactly, so the ring would slowly fill (then drop samples) or run dry (then
   // underrun). Once per frame, every stream's resampling rate is trimmed by up to ±0.5%, too
-  // little to hear, toward a quarter-full ring, which also leaves a cushion for late frames. In slow
-  // motion the trim is also divided by its speed: the frames come 1/speed times as far apart, so
-  // each emulated sample makes 1/speed output samples (half speed sounds an octave lower).
+  // little to hear, toward a third-full ring (~21 ms of the 64 ms ring), which also leaves a
+  // cushion for late frames. In slow motion the trim is also divided by its speed: the frames come
+  // 1/speed times as far apart, so each emulated sample makes 1/speed output samples (half speed
+  // sounds an octave lower).
   static constexpr f64 audioRateControlRange = 0.005;
-  static constexpr f64 audioRingTargetFill = 0.25;
+  static constexpr f64 audioRingTargetFill = 1.0 / 3.0;
   static auto updateAudioRateControl(AudioThreadState& state) -> void {
-    f64 fill = (f64)audioRingFill.load(std::memory_order_relaxed) / (f64)audioRingCapacity;
+    f64 fill = audioRingFillFraction();
     state.smoothedFill += (fill - state.smoothedFill) * 0.05;
+    audioSmoothedFill.store(state.smoothedFill, std::memory_order_relaxed);
     f64 error = std::clamp((audioRingTargetFill - state.smoothedFill) / audioRingTargetFill, -1.0, 1.0);
     f64 trim = (1.0 + audioRateControlRange * error) / slowMotionSpeed();
     if (std::abs(trim - state.appliedTrim) < 0.0001 && state.trimmedVersion == state.streamsVersion) return;
@@ -938,11 +1030,55 @@ namespace ares {
     audioRateTrim.store(trim, std::memory_order_relaxed);
   }
 
+  // [Phobos] Audio diagnostics (Task 46): once/sec log ring fill, rate-control avg and device xruns
+  // (and callback underruns where the device has a data callback), so clock-drift underruns can be
+  // told from CD-DA gaps and the real ring cushion verified on device.
+  static auto logAudioDiagIfDue(AudioThreadState& state) -> void {
+    auto nowDiag = std::chrono::steady_clock::now();
+    auto diagElapsed = std::chrono::duration_cast<std::chrono::milliseconds>(nowDiag - state.diagStart).count();
+    if (diagElapsed < 1000) return;
+    state.diagStart = nowDiag;
+    if (audioStreamOpen.load(std::memory_order_acquire)) {
+      bool hostOpen;
+      {
+        std::lock_guard<std::mutex> lock(audioMutex);
+        hostOpen = phobos::host::audioOpen();
+      }
+      if (!hostOpen) audioStreamOpen.store(false, std::memory_order_release);
+    }
+    s64 xruns = phobos::host::audioUnderruns();
+    s64 newXruns = xruns - state.diagLastXruns;
+    state.diagLastXruns = xruns;
+    s64 cbTotal = phobos::host::audioCallbackUnderruns();
+    s64 cbNew = cbTotal - state.diagLastCallbackUnderruns;
+    state.diagLastCallbackUnderruns = cbTotal;
+    u64 ringNow = audioRingAvailable();
+    LOGI("AudioDiag: ring=%llu/%zu (%.0f%%) avg=%.0f%% xruns+%lld (total %lld) cbUnderruns+%lld (total %lld) trim=%+.3f%%",
+         (unsigned long long)ringNow, (size_t)audioRingCapacity,
+         (f64)ringNow * 100.0 / (f64)audioRingCapacity,
+         audioSmoothedFill.load(std::memory_order_relaxed) * 100.0,
+         (long long)newXruns, (long long)xruns,
+         (long long)cbNew, (long long)cbTotal,
+         (audioRateTrim.load(std::memory_order_relaxed) - 1.0) * 100.0);
+  }
+
   static auto flushAudio() -> void {
     if (pthread_self() != currentEmuThread.load()) return;
     auto& state = audioThreadState();
-    pushAudio(state.pending);
+    // Android restart after unload is once per frame at most (not per audio() sample call).
+    if (audioNeedsStart.exchange(false, std::memory_order_acq_rel)) {
+      std::lock_guard<std::mutex> lock(audioMutex);
+      if (!isPausedAtomic.load(std::memory_order_acquire) && audioStreamOpen.load(std::memory_order_acquire))
+        phobos::host::pauseAudio(false);
+    }
+    if (!isPausedAtomic.load(std::memory_order_relaxed)) pushAudio(state.pending);
+    else state.pending.clear();
     updateAudioRateControl(state);
+    {
+      std::lock_guard<std::mutex> lock(audioMutex);
+      if (!isPausedAtomic.load(std::memory_order_acquire)) phobos::host::audioPoll();
+    }
+    logAudioDiagIfDue(state);
   }
 
   static std::atomic<bool> fastBootAtomic{false};
@@ -959,6 +1095,28 @@ namespace ares {
   static std::atomic<s32>  n64UpscaleFactor{1};
   static std::atomic<bool> n64Recompiler{true};
   static std::atomic<bool> ps1RecompilerSetting{true};
+  // PS1 Run-Ahead: 0 off, 1 or 2 look-ahead frames. The persisted setting is synced from Kotlin;
+  // the active value for the running session can be overridden at load by debug.phobos.ps1.runahead
+  // and is changed live at the next frame boundary by setPs1RunAhead().
+  static std::atomic<s32> ps1RunAheadSetting{0};
+  static std::atomic<s32> ps1RunAheadAtomic{0};
+  // PS1 DualShock controller feel settings synced from Kotlin, applied live to the core.
+  static std::atomic<s32> ps1AnalogSensitivitySetting{133};
+  static std::atomic<s32> ps1AnalogDeadzoneSetting{0};
+  static std::atomic<bool> ps1AnalogInDigitalSetting{true};
+  // Load-time debug.phobos.ps1.analog_* override presence per field: preserved when another feel
+  // control changes live, cleared on unload and re-read at the next PlayStation load.
+  static std::atomic<bool> ps1AnalogSensitivityOverridden{false};
+  static std::atomic<s32> ps1AnalogSensitivityOverrideValue{133};
+  static std::atomic<bool> ps1AnalogDeadzoneOverridden{false};
+  static std::atomic<s32> ps1AnalogDeadzoneOverrideValue{0};
+  static std::atomic<bool> ps1AnalogInDigitalOverridden{false};
+  static std::atomic<bool> ps1AnalogInDigitalOverrideValue{true};
+  // PS1 opt-in tuning and telemetry (debug.phobos.ps1.*, read at load; zero cost when unset):
+  // hybrid pre-run wait uses the final wait_us as a tight sleep; input_latency_log logs
+  // input arrival -> pad poll -> frame present timestamps.
+  static std::atomic<s32> ps1HybridWaitUs{0};
+  static std::atomic<bool> ps1InputLatencyLog{false};
   static std::atomic<bool> n64ExpansionPak{true};
   static std::atomic<bool> n64DisableVIProcessing{false};
   static std::atomic<bool> n64WeaveDeinterlacing{false};
@@ -1052,6 +1210,120 @@ namespace ares {
       asm volatile("yield" ::: "memory");
       #endif
     }
+  }
+
+  // PS1 opt-in hybrid pre-run wait (debug.phobos.ps1.hybrid_wait_us = 0..2000 us): sleep until
+  // [hybridUs] before the deadline, then busy-wait the final slice with yield/clock checks so
+  // wake jitter drops from sleep_until's ~0.5-1.5 ms to tens of microseconds. Bounded by the
+  // deadline check and an iteration cap so it can never spin forever.
+  static auto waitUntilPs1Hybrid(std::chrono::steady_clock::time_point deadline, s32 hybridUs) -> void {
+    if (hybridUs <= 0) return waitUntil(deadline, false);
+    const auto spin = std::chrono::microseconds(std::clamp(hybridUs, 0, 2000));
+    const auto sleepTarget = deadline - spin;
+    if (std::chrono::steady_clock::now() < sleepTarget) std::this_thread::sleep_until(sleepTarget);
+    u32 iterations = 0;
+    while (iterations++ < 2'000'000) {
+      const auto now = std::chrono::steady_clock::now();
+      if (now >= deadline) break;
+      #if defined(__aarch64__)
+      asm volatile("yield" ::: "memory");
+      #else
+      std::this_thread::yield();
+      #endif
+    }
+  }
+
+  static auto monotonicUs() -> s64 {
+#if defined(CLOCK_MONOTONIC)
+    struct timespec ts{};
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) return (s64)ts.tv_sec * 1'000'000 + ts.tv_nsec / 1'000;
+#endif
+    return (s64)std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+  }
+
+  // Opt-in PS1 end-to-end input latency telemetry (debug.phobos.ps1.input_latency_log=1):
+  // timestamps input state arrival at JNI setInput, the next DualShock pad poll, and the frame
+  // present completion; logs input->poll_us and input->present_us per input edge. Off by
+  // default: each hook checks one relaxed atomic and only then takes the mutex/allocates nothing.
+  struct Ps1InputLatencyEdge {
+    u64 seq = 0;
+    s64 arrivalUs = 0;
+    s64 pollUs = 0;
+    u32 buttons = 0;
+    f32 lx = 0, ly = 0, rx = 0, ry = 0;
+  };
+  static constexpr u32 Ps1InputLatencyCapacity = 64;
+  struct Ps1InputLatencyQueue {
+    Ps1InputLatencyEdge edges[Ps1InputLatencyCapacity]{};
+    u32 head = 0;
+    u32 count = 0;
+    u32 dropped = 0;
+  };
+  static std::mutex ps1InputLatencyMutex;
+  static Ps1InputLatencyQueue ps1InputLatencyPendingPoll;
+  static Ps1InputLatencyQueue ps1InputLatencyPendingPresent;
+  static u64 ps1InputLatencyNextSeq = 1;
+
+  static auto pushPs1InputLatencyEdge(Ps1InputLatencyQueue& queue, const Ps1InputLatencyEdge& edge) -> void {
+    if (queue.count == Ps1InputLatencyCapacity) {
+      queue.head = (queue.head + 1) % Ps1InputLatencyCapacity;
+      queue.count--;
+      queue.dropped++;
+    }
+    queue.edges[(queue.head + queue.count) % Ps1InputLatencyCapacity] = edge;
+    queue.count++;
+  }
+
+  static auto resetPs1InputLatencyState() -> void {
+    std::lock_guard<std::mutex> lock(ps1InputLatencyMutex);
+    ps1InputLatencyPendingPoll = {};
+    ps1InputLatencyPendingPresent = {};
+    ps1InputLatencyNextSeq = 1;
+  }
+
+  static auto onPs1InputArrived(f32 lx, f32 ly, f32 rx, f32 ry, s32 buttons) -> void {
+    if (!ps1InputLatencyLog.load(std::memory_order_acquire)) return;
+    const s64 nowUs = monotonicUs();
+    std::lock_guard<std::mutex> lock(ps1InputLatencyMutex);
+    Ps1InputLatencyEdge edge;
+    edge.seq = ps1InputLatencyNextSeq++;
+    edge.arrivalUs = nowUs;
+    edge.buttons = (u32)buttons;
+    edge.lx = lx; edge.ly = ly; edge.rx = rx; edge.ry = ry;
+    pushPs1InputLatencyEdge(ps1InputLatencyPendingPoll, edge);
+  }
+
+  // DualShock::readPad hook (emulation thread), set only when debug.phobos.ps1.input_latency_log=1.
+  static void onPs1PadPoll() {
+    if (!ps1InputLatencyLog.load(std::memory_order_acquire)) return;
+    const s64 nowUs = monotonicUs();
+    std::lock_guard<std::mutex> lock(ps1InputLatencyMutex);
+    auto& pending = ps1InputLatencyPendingPoll;
+    for (u32 i = 0; i < pending.count; i++) {
+      auto edge = pending.edges[(pending.head + i) % Ps1InputLatencyCapacity];
+      edge.pollUs = nowUs;
+      pushPs1InputLatencyEdge(ps1InputLatencyPendingPresent, edge);
+    }
+    pending.head = pending.count = 0;
+  }
+
+  // video() present completion hook (after unlockFrame -> ANativeWindow_unlockAndPost).
+  static auto onPs1FramePresented() -> void {
+    if (!ps1InputLatencyLog.load(std::memory_order_acquire)) return;
+    const s64 nowUs = monotonicUs();
+    std::lock_guard<std::mutex> lock(ps1InputLatencyMutex);
+    auto& pending = ps1InputLatencyPendingPresent;
+    for (u32 i = 0; i < pending.count; i++) {
+      const auto edge = pending.edges[(pending.head + i) % Ps1InputLatencyCapacity];
+      const s64 pollUs = std::max<s64>(0, edge.pollUs - edge.arrivalUs);
+      const s64 presentUs = std::max<s64>(0, nowUs - edge.arrivalUs);
+      LOGI("PS1 InputLatency: seq=%llu buttons=0x%x axes=%.2f,%.2f,%.2f,%.2f input->poll_us=%lld input->present_us=%lld",
+           (unsigned long long)edge.seq, (unsigned)edge.buttons, (f64)edge.lx, (f64)edge.ly, (f64)edge.rx, (f64)edge.ry,
+           (long long)pollUs, (long long)presentUs);
+    }
+    if (pending.dropped) LOGI("PS1 InputLatency: dropped %u pending edges", pending.dropped);
+    pending.head = pending.count = pending.dropped = 0;
   }
 
   // The CPUs with the highest capacity (the prime core or big cluster), from cpu_capacity
@@ -1317,8 +1589,11 @@ namespace ares {
   static string ps1MemoryCardKey;
   static string ps1MemoryCardDir;
   static std::chrono::steady_clock::time_point ps1MemoryCardsChecked{};
-  // The emulation thread's check and the pause/unload flush both write the cards.
+  // The emulation thread's check and the pause/unload flush both reach the cards.
   static std::mutex ps1MemoryCardMutex;
+  // Bumped on every load so a background write finishing after a game switch never marks the new session's
+  // card saved.
+  static u64 ps1MemoryCardSession = 0;
 
   static auto ps1MemoryCardDevice(u32 port) -> ::ares::PlayStation::MemoryCard* {
     auto& slot = port == 0 ? ::ares::PlayStation::memoryCardPort1 : ::ares::PlayStation::memoryCardPort2;
@@ -1326,6 +1601,118 @@ namespace ares {
   }
 
   static auto ps1MemoryCardFile(u32 port) -> const char* { return port == 0 ? "save.card" : "save2.card"; }
+  static auto writePs1MemoryCard(u32 port, const std::vector<u8>& data, const string& dir) -> bool;
+
+  // Background writer for PS1 memory cards: checkPs1MemoryCards() only compares and copies on the
+  // emulation thread; disk writes (fsync + rename on scoped storage) run here so a save never stalls a
+  // frame. One pending job per port (latest wins, so an older copy can never overwrite a newer one).
+  // Pause/unload drop queued jobs, wait for an in-flight write, and write the live card synchronously
+  // so durability is unchanged. unloadSystem() stops and joins the thread.
+  struct Ps1CardWriter {
+    struct Job {
+      u64 session = 0;
+      u32 port = 0;
+      string dir;
+      std::vector<u8> data;
+    };
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::thread thread;
+    bool stop = false;
+    bool active = false;
+    Job activeJob;
+    bool hasPending[2] = {false, false};
+    Job pending[2];
+
+    ~Ps1CardWriter() { stopAndJoin(); }
+
+    static auto sameJob(const Job& a, const Job& b) -> bool {
+      return a.session == b.session && a.port == b.port && a.dir == b.dir && a.data == b.data;
+    }
+
+    auto ensureStartedLocked() -> void {
+      if (thread.joinable()) return;
+      stop = false;
+      thread = std::thread([this] { main(); });
+    }
+
+    auto ensureStarted() -> void {
+      std::lock_guard<std::mutex> lock(mutex);
+      ensureStartedLocked();
+    }
+
+    auto request(Job job) -> void {
+      std::lock_guard<std::mutex> lock(mutex);
+      ensureStartedLocked();
+      if (!hasPending[job.port] && active && sameJob(activeJob, job)) return;
+      if (hasPending[job.port] && sameJob(pending[job.port], job)) return;
+      pending[job.port] = std::move(job);
+      hasPending[job.port] = true;
+      cv.notify_one();
+    }
+
+    // Drop queued snapshots ahead of a synchronous flush (the flush reads the live card).
+    auto dropPending() -> void {
+      std::lock_guard<std::mutex> lock(mutex);
+      hasPending[0] = hasPending[1] = false;
+    }
+
+    auto waitIdle() -> void {
+      std::unique_lock<std::mutex> lock(mutex);
+      cv.wait(lock, [this] { return !active && !hasPending[0] && !hasPending[1]; });
+    }
+
+    auto stopAndJoin() -> void {
+      {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!thread.joinable()) {
+          stop = false;
+          active = false;
+          hasPending[0] = hasPending[1] = false;
+          return;
+        }
+        stop = true;
+        cv.notify_all();
+      }
+      thread.join();
+      std::lock_guard<std::mutex> lock(mutex);
+      stop = false;
+      active = false;
+      hasPending[0] = hasPending[1] = false;
+    }
+
+    auto main() -> void {
+      for (;;) {
+        Job job;
+        {
+          std::unique_lock<std::mutex> lock(mutex);
+          cv.wait(lock, [this] { return stop || hasPending[0] || hasPending[1]; });
+          if (stop && !hasPending[0] && !hasPending[1]) return;
+          u32 port = hasPending[0] ? 0 : 1;
+          hasPending[port] = false;
+          job = std::move(pending[port]);
+          active = true;
+          activeJob = job;
+        }
+        bool ok = writePs1MemoryCard(job.port, job.data, job.dir);
+        if (ok) {
+          std::lock_guard<std::mutex> lock(ps1MemoryCardMutex);
+          if (ps1MemoryCardSession == job.session) ps1MemoryCards[job.port].saved = job.data;
+        }
+        {
+          std::lock_guard<std::mutex> lock(mutex);
+          active = false;
+          activeJob = {};
+          cv.notify_all();
+        }
+      }
+    }
+  };
+
+  static auto ps1CardWriter() -> Ps1CardWriter& {
+    static Ps1CardWriter writer;
+    return writer;
+  }
 
   // Before the ports connect: each pak holds its saved card, marked loaded so MemoryCard reads it.
   static auto loadPs1MemoryCards() -> void {
@@ -1352,24 +1739,30 @@ namespace ares {
 
   // After the ports connect: what each card holds now is what its file holds.
   static auto trackPs1MemoryCards() -> void {
-    std::lock_guard<std::mutex> lock(ps1MemoryCardMutex);
-    for (u32 port : range(2)) {
-      auto& card = ps1MemoryCards[port];
-      card.seen.clear();
-      card.saved.clear();
-      if (auto device = ps1MemoryCardDevice(port)) {
-        card.seen.assign(device->memory.data, device->memory.data + device->memory.size);
-        card.saved = card.seen;
+    {
+      std::lock_guard<std::mutex> lock(ps1MemoryCardMutex);
+      ++ps1MemoryCardSession;
+      for (u32 port : range(2)) {
+        auto& card = ps1MemoryCards[port];
+        card.seen.clear();
+        card.saved.clear();
+        if (auto device = ps1MemoryCardDevice(port)) {
+          card.seen.assign(device->memory.data, device->memory.data + device->memory.size);
+          card.saved = card.seen;
+        }
       }
+      ps1MemoryCardsChecked = std::chrono::steady_clock::now();
     }
-    ps1MemoryCardsChecked = std::chrono::steady_clock::now();
+    ps1CardWriter().ensureStarted();
   }
 
   // Written to a temporary file and renamed over the card, so a crash mid-write keeps the old card.
-  static auto writePs1MemoryCard(u32 port, const std::vector<u8>& data) -> bool {
-    if (!ps1MemoryCardDir) return false;
-    directory::create(ps1MemoryCardDir);
-    string path = {ps1MemoryCardDir, ps1MemoryCardFile(port)};
+  // Runs on the background writer (or synchronously on pause/unload); [dir] is copied by the caller so a
+  // game switch can't change the destination mid-write.
+  static auto writePs1MemoryCard(u32 port, const std::vector<u8>& data, const string& dir) -> bool {
+    if (!dir) return false;
+    directory::create(dir);
+    string path = {dir, ps1MemoryCardFile(port)};
     string temp = {path, ".tmp"};
     FILE* file = fopen((const char*)temp, "wb");
     if (!file) return false;
@@ -1411,7 +1804,13 @@ namespace ares {
         memcpy(card.seen.data(), device->memory.data, card.seen.size());
         card.changed = now;
       } else if (card.seen != card.saved && now - card.changed >= std::chrono::seconds(1)) {
-        if (writePs1MemoryCard(port, card.seen)) card.saved = card.seen;
+        if (!ps1MemoryCardDir) continue;
+        Ps1CardWriter::Job job;
+        job.session = ps1MemoryCardSession;
+        job.port = port;
+        job.dir = ps1MemoryCardDir;
+        job.data = card.seen;  // 128 KiB copy; disk I/O happens on the writer thread
+        ps1CardWriter().request(std::move(job));
       }
     }
   }
@@ -1428,6 +1827,10 @@ namespace ares {
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
+    // Drop queued snapshots (this flush reads the live card) and let an in-flight older write finish
+    // first, so it can't overwrite the newer synchronous write that follows.
+    ps1CardWriter().dropPending();
+    ps1CardWriter().waitIdle();
     std::lock_guard<std::mutex> lock(ps1MemoryCardMutex);
     for (u32 port : range(2)) {
       auto& card = ps1MemoryCards[port];
@@ -1435,7 +1838,7 @@ namespace ares {
       if (!device || card.saved.size() != device->memory.size) continue;
       std::vector<u8> data(device->memory.data, device->memory.data + device->memory.size);
       if (data == card.saved) continue;
-      if (writePs1MemoryCard(port, data)) card.saved = card.seen = data;
+      if (writePs1MemoryCard(port, data, ps1MemoryCardDir)) card.saved = card.seen = data;
     }
   }
 
@@ -1573,6 +1976,39 @@ namespace ares {
     if (logBuffer.size() > 5000) logBuffer.pop_front();
   }
 
+  // ── PS1 Run-Ahead state snapshots ────────────────────────────────────────
+  // Two persistent serializers (emulation thread, under runMutex): [writer] keeps its grown
+  // buffer across frames (setWriting reuses it), and [reader] reads that buffer zero-copy with
+  // setReadingFrom, so a per-frame snapshot costs no heap allocation after the first frame.
+  static serializer ps1RunAheadWriter;
+  static serializer ps1RunAheadReader;
+
+  static auto ps1RunAheadSerializeState() -> u64 {
+    auto start = std::chrono::steady_clock::now();
+    ps1RunAheadWriter.setWriting();
+    ::ares::PlayStation::system.serializeInto(ps1RunAheadWriter, false);
+    return (u64)std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - start).count();
+  }
+
+  static auto ps1RunAheadRestoreState(bool& restoredOk) -> u64 {
+    auto start = std::chrono::steady_clock::now();
+    ps1RunAheadReader.setReadingFrom(ps1RunAheadWriter.data(), ps1RunAheadWriter.size());
+    struct PreserveFlag {
+      ~PreserveFlag() { ::ares::PlayStation::system.preserveRecompilerCacheOnUnserialize = false; }
+    };
+    ::ares::PlayStation::system.preserveRecompilerCacheOnUnserialize = true;
+    bool ok = false;
+    {
+      PreserveFlag flag;
+      restoredOk = root ? root->unserialize(ps1RunAheadReader) : false;
+      ok = restoredOk;
+    }
+    if (!ok) LOGE("PS1 Run-Ahead: state restore failed");
+    return (u64)std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - start).count();
+  }
+
   static std::atomic<u32> emuThreadGeneration{0};
 
   // ── Abandoned ("zombie") emulation threads ─────────────────────────────
@@ -1655,6 +2091,28 @@ namespace ares {
     // last loader read.
     u32 loadBoostFrames = 0;
     s32 loadBoostSpeed = 1;
+    // PlayStation pre-run frame delay: in steady non-fast-forward play, sleep before localRoot->run()
+    // so the frame is produced just before its deadline and inputs arriving during the sleep land in
+    // that frame instead of waiting a whole period. Estimated from recent run cost, rising immediately
+    // on a spike and decaying slowly, plus a margin for Android wake-up jitter. The margin is adaptive:
+    // sleep overshoot and frame-cost spikes widen it smoothly from 1.5 ms up to 4.5 ms (a quiet JIT
+    // stays at the floor; a busier interpreter widens), and it decays back. Disabled for every other
+    // core, during fast-forward/slow-motion/load boost, while paused/reset, and while warming up.
+    static constexpr f64 ps1FrameDelayMinMarginUs = 1500.0;
+    static constexpr f64 ps1FrameDelayMaxMarginUs = 4500.0;
+    f64 ps1RunCostUs = 0.0;
+    f64 ps1JitterUs = 0.0;
+    f64 ps1WakeLateUs = 0.0;
+    f64 ps1MarginUs = ps1FrameDelayMinMarginUs;
+    u32 ps1DelayWarmFrames = 0;
+    bool ps1DelayWasActive = false;
+    // Per-second PS1 loop stats (debug.phobos.ps1.stats=1).
+    u32 statPs1Frames = 0;
+    u64 statPs1FrameDelayUs = 0;
+    u64 statPs1RunUs = 0;
+    u64 statPs1SerializeUs = 0;
+    u64 statPs1UnserializeUs = 0;
+    u32 statPs1RunAheadFrames = 0;
     // Only the Android HUD reads it, to sample this thread's CPU time from /proc.
     #if defined(__ANDROID__)
     emuThreadTid.store((s32)gettid(), std::memory_order_relaxed);
@@ -1671,8 +2129,15 @@ namespace ares {
       // replaces the global 'root'. Prevents use-after-free in the
       // abandon path.
       auto localRoot = root;
+      bool resetRequestedThisFrame = false;
 
       if (resetRequestedAtomic.exchange(false)) {
+        resetRequestedThisFrame = true;
+        ps1RunCostUs = 0.0;
+        ps1JitterUs = 0.0;
+        ps1MarginUs = ps1FrameDelayMinMarginUs;
+        ps1DelayWarmFrames = 0;
+        ps1DelayWasActive = false;
         std::lock_guard<std::recursive_mutex> lock(*runMutex);
         if (localRoot) {
             drainN64RdpIfAsync();
@@ -1692,6 +2157,15 @@ namespace ares {
               LOGI("N64 recompiler on reset: %s", recompiler ? "JIT" : "interpreter");
             }
             #endif
+            if (localRoot->name() == "PlayStation") {
+              bool ps1Recompiler = ps1RecompilerSetting.load(std::memory_order_relaxed);
+              #if defined(__ANDROID__)
+              // Keep an adb override (debug.phobos.ps1.recompiler) authoritative, as at load.
+              ps1Recompiler = propertyOverride("debug.phobos.ps1.recompiler", ps1Recompiler);
+              #endif
+              ::ares::PlayStation::option("Recompiler", ps1Recompiler ? "true" : "false");
+              LOGI("PlayStation: CPU recompiler on reset: %s", ps1Recompiler ? "JIT" : "interpreter");
+            }
             if (localRoot->name() == "PlayStation Portable") applyPendingPspGraphicsSettings();
             // power(true) = soft reset. Node::System::power() defaults to
             // reset=false, which would take the N64 cold-boot path and
@@ -1703,6 +2177,44 @@ namespace ares {
       }
 
       if (!isPausedAtomic) {
+        f64 slowSpeed = slowMotionSpeed();
+        bool ps1Session = localRoot && localRoot->name() == "PlayStation";
+        bool ps1DelayThisFrame = false;
+        ps1WakeLateUs = 0.0;
+        if (ps1Session && !resetRequestedThisFrame && !fastForwardAtomic && slowSpeed == 1.0 &&
+            loadBoostFrames == 0 && ps1DelayWarmFrames >= 3) {
+          double frameRate = refreshRateAtomic.load(std::memory_order_relaxed);
+          if (frameRate > 0.0) {
+            ps1DelayThisFrame = true;
+            double frameTarget = 1000000.0 / frameRate;
+            ps1MarginUs = std::clamp(ps1FrameDelayMinMarginUs + ps1JitterUs,
+                                     ps1FrameDelayMinMarginUs, ps1FrameDelayMaxMarginUs);
+            s64 leadUs = (s64)(ps1RunCostUs + ps1MarginUs);
+            if (leadUs < 0) leadUs = 0;
+            if (leadUs > (s64)frameTarget) leadUs = (s64)frameTarget;
+            auto target = frameDeadline + std::chrono::microseconds((s64)frameTarget - leadUs);
+            auto before = std::chrono::steady_clock::now();
+            if (before < target) {
+              const s32 hybridWaitUs = ps1HybridWaitUs.load(std::memory_order_relaxed);
+              if (hybridWaitUs > 0) waitUntilPs1Hybrid(target, hybridWaitUs);
+              else waitUntil(target, false);
+              auto after = std::chrono::steady_clock::now();
+              s64 lateUs = std::chrono::duration_cast<std::chrono::microseconds>(after - target).count();
+              if (lateUs < 0) lateUs = 0;
+              ps1WakeLateUs = (f64)lateUs;
+              if (ps1StatsEnabled.load(std::memory_order_relaxed)) {
+                statPs1FrameDelayUs += (u64)std::chrono::duration_cast<std::chrono::microseconds>(
+                    after - before).count();
+              }
+            }
+            if (isPausedAtomic) continue;
+          }
+        }
+        // The first delayed frame after warm-up intentionally shifts the frame phase (undelayed
+        // cadence -> delayed cadence); do not count that one-time long interval as a frame-time
+        // spike (it showed up as a synthetic Over20ms on the first delayed frame).
+        if (ps1DelayThisFrame && !ps1DelayWasActive) haveLastFrameStart = false;
+        ps1DelayWasActive = ps1DelayThisFrame;
         auto start = std::chrono::steady_clock::now();
         if (haveLastFrameStart) {
           s64 intervalUs = std::chrono::duration_cast<std::chrono::microseconds>(start - lastFrameStart).count();
@@ -1731,8 +2243,7 @@ namespace ares {
           else if (pinnedToFastest) sched_setaffinity(0, sizeof(cpu_set_t), &cpuset);
           pinnedToFastest = pinFastest;
         }
-        bool isPs1 = localRoot && localRoot->name() == "PlayStation";
-        if (pinFastest && isPs1) {
+        if (pinFastest && ps1Session) {
           ps1Placement.place();
           ps1Placed = true;
         } else if (ps1Placed) {
@@ -1741,6 +2252,11 @@ namespace ares {
         }
         emuThreadCore.store((s32)sched_getcpu(), std::memory_order_relaxed);
         #endif
+        s32 ps1RunAheadFrames = ps1Session ? ps1RunAheadAtomic.load(std::memory_order_relaxed) : 0;
+        bool ps1UseRunAhead = ps1Session && ps1RunAheadFrames > 0 && !resetRequestedThisFrame &&
+                              !fastForwardAtomic.load(std::memory_order_relaxed) && slowSpeed == 1.0 &&
+                              !isPausedAtomic.load(std::memory_order_relaxed) && loadBoostFrames == 0;
+        bool ps1AudioFlushedInsideLock = false;
         {
             std::lock_guard<std::recursive_mutex> lock(*runMutex);
             if (localRoot) {
@@ -1757,11 +2273,70 @@ namespace ares {
                 if (isN64Session()) applyPendingN64Settings();
                 if (localRoot->name() == "PlayStation Portable") applyPendingPspGraphicsSettings();
                 const auto runStart = std::chrono::steady_clock::now();
-                localRoot->run();
-                statRunNs += (u64)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                if (ps1UseRunAhead) {
+                  // Real frame: video suppressed via runAhead(), audio still produced once (the
+                  // audio-side flag stays clear). Pushed before the speculative frames below so
+                  // run-ahead's extra frame time doesn't add to output latency.
+                  ::ares::setRunAheadAudio(false);
+                  ::ares::setRunAhead(true);
+                  localRoot->run();
+                  flushAudio();
+                  ps1AudioFlushedInsideLock = true;
+                  // Snapshot the post-real-frame base state, then simulate N look-ahead frames:
+                  // frames 1..N-1 suppress video, frame N presents with inputs N frames ahead;
+                  // every look-ahead frame suppresses audio so the streams' resampler state stays
+                  // exactly at the base snapshot. The RAII guard spans the whole look-ahead loop
+                  // and restore so endLookAhead() always runs even if a frame or restore fails.
+                  const u64 serializeUs = ps1RunAheadSerializeState();
+                  u64 unserializeUs = 0;
+                  {
+                    struct LookAheadGuard {
+                      bool restoredOk = false;
+                      ~LookAheadGuard() { ::ares::PlayStation::cpu.recompiler.endLookAhead(restoredOk); }
+                    };
+                    ::ares::PlayStation::cpu.recompiler.beginLookAhead();
+                    LookAheadGuard lookAheadGuard;
+                    for (s32 frame = 1; frame <= ps1RunAheadFrames; frame++) {
+                      ::ares::setRunAheadAudio(true);
+                      ::ares::setRunAhead(frame < ps1RunAheadFrames);
+                      localRoot->run();
+                    }
+                    ::ares::setRunAhead(false);
+                    ::ares::setRunAheadAudio(false);
+                    unserializeUs = ps1RunAheadRestoreState(lookAheadGuard.restoredOk);
+                  }
+                  if (ps1StatsEnabled.load(std::memory_order_relaxed)) {
+                    statPs1SerializeUs += serializeUs;
+                    statPs1UnserializeUs += unserializeUs;
+                    statPs1RunAheadFrames++;
+                  }
+                } else {
+                  localRoot->run();
+                }
+                const u64 runNs = (u64)std::chrono::duration_cast<std::chrono::nanoseconds>(
                     std::chrono::steady_clock::now() - runStart).count();
+                statRunNs += runNs;
                 statWindowFrames++;
-                if (localRoot->name() == "PlayStation") checkPs1MemoryCards();
+                if (localRoot->name() == "PlayStation") {
+                  // (After any run-ahead restore: the memory-card check sees the clean base state,
+                  // never look-ahead state.)
+                  if (ps1StatsEnabled.load(std::memory_order_relaxed)) {
+                    // A >250 ms spike in the emulation thread with zero frames/audio: says which side of
+                    // the frame loop blocked (the core's run() or the memory-card check).
+                    const auto checkStart = std::chrono::steady_clock::now();
+                    checkPs1MemoryCards();
+                    const u64 checkNs = (u64)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now() - checkStart).count();
+                    if (runNs > 250'000'000ull || checkNs > 250'000'000ull) {
+                      LOGI("PS1 Stall: run=%.1fms checkCards=%.1fms frames=%llu ff=%d",
+                           (f64)runNs / 1e6, (f64)checkNs / 1e6,
+                           (unsigned long long)frameCount.load(std::memory_order_relaxed),
+                           fastForwardAtomic.load(std::memory_order_relaxed) ? 1 : 0);
+                    }
+                  } else {
+                    checkPs1MemoryCards();
+                  }
+                }
                 if (ngcdLoadSpeed.load(std::memory_order_relaxed) > 1 && localRoot->name() == "Neo Geo CD") {
                     auto& cdd = ::ares::NeoGeo::cdd;
                     if ((cdd.statusCdc & 0x01) && (cdd.control & 0x0100)) loadBoostFrames = 30;
@@ -1793,8 +2368,47 @@ namespace ares {
             }
             else std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
-        flushAudio();
+        if (!ps1AudioFlushedInsideLock) flushAudio();
         auto end = std::chrono::steady_clock::now();
+
+        if (ps1Session && !resetRequestedThisFrame) {
+          f64 costUs = (f64)std::chrono::duration_cast<std::chrono::microseconds>(end - start).count();
+          if (ps1StatsEnabled.load(std::memory_order_relaxed)) {
+            statPs1Frames++;
+            statPs1RunUs += (u64)std::max<f64>(0.0, costUs);
+          }
+          if (!fastForwardAtomic && slowSpeed == 1.0) {
+            double frameRate = refreshRateAtomic.load(std::memory_order_relaxed);
+            f64 frameTarget = frameRate > 0.0 ? 1000000.0 / frameRate : 16667.0;
+            if (costUs > frameTarget) {
+              // Overran a whole frame: back off to zero delay and re-warm the estimate.
+              ps1RunCostUs = 0.0;
+              ps1JitterUs = 0.0;
+              ps1MarginUs = ps1FrameDelayMinMarginUs;
+              ps1DelayWarmFrames = 0;
+            } else {
+              // Rise immediately on a spike (next frame's delay backs off at once), decay slowly otherwise.
+              f64 predictedCostUs = ps1RunCostUs;
+              if (ps1DelayWarmFrames == 0 || costUs > ps1RunCostUs) ps1RunCostUs = costUs;
+              else ps1RunCostUs += (costUs - ps1RunCostUs) * 0.05;
+              if (ps1DelayWarmFrames < 1000) ps1DelayWarmFrames++;
+              if (ps1DelayThisFrame) {
+                // Widen the margin smoothly for sleep wake-up overshoot and run-cost spikes; a quiet
+                // JIT frame decays it back toward the 1.5 ms floor.
+                f64 sampleUs = ps1WakeLateUs;
+                f64 excessUs = costUs - predictedCostUs;
+                if (excessUs > sampleUs) sampleUs = excessUs;
+                if (sampleUs < 0.0) sampleUs = 0.0;
+                ps1JitterUs += (sampleUs - ps1JitterUs) * 0.15;
+                if (ps1JitterUs < 0.0) ps1JitterUs = 0.0;
+                f64 maxJitter = ps1FrameDelayMaxMarginUs - ps1FrameDelayMinMarginUs;
+                if (ps1JitterUs > maxJitter) ps1JitterUs = maxJitter;
+              }
+            }
+          } else {
+            ps1DelayWarmFrames = 0;
+          }
+        }
 
         // Per-core pacing: the cap target is derived from the core's native
         // refresh rate (60/75/50 Hz) instead of a hardcoded 60 FPS, so
@@ -1804,7 +2418,6 @@ namespace ares {
           && localRoot->name() == "Nintendo 64";
 
         // A load boost paces like fast forward, capped at the chosen speed; slow motion, held, wins over it.
-        f64 slowSpeed = slowMotionSpeed();
         bool loadBoost = loadBoostFrames && !fastForwardAtomic && slowSpeed == 1.0;
         if (fastForwardAtomic || loadBoost) {
             f64 speed = loadBoost ? (f64)loadBoostSpeed : (f64)ffSpeedLimitAtomic;
@@ -1993,6 +2606,29 @@ namespace ares {
                 (unsigned long long)dRs,
                 (unsigned long long)dVb,
                 (unsigned long long)dIc);
+              {
+                const f64 frames = (f64)std::max<u32>(1, statPs1Frames);
+                if (statPs1RunAheadFrames > 0) {
+                  LOGI("PS1 Loop Stats: avgFrameDelayUs=%.0f avgRunUs=%.0f marginUs=%.0f runAheadFrames=%u avgSerializeUs=%.0f avgUnserializeUs=%.0f",
+                    (f64)statPs1FrameDelayUs / frames,
+                    (f64)statPs1RunUs / frames,
+                    ps1MarginUs,
+                    statPs1RunAheadFrames,
+                    (f64)statPs1SerializeUs / (f64)statPs1RunAheadFrames,
+                    (f64)statPs1UnserializeUs / (f64)statPs1RunAheadFrames);
+                } else {
+                  LOGI("PS1 Loop Stats: avgFrameDelayUs=%.0f avgRunUs=%.0f marginUs=%.0f",
+                    (f64)statPs1FrameDelayUs / frames,
+                    (f64)statPs1RunUs / frames,
+                    ps1MarginUs);
+                }
+                statPs1Frames = 0;
+                statPs1FrameDelayUs = 0;
+                statPs1RunUs = 0;
+                statPs1SerializeUs = 0;
+                statPs1UnserializeUs = 0;
+                statPs1RunAheadFrames = 0;
+              }
             }
             frameCount = 0;
             slowFrames = 0;
@@ -2146,6 +2782,11 @@ namespace ares {
             #endif
         }
       } else {
+        ps1RunCostUs = 0.0;
+        ps1JitterUs = 0.0;
+        ps1MarginUs = ps1FrameDelayMinMarginUs;
+        ps1DelayWarmFrames = 0;
+        ps1DelayWasActive = false;
         // A paused gap is not a frame interval.
         haveLastFrameStart = false;
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -2542,6 +3183,9 @@ namespace ares {
           }
       }
       phobos::host::unlockFrame();
+      if (ps1InputLatencyLog.load(std::memory_order_acquire)) {
+          onPs1FramePresented();
+      }
     }
 
     // Copies the N64 Vulkan scanout (RGBA bytes) into the window, forcing alpha.
@@ -2651,9 +3295,11 @@ namespace ares {
         static s64 nextOpenAttemptMs = 0;
         if (steadyMs() >= nextOpenAttemptMs) {
           std::unique_lock<std::mutex> lock(audioMutex);
+          phobos::host::setAudioPull(&audioPullForHost);
           bool open = phobos::host::openAudio();
           audioStreamOpen.store(open, std::memory_order_release);
           if (!open) nextOpenAttemptMs = steadyMs() + 5000;
+          else if (phobos::host::audioCallbackDriven()) audioNeedsStart.store(false, std::memory_order_release);
         }
         if (!audioStreamOpen.load(std::memory_order_acquire)) {
           f64 discarded[2];
@@ -2661,19 +3307,17 @@ namespace ares {
           return;
         }
       }
-      // Restart the audio thread if it was stopped (unloadSystem stops it).
-      // This MUST be outside the open block: the host's audio device stays
-      // open across loads, so the open block (which used to spawn the
-      // thread) is skipped — without this, the audio thread
-      // never restarts → NO SOUND in any core after the first load (regression
-      // 2026-08-14).
-      if (!audioThreadRunning.load()) {
+      // Desktop only: restart the audio thread if it was stopped (unloadSystem stops it).
+      // This MUST be outside the open block: the host's audio device stays open across loads,
+      // so the open block is skipped — without this, the audio thread never restarts → NO SOUND
+      // in any core after the first load (regression 2026-08-14).
+      if (!phobos::host::audioCallbackDriven() && !audioThreadRunning.load()) {
         audioThreadStop.store(false);
         audioThread = std::thread(audioThreadMain);
         audioThreadRunning.store(true);
       }
 
-      // Push MIXED samples into the audio ring buffer (O(1), fixed ~125ms
+      // Push MIXED samples into the audio ring buffer (O(1), fixed 64ms
       // cap). Never blocks; oldest samples are overwritten when the
       // emulator out-produces the DAC so a fast-forward burst can't leave
       // a backlog. Cores expose one stream per sound source; the emulation
@@ -3197,7 +3841,17 @@ namespace ares {
     pausedFramesToDraw = 0;
     fastForwardAtomic = false;
     benchFfOverride = false;  // the bench fast-forward override ends with the game
+    ::ares::setRunAhead(false);
+    ::ares::setRunAheadAudio(false);
     ps1StatsEnabled.store(false, std::memory_order_relaxed);
+    ps1HybridWaitUs.store(0, std::memory_order_relaxed);
+    // Clear the telemetry gate (release) before any root teardown; UI-thread probes never touch root.
+    ps1InputLatencyLog.store(false, std::memory_order_release);
+    ::ares::PlayStation::dualShockPollHook.store(nullptr, std::memory_order_release);
+    resetPs1InputLatencyState();
+    ps1AnalogSensitivityOverridden.store(false, std::memory_order_release);
+    ps1AnalogDeadzoneOverridden.store(false, std::memory_order_release);
+    ps1AnalogInDigitalOverridden.store(false, std::memory_order_release);
     resetPs1StatsPrev();
     slowMotionAtomic = 1.0f;
     // Keys held on the on-screen keyboard must not carry into the next game.
@@ -3230,14 +3884,20 @@ namespace ares {
     // Closing + immediately reopening (e.g. quit a hung ZX 128K → reload)
     // corrupts AAudio's internal DefaultDispatch thread → SIGSEGV 0x80. The
     // stream is reused on the next load; audio() sees it non-null and skips
-    // the open path. Only the audio THREAD is stopped (so no drain while the
-    // menu shows). The stream is closed in the abandon path / process teardown.
+    // the open path. On Android its data callback must be stopped (and waited
+    // out) before the ring is cleared; the next load restarts it lazily. The
+    // stream is closed in the abandon path / process teardown.
     {
       std::lock_guard<std::mutex> lock(audioMutex);
+      if (phobos::host::audioCallbackDriven()) {
+        phobos::host::pauseAudio(true);
+        if (audioStreamOpen.load(std::memory_order_acquire)) {
+          audioNeedsStart.store(true, std::memory_order_release);
+        }
+      }
       // Clear the ring so stale samples don't pop on the next load.
-      audioRingHead = 0;
-      audioRingSize = 0;
-      audioRingFill.store(0, std::memory_order_relaxed);
+      clearAudioRingLocked();
+      audioSmoothedFill.store(0.0, std::memory_order_relaxed);
     }
 
     // Tell the emulation thread to stop and wait for it to release runMutex.
@@ -3316,6 +3976,7 @@ namespace ares {
         if (phobos::host::audioOpen()) {
           phobos::host::closeAudio();
           audioStreamOpen.store(false, std::memory_order_release);
+          audioNeedsStart.store(false, std::memory_order_release);
         }
       }
       // Park the stuck thread as a zombie so the next N64 load joins it
@@ -3323,6 +3984,7 @@ namespace ares {
       // joinAbandonedThreads). Without this, the next load's System::unload()
       // frees rdram/cartridge.rom/dd.disk under the running zombie → SIGSEGV
       // in CPU::LW (the "crash while unloading" bug).
+      ps1CardWriter().stopAndJoin();
       parkZombieThread();
       systemUnloading.store(false);
       LOGI("System abandoned (thread stuck)");
@@ -3388,6 +4050,8 @@ namespace ares {
         rumbleState.store(false);
         lastRumbleOnTime = {};
     }
+    // Join the PS1 card writer after flushSavesToDisk() wrote the live cards synchronously.
+    ps1CardWriter().stopAndJoin();
     cachedPlayer1 = {};
     invalidateInputCaches();
     currentMedium.reset();
@@ -3646,6 +4310,16 @@ else if (port->type() == "Keyboard") {
     // per-load Android overrides below, and the sole decider off Android.
     const bool pixelAccuracySetting = videoPixelAccuracy.load(std::memory_order_relaxed);
     bool ps1Recompiler = ps1RecompilerSetting.load(std::memory_order_relaxed);
+    s32 ps1RunAhead = ps1RunAheadSetting.load(std::memory_order_relaxed);
+    bool ps1SyncVideo = true;
+    s32 ps1AnalogSensitivity = ps1AnalogSensitivitySetting.load(std::memory_order_relaxed);
+    s32 ps1AnalogDeadzone = ps1AnalogDeadzoneSetting.load(std::memory_order_relaxed);
+    bool ps1AnalogInDigital = ps1AnalogInDigitalSetting.load(std::memory_order_relaxed);
+    bool ps1AnalogSensitivityByProperty = false;
+    bool ps1AnalogDeadzoneByProperty = false;
+    bool ps1AnalogInDigitalByProperty = false;
+    s32 ps1HybridWait = 0;
+    bool ps1InputLatency = false;
 
 #if defined(__ANDROID__)
     // ── Accuracy overrides, read at every game load (adb setprop) ───────────────────────────────────
@@ -3668,6 +4342,20 @@ else if (port->type() == "Keyboard") {
     }
     ps1Recompiler = propertyOverride("debug.phobos.ps1.recompiler", ps1Recompiler);
     const bool ps1Stats = propertyOn("debug.phobos.ps1.stats");
+    // PS1 run-ahead: 0 off, 1 or 2 look-ahead frames (0 overrides the setting for A/B runs).
+    ps1RunAhead = propertyNumber("debug.phobos.ps1.runahead", 0, 2, ps1RunAhead);
+    // Penalty-free synchronous PS1 presentation (on by default; =0 for the RP6 A/B).
+    ps1SyncVideo = propertyDefaultOn("debug.phobos.ps1.sync_video");
+    // PS1 DualShock controller feel: unset/empty leaves the persisted SettingsStore value in charge.
+    ps1AnalogSensitivity = propertyNumberWithPresence("debug.phobos.ps1.analog_sensitivity", 100, 150,
+                                                      ps1AnalogSensitivity, ps1AnalogSensitivityByProperty);
+    ps1AnalogDeadzone = propertyNumberWithPresence("debug.phobos.ps1.analog_deadzone", 0, 30,
+                                                   ps1AnalogDeadzone, ps1AnalogDeadzoneByProperty);
+    ps1AnalogInDigital = propertyBoolWithPresence("debug.phobos.ps1.analog_in_digital",
+                                                  ps1AnalogInDigital, ps1AnalogInDigitalByProperty);
+    // PS1 opt-in pacing/latency probes, default off.
+    ps1HybridWait = propertyNumber("debug.phobos.ps1.hybrid_wait_us", 0, 2000, 0);
+    ps1InputLatency = propertyOn("debug.phobos.ps1.input_latency_log");
 #else
     // No adb properties off Android: the setting alone decides, on both platforms.
     const bool sfcPpuAccurate = pixelAccuracySetting;
@@ -3685,7 +4373,7 @@ else if (port->type() == "Keyboard") {
       }
     } benchFfOnFailure;
     // One line per load reports the exact configuration, so every benchmark log self-attests it.
-    LOGI("Phobos config: profile=%s benchFF=%s ps1Recompiler=%s ps1Stats=%s pixelAccuracySetting=%s sfcPpuAccurate=%s gbaPixelAccurate=%s wsPixelAccurate=%s",
+    LOGI("Phobos config: profile=%s benchFF=%s ps1Recompiler=%s ps1RunAhead=%d ps1SyncVideo=%s ps1Stats=%s pixelAccuracySetting=%s sfcPpuAccurate=%s gbaPixelAccurate=%s wsPixelAccurate=%s",
 #if defined(PROFILE_ACCURACY)
          "PROFILE_ACCURACY"
 #elif defined(PROFILE_PERFORMANCE)
@@ -3695,6 +4383,8 @@ else if (port->type() == "Keyboard") {
 #endif
          , benchFfOverride.load(std::memory_order_relaxed) ? "on" : "off",
          ps1Recompiler ? "on" : "off",
+         ps1RunAhead,
+         ps1SyncVideo ? "on" : "off",
          ps1Stats ? "on" : "off",
          pixelAccuracySetting ? "on" : "off",
          sfcPpuAccurate ? "on" : "off", gbaPixelAccurate ? "on" : "off",
@@ -4465,6 +5155,30 @@ else if (port->type() == "Keyboard") {
       }
 
       bool playStation = root->name() == "PlayStation";
+      if (playStation) {
+        // PlayStation alone opts into synchronous presentation on its Screen; every other core keeps
+        // the default asynchronous screen thread. The A/B property is read once per load.
+        for (auto& screen : root->find<Node::Video::Screen>()) screen->setSyncPresent(ps1SyncVideo);
+        ps1RunAheadAtomic.store(ps1RunAhead, std::memory_order_relaxed);
+        ps1AnalogSensitivityOverridden.store(ps1AnalogSensitivityByProperty, std::memory_order_release);
+        ps1AnalogSensitivityOverrideValue.store(ps1AnalogSensitivity, std::memory_order_relaxed);
+        ps1AnalogDeadzoneOverridden.store(ps1AnalogDeadzoneByProperty, std::memory_order_release);
+        ps1AnalogDeadzoneOverrideValue.store(ps1AnalogDeadzone, std::memory_order_relaxed);
+        ps1AnalogInDigitalOverridden.store(ps1AnalogInDigitalByProperty, std::memory_order_release);
+        ps1AnalogInDigitalOverrideValue.store(ps1AnalogInDigital, std::memory_order_relaxed);
+        ::ares::PlayStation::configureDualShock(ps1AnalogSensitivity, ps1AnalogDeadzone, ps1AnalogInDigital);
+        ps1HybridWaitUs.store(ps1HybridWait, std::memory_order_relaxed);
+        resetPs1InputLatencyState();
+        ::ares::PlayStation::dualShockPollHook.store(ps1InputLatency ? &onPs1PadPoll : nullptr,
+                                                     std::memory_order_release);
+        // Only publish the probe gate (release) after root is loaded and the hook is in place; unload
+        // clears it (release) before root is dropped.
+        ps1InputLatencyLog.store(ps1InputLatency, std::memory_order_release);
+        LOGI("PlayStation: synchronous video %s, run-ahead %d frame(s)", ps1SyncVideo ? "on" : "off", ps1RunAhead);
+        LOGI("PlayStation: controller feel sensitivity=%d%% deadzone=%d%% analogInDigital=%s; hybrid wait %d us; input latency log %s",
+             ps1AnalogSensitivity, ps1AnalogDeadzone, ps1AnalogInDigital ? "on" : "off",
+             ps1HybridWait, ps1InputLatency ? "on" : "off");
+      }
       if (playStation) loadPs1MemoryCards();
       connectDevices(root);
       // Super Game Boy: the nested Game Boy Cartridge Slot only appears after
@@ -4679,10 +5393,17 @@ else if (port->type() == "Keyboard") {
     if (paused) flushSavesToDisk();
     // Stop the audio stream while paused so it doesn't keep draining with no
     // new samples (underrun pops in the pause menu); restart it on resume.
-    // The audio thread checks isPausedAtomic and drops queued samples while
-    // paused, so stale audio never plays on resume.
+    // The desktop audio thread checks isPausedAtomic and drops queued samples
+    // while paused; Android stops the data callback and clears the ring once
+    // it is no longer running, so stale audio never plays on resume.
     std::lock_guard<std::mutex> lock(audioMutex);
-    phobos::host::pauseAudio(paused);
+    if (paused && phobos::host::audioCallbackDriven()) {
+      phobos::host::pauseAudio(true);
+      clearAudioRingLocked();
+      audioSmoothedFill.store(0.0, std::memory_order_relaxed);
+    } else {
+      phobos::host::pauseAudio(paused);
+    }
     LOGI("Emulation %s", paused ? "paused" : "resumed");
   }
   auto setFastForward(bool enabled) -> void {
@@ -4757,7 +5478,7 @@ else if (port->type() == "Keyboard") {
     lock_guard<recursive_mutex> lock(*runMutex);
     ::ares::NeoGeo::system.dumpNgGfx(dir);
   }
-  auto setMuteAudio(bool muted) -> void { muteAudioAtomic = muted; }
+  auto setMuteAudio(bool muted) -> void { muteAudioAtomic.store(muted, std::memory_order_relaxed); }
   auto setShader(const char* path) -> bool { return true; }
   // The loaded game's battery saves, for the pause menu's save import and export: one
   // "name\tsize\tpath" entry per save the core keeps, where path is the file
@@ -4919,7 +5640,14 @@ else if (port->type() == "Keyboard") {
   }
   auto setPs1Recompiler(bool enabled) -> void {
     ps1RecompilerSetting.store(enabled, std::memory_order_relaxed);
-    LOGI("PlayStation: CPU recompiler setting %s (applies on next game load)", enabled ? "enabled" : "disabled");
+    LOGI("PlayStation: CPU recompiler setting %s (applies after Reset System or reloading the game)", enabled ? "enabled" : "disabled");
+  }
+  auto setPs1RunAhead(s32 frames) -> void {
+    if (frames < 0) frames = 0;
+    if (frames > 2) frames = 2;
+    ps1RunAheadSetting.store(frames, std::memory_order_relaxed);
+    ps1RunAheadAtomic.store(frames, std::memory_order_relaxed);
+    LOGI("PlayStation: Run-Ahead %d frame(s) (applies at the next frame)", frames);
   }
   auto setSkipBootRom(bool enabled) -> void { skipBootRom = enabled; LOGI("Skip Boot ROM set to %s (applies on next load)", enabled ? "enabled" : "disabled"); }
   // VI/deinterlace/supersample settings are read by scanoutAsync each frame; the setters
@@ -5059,6 +5787,52 @@ else if (port->type() == "Keyboard") {
         connectDevices(root);
     }
   }
+  static auto applyPs1ControllerFeel() -> void {
+    const s32 sensitivity = ps1AnalogSensitivityOverridden.load(std::memory_order_relaxed)
+      ? ps1AnalogSensitivityOverrideValue.load(std::memory_order_relaxed)
+      : ps1AnalogSensitivitySetting.load(std::memory_order_relaxed);
+    const s32 deadzone = ps1AnalogDeadzoneOverridden.load(std::memory_order_relaxed)
+      ? ps1AnalogDeadzoneOverrideValue.load(std::memory_order_relaxed)
+      : ps1AnalogDeadzoneSetting.load(std::memory_order_relaxed);
+    const bool analogInDigital = ps1AnalogInDigitalOverridden.load(std::memory_order_relaxed)
+      ? ps1AnalogInDigitalOverrideValue.load(std::memory_order_relaxed)
+      : ps1AnalogInDigitalSetting.load(std::memory_order_relaxed);
+    ::ares::PlayStation::configureDualShock(sensitivity, deadzone, analogInDigital);
+  }
+  auto setPs1ControllerFeel(s32 sensitivityPercent, s32 deadzonePercent, bool analogInDigitalMode) -> void {
+    const s32 sensitivity = std::clamp(sensitivityPercent, 100, 150);
+    const s32 deadzone = std::clamp(deadzonePercent, 0, 30);
+    ps1AnalogSensitivitySetting.store(sensitivity, std::memory_order_relaxed);
+    ps1AnalogDeadzoneSetting.store(deadzone, std::memory_order_relaxed);
+    ps1AnalogInDigitalSetting.store(analogInDigitalMode, std::memory_order_relaxed);
+    applyPs1ControllerFeel();
+    LOGI("PS1 controller feel set: sensitivity=%d%% deadzone=%d%% analogInDigital=%s",
+         sensitivity, deadzone, analogInDigitalMode ? "on" : "off");
+  }
+  auto setPs1AnalogSensitivity(s32 sensitivityPercent) -> void {
+    const s32 sensitivity = std::clamp(sensitivityPercent, 100, 150);
+    ps1AnalogSensitivitySetting.store(sensitivity, std::memory_order_relaxed);
+    applyPs1ControllerFeel();
+    LOGI("PS1 analog sensitivity set to %d%%", sensitivity);
+  }
+  auto setPs1AnalogDeadzone(s32 deadzonePercent) -> void {
+    const s32 deadzone = std::clamp(deadzonePercent, 0, 30);
+    ps1AnalogDeadzoneSetting.store(deadzone, std::memory_order_relaxed);
+    applyPs1ControllerFeel();
+    LOGI("PS1 analog deadzone set to %d%%", deadzone);
+  }
+  auto setPs1AnalogInDigitalMode(bool enabled) -> void {
+    ps1AnalogInDigitalSetting.store(enabled, std::memory_order_relaxed);
+    applyPs1ControllerFeel();
+    LOGI("PS1 analog in digital mode set to %s", enabled ? "on" : "off");
+  }
+  auto getDisplayPreferHighRefreshOverride() -> s32 {
+#if defined(__ANDROID__)
+    return propertyTriState("debug.phobos.display.prefer_high_refresh");
+#else
+    return -1;
+#endif
+  }
   // Runtime analog toggle: flips ps1AnalogMode and re-allocates controller
   // port 1 to swap between DualShock and Digital Gamepad.
   // Returns the NEW ps1AnalogMode value (true = analog ON) so the Kotlin
@@ -5093,11 +5867,20 @@ else if (port->type() == "Keyboard") {
   auto setLoadDiskImageToRam(bool enabled) -> void { /* Deprecated */ }
 
   auto setInput(f32 lx, f32 ly, f32 rx, f32 ry, s32 buttons) -> void {
+      const f32 previousLx = inputState.lx.load(std::memory_order_relaxed);
+      const f32 previousLy = inputState.ly.load(std::memory_order_relaxed);
+      const f32 previousRx = inputState.rx.load(std::memory_order_relaxed);
+      const f32 previousRy = inputState.ry.load(std::memory_order_relaxed);
       inputState.lx = lx;
       inputState.ly = ly;
       inputState.rx = rx;
       inputState.ry = ry;
       u32 previous = (u32)inputState.buttons.exchange(buttons);
+      const bool inputChanged = (u32)buttons != previous || lx != previousLx || ly != previousLy ||
+                                rx != previousRx || ry != previousRy;
+      if (inputChanged && ps1InputLatencyLog.load(std::memory_order_acquire)) {
+          onPs1InputArrived(lx, ly, rx, ry, buttons);
+      }
       u32 rising = (u32)buttons & ~previous;
       if (rising && !isPausedAtomic.load(std::memory_order_relaxed)) {
           s64 now = steadyMs();

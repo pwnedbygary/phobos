@@ -396,9 +396,10 @@ class MainActivity : ComponentActivity() {
      * (the previous cause of dropped / "rapid fire" inputs).
      */
     override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
-        // 0) A stick or hat move being captured for a binding goes nowhere else.
+        // 0) A stick or hat move being captured for a binding goes nowhere else. Check first so the
+        // motion-event axis reader isn't allocated on the common path when no capture is active.
         if ((event.source and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK && event.action == MotionEvent.ACTION_MOVE &&
-            viewModel.controlCapture.onJoystickMove(event::getAxisValue)
+            viewModel.controlCapture.takesJoystickMoves && viewModel.controlCapture.onJoystickMove(event::getAxisValue)
         ) return true
 
         // A live cart on the room's stage uses the right stick to turn; only while one is composed.

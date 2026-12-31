@@ -29,6 +29,9 @@ class ControlCapture(private val scope: CoroutineScope) {
     private val _target = MutableStateFlow<Target?>(null)
     val target: StateFlow<Target?> = _target.asStateFlow()
 
+    /** Whether a joystick move could be taken (capture active) or swallowed (axes held from a capture). */
+    val takesJoystickMoves: Boolean get() = _target.value != null || heldAxes.isNotEmpty()
+
     private val _combo = MutableStateFlow<List<Int>>(emptyList())
     /** The keys of the hotkey combo held so far. */
     val combo: StateFlow<List<Int>> = _combo.asStateFlow()
@@ -213,7 +216,10 @@ object CapturePolicy {
     private const val HOTKEY_AXIS_RELEASE = 0.4f
     private val STICK_AXES = setOf(MotionEvent.AXIS_X, MotionEvent.AXIS_Y, MotionEvent.AXIS_Z, MotionEvent.AXIS_RZ)
     /** The stick axes a hotkey can use: [STICK_AXES] and the right stick's RX/RY, which some pads report instead. */
-    private val HOTKEY_STICK_AXES = STICK_AXES + setOf(MotionEvent.AXIS_RX, MotionEvent.AXIS_RY)
+    private val HOTKEY_STICK_AXES = intArrayOf(
+        MotionEvent.AXIS_X, MotionEvent.AXIS_Y, MotionEvent.AXIS_Z,
+        MotionEvent.AXIS_RZ, MotionEvent.AXIS_RX, MotionEvent.AXIS_RY,
+    )
     private val DPAD_KEYS = KeyEvent.KEYCODE_DPAD_UP..KeyEvent.KEYCODE_DPAD_RIGHT
     private val ALL_AXES = (0 until 64).toSet()
 
@@ -237,13 +243,14 @@ object CapturePolicy {
     fun deflectedAxes(axisValue: (Int) -> Float): Set<Int> = stillHeld(ALL_AXES, axisValue)
 
     /**
-     * Hotkey tokens for axes that are not delivered as keys: trigger keycodes and stick directions. A token in [held]
-     * stays until its axis is back under the release threshold; a new one needs the press threshold.
+     * Fills [out] with the hotkey tokens for axes that are not delivered as keys: trigger keycodes and stick
+     * directions. A token in [held] stays until its axis is back under the release threshold; a new one needs the
+     * press threshold. [out] is reused so the per-event motion path allocates nothing.
      */
-    fun hotkeyAxisTokens(axisValue: (Int) -> Float, held: Set<Int> = emptySet()): List<Int> {
-        val tokens = mutableListOf<Int>()
+    fun collectHotkeyAxisTokens(axisValue: (Int) -> Float, held: Set<Int>, out: MutableList<Int>) {
+        out.clear()
         fun press(token: Int, value: Float) {
-            if (token !in tokens && value > if (token in held) HOTKEY_AXIS_RELEASE else HOTKEY_AXIS_PRESS) tokens += token
+            if (token !in out && value > if (token in held) HOTKEY_AXIS_RELEASE else HOTKEY_AXIS_PRESS) out += token
         }
         // Triggers rest at 0 and go to 1 (InputDevice normalizes them).
         press(KeyEvent.KEYCODE_BUTTON_L2, axisValue(MotionEvent.AXIS_LTRIGGER))
@@ -255,6 +262,51 @@ object CapturePolicy {
             press(HotkeyTokens.axis(axis, positive = true), value)
             press(HotkeyTokens.axis(axis, positive = false), -value)
         }
+    }
+
+    private fun addHotkeyToken(
+        out: IntArray, count: Int, token: Int, value: Float, heldTokens: IntArray, heldCount: Int,
+    ): Int {
+        var held = false
+        for (i in 0 until heldCount) {
+            if (heldTokens[i] == token) { held = true; break }
+        }
+        val threshold = if (held) HOTKEY_AXIS_RELEASE else HOTKEY_AXIS_PRESS
+        if (value <= threshold) return count
+        for (i in 0 until count) {
+            if (out[i] == token) return count
+        }
+        if (count >= out.size) return count
+        out[count] = token
+        return count + 1
+    }
+
+    /**
+     * Allocation-free variant for the per-motion-event path: fills [out] with held hotkey axis
+     * tokens (up to out.size), comparing against the previous event's tokens in
+     * [heldTokens]/[heldCount], and returns the count. No iterators, lists or boxed Integers.
+     */
+    fun fillHotkeyAxisTokens(axisValue: (Int) -> Float, heldTokens: IntArray, heldCount: Int, out: IntArray): Int {
+        var count = 0
+        count = addHotkeyToken(out, count, KeyEvent.KEYCODE_BUTTON_L2, axisValue(MotionEvent.AXIS_LTRIGGER), heldTokens, heldCount)
+        count = addHotkeyToken(out, count, KeyEvent.KEYCODE_BUTTON_L2, axisValue(MotionEvent.AXIS_BRAKE), heldTokens, heldCount)
+        count = addHotkeyToken(out, count, KeyEvent.KEYCODE_BUTTON_R2, axisValue(MotionEvent.AXIS_RTRIGGER), heldTokens, heldCount)
+        count = addHotkeyToken(out, count, KeyEvent.KEYCODE_BUTTON_R2, axisValue(MotionEvent.AXIS_GAS), heldTokens, heldCount)
+        for (axis in HOTKEY_STICK_AXES) {
+            val value = axisValue(axis)
+            count = addHotkeyToken(out, count, HotkeyTokens.axis(axis, positive = true), value, heldTokens, heldCount)
+            count = addHotkeyToken(out, count, HotkeyTokens.axis(axis, positive = false), -value, heldTokens, heldCount)
+        }
+        return count
+    }
+
+    /**
+     * Hotkey tokens for axes that are not delivered as keys: trigger keycodes and stick directions. A token in [held]
+     * stays until its axis is back under the release threshold; a new one needs the press threshold.
+     */
+    fun hotkeyAxisTokens(axisValue: (Int) -> Float, held: Set<Int> = emptySet()): List<Int> {
+        val tokens = mutableListOf<Int>()
+        collectHotkeyAxisTokens(axisValue, held, tokens)
         return tokens
     }
 

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <functional>
 #include <memory>
 #include <nall/file.hpp>
@@ -53,6 +54,10 @@ struct CHD {
   string error;               //why load() failed
 private:
   auto loadHeader() -> bool;
+  //read one hunk through a small cache: libchdr's hunks are compressed independently, and alternating tracks
+  //(audio and data reads) otherwise decompress the same few hunks over and over. Keeps the active hunk plus
+  //enough recently used ones so nearby reads stay in memory without decoding the whole disc.
+  auto hunkData(int hunk, bool& ok) const -> const u8*;
 
   //what load(reader, size) was given, and where libchdr's next read starts: kept apart from the CHD so its address,
   //which libchdr holds, stays put even if the CHD is moved
@@ -66,9 +71,12 @@ private:
   std::unique_ptr<Source> source;
   chd_file* chd = nullptr;
   static constexpr int chd_sector_size = 2352 + 96;
-  size_t chd_hunk_size;
-  mutable std::vector<u8> chd_hunk_buffer;
-  mutable int chd_current_hunk = -1;
+  static constexpr size_t chd_hunk_cache_slots = 4;
+  size_t chd_hunk_size = 0;
+  mutable std::array<std::vector<u8>, chd_hunk_cache_slots> chd_hunk_buffers;
+  mutable std::array<int, chd_hunk_cache_slots> chd_hunk_ids{};
+  mutable std::array<u64, chd_hunk_cache_slots> chd_hunk_uses{};
+  mutable u64 chd_hunk_clock = 0;
   bool isDVD = false;
   u64 dvdBytes = 0;  //a DVD's size: its "logical" bytes, up to which the hunks hold the disc
 };
@@ -130,10 +138,35 @@ inline auto CHD::load(Reader reader, u64 size) -> bool {
   return loadHeader();
 }
 
+inline auto CHD::hunkData(int hunk, bool& ok) const -> const u8* {
+  for(size_t slot = 0; slot < chd_hunk_cache_slots; slot++) {
+    if(chd_hunk_ids[slot] == hunk) {
+      chd_hunk_uses[slot] = ++chd_hunk_clock;
+      ok = true;
+      return chd_hunk_buffers[slot].data();
+    }
+  }
+
+  size_t victim = 0;
+  for(size_t slot = 1; slot < chd_hunk_cache_slots; slot++) {
+    if(chd_hunk_uses[slot] < chd_hunk_uses[victim]) victim = slot;
+  }
+  chd_hunk_ids[victim] = -1;  //whatever happens below, the buffer won't hold this hunk
+  ok = chd_read(chd, hunk, chd_hunk_buffers[victim].data()) == CHDERR_NONE;
+  if(ok) {
+    chd_hunk_ids[victim] = hunk;
+    chd_hunk_uses[victim] = ++chd_hunk_clock;
+  }
+  return chd_hunk_buffers[victim].data();
+}
+
 //What the image holds: a DVD's hunks of whole sectors, or a CD's frames in the tracks its metadata lists.
 inline auto CHD::loadHeader() -> bool {
   const chd_header* header = chd_get_header(chd);
   chd_hunk_size = header->hunkbytes;
+  chd_hunk_ids.fill(-1);
+  chd_hunk_uses.fill(0);
+  chd_hunk_clock = 0;
 
   if (header->unitbytes == 2048) {
     if (!chd_hunk_size || chd_hunk_size % 2048 || u64(header->totalhunks) * chd_hunk_size < header->logicalbytes) {
@@ -143,7 +176,7 @@ inline auto CHD::loadHeader() -> bool {
     }
     isDVD = true;
     dvdBytes = header->logicalbytes;
-    chd_hunk_buffer.resize(chd_hunk_size);
+    for(auto& buffer : chd_hunk_buffers) buffer.resize(chd_hunk_size);
     return true;
   }
 
@@ -153,7 +186,7 @@ inline auto CHD::loadHeader() -> bool {
     return false;
   }
 
-  chd_hunk_buffer.resize(chd_hunk_size);
+  for(auto& buffer : chd_hunk_buffers) buffer.resize(chd_hunk_size);
   u32 disc_lba = 0;
   u32 chd_lba = 0;
   chd_error err;
@@ -283,12 +316,10 @@ inline auto CHD::read(u32 sector) const -> std::vector<u8> {
     u64 offset = u64(sector) * 2048;
     if (offset >= dvdBytes) return {};
     int hunk = int(offset / chd_hunk_size);
-    if (hunk != chd_current_hunk) {
-      chd_current_hunk = -1;  //whatever happens below, the buffer won't hold the hunk it held
-      if (chd_read(chd, hunk, chd_hunk_buffer.data()) != CHDERR_NONE) return {};
-      chd_current_hunk = hunk;
-    }
-    auto start = chd_hunk_buffer.begin() + offset % chd_hunk_size;
+    bool ok = false;
+    const u8* buffer = hunkData(hunk, ok);
+    if (!ok) return {};
+    auto start = buffer + offset % chd_hunk_size;
     return {start, start + 2048};
   }
 
@@ -302,17 +333,16 @@ inline auto CHD::read(u32 sector) const -> std::vector<u8> {
         std::vector<u8> output;
         output.resize(track.type == "MODE1" ? 2048 : 2352);
 
-        int hunk = (chd_lba * chd_sector_size) / chd_hunk_size;
-        int offset = (chd_lba * chd_sector_size) % chd_hunk_size;
-
-        if (hunk != chd_current_hunk) {
-          chd_read(chd, hunk, chd_hunk_buffer.data());
-          chd_current_hunk = hunk;
-        }
+        u64 frameOffset = u64(chd_lba) * chd_sector_size;
+        int hunk = int(frameOffset / chd_hunk_size);
+        size_t offset = size_t(frameOffset % chd_hunk_size);
+        bool ok = false;
+        const u8* buffer = hunkData(hunk, ok);
+        if (!ok) return {};
 
         // Audio data is in big-endian, so we need to byteswap
         if (track.type == "AUDIO") {
-          u8* src_ptr = chd_hunk_buffer.data() + offset;
+          const u8* src_ptr = buffer + offset;
           u8* dst_ptr = output.data();
           const int value_count = 2352 / sizeof(uint16_t);
           for (int i = 0; i < value_count; i++) {
@@ -324,7 +354,7 @@ inline auto CHD::read(u32 sector) const -> std::vector<u8> {
             dst_ptr += sizeof(value);
           }
         } else {
-          std::copy(chd_hunk_buffer.data() + offset, chd_hunk_buffer.data() + offset + output.size(), output.data());
+          std::copy(buffer + offset, buffer + offset + output.size(), output.data());
         }
 
         return output;

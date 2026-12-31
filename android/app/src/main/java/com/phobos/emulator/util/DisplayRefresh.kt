@@ -5,17 +5,62 @@ import android.os.Build
 import android.util.Log
 import android.view.Surface
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 /**
- * Picks a display mode whose refresh rate is closest to [contentHz] and asks the window to
- * use it. On panels where [Surface.setFrameRate] only registers an override (RP6 reports
+ * Picks a display mode for [contentHz] and asks the window to use it. On panels where
+ * [Surface.setFrameRate] only registers an override (RP6 reports
  * supportsFrameRateOverrideByContent=false), preferredDisplayModeId is what actually switches
  * 120 Hz → 60 Hz for a 60 Hz game. Cleared with [clearPreferredDisplayMode].
+ *
+ * For a low-latency high-refresh path ([preferHighRefresh], on for PlayStation by default and
+ * overridable with `debug.phobos.display.prefer_high_refresh=0|1`), a clean integer multiple of
+ * the content rate (e.g. 120 Hz for 60 Hz, k=2) is preferred over downshifting to 60 Hz: the panel
+ * keeps a shorter refresh period and the compositor has twice as many latch points, without
+ * judder as long as the multiple is exact (50 Hz PAL never picks 120 Hz). If no clean multiple is
+ * offered, selection falls back to the closest mode as before.
  */
 object DisplayRefresh {
     private const val TAG = "PhobosDisplay"
 
-    fun preferContentRate(activity: Activity, contentHz: Double) {
+    /** A display mode as selection needs it (modeId + refresh rate in Hz). */
+    data class Mode(val modeId: Int, val refreshRate: Double)
+
+    /** Relative tolerance for an integer multiple (0.5%): accepts real PS1 NTSC-I 59.940052 Hz and
+     * NTSC-P 59.826098 Hz on RP6's 120.00001 Hz mode (~0.10% / ~0.29% from 2x), while rejecting
+     * 50 Hz PAL (~17% off 120 Hz). */
+    private const val MULTIPLE_TOLERANCE = 0.005
+
+    /**
+     * Chooses the best supported mode for [contentHz]. Pure selection (used by unit tests):
+     * with [preferHighRefresh], prefers the highest clean integer multiple k*contentHz (k >= 2)
+     * within [MULTIPLE_TOLERANCE], otherwise the closest mode within 30 Hz as before.
+     */
+    fun selectMode(modes: List<Mode>, contentHz: Double, preferHighRefresh: Boolean): Mode? {
+        if (contentHz < 20.0 || contentHz > 240.0 || modes.isEmpty()) return null
+        if (preferHighRefresh) {
+            val multiples = modes.mapNotNull { mode ->
+                val k = (mode.refreshRate / contentHz).roundToInt()
+                if (k < 2) return@mapNotNull null
+                val error = abs(mode.refreshRate - k * contentHz)
+                if (error > mode.refreshRate * MULTIPLE_TOLERANCE) null else Triple(k, error, mode)
+            }
+            // Highest clean integer multiple wins; ties (same k) break by closest rate, then
+            // higher refresh, then lower mode id so selection is deterministic.
+            multiples.minWithOrNull(
+                compareByDescending<Triple<Int, Double, Mode>> { it.first }
+                    .thenBy { it.second }
+                    .thenByDescending { it.third.refreshRate }
+                    .thenBy { it.third.modeId },
+            )?.let { return it.third }
+        }
+        val best = modes.minByOrNull { abs(it.refreshRate - contentHz) } ?: return null
+        // Don't vote for a mode far from the game (e.g. 75 Hz content on only 60/120).
+        if (abs(best.refreshRate - contentHz) > 30.0) return null
+        return best
+    }
+
+    fun preferContentRate(activity: Activity, contentHz: Double, preferHighRefresh: Boolean = false) {
         if (contentHz < 20.0 || contentHz > 240.0) return
         @Suppress("DEPRECATION")
         val display = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -23,15 +68,14 @@ object DisplayRefresh {
         } else {
             activity.windowManager.defaultDisplay
         } ?: return
-        val modes = display.supportedModes
-        val best = modes.minByOrNull { abs(it.refreshRate - contentHz) } ?: return
-        // Don't vote for a mode far from the game (e.g. 75 Hz content on only 60/120).
-        if (abs(best.refreshRate - contentHz) > 30.0) return
+        val modes = display.supportedModes.map { Mode(it.modeId, it.refreshRate.toDouble()) }
+        val best = selectMode(modes, contentHz, preferHighRefresh) ?: return
         val attrs = activity.window.attributes
         if (attrs.preferredDisplayModeId == best.modeId) return
         attrs.preferredDisplayModeId = best.modeId
         activity.window.attributes = attrs
-        Log.i(TAG, "preferredDisplayModeId=${best.modeId} (${best.refreshRate} Hz) for content $contentHz Hz")
+        Log.i(TAG, "preferredDisplayModeId=${best.modeId} (${best.refreshRate} Hz) for content $contentHz Hz" +
+            if (preferHighRefresh) " (high-refresh integer multiple preferred)" else "")
     }
 
     fun clearPreferredDisplayMode(activity: Activity) {

@@ -40,11 +40,20 @@ object PhobosCore {
     external fun setN64Upscale(factor: Int)
     /** CPU/RSP JIT recompiler. Takes effect after Reset System or reloading the game. */
     external fun setN64Recompiler(enabled: Boolean)
-    /** PlayStation R3000A JIT recompiler. Takes effect the next time the game is loaded. */
+    /** PlayStation R3000A JIT recompiler. Takes effect after Reset System or reloading the game. */
     external fun setPs1Recompiler(enabled: Boolean)
+    /** PlayStation Run-Ahead: 0 off, 1 or 2 look-ahead frames. Applies at the next frame. */
+    external fun setPs1RunAhead(frames: Int)
     external fun setCustomDriverPath(path: String)
     external fun setPs1AnalogMode(enabled: Boolean)
+    /** PS1 DualShock controller feel: sensitivity 100..150%, deadzone 0..30%, stick in digital mode. */
+    external fun setPs1ControllerFeel(sensitivityPercent: Int, deadzonePercent: Int, analogInDigitalMode: Boolean)
+    external fun setPs1AnalogSensitivity(sensitivityPercent: Int)
+    external fun setPs1AnalogDeadzone(deadzonePercent: Int)
+    external fun setPs1AnalogInDigitalMode(enabled: Boolean)
     external fun togglePs1AnalogMode(): Boolean
+    /** Tri-state debug.phobos.display.prefer_high_refresh override: -1 unset, 0 off, 1 on. */
+    external fun getDisplayPreferHighRefreshOverride(): Int
     /** RDRAM size is fixed at game load; takes effect on the next game load. */
     external fun setN64ExpansionPak(enabled: Boolean)
     /** The N64 Experimental live controls: applied at the next frame boundary. */

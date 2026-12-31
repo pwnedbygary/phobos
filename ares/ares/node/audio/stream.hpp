@@ -26,7 +26,7 @@ struct Stream : Audio {
 
   template<typename... P>
   auto frame(P&&... p) -> void {
-    if(runAhead()) return;
+    if(runAheadAudio()) return;
     f64 samples[sizeof...(p)] = {f64(std::forward<P>(p))...};
     write(samples);
   }

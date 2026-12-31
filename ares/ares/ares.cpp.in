@@ -8,6 +8,7 @@ namespace ares {
 
 Platform* platform = nullptr;
 atomic<bool> _runAhead = false;
+atomic<bool> _runAheadAudio = false;
 
 const string Name       = "@ARES_NAME@";
 const string Version    = "@ARES_VERSION@";

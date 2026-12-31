@@ -89,6 +89,7 @@ import com.phobos.emulator.ui.theme.LocalPhobosTheme
 import com.phobos.emulator.ui.theme.neonGlow
 import com.phobos.emulator.ui.theme.pillShape
 import com.phobos.emulator.util.N64SaveFormat
+import com.phobos.emulator.util.Ps1ControllerFeel
 import com.phobos.emulator.util.PspStartSettings
 import com.phobos.emulator.util.ZX_SCHEMES
 import com.phobos.emulator.util.romTitle
@@ -242,10 +243,18 @@ fun EmulationMenu(
                             item { N64Section(viewModel, settings, onOpenExperimental = { experimentalOpen = true }) }
                             saveTransfer?.let { transfer -> item { SaveDataSection(transfer) } }
                         }
-                        if (systemName == "PlayStation") {
+                        if (showPs1ControllerFeel(systemName)) {
                             item {
                                 MenuSection("PlayStation Settings") {
-                                    SettingsSwitchItem("CPU Recompiler", "Use the JIT recompiler instead of the interpreter. Takes effect the next time the game is loaded.", settings.ps1Recompiler) { viewModel.setPs1Recompiler(it) }
+                                    SettingsSwitchItem("CPU Recompiler", "Use the JIT recompiler instead of the interpreter. Takes effect after Reset System or reloading the game.", settings.ps1Recompiler) { viewModel.setPs1Recompiler(it) }
+                                    SettingsDropdownItem(
+                                        title = "Run-Ahead",
+                                        description = "Reduces input lag by simulating ahead; best with CPU Recompiler on.",
+                                        current = settings.ps1RunAhead.coerceIn(0, 2),
+                                        options = listOf(0, 1, 2),
+                                        label = { when (it) { 0 -> "Off"; 1 -> "1 Frame"; else -> "2 Frames" } },
+                                        onSelect = { viewModel.setPs1RunAhead(it) },
+                                    )
                                 }
                             }
                             item {
@@ -255,6 +264,27 @@ fun EmulationMenu(
                                     SettingsSwitchItem("Analog Mode", "Toggle DualShock analog mode.", ps1Analog) {
                                         viewModel.togglePs1AnalogMode()
                                     }
+                                    SettingsDropdownItem(
+                                        title = "Analog Sensitivity",
+                                        description = "DuckStation default 133% reaches full range at about 75% stick travel. Applied live.",
+                                        current = Ps1ControllerFeel.clampSensitivity(settings.ps1AnalogSensitivity),
+                                        options = Ps1ControllerFeel.sensitivityOptions,
+                                        label = { Ps1ControllerFeel.sensitivityLabel(it) },
+                                        onSelect = { viewModel.setPs1AnalogSensitivity(it) },
+                                    )
+                                    SettingsDropdownItem(
+                                        title = "Analog Deadzone",
+                                        description = "Per-axis deadzone before sensitivity; 0% matches DuckStation. Applied live.",
+                                        current = Ps1ControllerFeel.clampDeadzone(settings.ps1AnalogDeadzone),
+                                        options = Ps1ControllerFeel.deadzoneOptions,
+                                        label = { Ps1ControllerFeel.deadzoneLabel(it) },
+                                        onSelect = { viewModel.setPs1AnalogDeadzone(it) },
+                                    )
+                                    SettingsSwitchItem(
+                                        "Analog in Digital Mode",
+                                        "While the DualShock is in Digital mode the left stick drives the D-pad (digital-only games/menus); Analog mode keeps pure analog axes.",
+                                        settings.ps1AnalogInDigitalMode,
+                                    ) { viewModel.setPs1AnalogInDigitalMode(it) }
                                 }
                             }
                         }
@@ -284,6 +314,13 @@ fun EmulationMenu(
         }
     }
 }
+
+/**
+ * Whether the PS1-only controller settings (DualShock section, Analog Sensitivity/Deadzone and
+ * Analog in Digital Mode) are shown for [systemName]. Strictly PlayStation: never N64, PSP, SNES or
+ * any other system.
+ */
+internal fun showPs1ControllerFeel(systemName: String): Boolean = systemName == "PlayStation"
 
 /** ares supports Fast Boot only on GB/GBC, NGP/NGPC and PS1. */
 internal fun supportsFastBoot(systemName: String): Boolean =

@@ -3,6 +3,7 @@
 namespace ares {
 
 atomic<bool> _runAhead = false;
+atomic<bool> _runAheadAudio = false;
 Scheduler scheduler;
 
 const string Name       = "ares";

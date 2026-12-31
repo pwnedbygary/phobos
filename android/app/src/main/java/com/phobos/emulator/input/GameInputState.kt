@@ -64,26 +64,35 @@ object GameInputState {
     private const val FIRST_STICK_BIT = PhobosCore.Input.LS_UP
     private const val LAST_STICK_BIT = PhobosCore.Input.RS_RIGHT
 
-    /** Last latched press state per digital bit driven by an axis binding. */
-    private val axisDigitalState = HashMap<Int, Boolean>()
+    /** Last latched press state per core bit driven by an axis binding, as a bitmask (no per-event boxing). */
+    private var axisDigitalState = 0
 
     val buttons: Int get() = hwButtons or virtualButtons or rightStickButtons
 
     /** Reset all state (used when leaving the emulator / starting a new session). */
     fun reset() {
         InputLog.note { "reset, buttons 0x${Integer.toHexString(buttons)}" }
+        val hadActiveInput = sentValid &&
+            (sentLx != 0f || sentLy != 0f || sentRx != 0f || sentRy != 0f || sentButtons != 0)
         lx = 0f; ly = 0f; rx = 0f; ry = 0f
         hwButtons = 0
         virtualButtons = 0
         rightStickButtons = 0
         rightStickDirections = 0
-        axisDigitalState.clear()
+        axisDigitalState = 0
         hotkeyKeys.clear()
-        hotkeyAxisKeys.clear()
+        hotkeyAxisHeldCount = 0
         consumedHotkeyKeys = emptySet()
         lastHatBits = 0
         lastHatKeyBits = 0
         dialogHatKeys = emptySet()
+        pushedButtons = 0
+        sentValid = false
+        // Never leave the core holding a stale button/stick after a reset: release it explicitly.
+        if (hadActiveInput) {
+            InputLog.letGoOfAll(sentButtons)
+            coreInput.send(0f, 0f, 0f, 0f, 0)
+        }
     }
 
     /**
@@ -96,15 +105,21 @@ object GameInputState {
         lastHatKeyBits = 0
         dialogHatKeys = emptySet()
         hotkeyKeys.clear()
-        hotkeyAxisKeys.clear()
+        hotkeyAxisHeldCount = 0
         consumedHotkeyKeys = emptySet()
         rightStickDirections = 0
-        if (hwButtons != 0 || virtualButtons != 0 || rightStickButtons != 0) {
-            InputLog.letGoOfAll(buttons)
+        // Always clear the axis latch outside the hadInput branch: a separate key release can
+        // clear hwButtons while an axis-latched bit is still stale, and it must never survive.
+        axisDigitalState = 0
+        val released = buttons
+        val hadInput = hwButtons != 0 || virtualButtons != 0 || rightStickButtons != 0 ||
+            lx != 0f || ly != 0f || rx != 0f || ry != 0f
+        if (hadInput) {
+            if (released != 0) InputLog.letGoOfAll(released)
             hwButtons = 0
             virtualButtons = 0
             rightStickButtons = 0
-            axisDigitalState.clear()
+            lx = 0f; ly = 0f; rx = 0f; ry = 0f
             push()
         }
     }
@@ -178,16 +193,18 @@ object GameInputState {
         val latchStickBits = systemName.contains("Nintendo 64", ignoreCase = true)
 
         var axisButtonPressed = false
-        for (binding in bindings.axisBindings) {
+        val axisBindings = bindings.axisBindings
+        for (index in 0 until axisBindings.size) {
+            val binding = axisBindings[index]
             val hotkeyToken = axisHotkeyToken(binding)
-            if (hotkeyToken != null && hotkeyToken in consumedHotkeyKeys) continue
-            val isStickBit = binding.bit in FIRST_STICK_BIT..LAST_STICK_BIT
+            if (hotkeyToken != null && consumedHotkeyKeys.isNotEmpty() && hotkeyToken in consumedHotkeyKeys) continue
+            val isStickBit = binding.bit >= FIRST_STICK_BIT && binding.bit <= LAST_STICK_BIT
             if (isStickBit && !latchStickBits) continue
             val value = axisValue.value(binding.axis)
             val magnitude = if (binding.positive) value else -value
-            val wasPressed = axisDigitalState[binding.bit] ?: false
+            val wasPressed = (axisDigitalState and binding.bit) != 0
             val pressed = axisPressed(magnitude, wasPressed)
-            axisDigitalState[binding.bit] = pressed
+            axisDigitalState = if (pressed) axisDigitalState or binding.bit else axisDigitalState and binding.bit.inv()
             hwButtons = if (pressed) hwButtons or binding.bit else hwButtons and binding.bit.inv()
             if (pressed && !wasPressed) axisButtonPressed = true
         }
@@ -231,18 +248,30 @@ object GameInputState {
             latch(PhobosCore.Input.LEFT, -x) or latch(PhobosCore.Input.RIGHT, x)
     }
 
-    /** Push the combined sticks + buttons to the native core. */
+    /** Push the combined sticks + buttons to the native core, skipping identical states. */
     fun push() {
         val now = buttons
         if (now != pushedButtons) {
             InputLog.buttons(pushedButtons, now)
             pushedButtons = now
         }
+        if (sentValid && now == sentButtons && lx == sentLx && ly == sentLy && rx == sentRx && ry == sentRy) return
+        sentLx = lx; sentLy = ly; sentRx = rx; sentRy = ry; sentButtons = now
+        sentValid = true
         coreInput.send(lx, ly, rx, ry, now)
     }
 
     /** The buttons [push] last sent. */
     private var pushedButtons = 0
+
+    // Last state handed to the native core, so identical motion samples don't cross JNI or churn atomics.
+    // Invalidated by reset() (which releases any active input first).
+    private var sentLx = 0f
+    private var sentLy = 0f
+    private var sentRx = 0f
+    private var sentRy = 0f
+    private var sentButtons = 0
+    private var sentValid = false
 
     /** What [push] sends the sticks and buttons to. */
     internal fun interface CoreInput {
@@ -268,7 +297,9 @@ object GameInputState {
         val down = hatY > HAT_PRESS_THRESHOLD
 
         fun setKey(keyCode: Int, pressed: Boolean) {
-            if (pressed) hotkeyKeys.add(keyCode) else hotkeyKeys.remove(keyCode)
+            if (pressed) {
+                if (keyCode !in hotkeyKeys) hotkeyKeys.add(keyCode)
+            } else if (keyCode in hotkeyKeys) hotkeyKeys.remove(keyCode)
         }
         setKey(android.view.KeyEvent.KEYCODE_DPAD_LEFT, left)
         setKey(android.view.KeyEvent.KEYCODE_DPAD_RIGHT, right)
@@ -299,7 +330,12 @@ object GameInputState {
 
     private var lastHatBits = 0
     private var lastHatKeyBits = 0
-    private val hotkeyAxisKeys = mutableSetOf<Int>()
+    // Primitive reusable buffers so the per-motion-event hotkey-axis check allocates nothing.
+    private val hotkeyAxisHeld = IntArray(16)
+    private var hotkeyAxisHeldCount = 0
+    private val hotkeyAxisScratch = IntArray(16)
+    private var hotkeyAxisSource: AxisValues? = null
+    private val hotkeyAxisReader: (Int) -> Float = { axis -> hotkeyAxisSource!!.value(axis) }
 
     /** Re-applies hotkey consumption to the D-pad the hat itself is holding. */
     fun applyHotkeyConsumption() {
@@ -382,12 +418,38 @@ object GameInputState {
      * use a trigger reported only as an axis, or a stick direction.
      */
     private fun updateHotkeyAxes(axisValue: AxisValues) {
-        val tokens = CapturePolicy.hotkeyAxisTokens({ axis -> axisValue.value(axis) }, hotkeyAxisKeys).toSet()
-        if (tokens == hotkeyAxisKeys) return
-        hotkeyKeys.removeAll(hotkeyAxisKeys)
-        hotkeyKeys.addAll(tokens)
-        hotkeyAxisKeys.clear()
-        hotkeyAxisKeys.addAll(tokens)
+        val previousSource = hotkeyAxisSource
+        hotkeyAxisSource = axisValue
+        val count = try {
+            CapturePolicy.fillHotkeyAxisTokens(hotkeyAxisReader, hotkeyAxisHeld, hotkeyAxisHeldCount, hotkeyAxisScratch)
+        } finally {
+            hotkeyAxisSource = previousSource
+        }
+        val tokens = hotkeyAxisScratch
+        var unchanged = count == hotkeyAxisHeldCount
+        if (unchanged) {
+            for (i in 0 until count) {
+                val token = tokens[i]
+                var found = false
+                for (j in 0 until hotkeyAxisHeldCount) if (hotkeyAxisHeld[j] == token) { found = true; break }
+                if (!found) { unchanged = false; break }
+            }
+        }
+        if (unchanged) return
+        for (i in 0 until hotkeyAxisHeldCount) {
+            val token = hotkeyAxisHeld[i]
+            var keep = false
+            for (j in 0 until count) if (tokens[j] == token) { keep = true; break }
+            if (!keep) hotkeyKeys.remove(token)
+        }
+        for (i in 0 until count) {
+            val token = tokens[i]
+            var existed = false
+            for (j in 0 until hotkeyAxisHeldCount) if (hotkeyAxisHeld[j] == token) { existed = true; break }
+            if (!existed) hotkeyKeys.add(token)
+        }
+        for (i in 0 until count) hotkeyAxisHeld[i] = tokens[i]
+        hotkeyAxisHeldCount = count
         hotkeyKeysVersion++
         onHotkeyKeysChanged?.invoke()
     }

@@ -18,6 +18,7 @@ import com.phobos.emulator.ui.touch.AnalogMode
 import com.phobos.emulator.ui.touch.DpadMode
 import com.phobos.emulator.ui.touch.HapticLevel
 import com.phobos.emulator.ui.touch.TouchPrefs
+import com.phobos.emulator.util.Ps1ControllerFeel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
@@ -249,6 +250,8 @@ data class EmulatorSettings(
     val n64Upscale: Int = 1,
     val n64Recompiler: Boolean = true,
     val ps1Recompiler: Boolean = true,
+    /** PlayStation Run-Ahead: 0 off, 1 or 2 look-ahead frames. Default off. */
+    val ps1RunAhead: Int = 0,
     val skipBootRom: Boolean = false,
     val customDriverPath: String = "",
     val driverUpdateNotifications: Boolean = true,
@@ -279,6 +282,12 @@ data class EmulatorSettings(
     /** Stored cart looks as JSON: "s:<system>"/"g:<id>" -> "finish|#rrggbb" (see CartLooks). */
     val cartsLooks: String = "",
     val ps1AnalogMode: Boolean = true,
+    /** DualShock analog sensitivity (100..150%, default 133% = DuckStation's 1.33x). */
+    val ps1AnalogSensitivity: Int = Ps1ControllerFeel.DEFAULT_SENSITIVITY,
+    /** DualShock per-axis deadzone (0..30%, default 0%). */
+    val ps1AnalogDeadzone: Int = Ps1ControllerFeel.DEFAULT_DEADZONE,
+    /** Left stick acts as the D-pad while the DualShock is in Digital mode (default on). */
+    val ps1AnalogInDigitalMode: Boolean = Ps1ControllerFeel.DEFAULT_ANALOG_IN_DIGITAL,
     val n64ExpansionPak: Boolean = true,
     val n64DisableVIProcessing: Boolean = false,
     val n64WeaveDeinterlacing: Boolean = false,
@@ -439,6 +448,7 @@ class SettingsStore(private val dataStore: DataStore<Preferences>) {
         val N64_UPSCALE = intPreferencesKey("n64_upscale")
         val N64_RECOMPILER = booleanPreferencesKey("n64_recompiler")
         val PS1_RECOMPILER = booleanPreferencesKey("ps1_recompiler")
+        val PS1_RUN_AHEAD = intPreferencesKey("ps1_run_ahead")
         val SKIP_BOOT_ROM = booleanPreferencesKey("skip_boot_rom")
         val CUSTOM_DRIVER_PATH = stringPreferencesKey("custom_driver_path")
         val DRIVER_UPDATE_NOTIFICATIONS = booleanPreferencesKey("driver_update_notifications")
@@ -456,6 +466,9 @@ class SettingsStore(private val dataStore: DataStore<Preferences>) {
         val CARTS_ENGRAVING = stringPreferencesKey("carts_engraving")
         val CARTS_LOOKS = stringPreferencesKey("carts_looks")
         val PS1_ANALOG_MODE = booleanPreferencesKey("ps1_analog_mode")
+        val PS1_ANALOG_SENSITIVITY = intPreferencesKey("ps1_analog_sensitivity")
+        val PS1_ANALOG_DEADZONE = intPreferencesKey("ps1_analog_deadzone")
+        val PS1_ANALOG_IN_DIGITAL = booleanPreferencesKey("ps1_analog_in_digital")
         val N64_EXPANSION_PAK = booleanPreferencesKey("n64_expansion_pak")
         val N64_DISABLE_VI_PROCESSING = booleanPreferencesKey("n64_disable_vi_processing")
         val N64_WEAVE_DEINTERLACING = booleanPreferencesKey("n64_weave_deinterlacing")
@@ -686,6 +699,7 @@ class SettingsStore(private val dataStore: DataStore<Preferences>) {
             n64Upscale = safeGet(N64_UPSCALE, 1),
             n64Recompiler = safeGet(N64_RECOMPILER, true),
             ps1Recompiler = safeGet(PS1_RECOMPILER, true),
+            ps1RunAhead = safeGet(PS1_RUN_AHEAD, 0).coerceIn(0, 2),
             skipBootRom = safeGet(SKIP_BOOT_ROM, false),
             customDriverPath = safeGetString(CUSTOM_DRIVER_PATH, ""),
             driverUpdateNotifications = safeGet(DRIVER_UPDATE_NOTIFICATIONS, true),
@@ -704,6 +718,13 @@ class SettingsStore(private val dataStore: DataStore<Preferences>) {
             cartsEngraving = safeGet(CARTS_ENGRAVING, "badge"),
             cartsLooks = safeGet(CARTS_LOOKS, ""),
             ps1AnalogMode = safeGet(PS1_ANALOG_MODE, true),
+            ps1AnalogSensitivity = Ps1ControllerFeel.clampSensitivity(
+                safeGet(PS1_ANALOG_SENSITIVITY, Ps1ControllerFeel.DEFAULT_SENSITIVITY),
+            ),
+            ps1AnalogDeadzone = Ps1ControllerFeel.clampDeadzone(
+                safeGet(PS1_ANALOG_DEADZONE, Ps1ControllerFeel.DEFAULT_DEADZONE),
+            ),
+            ps1AnalogInDigitalMode = safeGet(PS1_ANALOG_IN_DIGITAL, Ps1ControllerFeel.DEFAULT_ANALOG_IN_DIGITAL),
             n64ExpansionPak = safeGet(N64_EXPANSION_PAK, true),
             n64DisableVIProcessing = safeGet(N64_DISABLE_VI_PROCESSING, false),
             n64WeaveDeinterlacing = safeGet(N64_WEAVE_DEINTERLACING, false),
@@ -955,6 +976,7 @@ class SettingsStore(private val dataStore: DataStore<Preferences>) {
     suspend fun setN64Upscale(factor: Int) = dataStore.edit { it[N64_UPSCALE] = factor }
     suspend fun setN64Recompiler(enabled: Boolean) = dataStore.edit { it[N64_RECOMPILER] = enabled }
     suspend fun setPs1Recompiler(enabled: Boolean) = dataStore.edit { it[PS1_RECOMPILER] = enabled }
+    suspend fun setPs1RunAhead(frames: Int) = dataStore.edit { it[PS1_RUN_AHEAD] = frames.coerceIn(0, 2) }
     suspend fun setSkipBootRom(enabled: Boolean) = dataStore.edit { it[SKIP_BOOT_ROM] = enabled }
     suspend fun setCustomDriverPath(path: String) = dataStore.edit { it[CUSTOM_DRIVER_PATH] = path }
     suspend fun setDriverUpdateNotifications(enabled: Boolean) = dataStore.edit { it[DRIVER_UPDATE_NOTIFICATIONS] = enabled }
@@ -984,6 +1006,13 @@ class SettingsStore(private val dataStore: DataStore<Preferences>) {
     suspend fun setCartsEngraving(value: String) = dataStore.edit { it[CARTS_ENGRAVING] = value }
     suspend fun setCartsLooks(value: String) = dataStore.edit { it[CARTS_LOOKS] = value }
     suspend fun setPs1AnalogMode(enabled: Boolean) = dataStore.edit { it[PS1_ANALOG_MODE] = enabled }
+    suspend fun setPs1AnalogSensitivity(percent: Int) = dataStore.edit {
+        it[PS1_ANALOG_SENSITIVITY] = Ps1ControllerFeel.clampSensitivity(percent)
+    }
+    suspend fun setPs1AnalogDeadzone(percent: Int) = dataStore.edit {
+        it[PS1_ANALOG_DEADZONE] = Ps1ControllerFeel.clampDeadzone(percent)
+    }
+    suspend fun setPs1AnalogInDigitalMode(enabled: Boolean) = dataStore.edit { it[PS1_ANALOG_IN_DIGITAL] = enabled }
     suspend fun setOrientationMode(vertical: Boolean) = dataStore.edit { it[ORIENTATION_VERTICAL] = vertical }
     suspend fun setN64ExpansionPak(enabled: Boolean) = dataStore.edit { it[N64_EXPANSION_PAK] = enabled }
     suspend fun setN64DisableVIProcessing(enabled: Boolean) = dataStore.edit { it[N64_DISABLE_VI_PROCESSING] = enabled }

@@ -71,6 +71,12 @@ namespace ares {
   extern atomic<bool> _runAhead;
   inline auto runAhead() -> bool { return _runAhead; }
   inline auto setRunAhead(bool runAhead) -> void { _runAhead = runAhead; }
+  //Separate audio-side suppression for run-ahead: the real frame keeps video suppressed via runAhead()
+  //while still producing its one real frame of audio, and the look-ahead frames suppress audio here so
+  //the audio streams' resampler state is not advanced by discarded frames.
+  extern atomic<bool> _runAheadAudio;
+  inline auto runAheadAudio() -> bool { return _runAheadAudio; }
+  inline auto setRunAheadAudio(bool runAheadAudio) -> void { _runAheadAudio = runAheadAudio; }
 }
 
 /// ares elects to use the reserved C++ `register` identifier liberally in a few different areas so that it can more

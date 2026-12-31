@@ -41,6 +41,7 @@ auto CPU::unload() -> void {
   debugger = {};
   if constexpr(Accuracy::CPU::Recompiler) {
     recompiler.resetStats();
+    recompiler.resetLifetimeState();
     recompiler.reset();
     recompiler.allocator.reset();  //give the compiled code's memory back (ares/psp/system/system.cpp does the same)
   }
@@ -372,6 +373,7 @@ auto CPU::power(bool reset) -> void {
   instructionsSinceYield = 0;
   if constexpr(Accuracy::CPU::Recompiler) {
     recompiler.resetStats();
+    recompiler.resetLifetimeState();
     recompiler.reset();  //whatever was compiled came from memory as it was before this power-on/reset
   }
   mulDivRemaining = 0;

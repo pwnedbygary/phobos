@@ -74,6 +74,11 @@ struct Screen : Video {
   // the emulation thread, while the video thread may still be refreshing the
   // frame before); platform->video() still receives the viewport.
   auto setPassthrough(bool passthrough) -> void;
+  // [Phobos] Opt-in synchronous presentation: frame() converts and presents on the calling (emulation)
+  // thread instead of handing off to the screen thread, removing the thread hop and its frame of
+  // latency. Default false, so every core that does not ask for it is unchanged.
+  auto setSyncPresent(bool syncPresent) -> void;
+  auto syncPresent() const -> bool { return _syncPresent.load(std::memory_order_relaxed); }
   auto setDeinterlace(string deinterlace) -> void;
 
   auto attach(Node::Video::Sprite) -> void;
@@ -132,6 +137,7 @@ protected:
   condition_variable _frameCondition;
   atomic<bool> _kill = false;
   atomic<bool> _frame = false;
+  atomic<bool> _syncPresent = false;
   std::function<void ()> _refresh;
   bool _progressive = false;
   bool _progressiveDouble = false;

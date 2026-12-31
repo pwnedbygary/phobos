@@ -1,5 +1,6 @@
 #pragma once
 
+#include <bit>
 #include <span>
 
 //serializer: a class designed to save and restore the state of classes.
@@ -48,11 +49,24 @@ struct serializer {
   auto setReading() -> void {
     _mode = 0;
     _size = 0;
+    _source = nullptr;
+    _sourceSize = 0;
+  }
+
+  // Zero-copy reading from another serializer's buffer (the run-ahead state snapshot): the buffer stays
+  // owned by the writer serializer and must outlive the reads.
+  auto setReadingFrom(const u8* data, u32 size) -> void {
+    _mode = 0;
+    _size = 0;
+    _source = data;
+    _sourceSize = size;
   }
 
   auto setWriting() -> void {
     _mode = 1;
     _size = 0;
+    _source = nullptr;
+    _sourceSize = 0;
   }
 
   auto data() const -> const u8* {
@@ -95,11 +109,17 @@ struct serializer {
   }
 
   template<typename T, s32 N> auto operator()(T (&array)[N]) -> serializer& {
+    if constexpr(is_bulk_integral_v<T>) {
+      if((u64)N * sizeof(T) <= ~u32(0)) return rawBytes(array, (u64)N * sizeof(T), sizeof(T));
+    }
     for(auto& value : array) operator()(value);
     return *this;
   }
 
   template<typename T> auto operator()(std::span<T> array) -> serializer& {
+    if constexpr(is_bulk_integral_v<T>) {
+      if((u64)array.size() * sizeof(T) <= ~u32(0)) return rawBytes(array.data(), (u64)array.size() * sizeof(T), sizeof(T));
+    }
     for(auto& value : array) operator()(value);
     return *this;
   }
@@ -112,6 +132,8 @@ struct serializer {
     _data = new u8[s._capacity];
     _size = s._size;
     _capacity = s._capacity;
+    _source = nullptr;
+    _sourceSize = 0;
 
     memory::copy(_data, s._data, s._capacity);
     return *this;
@@ -125,6 +147,8 @@ struct serializer {
     _data = s._data;
     _size = s._size;
     _capacity = s._capacity;
+    _source = nullptr;
+    _sourceSize = 0;
 
     s._data = nullptr;
     return *this;
@@ -153,36 +177,91 @@ struct serializer {
   }
 
 private:
+  template<typename T>
+  static constexpr bool is_bulk_integral_v =
+    std::endian::native == std::endian::little
+    && std::is_integral_v<T>
+    && !std::is_const_v<T>
+    && !std::is_volatile_v<T>
+    && !std::is_same_v<T, bool>
+    && !has_serialize_v<T>;
+
+  auto rawBytes(void* values, u64 byteCount, u32 elemSize) -> serializer& {
+    if(byteCount == 0) return *this;
+    u32 size = (u32)byteCount;
+    if(writing()) {
+      reserve(_size + size);
+      memory::copy(_data + _size, values, size);
+      _size += size;
+    } else if(reading()) {
+      if(_source) {
+        if((u64)_size + size <= _sourceSize) {
+          memory::copy(values, _source + _size, size);
+        } else {
+          // Match integer()'s per-element truncation contract: any element straddling or past
+          // _sourceSize is zeroed in full rather than keeping a partial low-byte prefix.
+          u32 avail = _size < _sourceSize ? _sourceSize - _size : 0;
+          u32 wholeBytes = (avail / elemSize) * elemSize;
+          if(wholeBytes) memory::copy(values, _source + _size, wholeBytes);
+          memory::fill<u8>((u8*)values + wholeBytes, size - wholeBytes, 0);
+        }
+      } else {
+        memory::copy(values, _data + _size, size);
+      }
+      _size += size;
+    }
+    return *this;
+  }
+
   template<typename T> auto integer(T& value) -> serializer& {
     enum : u32 { size = std::is_same<bool, T>::value ? 1 : sizeof(T) };
-    reserve(_size + size);
     if(writing()) {
+      reserve(_size + size);
       for(u32 n : range(size)) _data[_size++] = value >> (n << 3);
     } else if(reading()) {
       value = 0;
-      for(u32 n : range(size)) value |= (T)_data[_size++] << (n << 3);
+      if(_source) {
+        if(_size + size <= _sourceSize) {
+          for(u32 n : range(size)) value |= (T)_source[_size++] << (n << 3);
+        } else {
+          _size += size;  //truncated input: leave the field zeroed
+        }
+      } else {
+        for(u32 n : range(size)) value |= (T)_data[_size++] << (n << 3);
+      }
     }
     return *this;
   }
 
   template<typename T> auto real(T& value) -> serializer& {
     enum : u32 { size = sizeof(T) };
-    reserve(_size + size);
     //this is rather dangerous, and not cross-platform safe;
     //but there is no standardized way to export floating point values
     auto p = (u8*)&value;
     if(writing()) {
+      reserve(_size + size);
       for(u32 n : range(size)) _data[_size++] = p[n];
     } else if(reading()) {
-      for(u32 n : range(size)) p[n] = _data[_size++];
+      if(_source) {
+        if(_size + size <= _sourceSize) {
+          for(u32 n : range(size)) p[n] = _source[_size++];
+        } else {
+          _size += size;  //truncated input: leave the field zeroed
+          for(u32 n : range(size)) p[n] = 0;
+        }
+      } else {
+        for(u32 n : range(size)) p[n] = _data[_size++];
+      }
     }
     return *this;
   }
 
   bool _mode = 0;
   u8* _data = nullptr;
+  const u8* _source = nullptr;
   u32 _size = 0;
   u32 _capacity = 0;
+  u32 _sourceSize = 0;
 };
 
 }
