@@ -112,6 +112,7 @@ namespace ares {
   auto setN64CountPerOp(s32 value) -> void;
   auto setN64CpuOverclock(s32 factor) -> void;
   auto setN64AsyncRdp(bool enabled) -> void;
+  auto setN64ClampScissorToVi(bool enabled) -> void;
   auto setN64FasterSync(bool enabled) -> void;
   auto setN64SkipCaches(bool enabled) -> void;
   auto setN64RspTaskMode(bool enabled) -> void;

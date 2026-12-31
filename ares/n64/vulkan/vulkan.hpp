@@ -104,6 +104,17 @@ struct Vulkan {
   // says a SyncFull skipped its wait and nothing has waited since (the setting
   // may have just been switched off).
   std::atomic<bool> asynchronousRdp = false;
+  // [Phobos] Opt-in "Clamp RDP Scissor to VI" (N64 Experimental, default off):
+  // caps oversized RDP SET_SCISSOR heights at the VI's active scanout height.
+  // Fixes ROM hacks that overflow Z/color buffers (e.g. F-Zero ZX Overdrive).
+  // Applies live: render() reads it per frame and clamps SET_SCISSOR commands
+  // on the emulation thread before enqueueing them.
+  std::atomic<bool> clampScissorToViHeight = false;
+  // [Phobos] Width in pixels of the most recent SET_COLOR_IMAGE (0 = none seen
+  // yet). Emulation-thread only: written in render(), reset in load()/unload()/
+  // resetScanoutFence()/applyUpscaleSettings(); feeds the scissor clamp's
+  // onscreen-framebuffer gate (see rdp/scissor_clamp.hpp).
+  u32 lastColorImageWidth = 0;
   std::atomic<bool> rdpWorkPending = false;
   std::atomic<u64> rdpPendingTimeline{0};
   std::atomic<u64> rdpPendingEpoch{0};

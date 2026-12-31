@@ -87,6 +87,7 @@ class EmulationSettingsTest {
             assertEquals("n64UseDefaultCpuOverclock", true, s.n64UseDefaultCpuOverclock)
             assertEquals("n64CpuOverclock", 0, s.n64CpuOverclock)
             assertEquals("n64AsyncRdp", false, s.n64AsyncRdp)
+            assertEquals("n64ClampScissorToVi", false, s.n64ClampScissorToVi)
             assertEquals("n64FasterSync", false, s.n64FasterSync)
             assertEquals("n64SkipCaches", false, s.n64SkipCaches)
             assertEquals("n64RspTaskMode", false, s.n64RspTaskMode)
@@ -185,6 +186,7 @@ class EmulationSettingsTest {
             store.setN64UseDefaultCpuOverclock(false)
             store.setN64CpuOverclock(3)
             store.setN64AsyncRdp(true)
+            store.setN64ClampScissorToVi(true)
             store.setN64FasterSync(true)
             store.setN64SkipCaches(true)
             store.setN64RspTaskMode(true)
@@ -283,6 +285,7 @@ class EmulationSettingsTest {
             assertEquals(false, s.n64UseDefaultCpuOverclock)
             assertEquals(3, s.n64CpuOverclock)
             assertEquals(true, s.n64AsyncRdp)
+            assertEquals(true, s.n64ClampScissorToVi)
             assertEquals(true, s.n64FasterSync)
             assertEquals(true, s.n64SkipCaches)
             assertEquals(true, s.n64RspTaskMode)
@@ -334,6 +337,17 @@ class EmulationSettingsTest {
             assertEquals("FPS,CLOCK", s.perfHudOrder)
             assertEquals(0.7f, s.perfHudOpacity, 0f)
             assertEquals(1.25f, s.perfOverlayScale, 0f)
+        }
+    }
+
+    @Test
+    fun n64ClampScissorToViRoundTripsAndTogglesBackOff() {
+        withStore { store, _ ->
+            assertEquals(false, store.settings.first().n64ClampScissorToVi)
+            store.setN64ClampScissorToVi(true)
+            assertEquals(true, store.settings.first().n64ClampScissorToVi)
+            store.setN64ClampScissorToVi(false)
+            assertEquals(false, store.settings.first().n64ClampScissorToVi)
         }
     }
 

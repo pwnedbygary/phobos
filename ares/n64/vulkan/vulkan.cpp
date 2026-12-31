@@ -1,6 +1,9 @@
 #include <n64/n64.hpp>
 #include <chrono>
 
+// [Phobos] Clamp RDP Scissor to VI policy (pure header; also host-tested).
+#include "../rdp/scissor_clamp.hpp"
+
 // Gated by the Phobos "N64 Debug Logging" toggle (defined in PhobosRunner.cpp).
 namespace ares {
 auto n64DebugLoggingEnabled() -> bool;
@@ -177,6 +180,7 @@ auto Vulkan::load(Node::Object object) -> bool {
   rdpPendingTimeline.store(0, std::memory_order_relaxed);
   rdpPendingEpoch.store(0, std::memory_order_relaxed);
   ::RDP::phobosClearGpuBusy();
+  lastColorImageWidth = 0;
   __android_log_print(ANDROID_LOG_INFO, "PhobosVulkan", "Vulkan::load called, enable = %d", vulkan.enable);
   releaseHiddenRdram(implementation);
   if (vulkan.enable) {
@@ -237,6 +241,7 @@ auto Vulkan::unload() -> void {
   rdpPendingTimeline.store(0, std::memory_order_relaxed);
   rdpPendingEpoch.store(0, std::memory_order_relaxed);
   ::RDP::phobosClearGpuBusy();
+  lastColorImageWidth = 0;
 
   // Before tearing down the VkDevice, try to drain any in-flight GPU work
   // with a BOUNDED wait. Destroying a device that still has pending
@@ -364,6 +369,8 @@ auto Vulkan::render() -> bool {
 
   bool syncFullSeen = false;
   bool partialCommand = false;
+  // [Phobos] Clamp RDP Scissor to VI: read the opt-in once per frame.
+  const bool clampScissor = clampScissorToViHeight.load(std::memory_order_relaxed);
   while(queueOffset < queueSize) {
     u32 op = buffer[queueOffset * 2];
     u32 code = op >> 24 & 63;
@@ -376,8 +383,42 @@ auto Vulkan::render() -> bool {
       break;
     }
 
+    // [Phobos] Track the most recent SET_COLOR_IMAGE width unconditionally (not
+    // gated on the clamp opt-in), so a live mid-game toggle already has the
+    // current color-image width when the first SET_SCISSOR arrives. The width
+    // field encodes width-1 (parallel-RDP: (words[0] & 0x3ff) + 1).
+    if(code == 0x3f) {
+      lastColorImageWidth = (buffer[queueOffset * 2] & 0x3ffu) + 1u;
+    }
+
     if(code >= 8) {
-      implementation->processor->enqueue_command(length * 2, buffer + queueOffset * 2);
+      const u32* cmdPtr = buffer + queueOffset * 2;
+      // clampedWords lives in the enclosing if(code >= 8) scope (not just in
+      // the clampScissor branch) so it stays valid across enqueue_command()
+      // below, which may copy from it; declaring it per-branch let Release LTO
+      // emit lifetime.end before enqueue_command and DCE the stores.
+      u32 clampedWords[2];
+      if(code == 0x2d && clampScissor) {
+        // [Phobos] Clamp RDP Scissor to VI: cap an oversized SET_SCISSOR Yhi at
+        // the VI's active scanout height before enqueueing. The clamped stack
+        // copy is what the command ring copies from, so this is safe under
+        // asynchronousRdp=true (the ring worker never sees the shared buffer).
+        clampedWords[0] = cmdPtr[0];
+        clampedWords[1] = cmdPtr[1];
+        ScissorClampViState viState;
+        viState.isNtsc = Region::NTSC();
+        viState.colorDepth = vi.io.colorDepth;
+        viState.width = vi.io.width;
+        viState.vstart = vi.io.vstart;
+        viState.vend = vi.io.vend;
+        viState.yscale = vi.io.yscale;
+        viState.serrate = vi.io.serrate;
+        viState.colorImageWidth = lastColorImageWidth;
+        if(clampSetScissorWords(clampedWords[0], clampedWords[1], computeViScissorYhiCap(viState))) {
+          cmdPtr = clampedWords;
+        }
+      }
+      implementation->processor->enqueue_command(length * 2, cmdPtr);
     }
 
     if(::RDP::Op(code) == ::RDP::Op::SyncFull) {
@@ -679,6 +720,9 @@ auto Vulkan::applyUpscaleSettings(u32 requestedInternal, bool requestedSupersamp
   rdpPendingEpoch.store(0, std::memory_order_relaxed);
   implementation->queueSize = 0;
   implementation->queueOffset = 0;
+  // The buffered command queue was dropped above; the SET_COLOR_IMAGE width
+  // it last carried no longer describes anything queued.
+  lastColorImageWidth = 0;
   bool gpuHealthy = waitScanoutSlots(implementation, 2'000'000'000ull);
   if(!gpuHealthy) {
     __android_log_print(ANDROID_LOG_WARN, "PhobosVulkan",
@@ -827,6 +871,7 @@ auto Vulkan::resetScanoutFence() -> void {
   }
   implementation->queueSize = 0;
   implementation->queueOffset = 0;
+  lastColorImageWidth = 0;
   if(!waitScanoutSlots(implementation, 100'000'000ull)) {
     __android_log_print(ANDROID_LOG_WARN, "PhobosVulkan",
         "Vulkan::resetScanoutFence: scanout fence timed out; dropping stale scanout");
