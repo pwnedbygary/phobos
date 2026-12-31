@@ -102,10 +102,10 @@ auto GPU::finishPendingRender() -> void {
   if(!pendingTextureTiming) return;
   std::chrono::steady_clock::time_point started;
   if(unlikely(stats.enabled.load(std::memory_order_relaxed))) started = std::chrono::steady_clock::now();
-  //Only the CPU-side cache simulation result is needed for the timing counter; blend pixel counts for textured
-  //alpha rectangles are collected below and flush the open batch only when their exact GPU counter is required.
+  //Only the CPU-side cache simulation result is needed for the Software timing counter; active
+  //Vulkan computes its analytical estimate synchronously on the GPU thread and never sets
+  //pendingTextureTiming.
   renderer.synchronizeCompleted(pendingTextureSequence);
-  if(gpu.vulkan) renderer.textureBlendPixels += vulkanCollectBlend(pendingTextureSequence);
   if(unlikely(stats.enabled.load(std::memory_order_relaxed))) {
     auto finished = std::chrono::steady_clock::now();
     stats.finishWaitCount.fetch_add(1, std::memory_order_relaxed);
@@ -320,7 +320,8 @@ auto GPU::executeGP0(u32 value, bool isThread) -> void {
     if(fill.active) stepFill(fill.clocks);
     u32 cost = drawCycles(render);
     if(render.command == 0x02 && render.size.w && render.size.h) {
-      renderer.synchronize();
+      if(gpu.vulkan && rendererVulkanActive()) renderer.synchronizePending();
+      else renderer.synchronize();
       fill = {};
       fill.active = true;
       fill.restricted = render.interlacedRendering;
@@ -336,13 +337,28 @@ auto GPU::executeGP0(u32 value, bool isThread) -> void {
       bool textured = (render.command & 4) && ((render.command >= 0x20 && render.command <= 0x3f)
                                                  || (render.command >= 0x60 && render.command <= 0x7f));
       if(textured) {
-        //Rendering runs alongside the emulated base draw time. Its counters
-        //are read only when the draw engine would otherwise become ready.
-        if(pendingTextureTiming) finishPendingRender();
-        textureCyclesAtQueue = renderer.textureCycles;
-        textureBlendPixelsAtQueue = renderer.textureBlendPixels;
-        pendingTextureSequence = renderer.queue(render);
-        pendingTextureTiming = true;
+        if(gpu.vulkan && rendererVulkanActive()) {
+          //Active Vulkan uses the analytical estimator synchronously on the GPU thread so the
+          //emulation loop never blocks in renderer.synchronizeCompleted() just for timing.
+          if(pendingTextureTiming) finishPendingRender();
+          consumeVulkanTimingClutReset();
+          u32 cycles = 0, blend = 0;
+          computeVulkanTexturedTiming(render, render.command, vulkanTimingClutTag4,
+                                      vulkanTimingClutTag8, cycles, blend);
+          renderer.textureCycles += cycles;
+          renderer.textureBlendPixels += blend;
+          render.timingPrecomputed = true;
+          renderer.queue(render);
+          cost += cycles + (u32)(blend * (1.298 - 0.858));
+        } else {
+          //Rendering runs alongside the emulated base draw time. Its counters
+          //are read only when the draw engine would otherwise become ready.
+          if(pendingTextureTiming) finishPendingRender();
+          textureCyclesAtQueue = renderer.textureCycles;
+          textureBlendPixelsAtQueue = renderer.textureBlendPixels;
+          pendingTextureSequence = renderer.queue(render);
+          pendingTextureTiming = true;
+        }
       } else {
         renderer.queue(render);
       }
@@ -664,11 +680,17 @@ auto GPU::executeGP0(u32 value, bool isThread) -> void {
     u16 height  = queue.data[3].bit(16,31) & 0x1ff;
     if(!width ) width  = 1024;
     if(!height) height =  512;
-    renderer.synchronize();
-    invalidateTextureCache();
-    if(gpu.vulkan && rendererVulkanActive() && vulkanVramCopy(sourceX, sourceY, targetX, targetY, width, height)) {
-      io.pcounter += (u32)((50.0 + 21.0 * height) * (53'693'175.0 / 33'868'800.0) + width * height * (2.172 - 21.0 * (53'693'175.0 / 33'868'800.0) / 256.0));
-      return queue.reset();
+    if(gpu.vulkan && rendererVulkanActive()) {
+      renderer.synchronizePending();
+      invalidateTextureCache();
+      if(vulkanVramCopy(sourceX, sourceY, targetX, targetY, width, height)) {
+        io.pcounter += (u32)((50.0 + 21.0 * height) * (53'693'175.0 / 33'868'800.0) + width * height * (2.172 - 21.0 * (53'693'175.0 / 33'868'800.0) / 256.0));
+        return queue.reset();
+      }
+      renderer.synchronize();
+    } else {
+      renderer.synchronize();
+      invalidateTextureCache();
     }
     if(gpu.vulkan) {
       vramHostPrepareWrite(sourceX, sourceY, width, height);

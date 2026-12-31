@@ -426,6 +426,7 @@ auto GPU::power(bool reset) -> void {
   io = {};
   pendingTextureTiming = false;
   pendingTextureSequence = 0;
+  invalidateVulkanTimingClut();
   fill = {};
   fifo = {};
   ingress = {};

@@ -173,7 +173,6 @@ struct GPU : Thread, Memory::Interface {
   auto vulkanAfterRestore() -> void;
   auto vulkanPrepareFillStart(s32 x, s32 y, u32 width, u32 height) -> void;
   auto vulkanFillFinished() -> void;
-  auto vulkanCollectBlend(u32 sequence) -> u32;
   auto vulkanStats() const -> VulkanStats;
   auto vulkanResetStats() -> void;
   auto vulkanWaitAllSubmitted() -> void;
@@ -636,17 +635,39 @@ struct GPU : Thread, Memory::Interface {
     Vertex v2;
     Vertex v3;
     Size size;
+    //Transient (unserialized): true when active Vulkan already computed analytical timing on the
+    //GPU thread, so Render::execute() fallback must not race or double-count renderer counters.
+    bool timingPrecomputed = false;
   };
 
   auto drawCycles(const Render& render) const -> u32;
   auto executeRender(Render& render) -> void;
   auto drawBusy() const -> bool { return io.pcounter > 0 || pendingTextureTiming; }
   auto finishPendingRender() -> void;
+  auto invalidateVulkanTimingClut() -> void {
+    vulkanTimingClutTag4 = ~0u;
+    vulkanTimingClutTag8 = ~0u;
+    vulkanTimingClutResetPending.store(false, std::memory_order_relaxed);
+  }
+  auto consumeVulkanTimingClutReset() -> void {
+    if(vulkanTimingClutResetPending.load(std::memory_order_relaxed)
+    && vulkanTimingClutResetPending.exchange(false, std::memory_order_acquire)) {
+      invalidateVulkanTimingClut();
+    }
+  }
+  static auto computeVulkanTexturedTiming(const Render& render, u32 command,
+                                          u32& clutTag4, u32& clutTag8,
+                                          u32& cyclesOut, u32& blendOut) -> void;
 
   bool pendingTextureTiming = false;
   u32 pendingTextureSequence = 0;
   u32 textureCyclesAtQueue = 0;
   u32 textureBlendPixelsAtQueue = 0;
+  u32 vulkanTimingClutTag4 = ~0u;
+  u32 vulkanTimingClutTag8 = ~0u;
+  //Set by worker-thread cache materialisation (prepareForSoftware via tryExecute) so the GPU
+  //thread resets its timing CLUT tags on the next textured draw without a cross-thread data race.
+  std::atomic<bool> vulkanTimingClutResetPending{false};
 
   struct Stats {
     std::atomic<bool> enabled{false};
