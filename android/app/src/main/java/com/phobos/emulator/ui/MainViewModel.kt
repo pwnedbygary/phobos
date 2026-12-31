@@ -719,6 +719,7 @@ class MainViewModel(
         PhobosCore.setZxTapeAuto(enabled)
     }
     fun setFullScreenMode(enabled: Boolean) = viewModelScope.launch { settingsStore.setFullScreenMode(enabled) }
+    fun setLowLatencyHighRefresh(enabled: Boolean) = viewModelScope.launch { settingsStore.setLowLatencyHighRefresh(enabled) }
     fun setIntroAnimation(enabled: Boolean) = viewModelScope.launch { settingsStore.setIntroAnimation(enabled) }
     fun setShowTouchControls(enabled: Boolean) = viewModelScope.launch { settingsStore.setShowTouchControls(enabled) }
     fun updateTouchPrefs(transform: (TouchPrefs) -> TouchPrefs) = viewModelScope.launch {

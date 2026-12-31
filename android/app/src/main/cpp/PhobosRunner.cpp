@@ -107,6 +107,10 @@ namespace ares {
   std::atomic<bool> benchFfOverride{false};
   // PS1 recompiler per-second diagnostic log gate (debug.phobos.ps1.stats=1 read at load); zero overhead off.
   std::atomic<bool> ps1StatsEnabled{false};
+  // Generalized adaptive pre-run frame delay (debug.phobos.frame_delay=0|1, default on) and per-core
+  // loop-stats log (debug.phobos.loop_stats=1, default off, zero off-path cost).
+  std::atomic<bool> frameDelayEnabled{true};
+  std::atomic<bool> loopStatsEnabled{false};
   static std::mutex statPrevPs1Mutex;
   static u64 statPrevPs1Blocks = 0;
   static u64 statPrevPs1Chains = 0;
@@ -483,10 +487,11 @@ namespace ares {
   }
 
   // Lock order: windowMutex is taken alone by video() (Screen::refresh releases Screen::_mutex
-  // before platform->video()), setSurface(), captureScreenshot(), and unloadSystem() (under
-  // systemMutex only). No windowMutex holder waits on runMutex/systemMutex, so synchronous PS1
-  // presentation calling video() on the emulation thread (holding runMutex) cannot deadlock
-  // with unloadSystem(), pause, surface replacement or rotation.
+  // before platform->video()), setSurface(), captureScreenshot(), unloadSystem() (under
+  // systemMutex only), and PSP Vulkan startup's releasePresenterSurface(). No windowMutex holder
+  // waits on runMutex/systemMutex, so synchronous PS1 presentation calling video() on the
+  // emulation thread (holding runMutex) cannot deadlock with unloadSystem(), pause, surface
+  // replacement or rotation.
   static std::mutex windowMutex;
   static bool windowChanged = false;
   static u32 bufferWidth = 0;
@@ -1104,7 +1109,7 @@ namespace ares {
   // and is changed live at the next frame boundary by setPs1RunAhead().
   static std::atomic<s32> ps1RunAheadSetting{0};
   static std::atomic<s32> ps1RunAheadAtomic{0};
-  static s32 ps1RunAheadCoreApplied{-1};
+  static std::atomic<s32> ps1RunAheadCoreApplied{-1};
   // PS1 DualShock controller feel settings synced from Kotlin, applied live to the core.
   static std::atomic<s32> ps1AnalogSensitivitySetting{133};
   static std::atomic<s32> ps1AnalogDeadzoneSetting{0};
@@ -1132,6 +1137,9 @@ namespace ares {
   static s32 ps1CoreResolutionApplied{1};
   static s32 ps1CoreTextureFilterApplied{0};
   static s32 ps1CoreAnisotropyApplied{0};
+  // Set when a live Vulkan filter-target allocation fails; suppresses per-frame retries until the
+  // user changes a setting, the resolution changes or the renderer switches.
+  static bool ps1FilterAllocFailed{false};
   // Load-time debug.phobos.ps1.analog_* override presence per field: preserved when another feel
   // control changes live, cleared on unload and re-read at the next PlayStation load.
   static std::atomic<bool> ps1AnalogSensitivityOverridden{false};
@@ -1476,12 +1484,23 @@ namespace ares {
   // swapchain; excludes Software, Run-Ahead>0, CPU-scanout Pixel Accuracy, and a clean fallback.
   static auto ps1PresentationWantsVulkanSurface() -> bool {
     if (!root || root->name() != "PlayStation") return false;
-    if (!ps1SettingsWantVulkanSurface()) return false;
+    if (!ps1SettingsWantVulkanSurface()) {
+      // Vulkan is still active while Run-Ahead was just turned on and has not yet been applied
+      // on the emulation thread: keep the CPU present path off ANativeWindow_lock() until the
+      // emulation thread suspends Vulkan at the frame boundary.
+      if (ps1CoreRendererVulkanApplied.load(std::memory_order_relaxed) &&
+          ps1RunAheadCoreApplied.load(std::memory_order_acquire) == 0 &&
+          ps1RunAheadAtomic.load(std::memory_order_relaxed) > 0 &&
+          ::ares::PlayStation::rendererVulkanWantsWindow())
+        return true;
+      return false;
+    }
     const bool appliedVulkan = ps1CoreRendererVulkanApplied.load(std::memory_order_relaxed);
     if (!appliedVulkan) return true;  // pending Software -> Vulkan switch
     if (::ares::PlayStation::rendererVulkanWantsWindow()) return true;
     // Core still has Run-Ahead applied while the setting just turned it off: pending resume.
-    if (ps1RunAheadCoreApplied > 0 && ps1RunAheadAtomic.load(std::memory_order_relaxed) == 0) return true;
+    if (ps1RunAheadCoreApplied.load(std::memory_order_acquire) > 0 &&
+        ps1RunAheadAtomic.load(std::memory_order_relaxed) == 0) return true;
     return false;
   }
 
@@ -1490,13 +1509,33 @@ namespace ares {
   // CPU-connected BufferQueue; optionally claim the window for Vulkan so CPU present is skipped.
   static auto ps1DetachCoreWindowForVulkanLocked(bool claimWindow) -> void {
     #if defined(__ANDROID__)
-    if (phobos::host::windowOwner() == phobos::host::WindowOwner::Cpu) {
+    const auto owner = phobos::host::windowOwner();
+    if (owner == phobos::host::WindowOwner::Cpu || owner == phobos::host::WindowOwner::HostVulkan) {
+      if (owner == phobos::host::WindowOwner::HostVulkan) phobos::host::releasePresenterSurface();
       ::ares::PlayStation::window(nullptr, 0);
       if (claimWindow) phobos::host::setWindowOwner(phobos::host::WindowOwner::Vulkan);
     }
     #else
     (void)claimWindow;
     #endif
+  }
+
+  // Applies a pending live PlayStation Run-Ahead change at a frame boundary (runMutex held).
+  // Returns true if the core's Run-Ahead setting actually changed.
+  static auto applyPendingPs1RunAhead(s32 targetFrames) -> bool {
+    if (!root || root->name() != "PlayStation") return false;
+    if (ps1RunAheadCoreApplied.load(std::memory_order_acquire) == targetFrames) return false;
+    {
+      std::lock_guard<std::mutex> windowLock(windowMutex);
+      if (targetFrames == 0 && ps1SettingsWantVulkanSurface())
+        ps1DetachCoreWindowForVulkanLocked(true);
+      ps1RunAheadCoreApplied.store(targetFrames, std::memory_order_release);
+      ::ares::PlayStation::setRunAhead((u32)targetFrames);
+      #if defined(__ANDROID__)
+      if (targetFrames > 0) phobos::host::setWindowOwner(phobos::host::WindowOwner::None);
+      #endif
+    }
+    return true;
   }
 
   // Applies pending live PlayStation renderer/internal-resolution changes at a frame boundary on the emulation
@@ -1525,15 +1564,21 @@ namespace ares {
     const s32 appliedResolution = ps1CoreResolutionApplied;
     const bool resolutionChanged = wantResolution != appliedResolution;
     const bool filterChanged = wantFilter != ps1CoreTextureFilterApplied || effectiveAniso != ps1CoreAnisotropyApplied;
-    if (!rendererChanged && !resolutionChanged && !filterChanged &&
-        !ps1GraphicsDirty.exchange(false, std::memory_order_acq_rel))
-      return;
-    ps1GraphicsDirty.store(false, std::memory_order_release);
+    const bool dirty = ps1GraphicsDirty.exchange(false, std::memory_order_acq_rel);
+    if (rendererChanged || resolutionChanged || dirty) ps1FilterAllocFailed = false;
+    // After a failed filter-target allocation the applied filter is cleared to -1 so any later
+    // choice (including Nearest 0) forces a re-sync, while ps1FilterAllocFailed ensures retries
+    // happen only on a user setting change, resolution change or renderer switch, never every frame.
+    const bool allowFilterRetry = !ps1FilterAllocFailed || dirty || rendererChanged || resolutionChanged;
+    const bool filterNeedsApply = (filterChanged && allowFilterRetry) || rendererChanged;
+    if (!rendererChanged && !resolutionChanged && !filterNeedsApply && !dirty) return;
+    bool filterOk = true;
     {
       std::lock_guard<std::mutex> windowLock(windowMutex);
       if (rendererChanged) {
         if (wantVulkan) {
-          ps1DetachCoreWindowForVulkanLocked(true);
+          // Only claim the window for Vulkan when Run-Ahead is not suspending it.
+          if (ps1SettingsWantVulkanSurface()) ps1DetachCoreWindowForVulkanLocked(true);
           phobos::host::forgetWindowGeometry();
           ::ares::PlayStation::option("Renderer", "Vulkan");
         } else {
@@ -1547,21 +1592,39 @@ namespace ares {
         ::ares::PlayStation::option("Internal Resolution", nall::string{wantResolution});
         ps1CoreResolutionApplied = wantResolution;
       }
-      if (filterChanged || rendererChanged) {
-        ::ares::PlayStation::setTextureFiltering((u32)wantFilter, (u32)effectiveAniso);
-        ps1CoreTextureFilterApplied = wantFilter;
-        ps1CoreAnisotropyApplied = effectiveAniso;
+      if (filterNeedsApply) {
+        filterOk = ::ares::PlayStation::setTextureFiltering((u32)wantFilter, (u32)effectiveAniso);
+        if (filterOk) {
+          ps1FilterAllocFailed = false;
+          ps1CoreTextureFilterApplied = wantFilter;
+          ps1CoreAnisotropyApplied = effectiveAniso;
+        } else {
+          // Use -1 sentinels so a later switch back to Nearest (0) still forces a core re-sync
+          // if a Vulkan resume path silently succeeded in the meantime; ps1FilterAllocFailed
+          // continues to suppress per-frame retries.
+          ps1FilterAllocFailed = true;
+          ps1CoreTextureFilterApplied = -1;
+          ps1CoreAnisotropyApplied = -1;
+        }
       }
     }
     if (rendererChanged)
       LOGI("PlayStation: renderer switched live to %s", wantVulkan ? "Vulkan" : "Software");
     if (resolutionChanged)
       LOGI("PlayStation: internal resolution switched live to %dx", (int)wantResolution);
-    if (filterChanged)
-      LOGI("PlayStation: texture filtering switched live to %s (anisotropy %s)",
-           wantFilter == 0 ? "Nearest" : (wantFilter == 1 ? "Bilinear" : "Bilinear (3D Only)"),
-           effectiveAniso == 0 ? "Off" : (effectiveAniso == 2 ? "2x" : (effectiveAniso == 4 ? "4x" :
-             (effectiveAniso == 8 ? "8x" : "16x"))));
+    if (filterNeedsApply) {
+      if (filterOk) {
+        LOGI("PlayStation: texture filtering switched live to %s (anisotropy %s)",
+             wantFilter == 0 ? "Nearest" : (wantFilter == 1 ? "Bilinear" : "Bilinear (3D Only)"),
+             effectiveAniso == 0 ? "Off" : (effectiveAniso == 2 ? "2x" : (effectiveAniso == 4 ? "4x" :
+               (effectiveAniso == 8 ? "8x" : "16x"))));
+      } else {
+        LOGW("PlayStation: texture filtering %s (anisotropy %s) couldn't allocate its target; keeping Nearest until the next setting change",
+             wantFilter == 0 ? "Nearest" : (wantFilter == 1 ? "Bilinear" : "Bilinear (3D Only)"),
+             effectiveAniso == 0 ? "Off" : (effectiveAniso == 2 ? "2x" : (effectiveAniso == 4 ? "4x" :
+               (effectiveAniso == 8 ? "8x" : "16x"))));
+      }
+    }
   }
 
   // Applies pending live PSP graphics changes at a frame boundary, on the emulation thread (runMutex held), only
@@ -2229,28 +2292,42 @@ namespace ares {
     // last loader read.
     u32 loadBoostFrames = 0;
     s32 loadBoostSpeed = 1;
-    // PlayStation pre-run frame delay: in steady non-fast-forward play, sleep before localRoot->run()
-    // so the frame is produced just before its deadline and inputs arriving during the sleep land in
-    // that frame instead of waiting a whole period. Estimated from recent run cost, rising immediately
-    // on a spike and decaying slowly, plus a margin for Android wake-up jitter. The margin is adaptive:
-    // sleep overshoot and frame-cost spikes widen it smoothly from 1.5 ms up to 4.5 ms (a quiet JIT
-    // stays at the floor; a busier interpreter widens), and it decays back. Disabled for every other
-    // core, during fast-forward/slow-motion/load boost, while paused/reset, and while warming up.
-    static constexpr f64 ps1FrameDelayMinMarginUs = 1500.0;
-    static constexpr f64 ps1FrameDelayMaxMarginUs = 4500.0;
-    f64 ps1RunCostUs = 0.0;
-    f64 ps1JitterUs = 0.0;
-    f64 ps1WakeLateUs = 0.0;
-    f64 ps1MarginUs = ps1FrameDelayMinMarginUs;
-    u32 ps1DelayWarmFrames = 0;
-    bool ps1DelayWasActive = false;
-    // Per-second PS1 loop stats (debug.phobos.ps1.stats=1).
+    // Adaptive pre-run frame delay (all paced cores): in steady non-fast-forward play, sleep before
+    // localRoot->run() so the frame is produced just before its deadline and inputs arriving during
+    // the sleep land in that frame instead of waiting a whole period. Estimated from recent run cost,
+    // rising immediately on a spike and decaying slowly, plus a margin for Android wake-up jitter.
+    // The margin is adaptive: sleep overshoot and frame-cost spikes widen it smoothly from 1.5 ms up
+    // to 4.5 ms (a quiet frame stays at the floor; a busier one widens), and it decays back.
+    // Disabled by debug.phobos.frame_delay=0, during fast-forward/slow-motion/load boost/Run-Ahead,
+    // while paused/reset/warming up, and for N64 while asyncRDP or busyWaitPacing is active
+    // (async RDP would delay RDP submission on heavy 4x scenes; busyWaitPacing deliberately keeps the
+    // core busy at frame end).
+    static constexpr f64 frameDelayMinMarginUs = 1500.0;
+    static constexpr f64 frameDelayMaxMarginUs = 4500.0;
+    f64 frameDelayRunCostUs = 0.0;
+    f64 frameDelayJitterUs = 0.0;
+    f64 frameDelayWakeLateUs = 0.0;
+    f64 frameDelayMarginUs = frameDelayMinMarginUs;
+    u32 delayWarmFrames = 0;
+    bool delayWasActive = false;
+    auto resetFrameDelayState = [&]() {
+      frameDelayRunCostUs = 0.0;
+      frameDelayJitterUs = 0.0;
+      frameDelayMarginUs = frameDelayMinMarginUs;
+      delayWarmFrames = 0;
+      delayWasActive = false;
+    };
+    // Per-second PS1 loop/JIT stats (debug.phobos.ps1.stats=1) and per-core loop stats
+    // (debug.phobos.loop_stats=1, off by default: zero accumulation when off).
     u32 statPs1Frames = 0;
     u64 statPs1FrameDelayUs = 0;
     u64 statPs1RunUs = 0;
     u64 statPs1SerializeUs = 0;
     u64 statPs1UnserializeUs = 0;
     u32 statPs1RunAheadFrames = 0;
+    u32 statLoopFrames = 0;
+    u64 statLoopFrameDelayUs = 0;
+    u64 statLoopRunUs = 0;
     // Only the Android HUD reads it, to sample this thread's CPU time from /proc.
     #if defined(__ANDROID__)
     emuThreadTid.store((s32)gettid(), std::memory_order_relaxed);
@@ -2271,11 +2348,9 @@ namespace ares {
 
       if (resetRequestedAtomic.exchange(false)) {
         resetRequestedThisFrame = true;
-        ps1RunCostUs = 0.0;
-        ps1JitterUs = 0.0;
-        ps1MarginUs = ps1FrameDelayMinMarginUs;
-        ps1DelayWarmFrames = 0;
-        ps1DelayWasActive = false;
+        // Soft reset: a reset gap is not a frame interval and the next steady frames re-warm the delay.
+        haveLastFrameStart = false;
+        resetFrameDelayState();
         std::lock_guard<std::recursive_mutex> lock(*runMutex);
         if (localRoot) {
             drainN64RdpIfAsync();
@@ -2318,33 +2393,43 @@ namespace ares {
       if (!isPausedAtomic) {
         f64 slowSpeed = slowMotionSpeed();
         bool ps1Session = localRoot && localRoot->name() == "PlayStation";
-        bool ps1DelayThisFrame = false;
-        ps1WakeLateUs = 0.0;
-        if (ps1Session && !resetRequestedThisFrame && !fastForwardAtomic && slowSpeed == 1.0 &&
-            loadBoostFrames == 0 && ps1DelayWarmFrames >= 3) {
+        bool n64Session = localRoot && localRoot->name() == "Nintendo 64";
+        const bool n64DelayBlocked = n64Session && (n64AsyncRdp.load(std::memory_order_relaxed) ||
+                                                    busyWaitPacing.load(std::memory_order_relaxed));
+        const bool loadBoostAtFrameStart = loadBoostFrames != 0;
+        s32 ps1RunAheadFrames = ps1Session ? ps1RunAheadAtomic.load(std::memory_order_relaxed) : 0;
+        bool ps1UseRunAhead = ps1Session && ps1RunAheadFrames > 0 && !resetRequestedThisFrame &&
+                              !fastForwardAtomic.load(std::memory_order_relaxed) && slowSpeed == 1.0 &&
+                              !isPausedAtomic.load(std::memory_order_relaxed) && !loadBoostAtFrameStart;
+        bool delayThisFrame = false;
+        frameDelayWakeLateUs = 0.0;
+        const bool normalPaceNow = !fastForwardAtomic.load(std::memory_order_relaxed) && slowSpeed == 1.0 &&
+                                   !loadBoostAtFrameStart;
+        if (!resetRequestedThisFrame && normalPaceNow && !ps1UseRunAhead &&
+            frameDelayEnabled.load(std::memory_order_relaxed) && !n64DelayBlocked && delayWarmFrames >= 3) {
           double frameRate = refreshRateAtomic.load(std::memory_order_relaxed);
           if (frameRate > 0.0) {
-            ps1DelayThisFrame = true;
+            delayThisFrame = true;
             double frameTarget = 1000000.0 / frameRate;
-            ps1MarginUs = std::clamp(ps1FrameDelayMinMarginUs + ps1JitterUs,
-                                     ps1FrameDelayMinMarginUs, ps1FrameDelayMaxMarginUs);
-            s64 leadUs = (s64)(ps1RunCostUs + ps1MarginUs);
+            frameDelayMarginUs = std::clamp(frameDelayMinMarginUs + frameDelayJitterUs,
+                                            frameDelayMinMarginUs, frameDelayMaxMarginUs);
+            s64 leadUs = (s64)(frameDelayRunCostUs + frameDelayMarginUs);
             if (leadUs < 0) leadUs = 0;
             if (leadUs > (s64)frameTarget) leadUs = (s64)frameTarget;
             auto target = frameDeadline + std::chrono::microseconds((s64)frameTarget - leadUs);
             auto before = std::chrono::steady_clock::now();
             if (before < target) {
-              const s32 hybridWaitUs = ps1HybridWaitUs.load(std::memory_order_relaxed);
+              const s32 hybridWaitUs = ps1Session ? ps1HybridWaitUs.load(std::memory_order_relaxed) : 0;
               if (hybridWaitUs > 0) waitUntilPs1Hybrid(target, hybridWaitUs);
               else waitUntil(target, false);
               auto after = std::chrono::steady_clock::now();
               s64 lateUs = std::chrono::duration_cast<std::chrono::microseconds>(after - target).count();
               if (lateUs < 0) lateUs = 0;
-              ps1WakeLateUs = (f64)lateUs;
-              if (ps1StatsEnabled.load(std::memory_order_relaxed)) {
-                statPs1FrameDelayUs += (u64)std::chrono::duration_cast<std::chrono::microseconds>(
-                    after - before).count();
-              }
+              frameDelayWakeLateUs = (f64)lateUs;
+              const u64 sleptUs = (u64)std::chrono::duration_cast<std::chrono::microseconds>(
+                  after - before).count();
+              if (ps1Session && ps1StatsEnabled.load(std::memory_order_relaxed)) statPs1FrameDelayUs += sleptUs;
+              if (loopStatsEnabled.load(std::memory_order_relaxed)) statLoopFrameDelayUs += sleptUs;
             }
             if (isPausedAtomic) continue;
           }
@@ -2352,8 +2437,8 @@ namespace ares {
         // The first delayed frame after warm-up intentionally shifts the frame phase (undelayed
         // cadence -> delayed cadence); do not count that one-time long interval as a frame-time
         // spike (it showed up as a synthetic Over20ms on the first delayed frame).
-        if (ps1DelayThisFrame && !ps1DelayWasActive) haveLastFrameStart = false;
-        ps1DelayWasActive = ps1DelayThisFrame;
+        if (delayThisFrame && !delayWasActive) haveLastFrameStart = false;
+        delayWasActive = delayThisFrame;
         auto start = std::chrono::steady_clock::now();
         if (haveLastFrameStart) {
           s64 intervalUs = std::chrono::duration_cast<std::chrono::microseconds>(start - lastFrameStart).count();
@@ -2391,21 +2476,7 @@ namespace ares {
         }
         emuThreadCore.store((s32)sched_getcpu(), std::memory_order_relaxed);
         #endif
-        s32 ps1RunAheadFrames = ps1Session ? ps1RunAheadAtomic.load(std::memory_order_relaxed) : 0;
-        if(ps1Session && ps1RunAheadCoreApplied != ps1RunAheadFrames) {
-          std::lock_guard<std::mutex> windowLock(windowMutex);
-          if (ps1RunAheadFrames == 0 && ps1SettingsWantVulkanSurface()) {
-            ps1DetachCoreWindowForVulkanLocked(true);
-          }
-          ps1RunAheadCoreApplied = ps1RunAheadFrames;
-          ::ares::PlayStation::setRunAhead((u32)ps1RunAheadFrames);
-          #if defined(__ANDROID__)
-          if (ps1RunAheadFrames > 0) phobos::host::setWindowOwner(phobos::host::WindowOwner::None);
-          #endif
-        }
-        bool ps1UseRunAhead = ps1Session && ps1RunAheadFrames > 0 && !resetRequestedThisFrame &&
-                              !fastForwardAtomic.load(std::memory_order_relaxed) && slowSpeed == 1.0 &&
-                              !isPausedAtomic.load(std::memory_order_relaxed) && loadBoostFrames == 0;
+        bool ps1RunAheadChangedThisFrame = false;
         bool ps1AudioFlushedInsideLock = false;
         {
             std::lock_guard<std::recursive_mutex> lock(*runMutex);
@@ -2422,7 +2493,12 @@ namespace ares {
                 applyPendingVideoSettings();
                 if (isN64Session()) applyPendingN64Settings();
                 if (localRoot->name() == "PlayStation Portable") applyPendingPspGraphicsSettings();
-            if (localRoot->name() == "PlayStation") applyPendingPs1GraphicsSettings();
+                if (localRoot->name() == "PlayStation") {
+                  // Graphics first: a combined Vulkan RA=1 -> Software RA=0 switch suspends Vulkan
+                  // instead of resuming it just to suspend again in applyPendingPs1RunAhead().
+                  applyPendingPs1GraphicsSettings();
+                  ps1RunAheadChangedThisFrame = applyPendingPs1RunAhead(ps1RunAheadFrames);
+                }
                 const auto runStart = std::chrono::steady_clock::now();
                 if (ps1UseRunAhead) {
                   // Real frame: video suppressed via runAhead(), audio still produced once (the
@@ -2522,42 +2598,59 @@ namespace ares {
         if (!ps1AudioFlushedInsideLock) flushAudio();
         auto end = std::chrono::steady_clock::now();
 
-        if (ps1Session && !resetRequestedThisFrame) {
-          f64 costUs = (f64)std::chrono::duration_cast<std::chrono::microseconds>(end - start).count();
-          if (ps1StatsEnabled.load(std::memory_order_relaxed)) {
-            statPs1Frames++;
-            statPs1RunUs += (u64)std::max<f64>(0.0, costUs);
+        if (!resetRequestedThisFrame) {
+          const bool ps1StatsNow = ps1Session && ps1StatsEnabled.load(std::memory_order_relaxed);
+          const bool loopStatsNow = loopStatsEnabled.load(std::memory_order_relaxed);
+          const bool fastForwardNow = fastForwardAtomic.load(std::memory_order_relaxed);
+          const bool n64DelayBlockedNow = n64Session && (n64AsyncRdp.load(std::memory_order_relaxed) ||
+                                                         busyWaitPacing.load(std::memory_order_relaxed));
+          const bool delayEligible = frameDelayEnabled.load(std::memory_order_relaxed) && !n64DelayBlockedNow &&
+                                     !ps1UseRunAhead && !ps1RunAheadChangedThisFrame &&
+                                     !fastForwardNow && slowSpeed == 1.0 && !loadBoostAtFrameStart;
+          f64 costUs = 0.0;
+          if (ps1StatsNow || loopStatsNow || delayEligible) {
+            costUs = (f64)std::chrono::duration_cast<std::chrono::microseconds>(end - start).count();
+            if (costUs < 0.0) costUs = 0.0;
           }
-          if (!fastForwardAtomic && slowSpeed == 1.0) {
+          if (ps1StatsNow) {
+            statPs1Frames++;
+            statPs1RunUs += (u64)costUs;
+          }
+          if (loopStatsNow) {
+            statLoopFrames++;
+            statLoopRunUs += (u64)costUs;
+          }
+          if (!delayEligible) {
+            // Fast-forward, slow motion, load boost, Run-Ahead (including the frame its setting
+            // changed, whose one-time resume/sync cost must not pollute the estimate), async N64
+            // RDP, busy-wait pacing or debug.phobos.frame_delay=0: drop the estimate so the next
+            // steady run re-warms cleanly.
+            resetFrameDelayState();
+          } else {
             double frameRate = refreshRateAtomic.load(std::memory_order_relaxed);
             f64 frameTarget = frameRate > 0.0 ? 1000000.0 / frameRate : 16667.0;
             if (costUs > frameTarget) {
               // Overran a whole frame: back off to zero delay and re-warm the estimate.
-              ps1RunCostUs = 0.0;
-              ps1JitterUs = 0.0;
-              ps1MarginUs = ps1FrameDelayMinMarginUs;
-              ps1DelayWarmFrames = 0;
+              resetFrameDelayState();
             } else {
               // Rise immediately on a spike (next frame's delay backs off at once), decay slowly otherwise.
-              f64 predictedCostUs = ps1RunCostUs;
-              if (ps1DelayWarmFrames == 0 || costUs > ps1RunCostUs) ps1RunCostUs = costUs;
-              else ps1RunCostUs += (costUs - ps1RunCostUs) * 0.05;
-              if (ps1DelayWarmFrames < 1000) ps1DelayWarmFrames++;
-              if (ps1DelayThisFrame) {
+              f64 predictedCostUs = frameDelayRunCostUs;
+              if (delayWarmFrames == 0 || costUs > frameDelayRunCostUs) frameDelayRunCostUs = costUs;
+              else frameDelayRunCostUs += (costUs - frameDelayRunCostUs) * 0.05;
+              if (delayWarmFrames < 1000) delayWarmFrames++;
+              if (delayThisFrame) {
                 // Widen the margin smoothly for sleep wake-up overshoot and run-cost spikes; a quiet
-                // JIT frame decays it back toward the 1.5 ms floor.
-                f64 sampleUs = ps1WakeLateUs;
+                // frame decays it back toward the 1.5 ms floor.
+                f64 sampleUs = frameDelayWakeLateUs;
                 f64 excessUs = costUs - predictedCostUs;
                 if (excessUs > sampleUs) sampleUs = excessUs;
                 if (sampleUs < 0.0) sampleUs = 0.0;
-                ps1JitterUs += (sampleUs - ps1JitterUs) * 0.15;
-                if (ps1JitterUs < 0.0) ps1JitterUs = 0.0;
-                f64 maxJitter = ps1FrameDelayMaxMarginUs - ps1FrameDelayMinMarginUs;
-                if (ps1JitterUs > maxJitter) ps1JitterUs = maxJitter;
+                frameDelayJitterUs += (sampleUs - frameDelayJitterUs) * 0.15;
+                if (frameDelayJitterUs < 0.0) frameDelayJitterUs = 0.0;
+                f64 maxJitter = frameDelayMaxMarginUs - frameDelayMinMarginUs;
+                if (frameDelayJitterUs > maxJitter) frameDelayJitterUs = maxJitter;
               }
             }
-          } else {
-            ps1DelayWarmFrames = 0;
           }
         }
 
@@ -2763,7 +2856,7 @@ namespace ares {
                   LOGI("PS1 Loop Stats: avgFrameDelayUs=%.0f avgRunUs=%.0f marginUs=%.0f runAheadFrames=%u avgSerializeUs=%.0f avgUnserializeUs=%.0f",
                     (f64)statPs1FrameDelayUs / frames,
                     (f64)statPs1RunUs / frames,
-                    ps1MarginUs,
+                    frameDelayMarginUs,
                     statPs1RunAheadFrames,
                     (f64)statPs1SerializeUs / (f64)statPs1RunAheadFrames,
                     (f64)statPs1UnserializeUs / (f64)statPs1RunAheadFrames);
@@ -2771,7 +2864,7 @@ namespace ares {
                   LOGI("PS1 Loop Stats: avgFrameDelayUs=%.0f avgRunUs=%.0f marginUs=%.0f",
                     (f64)statPs1FrameDelayUs / frames,
                     (f64)statPs1RunUs / frames,
-                    ps1MarginUs);
+                    frameDelayMarginUs);
                 }
                 statPs1Frames = 0;
                 statPs1FrameDelayUs = 0;
@@ -2780,6 +2873,17 @@ namespace ares {
                 statPs1UnserializeUs = 0;
                 statPs1RunAheadFrames = 0;
               }
+            }
+            if (loopStatsEnabled.load(std::memory_order_relaxed) && root) {
+              const f64 frames = (f64)std::max<u32>(1, statLoopFrames);
+              LOGI("Loop Stats: core=%s avgFrameDelayUs=%.0f avgRunUs=%.0f marginUs=%.0f",
+                (const char*)root->name(),
+                (f64)statLoopFrameDelayUs / frames,
+                (f64)statLoopRunUs / frames,
+                frameDelayMarginUs);
+              statLoopFrames = 0;
+              statLoopFrameDelayUs = 0;
+              statLoopRunUs = 0;
             }
             frameCount = 0;
             slowFrames = 0;
@@ -2933,11 +3037,7 @@ namespace ares {
             #endif
         }
       } else {
-        ps1RunCostUs = 0.0;
-        ps1JitterUs = 0.0;
-        ps1MarginUs = ps1FrameDelayMinMarginUs;
-        ps1DelayWarmFrames = 0;
-        ps1DelayWasActive = false;
+        resetFrameDelayState();
         // A paused gap is not a frame interval.
         haveLastFrameStart = false;
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -3262,27 +3362,28 @@ namespace ares {
       u32 targetW = rotate ? height : (scale2x ? width * 2 : width * multiple);
       u32 targetH = rotate ? width : (scale2x ? height * 2 : height * multiple);
 
-      // Ask for a display rate that fits the game (e.g. 60 Hz rather than 120 for a 60 Hz
-      // game). On PlayStation, Kotlin's DisplayRefresh owns the Surface.setFrameRate vote because
-      // it inspects display.supportedModes (on 120 Hz integer-multiple panels it clears the 60 Hz
-      // vote so Qualcomm's Penguin pacer doesn't stall vkQueuePresentKHR; on 60 Hz / PAL panels
-      // it still votes the exact content rate).
-      static double hintedFrameRate = 0.0;
-      double contentRate = refreshRateAtomic.load();
-      bool ps1Session = root && root->name() == "PlayStation";
-      if (ps1Session) {
-          hintedFrameRate = 0.0;
-      } else if (windowChanged || std::abs(contentRate - hintedFrameRate) > 0.5) {
-          phobos::host::hintFrameRate(contentRate);
-          hintedFrameRate = contentRate;
-      }
+      // The display rate vote belongs to Kotlin's DisplayRefresh.applySurfaceFrameRate for every
+      // core: it inspects display.supportedModes so on 120 Hz integer-multiple panels it clears the
+      // conflicting 60 Hz Surface.setFrameRate vote (Qualcomm's Penguin pacer otherwise stalls
+      // vkQueuePresentKHR while preferredDisplayModeId holds 120 Hz), while on 60 Hz panels, PAL 50 Hz
+      // and lowLatencyHighRefresh=false it still votes the exact content rate. Never call the native
+      // ANativeWindow_setFrameRate hint here: it can only conflict with that vote.
 
       // A PSP game whose Vulkan renderer presents on the window itself (its swapchain): nothing to draw here, and
       // the window mustn't be locked, which would take it from the swapchain.
       if (psp && ::ares::PlayStationPortable::presenting()) {
+          #if defined(__ANDROID__)
+          phobos::host::setWindowOwner(phobos::host::WindowOwner::Vulkan);
+          #endif
           windowChanged = false, bufferWidth = 0;
           return;
       }
+      #if defined(__ANDROID__)
+      if (psp && phobos::host::windowOwner() == phobos::host::WindowOwner::Vulkan) {
+          // The PSP's Vulkan renderer stopped presenting (fallback/teardown) and dropped its surface.
+          phobos::host::setWindowOwner(phobos::host::WindowOwner::None);
+      }
+      #endif
       // A PS1 game whose Vulkan renderer presents directly on its own swapchain: nothing to draw or lock here;
       // the present-completion hook still feeds the input-latency probe.
       #if defined(__ANDROID__)
@@ -4024,6 +4125,8 @@ namespace ares {
     ::ares::setRunAhead(false);
     ::ares::setRunAheadAudio(false);
     ps1StatsEnabled.store(false, std::memory_order_relaxed);
+    frameDelayEnabled.store(true, std::memory_order_relaxed);
+    loopStatsEnabled.store(false, std::memory_order_relaxed);
     ps1HybridWaitUs.store(0, std::memory_order_relaxed);
     // Clear the telemetry gate (release) before any root teardown; UI-thread probes never touch root.
     ps1InputLatencyLog.store(false, std::memory_order_release);
@@ -4202,10 +4305,15 @@ namespace ares {
             LOGI("Saves: exported bios.rom (64KB) for %s", (const char*)root->name());
           }
         }
-        ::ares::PlayStation::window(nullptr);
+        {
+          std::lock_guard<std::mutex> windowLock(windowMutex);
+          phobos::host::releasePresenterSurface();
+          ::ares::PlayStation::window(nullptr);
+        }
         root->unload();
         root.reset();
-        ps1RunAheadCoreApplied = -1;
+        ps1RunAheadCoreApplied.store(-1, std::memory_order_release);
+        ps1FilterAllocFailed = false;
         ps1RendererOverridden.store(false, std::memory_order_release);
         ps1ResolutionOverridden.store(false, std::memory_order_release);
         ps1TextureFilterOverridden.store(false, std::memory_order_release);
@@ -4539,6 +4647,9 @@ else if (port->type() == "Keyboard") {
     }
     ps1Recompiler = propertyOverride("debug.phobos.ps1.recompiler", ps1Recompiler);
     const bool ps1Stats = propertyOn("debug.phobos.ps1.stats");
+    // A/B gate for the generalized pre-run frame delay (default on) and the per-core loop stats log.
+    const bool frameDelay = propertyDefaultOn("debug.phobos.frame_delay");
+    const bool loopStats = propertyOn("debug.phobos.loop_stats");
     // PS1 run-ahead: 0 off, 1 or 2 look-ahead frames (0 overrides the setting for A/B runs).
     ps1RunAhead = propertyNumber("debug.phobos.ps1.runahead", 0, 2, ps1RunAhead);
     // Penalty-free synchronous PS1 presentation (on by default; =0 for the RP6 A/B).
@@ -4608,6 +4719,8 @@ else if (port->type() == "Keyboard") {
     const bool gbaPixelAccurate = pixelAccuracySetting;
     const bool wsPixelAccurate = pixelAccuracySetting;
     const bool ps1Stats = false;
+    const bool frameDelay = true;
+    const bool loopStats = false;
 #endif
     // A load that fails never started the game: put the bench fast-forward state back the way
     // unloadSystem() would, so the failure leaves nothing latched for the next load. Disarmed on
@@ -4619,7 +4732,7 @@ else if (port->type() == "Keyboard") {
       }
     } benchFfOnFailure;
     // One line per load reports the exact configuration, so every benchmark log self-attests it.
-    LOGI("Phobos config: profile=%s benchFF=%s ps1Recompiler=%s ps1RunAhead=%d ps1SyncVideo=%s ps1Stats=%s pixelAccuracySetting=%s sfcPpuAccurate=%s gbaPixelAccurate=%s wsPixelAccurate=%s",
+    LOGI("Phobos config: profile=%s benchFF=%s ps1Recompiler=%s ps1RunAhead=%d ps1SyncVideo=%s ps1Stats=%s frameDelay=%s loopStats=%s pixelAccuracySetting=%s sfcPpuAccurate=%s gbaPixelAccurate=%s wsPixelAccurate=%s",
 #if defined(PROFILE_ACCURACY)
          "PROFILE_ACCURACY"
 #elif defined(PROFILE_PERFORMANCE)
@@ -4632,9 +4745,13 @@ else if (port->type() == "Keyboard") {
          ps1RunAhead,
          ps1SyncVideo ? "on" : "off",
          ps1Stats ? "on" : "off",
+         frameDelay ? "on" : "off",
+         loopStats ? "on" : "off",
          pixelAccuracySetting ? "on" : "off",
          sfcPpuAccurate ? "on" : "off", gbaPixelAccurate ? "on" : "off",
          wsPixelAccurate ? "on" : "off");
+    frameDelayEnabled.store(frameDelay, std::memory_order_relaxed);
+    loopStatsEnabled.store(loopStats, std::memory_order_relaxed);
 
     scheduler.reset();
     #if defined(CORE_GB)
@@ -5163,7 +5280,8 @@ else if (port->type() == "Keyboard") {
       ::ares::PlayStation::option("Anisotropic Filtering", string{ps1EffectiveAniso});
       // Always supply the host loader: a live Software -> Vulkan switch later needs it too.
       ::ares::PlayStation::vulkanLoader(phobos::host::vulkanLoader());
-      ps1RunAheadCoreApplied = ps1RunAhead;
+      ps1RunAheadCoreApplied.store(ps1RunAhead, std::memory_order_release);
+      ps1FilterAllocFailed = false;
       ps1StatsEnabled.store(ps1Stats, std::memory_order_relaxed);
       resetPs1StatsPrev();
       #if defined(__ANDROID__)
@@ -5262,6 +5380,38 @@ else if (port->type() == "Keyboard") {
         redirectCoreStderr();
         LOGI("PSP: the core's stderr in logcat (debug.phobos.psp.slowlog)");
       }
+      // A/B gate for the PSP Vulkan VK_GOOGLE_display_timing present path: unset, 1/on/true and
+      // unknown values keep the default future timestamp (enabled when advertised); 0/off/false
+      // disables chaining VkPresentTimesInfoGOOGLE.
+      {
+        char timingSetting[PROP_VALUE_MAX] = {};
+        if(__system_property_get("debug.phobos.psp.vk_display_timing", timingSetting) > 0 && timingSetting[0]) {
+          if(!strcmp(timingSetting, "0") || equalsIgnoreCase(timingSetting, "off") ||
+             equalsIgnoreCase(timingSetting, "false")) {
+            setenv("PHOBOS_PSP_VK_DISPLAY_TIMING", "0", 1);
+            LOGI("PSP: Vulkan display-timing timestamp off (debug.phobos.psp.vk_display_timing)");
+          } else if(!strcmp(timingSetting, "1") || equalsIgnoreCase(timingSetting, "on") ||
+                    equalsIgnoreCase(timingSetting, "true")) {
+            setenv("PHOBOS_PSP_VK_DISPLAY_TIMING", "1", 1);
+            LOGI("PSP: Vulkan display-timing timestamp on (debug.phobos.psp.vk_display_timing)");
+          } else {
+            unsetenv("PHOBOS_PSP_VK_DISPLAY_TIMING");
+            LOGI("PSP: Vulkan display-timing timestamp default on (debug.phobos.psp.vk_display_timing)");
+          }
+        } else {
+          unsetenv("PHOBOS_PSP_VK_DISPLAY_TIMING");
+        }
+      }
+      {
+        char vkStatsSetting[PROP_VALUE_MAX] = {};
+        if(__system_property_get("debug.phobos.psp.vk_stats", vkStatsSetting) > 0 && vkStatsSetting[0] &&
+           vkStatsSetting[0] != '0') {
+          setenv("PHOBOS_PSP_VK_STATS", "1", 1);
+          LOGI("PSP: the Vulkan renderer's 1-second statistics on (debug.phobos.psp.vk_stats)");
+        } else {
+          unsetenv("PHOBOS_PSP_VK_STATS");
+        }
+      }
       #endif
       // How many threads draw the GE's pictures: the setting's count, or 0 for all the cores but one (the core's own).
       LOGI("PSP: drawing threads %d (0: all cores but one)", threads);
@@ -5271,6 +5421,14 @@ else if (port->type() == "Keyboard") {
       const char* rendererName = renderer == 2 ? "Vulkan" : renderer == 1 ? "Vulkan (accurate)" : "Software";
       LOGI("PSP: renderer %s%s", rendererName, renderer == 1 ? " (the accurate mode, a developer property)" : "");
       ::ares::PlayStationPortable::vulkanLoader(renderer ? phobos::host::vulkanLoader() : nullptr);
+      #if defined(__ANDROID__)
+      if (renderer) {
+        // Starting directly in Vulkan: let go of any shared host presenter surface so the core's
+        // swapchain connects to a clean BufferQueue.
+        std::lock_guard<std::mutex> windowLock(windowMutex);
+        phobos::host::releasePresenterSurface();
+      }
+      #endif
       ::ares::PlayStationPortable::option("Renderer", rendererName);
       LOGI("PSP: resolution %dx", resolution);
       ::ares::PlayStationPortable::option("Resolution", string{resolution});
@@ -5799,7 +5957,10 @@ else if (port->type() == "Keyboard") {
       applyPendingPspGraphicsSettings();
       ::ares::PlayStationPortable::system.exactFrame = true;
     }
-    if (root->name() == "PlayStation") applyPendingPs1GraphicsSettings();
+    if (root->name() == "PlayStation") {
+      applyPendingPs1GraphicsSettings();
+      applyPendingPs1RunAhead(ps1RunAheadAtomic.load(std::memory_order_relaxed));
+    }
     root->run();
     if (psp) ::ares::PlayStationPortable::system.exactFrame = false;
   }

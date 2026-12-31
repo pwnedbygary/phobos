@@ -253,10 +253,15 @@ private fun thermalSegs(host: HostSample): List<Seg>? {
 fun hudRenderResolution(width: Int, height: Int): String? =
     if (width > 0 && height > 0) "${width}\u00D7${height}" else null
 
-private fun systemSegs(systemLabel: String?, resolution: String?): List<Seg>? {
+/** Active display refresh rate for the HUD's SYS row (e.g. "120Hz"); null when unavailable. */
+fun hudDisplayRefreshRate(hz: Double?): String? =
+    if (hz != null && hz > 1.0) "${hz.roundToInt()}Hz" else null
+
+private fun systemSegs(systemLabel: String?, resolution: String?, refreshRate: String? = null): List<Seg>? {
     val segs = mutableListOf<Seg>()
     systemLabel?.takeIf { it.isNotEmpty() }?.let { segs += value(it) }
     resolution?.let { if (segs.isNotEmpty()) segs += gap(); segs += Seg(it, color = HudColors.dim) }
+    refreshRate?.let { if (segs.isNotEmpty()) segs += gap(); segs += Seg(it, color = HudColors.dim) }
     return segs.ifEmpty { null }
 }
 
@@ -272,13 +277,14 @@ internal fun hudRow(
     systemLabel: String?,
     resolution: String?,
     sessionSeconds: Long,
+    refreshRate: String? = null,
 ): Triple<String, Color, List<Seg>>? = when (item) {
     HudItem.CPU -> cpuSegs(config, stats, host)?.let { Triple("CPU", HudColors.cpu, it) }
     HudItem.GPU -> gpuSegs(host)?.let { Triple("GPU", HudColors.gpu, it) }
     HudItem.RAM -> ramSegs(host)?.let { Triple("RAM", HudColors.ram, it) }
     HudItem.BATTERY -> batterySegs(host)?.let { Triple("BAT", HudColors.battery, it) }
     HudItem.THERMAL -> thermalSegs(host)?.let { Triple("THM", HudColors.thermal, it) }
-    HudItem.SYSTEM -> systemSegs(systemLabel, resolution)?.let { Triple("SYS", HudColors.engine, it) }
+    HudItem.SYSTEM -> systemSegs(systemLabel, resolution, refreshRate)?.let { Triple("SYS", HudColors.engine, it) }
     HudItem.CLOCK -> Triple("TIME", HudColors.clock, clockSegs(sessionSeconds))
     HudItem.FPS, HudItem.FRAME_TIME, HudItem.GRAPH -> null
 }
@@ -314,6 +320,7 @@ internal fun hudWorstHost(): HostSample = HostSample(
 internal fun hudWorstStats(): PerformanceStats = PerformanceStats(fps = 0.0, frameTime = 0.0, activeCore = 10)
 
 private const val hudWorstResolution = "7680×4320"
+private const val hudWorstRefreshRate = "240Hz"
 private const val hudWorstSessionSeconds = 359_999L
 
 /**
@@ -324,8 +331,10 @@ internal fun hudWorstSegs(entry: HudItem, config: HudConfig, systemLabel: String
     HudItem.FPS -> listOf(Seg(fmt1(999.9), bold = true), unit(" FPS"))
     HudItem.FRAME_TIME -> listOf(value(fmt1(999.9)), unit("ms"))
     HudItem.GRAPH -> null
-    else -> hudRow(entry, config, hudWorstStats(), hudWorstHost(), systemLabel, hudWorstResolution, hudWorstSessionSeconds)
-        ?.let { (label, color, segs) -> listOf(Seg("$label ", color = color, bold = true)) + segs }
+    else -> hudRow(
+        entry, config, hudWorstStats(), hudWorstHost(), systemLabel, hudWorstResolution, hudWorstSessionSeconds,
+        refreshRate = if (entry == HudItem.SYSTEM) hudWorstRefreshRate else null,
+    )?.let { (label, color, segs) -> listOf(Seg("$label ", color = color, bold = true)) + segs }
 }
 
 /**
@@ -437,6 +446,7 @@ fun PerformanceHud(
     sessionSeconds: Long,
     modifier: Modifier = Modifier,
     fill: Boolean = false,
+    refreshRate: String? = null,
 ) {
     val lines = if (fill) Int.MAX_VALUE else 1
     val s = config.scale.coerceIn(0.5f, 2.5f)
@@ -485,7 +495,7 @@ fun PerformanceHud(
                     HudItem.GRAPH -> if (frameTimes.size >= 2) {
                         add(FlowChild(null, base, graphWidth))
                     }
-                    else -> hudRow(entry, config, stats, host, systemLabel, resolution, sessionSeconds)?.let { (label, color, segs) ->
+                    else -> hudRow(entry, config, stats, host, systemLabel, resolution, sessionSeconds, refreshRate)?.let { (label, color, segs) ->
                         add(FlowChild(listOf(Seg("$label ", color = color, bold = true)) + segs, base, reserveOf.getValue(entry)))
                     }
                 }
@@ -579,7 +589,7 @@ fun PerformanceHud(
                     i++
                 }
                 else -> {
-                    hudRow(entry, config, stats, host, systemLabel, resolution, sessionSeconds)?.let { (label, color, segs) ->
+                    hudRow(entry, config, stats, host, systemLabel, resolution, sessionSeconds, refreshRate)?.let { (label, color, segs) ->
                         // A wrapped row keeps its label on its first line.
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             HudText(
@@ -812,6 +822,7 @@ fun PerformanceHudOverlay(
     modifier: Modifier = Modifier,
     isControlAt: (Offset) -> Boolean = { false },
     bottomLimit: Float = Float.POSITIVE_INFINITY,
+    refreshRate: String? = null,
 ) {
     val context = LocalContext.current
     val sampler = remember { HudTelemetrySampler(context) }
@@ -947,10 +958,10 @@ fun PerformanceHudOverlay(
             val sessionSeconds = shownStats.playTimeMs / 1000
             if (boxSize != null) {
                 FitHud(IntSize(boxSize.width.roundToInt(), boxSize.height.roundToInt())) {
-                    PerformanceHud(shownStats, host, frameTimes, config.copy(scale = 1f), systemLabel, resolution, sessionSeconds, fill = true)
+                    PerformanceHud(shownStats, host, frameTimes, config.copy(scale = 1f), systemLabel, resolution, sessionSeconds, fill = true, refreshRate = refreshRate)
                 }
             } else {
-                PerformanceHud(shownStats, host, frameTimes, config.copy(scale = scale), systemLabel, resolution, sessionSeconds)
+                PerformanceHud(shownStats, host, frameTimes, config.copy(scale = scale), systemLabel, resolution, sessionSeconds, refreshRate = refreshRate)
             }
         }
         if (editing) {

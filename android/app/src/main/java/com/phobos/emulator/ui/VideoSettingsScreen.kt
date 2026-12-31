@@ -52,6 +52,14 @@ fun VideoSettingsScreen(
                         onCheckedChange = { viewModel.setPixelAccuracy(it) }
                     )
                     SettingsSwitchItem(
+                        title = "Low-Latency High Refresh",
+                        description = "Keeps high-refresh display modes (such as 120 Hz for clean-multiple 60 Hz games) " +
+                            "to cut Android compositor latency; off downshifts to 60 Hz for battery savings. " +
+                            "PAL 50 Hz and other non-multiple systems use their closest rate automatically.",
+                        checked = settings.lowLatencyHighRefresh,
+                        onCheckedChange = { viewModel.setLowLatencyHighRefresh(it) }
+                    )
+                    SettingsSwitchItem(
                         title = "Full Screen Mode",
                         description = "Hides the status bar in the menus, and all system bars in games",
                         checked = settings.fullScreenMode,

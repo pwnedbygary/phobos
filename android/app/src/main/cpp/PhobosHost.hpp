@@ -10,10 +10,10 @@ struct ANativeWindow;
 // libadrenotools; desktop/PhobosHostDesktop.cpp with SDL and the system Vulkan loader.
 namespace phobos::host {
 
-// Which producer currently owns the shared window: none, the CPU lock/unlock path, or a core's
-// Vulkan swapchain (which connects to the window's BufferQueue and must not be disturbed by
-// ANativeWindow_lock until its surface is destroyed).
-enum class WindowOwner : std::uint8_t { None, Cpu, Vulkan };
+// Which producer currently owns the shared window: none, the CPU lock/unlock path, the shared host
+// Vulkan blit presenter, or a core's Vulkan swapchain (which connects to the window's BufferQueue
+// and must not be disturbed by ANativeWindow_lock until its surface is destroyed).
+enum class WindowOwner : std::uint8_t { None, Cpu, HostVulkan, Vulkan };
 
 // One frame of window pixels: 0xAABBGGRR words (RGBA bytes), `stride` words per line.
 struct Frame {
@@ -41,6 +41,10 @@ auto forgetWindowGeometry() -> void;
 // logical surface generation token changes (same-pointer ABA safety).
 auto setWindowOwner(WindowOwner owner) -> void;
 auto windowOwner() -> WindowOwner;
+// A core's Vulkan renderer is about to connect to the shared window (or unloading is tearing it
+// down): let go of the shared host Vulkan presenter's surface first (Android implements it;
+// desktop is a no-op).
+auto releasePresenterSurface() -> void;
 
 // 48 kHz interleaved stereo float. writeAudio() blocks while the device buffer is full, for up to
 // 20 ms, and returns the frames it took (0 or less: the caller drops the rest of the chunk).

@@ -7017,8 +7017,44 @@ static auto gpuPartialClear() -> void {
   gpu->resolution(1);
 }
 
+auto gpuDisplayTimingPolicy() -> void {
+  using namespace ares::PlayStationPortable;
+  //Mode parsing: case-insensitive 0/off/false disables; unset/empty/1/on/true and any other
+  //value keep the default active raw now + 0.5 ms timestamp.
+  CHECK(pspDisplayTimingModeFromEnv(nullptr), 1u);
+  CHECK(pspDisplayTimingModeFromEnv(""), 1u);
+  CHECK(pspDisplayTimingModeFromEnv("0"), 0u);
+  CHECK(pspDisplayTimingModeFromEnv("OFF"), 0u);
+  CHECK(pspDisplayTimingModeFromEnv("False"), 0u);
+  CHECK(pspDisplayTimingModeFromEnv("1"), 1u);
+  CHECK(pspDisplayTimingModeFromEnv("ON"), 1u);
+  CHECK(pspDisplayTimingModeFromEnv("True"), 1u);
+  CHECK(pspDisplayTimingModeFromEnv("anything"), 1u);
+
+  const u64 now = 1'000'000'000'000ull;
+  CHECK(pspDisplayTimingDesiredPresentTimeNs(now, false), 0ull);
+  CHECK(pspDisplayTimingDesiredPresentTimeNs(now, true), now + 500'000ull);
+
+  //presentID is a non-zero uint32 counter; it wraps UINT32_MAX to 1, never 0.
+  u32 id = 0;
+  CHECK(pspNextDisplayTimingPresentId(id), 1u);
+  CHECK(id, 1u);
+  CHECK(pspNextDisplayTimingPresentId(id), 2u);
+  CHECK(id, 2u);
+  id = 0xfffffffeu;
+  CHECK(pspNextDisplayTimingPresentId(id), 0xffffffffu);
+  CHECK(id, 0xffffffffu);
+  CHECK(pspNextDisplayTimingPresentId(id), 1u);
+  CHECK(id, 1u);
+  id = 0xffffffffu;
+  CHECK(pspNextDisplayTimingPresentId(id), 1u);
+  CHECK(id, 1u);
+}
+
 auto gpuTests() -> Tests {
   return {
+    {"gpu display timing policy: env parsing, +0.5 ms timestamp, non-zero wrapping presentID",
+     gpuDisplayTimingPolicy},
     {"gpu sprites against the software renderer", gpuSprites},
     {"gpu a partial ClearMode sprite with a full scissor keeps the pixels around it", gpuPartialClear},
     {"gpu the stencil as each 16-bit format keeps it: 5650's tests against 0, clears and replaces", gpuStencilFormats},

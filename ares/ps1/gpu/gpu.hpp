@@ -203,7 +203,7 @@ struct GPU : Thread, Memory::Interface {
   auto vulkanHiResOwnedCount() const -> u32;
   auto vulkanHiResTargetActive() const -> bool;
   auto vulkanFilterTargetActive() const -> bool;
-  auto setTextureFiltering(u32 mode, u32 aniso) -> void;
+  auto setTextureFiltering(u32 mode, u32 aniso) -> bool;
   auto vulkanMaxInternalScaleForLimits(u32 maxImageDim2D, u32 maxFbWidth, u32 maxFbHeight,
                                         u32 maxViewportWidth, u32 maxViewportHeight) const -> u32;
   auto vulkanSimulateScanExtentFailure() -> void;

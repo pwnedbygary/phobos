@@ -39,6 +39,14 @@
 
 namespace ares::PlayStationPortable {
 
+//Pure VK_GOOGLE_display_timing present-time policy (shared by the Android PSP Vulkan presentation path and
+//host tests). The timestamp is active unless the env value is 0/off/false (case-insensitive):
+//desiredPresentTime = CLOCK_MONOTONIC now + 0.5 ms, a future time that bypasses Qualcomm's Penguin frame pacer.
+constexpr u64 PspDisplayTimingMinLookaheadNs = 500'000ull;
+auto pspDisplayTimingModeFromEnv(const char* value) -> u32;
+auto pspDisplayTimingDesiredPresentTimeNs(u64 nowNs, bool enabled) -> u64;
+auto pspNextDisplayTimingPresentId(u32& current) -> u32;
+
 struct GPU : GE::Renderer {
   //A vertex as the shaders take it (shaders/draw.vert)
   struct Vertex {

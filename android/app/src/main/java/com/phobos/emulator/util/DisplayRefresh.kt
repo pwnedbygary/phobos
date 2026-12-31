@@ -81,7 +81,10 @@ object DisplayRefresh {
     }
 
     fun preferContentRate(activity: Activity, contentHz: Double, preferHighRefresh: Boolean = false): Mode? {
-        if (contentHz < 20.0 || contentHz > 240.0) return null
+        if (contentHz < 20.0 || contentHz > 240.0) {
+            clearPreferredDisplayMode(activity)
+            return null
+        }
         @Suppress("DEPRECATION")
         val display = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             activity.display
@@ -89,7 +92,13 @@ object DisplayRefresh {
             activity.windowManager.defaultDisplay
         } ?: return null
         val modes = display.supportedModes.map { Mode(it.modeId, it.refreshRate.toDouble()) }
-        val best = selectMode(modes, contentHz, preferHighRefresh) ?: return null
+        val selected = selectMode(modes, contentHz, preferHighRefresh)
+        if (shouldClearPreferredDisplayMode(selected)) {
+            // No usable mode for this content rate: clear any prior game's mode so it never sticks.
+            clearPreferredDisplayMode(activity)
+            return null
+        }
+        val best = selected ?: return null
         val attrs = activity.window.attributes
         if (attrs.preferredDisplayModeId != best.modeId) {
             attrs.preferredDisplayModeId = best.modeId
@@ -98,6 +107,26 @@ object DisplayRefresh {
                 if (preferHighRefresh) " (high-refresh integer multiple preferred)" else "")
         }
         return best
+    }
+
+    /**
+     * Whether a [preferContentRate] selection result must call [clearPreferredDisplayMode] so a
+     * prior game's preferred display mode never sticks when no mode fits the new content rate.
+     * Pure helper for JVM unit tests.
+     */
+    fun shouldClearPreferredDisplayMode(selected: Mode?): Boolean = selected == null
+
+    /** Active display refresh rate in Hz for the HUD, or null when unavailable. */
+    fun currentRefreshRate(activity: Activity): Double? {
+        @Suppress("DEPRECATION")
+        val display = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            activity.display
+        } else {
+            activity.windowManager.defaultDisplay
+        } ?: return null
+        val modeRate = runCatching { display.mode.refreshRate.toDouble() }.getOrNull()
+        if (modeRate != null && modeRate > 1.0) return modeRate
+        return runCatching { display.refreshRate.toDouble() }.getOrNull()?.takeIf { it > 1.0 }
     }
 
     fun clearPreferredDisplayMode(activity: Activity) {
