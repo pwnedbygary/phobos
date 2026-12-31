@@ -978,6 +978,7 @@ fun ColumnScope.N64ExperimentalSection(viewModel: MainViewModel, settings: Emula
                 SettingsSwitchItem("Supersample Scanout", "Downscale internal upscale for native 1x output (internal render cost remains). Applies immediately.", settings.n64SupersampleScanout) { viewModel.setN64SupersampleScanout(it) }
                 SettingsSwitchItem("Weave Deinterlace", "Weave deinterlace for interlaced modes (needs Supersample OFF; no effect on progressive modes). Applies immediately.", settings.n64WeaveDeinterlacing) { viewModel.setN64WeaveDeinterlacing(it) }
                 SettingsSwitchItem("Asynchronous RDP", "Skip the GPU wait at each full sync. Faster; frame read-back effects may glitch. Applies immediately.", settings.n64AsyncRdp) { viewModel.setN64AsyncRdp(it) }
+                SettingsSwitchItem("Clamp RDP Scissor", "Cap oversized RDP scissor heights to VI height. Fixes ROM hacks that overflow buffers (e.g. F-Zero ZX Overdrive). Applies immediately.", settings.n64ClampScissorToVi) { viewModel.setN64ClampScissorToVi(it) }
             }
         }
         item {

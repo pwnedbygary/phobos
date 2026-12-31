@@ -517,6 +517,11 @@ class MainViewModel(
         settingsStore.setN64AsyncRdp(enabled)
         PhobosCore.setN64AsyncRdp(enabled)
     }
+    /** Clamp RDP Scissor to VI applies immediately (it only caps oversized scissor heights). */
+    fun setN64ClampScissorToVi(enabled: Boolean) = viewModelScope.launch(Dispatchers.IO) {
+        settingsStore.setN64ClampScissorToVi(enabled)
+        PhobosCore.setN64ClampScissorToVi(enabled)
+    }
     fun setN64FasterSync(enabled: Boolean) = viewModelScope.launch(Dispatchers.IO) {
         settingsStore.setN64FasterSync(enabled)
         PhobosCore.setN64FasterSync(enabled)
@@ -3431,6 +3436,7 @@ class MainViewModel(
             PhobosCore.setN64CountPerOp(if (currentSettings.n64UseDefaultCountPerOp) 2 else currentSettings.n64CountPerOp)
             PhobosCore.setN64CpuOverclock(if (currentSettings.n64UseDefaultCpuOverclock) 0 else currentSettings.n64CpuOverclock)
             PhobosCore.setN64AsyncRdp(currentSettings.n64AsyncRdp)
+            PhobosCore.setN64ClampScissorToVi(currentSettings.n64ClampScissorToVi)
             PhobosCore.setN64FasterSync(currentSettings.n64FasterSync)
             PhobosCore.setN64SkipCaches(currentSettings.n64SkipCaches)
             PhobosCore.setN64RspTaskMode(currentSettings.n64RspTaskMode)

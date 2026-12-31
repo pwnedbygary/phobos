@@ -313,6 +313,10 @@ data class EmulatorSettings(
     val n64CpuOverclock: Int = 0,
     // Asynchronous RDP (Mupen64Plus "SynchronousRDP" off): faster, less accurate. Off by default.
     val n64AsyncRdp: Boolean = false,
+    // Clamp RDP Scissor to VI: caps oversized RDP scissor heights at the VI's active scanout
+    // height. Off by default for hardware accuracy; fixes ROM hacks that overflow Z/color
+    // buffers (e.g. F-Zero ZX Overdrive). Applies immediately.
+    val n64ClampScissorToVi: Boolean = false,
     // Opt-in speed hacks (Mupen-style approximations). Off by default; can break games.
     val n64FasterSync: Boolean = false,
     val n64SkipCaches: Boolean = false,
@@ -499,6 +503,7 @@ class SettingsStore(private val dataStore: DataStore<Preferences>) {
         val N64_USE_DEFAULT_CPU_OVERCLOCK = booleanPreferencesKey("n64_use_default_cpu_overclock")
         val N64_CPU_OVERCLOCK = intPreferencesKey("n64_cpu_overclock")
         val N64_ASYNC_RDP = booleanPreferencesKey("n64_async_rdp")
+        val N64_CLAMP_SCISSOR_TO_VI = booleanPreferencesKey("n64_clamp_scissor_to_vi")
         val N64_FASTER_SYNC = booleanPreferencesKey("n64_faster_sync")
         val N64_SKIP_CACHES = booleanPreferencesKey("n64_skip_caches")
         val N64_RSP_TASK_MODE = booleanPreferencesKey("n64_rsp_task_mode")
@@ -761,6 +766,7 @@ class SettingsStore(private val dataStore: DataStore<Preferences>) {
             n64UseDefaultCpuOverclock = safeGet(N64_USE_DEFAULT_CPU_OVERCLOCK, true),
             n64CpuOverclock = safeGet(N64_CPU_OVERCLOCK, 0),
             n64AsyncRdp = safeGet(N64_ASYNC_RDP, false),
+            n64ClampScissorToVi = safeGet(N64_CLAMP_SCISSOR_TO_VI, false),
             n64FasterSync = safeGet(N64_FASTER_SYNC, false),
             n64SkipCaches = safeGet(N64_SKIP_CACHES, false),
             n64RspTaskMode = safeGet(N64_RSP_TASK_MODE, false),
@@ -1062,6 +1068,7 @@ class SettingsStore(private val dataStore: DataStore<Preferences>) {
     suspend fun setN64UseDefaultCpuOverclock(enabled: Boolean) = dataStore.edit { it[N64_USE_DEFAULT_CPU_OVERCLOCK] = enabled }
     suspend fun setN64CpuOverclock(factor: Int) = dataStore.edit { it[N64_CPU_OVERCLOCK] = factor }
     suspend fun setN64AsyncRdp(enabled: Boolean) = dataStore.edit { it[N64_ASYNC_RDP] = enabled }
+    suspend fun setN64ClampScissorToVi(enabled: Boolean) = dataStore.edit { it[N64_CLAMP_SCISSOR_TO_VI] = enabled }
     suspend fun setN64FasterSync(enabled: Boolean) = dataStore.edit { it[N64_FASTER_SYNC] = enabled }
     suspend fun setN64SkipCaches(enabled: Boolean) = dataStore.edit { it[N64_SKIP_CACHES] = enabled }
     suspend fun setN64RspTaskMode(enabled: Boolean) = dataStore.edit { it[N64_RSP_TASK_MODE] = enabled }

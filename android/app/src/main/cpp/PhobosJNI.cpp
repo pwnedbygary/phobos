@@ -567,6 +567,11 @@ Java_com_phobos_emulator_PhobosCore_setN64AsyncRdp(JNIEnv* env, jobject, jboolea
 }
 
 extern "C" JNIEXPORT void JNICALL
+Java_com_phobos_emulator_PhobosCore_setN64ClampScissorToVi(JNIEnv* env, jobject, jboolean enabled) {
+    ares::setN64ClampScissorToVi(enabled == JNI_TRUE);
+}
+
+extern "C" JNIEXPORT void JNICALL
 Java_com_phobos_emulator_PhobosCore_setN64FasterSync(JNIEnv* env, jobject, jboolean enabled) {
     ares::setN64FasterSync(enabled == JNI_TRUE);
 }

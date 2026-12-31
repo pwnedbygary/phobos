@@ -73,6 +73,8 @@ object PhobosCore {
     external fun setN64CpuOverclock(factor: Int)
     /** Asynchronous RDP: SyncFull stops waiting for the GPU (faster, less accurate). Applies immediately. */
     external fun setN64AsyncRdp(enabled: Boolean)
+    /** Clamp RDP Scissor to VI: caps oversized RDP scissor heights at the VI's active scanout height. Applies immediately. */
+    external fun setN64ClampScissorToVi(enabled: Boolean)
     external fun setN64FasterSync(enabled: Boolean)
     external fun setN64SkipCaches(enabled: Boolean)
     external fun setN64RspTaskMode(enabled: Boolean)

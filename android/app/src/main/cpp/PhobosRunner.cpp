@@ -1173,6 +1173,11 @@ namespace ares {
   // Asynchronous RDP (N64 Experimental, default off): SyncFull does not wait
   // for the GPU. Applies live to ::ares::Nintendo64::vulkan.asynchronousRdp.
   static std::atomic<bool> n64AsyncRdp{false};
+  // Clamp RDP Scissor to VI (N64 Experimental, default off): caps oversized RDP
+  // SET_SCISSOR heights at the VI's active scanout height. Fixes ROM hacks that
+  // overflow Z/color buffers (e.g. F-Zero ZX Overdrive). Applies live to
+  // ::ares::Nintendo64::vulkan.clampScissorToViHeight.
+  static std::atomic<bool> n64ClampScissorToVi{false};
   // Opt-in speed hacks (N64 Experimental, default off). Apply live.
   static std::atomic<bool> n64FasterSync{false};
   static std::atomic<bool> n64SkipCaches{false};
@@ -1204,6 +1209,17 @@ namespace ares {
     if (override == 1 || override == 2 || override == 4) factor = override;
     #endif
     return factor;
+  }
+  // Clamp RDP Scissor to VI: the persisted UI toggle, with an explicit ADB
+  // override (debug.phobos.n64.clamp_scissor_to_vi) that wins in BOTH
+  // directions — "=0" forces off, "=1" forces on, regardless of UI state.
+  static auto effectiveN64ClampScissorToVi() -> bool {
+    const bool enabled = n64ClampScissorToVi.load(std::memory_order_relaxed);
+    #if defined(__ANDROID__)
+    return propertyNumber("debug.phobos.n64.clamp_scissor_to_vi", 0, 1, enabled ? 1 : 0) != 0;
+    #else
+    return enabled;
+    #endif
   }
   // Keep the emulation thread on the fastest CPU cores (Settings > Emulation, default on).
   static std::atomic<bool> pinFastestCore{true};
@@ -2101,6 +2117,8 @@ namespace ares {
     const s32 effectiveRspOverclock = effectiveN64RspOverclock();
     ::ares::Nintendo64::rsp.overclockFactor = effectiveRspOverclock;
     ::ares::Nintendo64::vulkan.asynchronousRdp = n64AsyncRdp.load(std::memory_order_relaxed);
+    const bool effectiveClampScissor = effectiveN64ClampScissorToVi();
+    ::ares::Nintendo64::vulkan.clampScissorToViHeight = effectiveClampScissor;
     // The CPU/RSP recompiler is reset/reload-only: toggling the interpreter/JIT
     // state in a running game can leave the game frozen or corrupt its JIT state.
     ::ares::Nintendo64::vulkan.disableVideoInterfaceProcessing = n64DisableVIProcessing.load(std::memory_order_relaxed);
@@ -2121,7 +2139,7 @@ namespace ares {
     if (appliedInternal != requestedInternal) n64UpscaleFactor.store((s32)appliedInternal, std::memory_order_relaxed);
     const u32 outputUpscale = ::ares::Nintendo64::vulkan.outputUpscale.load(std::memory_order_relaxed);
     if(::ares::Nintendo64::vi.screen) ::ares::Nintendo64::vi.applyOutputUpscale(outputUpscale, appliedSupersample);
-    LOGI("N64 live settings applied: internal=%ux output=%ux supersample=%d disableVI=%d weave=%d viOverclock=%d%% countPerOp=%d cpuOverclock=%d fasterSync=%d skipCaches=%d rspTaskMode=%d asyncRdp=%d rspOverclock=%dx",
+    LOGI("N64 live settings applied: internal=%ux output=%ux supersample=%d disableVI=%d weave=%d viOverclock=%d%% countPerOp=%d cpuOverclock=%d fasterSync=%d skipCaches=%d rspTaskMode=%d asyncRdp=%d rspOverclock=%dx clampScissor=%d",
          (unsigned)appliedInternal, (unsigned)outputUpscale, (int)appliedSupersample,
          (int)n64DisableVIProcessing.load(std::memory_order_relaxed),
          (int)n64WeaveDeinterlacing.load(std::memory_order_relaxed),
@@ -2132,7 +2150,8 @@ namespace ares {
          (int)n64SkipCaches.load(std::memory_order_relaxed),
          (int)n64RspTaskMode.load(std::memory_order_relaxed),
          (int)n64AsyncRdp.load(std::memory_order_relaxed),
-         (int)effectiveRspOverclock);
+         (int)effectiveRspOverclock,
+         (int)effectiveClampScissor);
 
     // Player 1 pak hot-swap (Rumble Pak / Controller Pak / None).
     if (root && root->name() == "Nintendo 64" && cachedPlayer1) {
@@ -2428,6 +2447,7 @@ namespace ares {
             #if defined(CORE_N64)
             if (isN64Session()) {
               ::ares::Nintendo64::rsp.overclockFactor = effectiveN64RspOverclock();
+              ::ares::Nintendo64::vulkan.clampScissorToViHeight = effectiveN64ClampScissorToVi();
               n64StatsResetRequested.store(true, std::memory_order_relaxed);
             }
             #endif
@@ -5244,7 +5264,9 @@ else if (port->type() == "Keyboard") {
       const s32 effectiveRspOverclock = effectiveN64RspOverclock();
       ::ares::Nintendo64::rsp.overclockFactor = effectiveRspOverclock;
       ::ares::Nintendo64::vulkan.asynchronousRdp = n64AsyncRdp.load();
-      LOGI("N64 boot settings applied: internal=%ux output=%ux supersample=%d rspOverclock=%dx countPerOp=%d cpuOverclock=%d fasterSync=%d skipCaches=%d rspTaskMode=%d asyncRdp=%d", (unsigned)effectiveUpscale, (unsigned)(n64SupersampleScanout.load() ? 1 : effectiveUpscale), (int)n64SupersampleScanout.load(), (int)effectiveRspOverclock, (int)n64CountPerOp.load(), (int)n64CpuOverclock.load(), (int)n64FasterSync.load(), (int)n64SkipCaches.load(), (int)n64RspTaskMode.load(), (int)n64AsyncRdp.load());
+      const bool effectiveClampScissor = effectiveN64ClampScissorToVi();
+      ::ares::Nintendo64::vulkan.clampScissorToViHeight = effectiveClampScissor;
+      LOGI("N64 boot settings applied: internal=%ux output=%ux supersample=%d rspOverclock=%dx countPerOp=%d cpuOverclock=%d fasterSync=%d skipCaches=%d rspTaskMode=%d asyncRdp=%d clampScissor=%d", (unsigned)effectiveUpscale, (unsigned)(n64SupersampleScanout.load() ? 1 : effectiveUpscale), (int)n64SupersampleScanout.load(), (int)effectiveRspOverclock, (int)n64CountPerOp.load(), (int)n64CpuOverclock.load(), (int)n64FasterSync.load(), (int)n64SkipCaches.load(), (int)n64RspTaskMode.load(), (int)n64AsyncRdp.load(), (int)effectiveClampScissor);
       // video() below presents the Vulkan scanout directly (see VI::refresh).
       ::ares::Nintendo64::vulkan.frontendPresentsScanout = true;
       bool is64DD = (identifiedSystem == "Nintendo 64DD" || extension == "ndd" || extension == "d64" || secondaryMedium != nullptr);
@@ -5286,7 +5308,9 @@ else if (port->type() == "Keyboard") {
         const s32 effectiveRspOverclock = effectiveN64RspOverclock();
         ::ares::Nintendo64::rsp.overclockFactor = effectiveRspOverclock;
         ::ares::Nintendo64::vulkan.asynchronousRdp = n64AsyncRdp.load();
-        LOGI("N64 boot settings applied: internal=%ux output=%ux supersample=%d rspOverclock=%dx countPerOp=%d cpuOverclock=%d fasterSync=%d skipCaches=%d rspTaskMode=%d asyncRdp=%d", (unsigned)effectiveUpscale, (unsigned)(n64SupersampleScanout.load() ? 1 : effectiveUpscale), (int)n64SupersampleScanout.load(), (int)effectiveRspOverclock, (int)n64CountPerOp.load(), (int)n64CpuOverclock.load(), (int)n64FasterSync.load(), (int)n64SkipCaches.load(), (int)n64RspTaskMode.load(), (int)n64AsyncRdp.load());
+        const bool effectiveClampScissor = effectiveN64ClampScissorToVi();
+        ::ares::Nintendo64::vulkan.clampScissorToViHeight = effectiveClampScissor;
+        LOGI("N64 boot settings applied: internal=%ux output=%ux supersample=%d rspOverclock=%dx countPerOp=%d cpuOverclock=%d fasterSync=%d skipCaches=%d rspTaskMode=%d asyncRdp=%d clampScissor=%d", (unsigned)effectiveUpscale, (unsigned)(n64SupersampleScanout.load() ? 1 : effectiveUpscale), (int)n64SupersampleScanout.load(), (int)effectiveRspOverclock, (int)n64CountPerOp.load(), (int)n64CpuOverclock.load(), (int)n64FasterSync.load(), (int)n64SkipCaches.load(), (int)n64RspTaskMode.load(), (int)n64AsyncRdp.load(), (int)effectiveClampScissor);
         ::ares::Nintendo64::vulkan.frontendPresentsScanout = true;
         success = ::ares::Nintendo64::load(root, "[SETA] Aleck 64");
       } else if (board == "sega/sg1000a") {
@@ -6307,6 +6331,11 @@ else if (port->type() == "Keyboard") {
     n64SettingsDirty = true;
     LOGI("N64 asynchronous RDP %s (applies immediately)", enabled ? "enabled" : "disabled");
   }
+  auto setN64ClampScissorToVi(bool enabled) -> void {
+    n64ClampScissorToVi = enabled;
+    n64SettingsDirty = true;
+    LOGI("N64 clamp RDP scissor to VI %s (applies immediately)", enabled ? "enabled" : "disabled");
+  }
   auto setN64FasterSync(bool enabled) -> void {
     n64FasterSync = enabled;
     n64SettingsDirty = true;
@@ -7026,11 +7055,13 @@ else if (port->type() == "Keyboard") {
         ::ares::Nintendo64::vulkan.internalUpscale = (u32)effectiveUpscale;
         ::ares::Nintendo64::vulkan.outputUpscale = n64SupersampleScanout.load() ? 1 : (u32)effectiveUpscale;
         const s32 effectiveRspOverclock = effectiveN64RspOverclock();
+        const bool effectiveClampScissor = effectiveN64ClampScissorToVi();
+        ::ares::Nintendo64::vulkan.clampScissorToViHeight = effectiveClampScissor;
         bool ok = ::ares::Nintendo64::load(root, regionString);
         if (ok && root) {
             ::ares::Nintendo64::rsp.overclockFactor = effectiveRspOverclock;
             n64StatsResetRequested.store(true, std::memory_order_relaxed);
-            LOGI("N64 boot settings applied: internal=%ux output=%ux supersample=%d rspOverclock=%dx countPerOp=%d cpuOverclock=%d fasterSync=%d skipCaches=%d rspTaskMode=%d asyncRdp=%d", (unsigned)effectiveUpscale, (unsigned)(n64SupersampleScanout.load() ? 1 : effectiveUpscale), (int)n64SupersampleScanout.load(), (int)effectiveRspOverclock, (int)n64CountPerOp.load(), (int)n64CpuOverclock.load(), (int)n64FasterSync.load(), (int)n64SkipCaches.load(), (int)n64RspTaskMode.load(), (int)n64AsyncRdp.load());
+            LOGI("N64 boot settings applied: internal=%ux output=%ux supersample=%d rspOverclock=%dx countPerOp=%d cpuOverclock=%d fasterSync=%d skipCaches=%d rspTaskMode=%d asyncRdp=%d clampScissor=%d", (unsigned)effectiveUpscale, (unsigned)(n64SupersampleScanout.load() ? 1 : effectiveUpscale), (int)n64SupersampleScanout.load(), (int)effectiveRspOverclock, (int)n64CountPerOp.load(), (int)n64CpuOverclock.load(), (int)n64FasterSync.load(), (int)n64SkipCaches.load(), (int)n64RspTaskMode.load(), (int)n64AsyncRdp.load(), (int)effectiveClampScissor);
             ::ares::Nintendo64::option("Recompiler", n64Recompiler ? "true" : "false");
             // Re-import the cartridge + disk + RTC saves for the fresh 64DD
             // node. Per-ROM dir (same key as flushSavesToDisk). Must run

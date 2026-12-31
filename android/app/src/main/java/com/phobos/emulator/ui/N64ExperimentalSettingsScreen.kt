@@ -69,6 +69,12 @@ fun N64ExperimentalSettingsScreen(viewModel: MainViewModel, onBack: () -> Unit) 
                         checked = settings.n64AsyncRdp,
                         onCheckedChange = { viewModel.setN64AsyncRdp(it) }
                     )
+                    SettingsSwitchItem(
+                        title = "Clamp RDP Scissor to VI",
+                        description = "Clamp oversized RDP scissor heights to the VI's active scanout height. Off by default for hardware accuracy; fixes ROM hacks that overflow Z/color buffers (e.g. F-Zero ZX Overdrive). Applies immediately.",
+                        checked = settings.n64ClampScissorToVi,
+                        onCheckedChange = { viewModel.setN64ClampScissorToVi(it) }
+                    )
                 }
             }
             item {
