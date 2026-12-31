@@ -1,6 +1,7 @@
 #include "PhobosRunner.hpp"
 #include "PhobosHost.hpp"
 #include "GeThreadPlacement.hpp"
+#include "SaveImportPolicy.hpp"
 #include <mia/mia.hpp>
 #include <android/log.h>
 #if defined(__ANDROID__)
@@ -5676,21 +5677,39 @@ else if (port->type() == "Keyboard") {
         auto importIntoPak = [&](auto& pak) -> void {
           for (auto& saveNode : pak->files()) {
             string fileName = saveNode->name();
-            if (!fileName.endsWith(".ram") && !fileName.endsWith(".srm") &&
-                !fileName.endsWith(".eeprom") && !fileName.endsWith(".card") &&
-                !fileName.endsWith(".sav") && !fileName.endsWith(".fla") &&
-                !fileName.endsWith(".flash") && !fileName.endsWith(".rtc") &&
-                !fileName.endsWith(".disk") && !fileName.endsWith(".disk.error") &&
-                !fileName.endsWith(".cartrom")) continue;
+            if (!phobos::saves::isManagedSaveFileName(std::string_view{(const char*)fileName, fileName.size()})) continue;
             string fullPath = {saveDir, fileName};
             auto existing = file::read(fullPath);
             if (existing.size() == 0) continue;
             if (auto fp = pak->write(fileName)) {
-              // vfs::memory::write silently drops bytes past the current size —
-              // resize to the imported size first (mirrors MIA's Pak::load).
-              if (fp->size() != existing.size()) fp->resize(existing.size());
-              fp->write({existing.data(), (u32)existing.size()});
-              LOGI("Saves: imported %s (%zu bytes) for %s", (const char*)fileName, existing.size(), (const char*)identifiedSystem);
+              // Bounded import: resize only when the pak node has a declared
+              // size of 0 (as in MIA's Pak::load); otherwise import only the
+              // first declared-size bytes, so a 2048-byte save.eeprom on disk
+              // does not force a 512-byte (4Kbit) EEPROM node to 2048 bytes.
+              auto res = phobos::saves::importSaveIntoNode(*fp, {existing.data(), existing.size()});
+              if (res.truncated) {
+                LOGW("Saves: %s on disk is %zu bytes, pak expects %zu bytes — importing first %zu bytes", (const char*)fileName, res.sourceSize, res.declaredSize, res.importedSize);
+                // Preserve the full unmodified on-disk source bytes as a
+                // one-time sidecar before any later flushSavesToDisk() shrinks
+                // the primary file to the imported size. An existing backup is
+                // never overwritten.
+                string backupPath = {fullPath, phobos::saves::kOversizedBackupSuffix};
+                if (!file::exists(backupPath)) {
+                  if (file::write(backupPath, {existing.data(), existing.size()})) {
+                    LOGW("Saves: preserved full %zu-byte copy at %s%s", res.sourceSize, (const char*)fileName, phobos::saves::kOversizedBackupSuffix);
+                  } else {
+                    LOGW("Saves: failed to preserve full %zu-byte copy at %s%s", res.sourceSize, (const char*)fileName, phobos::saves::kOversizedBackupSuffix);
+                  }
+                }
+              } else if (res.importedSize == 0) {
+                LOGW("Saves: failed to import %s (%zu bytes, pak size %zu bytes)", (const char*)fileName, res.sourceSize, res.declaredSize);
+              } else {
+                if (res.resized) {
+                  LOGI("Saves: imported %s (%zu bytes) for %s (pak resized)", (const char*)fileName, res.importedSize, (const char*)identifiedSystem);
+                } else {
+                  LOGI("Saves: imported %s (%zu bytes) for %s", (const char*)fileName, res.importedSize, (const char*)identifiedSystem);
+                }
+              }
             }
           }
         };
@@ -5907,12 +5926,7 @@ else if (port->type() == "Keyboard") {
     // non-empty/non-zero.
     auto flushNode = [&](auto& saveNode) -> void {
       string fileName = saveNode->name();
-      if (!fileName.endsWith(".ram") && !fileName.endsWith(".srm") &&
-          !fileName.endsWith(".eeprom") && !fileName.endsWith(".card") &&
-          !fileName.endsWith(".sav") && !fileName.endsWith(".fla") &&
-          !fileName.endsWith(".flash") && !fileName.endsWith(".rtc") &&
-          !fileName.endsWith(".disk") && !fileName.endsWith(".disk.error") &&
-          !fileName.endsWith(".cartrom")) return;
+      if (!phobos::saves::isManagedSaveFileName(std::string_view{(const char*)fileName, fileName.size()})) return;
       auto fp = saveNode;
       fp->seek(0);
       auto size = fp->size();
@@ -7032,19 +7046,34 @@ else if (port->type() == "Keyboard") {
                 auto importPak = [&](auto& pak) -> void {
                   for (auto& saveNode : pak->files()) {
                     string fileName = saveNode->name();
-                    if (!fileName.endsWith(".ram") && !fileName.endsWith(".srm") &&
-                        !fileName.endsWith(".eeprom") && !fileName.endsWith(".card") &&
-                        !fileName.endsWith(".sav") && !fileName.endsWith(".fla") &&
-                        !fileName.endsWith(".flash") && !fileName.endsWith(".rtc") &&
-                        !fileName.endsWith(".disk") && !fileName.endsWith(".disk.error") &&
-                        !fileName.endsWith(".cartrom")) continue;
+                    if (!phobos::saves::isManagedSaveFileName(std::string_view{(const char*)fileName, fileName.size()})) continue;
                     string path = {saveDir, fileName};
                     auto data = nall::file::read(path);
                     if (!data.empty()) {
-                      if (saveNode->size() != data.size()) saveNode->resize(data.size());
-                      saveNode->seek(0);
-                      saveNode->write(data.data(), data.size());
-                      LOGI("Saves: imported save for %s", (const char*)fileName);
+                      auto res = phobos::saves::importSaveIntoNode(*saveNode, {data.data(), data.size()});
+                      if (res.truncated) {
+                        LOGW("Saves: %s on disk is %zu bytes, pak expects %zu bytes — importing first %zu bytes", (const char*)fileName, res.sourceSize, res.declaredSize, res.importedSize);
+                        // Preserve the full unmodified on-disk source bytes as
+                        // a one-time sidecar before any later flush shrinks the
+                        // primary file to the imported size. An existing backup
+                        // is never overwritten.
+                        string backupPath = {path, phobos::saves::kOversizedBackupSuffix};
+                        if (!nall::file::exists(backupPath)) {
+                          if (nall::file::write(backupPath, {data.data(), data.size()})) {
+                            LOGW("Saves: preserved full %zu-byte copy at %s%s", res.sourceSize, (const char*)fileName, phobos::saves::kOversizedBackupSuffix);
+                          } else {
+                            LOGW("Saves: failed to preserve full %zu-byte copy at %s%s", res.sourceSize, (const char*)fileName, phobos::saves::kOversizedBackupSuffix);
+                          }
+                        }
+                      } else if (res.importedSize == 0) {
+                        LOGW("Saves: failed to import %s (%zu bytes, pak size %zu bytes)", (const char*)fileName, res.sourceSize, res.declaredSize);
+                      } else {
+                        if (res.resized) {
+                          LOGI("Saves: imported %s (%zu bytes) (pak resized)", (const char*)fileName, res.importedSize);
+                        } else {
+                          LOGI("Saves: imported %s (%zu bytes)", (const char*)fileName, res.importedSize);
+                        }
+                      }
                     }
                   }
                 };
