@@ -537,6 +537,11 @@ class MainViewModel(
         settingsStore.setN64RspTaskMode(enabled)
         PhobosCore.setN64RspTaskMode(enabled)
     }
+    fun setN64RspOverclock(factor: Int) = viewModelScope.launch(Dispatchers.IO) {
+        val clamped = factor.coerceIn(1, 4)
+        settingsStore.setN64RspOverclock(clamped)
+        PhobosCore.setN64RspOverclock(clamped)
+    }
     fun setCustomDriverPath(path: String) = viewModelScope.launch {
         settingsStore.setCustomDriverPath(path)
         PhobosCore.setCustomDriverPath(path)
@@ -2360,6 +2365,7 @@ class MainViewModel(
             PhobosCore.setN64DebugLogging(settings.value.n64DebugLogging)
             PhobosCore.setN64CountPerOp(if (settings.value.n64UseDefaultCountPerOp) 2 else settings.value.n64CountPerOp)
             PhobosCore.setN64CpuOverclock(if (settings.value.n64UseDefaultCpuOverclock) 0 else settings.value.n64CpuOverclock)
+            PhobosCore.setN64RspOverclock(settings.value.n64RspOverclock.coerceIn(1, 4))
             PhobosCore.setNativeLibraryDir(context.applicationInfo.nativeLibraryDir)
 
             // Settings > Video also applies to a running game: the native setter flags
@@ -3428,6 +3434,7 @@ class MainViewModel(
             PhobosCore.setN64FasterSync(currentSettings.n64FasterSync)
             PhobosCore.setN64SkipCaches(currentSettings.n64SkipCaches)
             PhobosCore.setN64RspTaskMode(currentSettings.n64RspTaskMode)
+            PhobosCore.setN64RspOverclock(currentSettings.n64RspOverclock.coerceIn(1, 4))
             PhobosCore.setPinFastestCore(currentSettings.pinFastestCore)
             PhobosCore.setBusyWaitPacing(currentSettings.busyWaitPacing)
             PhobosCore.setVideoSettings(currentSettings.overscan, currentSettings.colorEmulation, currentSettings.interframeBlending)

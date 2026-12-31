@@ -582,6 +582,11 @@ Java_com_phobos_emulator_PhobosCore_setN64RspTaskMode(JNIEnv* env, jobject, jboo
 }
 
 extern "C" JNIEXPORT void JNICALL
+Java_com_phobos_emulator_PhobosCore_setN64RspOverclock(JNIEnv* env, jobject, jint factor) {
+    ares::setN64RspOverclock((s32)factor);
+}
+
+extern "C" JNIEXPORT void JNICALL
 Java_com_phobos_emulator_PhobosCore_setPinFastestCore(JNIEnv* env, jobject, jboolean enabled) {
     ares::setPinFastestCore(enabled == JNI_TRUE);
 }

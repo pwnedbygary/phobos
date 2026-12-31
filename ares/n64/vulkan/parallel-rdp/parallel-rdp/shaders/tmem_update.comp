@@ -220,7 +220,9 @@ void update_tmem_32(UploadInfo info, int tmem16_index, bool upper_tmem, bool yuv
         upload_x += tmem16_stride;
     }
 
-    int iteration_offset;
+    // Initializing prevents spirv-opt -O from introducing loop-carried OpUndef
+    // Phis after inlining, which caused Turnip/Adreno 740 TMEM corruption.
+    int iteration_offset = 0;
 
     upload_x ^= ((upload_y & 1) << 1) | upload_x_xor;
 
@@ -399,7 +401,9 @@ void update_tmem_16(UploadInfo info, int tmem16_index)
     // if there is no write to our texel after all (striding), or if there are multiple writes
     // to our texel, in which case we need to figure out the last writer.
     // This code is black magic, and it's made with blood, sweat and tears from testing with lots of trial and error.
-    int iteration_offset;
+    // Initializing prevents spirv-opt -O from introducing loop-carried OpUndef
+    // Phis after inlining, which caused Turnip/Adreno 740 TMEM corruption.
+    int iteration_offset = 0;
     if (info.tmem_size != info.vram_size)
     {
         if (info.vram_size - info.tmem_size == 1)

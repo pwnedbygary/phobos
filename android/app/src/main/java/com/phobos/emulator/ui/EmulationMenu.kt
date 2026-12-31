@@ -1022,6 +1022,14 @@ fun ColumnScope.N64ExperimentalSection(viewModel: MainViewModel, settings: Emula
                     onSelect = { viewModel.setN64CpuOverclock(it) },
                     enabled = !settings.n64UseDefaultCpuOverclock,
                 )
+                SettingsDropdownItem(
+                    title = "RSP Overclock",
+                    description = "Scales RSP clocks only for RSP-bound 60 FPS ROM hacks. Default 1x. Applies immediately.",
+                    current = settings.n64RspOverclock,
+                    options = listOf(1, 2, 3, 4),
+                    label = { "${it}x" },
+                    onSelect = { viewModel.setN64RspOverclock(it) },
+                )
             }
         }
         item {

@@ -44,6 +44,9 @@
 #include <ms/ms.hpp>
 #include <msx/msx.hpp>
 #include <n64/n64.hpp>
+#if defined(CORE_N64)
+#include <n64/rsp/overclock.hpp>
+#endif
 #include <ng/ng.hpp>
 #include <ngp/ngp.hpp>
 #include <pce/pce.hpp>
@@ -1173,6 +1176,34 @@ namespace ares {
   static std::atomic<bool> n64FasterSync{false};
   static std::atomic<bool> n64SkipCaches{false};
   static std::atomic<bool> n64RspTaskMode{false};
+  static std::atomic<s32> n64RspOverclock{1};
+  static std::atomic<bool> n64StatsResetRequested{false};
+  static auto effectiveN64RspOverclock() -> s32 {
+    s32 factor = ::ares::Nintendo64::normalizeRspOverclock(n64RspOverclock.load(std::memory_order_relaxed));
+    #if defined(__ANDROID__)
+    char value[PROP_VALUE_MAX] = {};
+    if (__system_property_get("debug.phobos.n64.rsp_overclock", value) > 0 && value[0]) {
+      char* end = nullptr;
+      long parsed = strtol(value, &end, 10);
+      if (end != value && (!end || *end == 0)) {
+        if (parsed < ::ares::Nintendo64::RspOverclockMin) parsed = ::ares::Nintendo64::RspOverclockMin;
+        if (parsed > ::ares::Nintendo64::RspOverclockMax) parsed = ::ares::Nintendo64::RspOverclockMax;
+        factor = ::ares::Nintendo64::normalizeRspOverclock((s32)parsed);
+      }
+    }
+    #endif
+    return factor;
+  }
+  static auto effectiveN64Upscale() -> s32 {
+    s32 factor = normalizeN64Upscale(n64UpscaleFactor.load(std::memory_order_relaxed));
+    #if defined(__ANDROID__)
+    // propertyNumber() supplies the fallback for malformed/out-of-range values;
+    // only the three factors implemented by parallel-RDP are valid overrides.
+    const s32 override = propertyNumber("debug.phobos.n64.upscale", 1, 4, factor);
+    if (override == 1 || override == 2 || override == 4) factor = override;
+    #endif
+    return factor;
+  }
   // Keep the emulation thread on the fastest CPU cores (Settings > Emulation, default on).
   static std::atomic<bool> pinFastestCore{true};
   // Busy-wait for the next N64 frame instead of sleeping (Settings > Emulation, default off).
@@ -2066,13 +2097,15 @@ namespace ares {
     ::ares::Nintendo64::cpu.fasterSync = n64FasterSync.load(std::memory_order_relaxed);
     ::ares::Nintendo64::cpu.skipCaches = n64SkipCaches.load(std::memory_order_relaxed);
     ::ares::Nintendo64::rsp.taskMode = n64RspTaskMode.load(std::memory_order_relaxed);
+    const s32 effectiveRspOverclock = effectiveN64RspOverclock();
+    ::ares::Nintendo64::rsp.overclockFactor = effectiveRspOverclock;
     ::ares::Nintendo64::vulkan.asynchronousRdp = n64AsyncRdp.load(std::memory_order_relaxed);
     // The CPU/RSP recompiler is reset/reload-only: toggling the interpreter/JIT
     // state in a running game can leave the game frozen or corrupt its JIT state.
     ::ares::Nintendo64::vulkan.disableVideoInterfaceProcessing = n64DisableVIProcessing.load(std::memory_order_relaxed);
     ::ares::Nintendo64::vulkan.weaveDeinterlacing = n64WeaveDeinterlacing.load(std::memory_order_relaxed);
 
-    const u32 requestedInternal = (u32)normalizeN64Upscale(n64UpscaleFactor.load(std::memory_order_relaxed));
+    const u32 requestedInternal = (u32)effectiveN64Upscale();
     const bool requestedSupersample = n64SupersampleScanout.load(std::memory_order_relaxed);
     ::ares::Nintendo64::vulkan.applyUpscaleSettings(requestedInternal, requestedSupersample);
     // Use the values the Vulkan layer actually settled on (it may have restored the old scale or
@@ -2087,7 +2120,7 @@ namespace ares {
     if (appliedInternal != requestedInternal) n64UpscaleFactor.store((s32)appliedInternal, std::memory_order_relaxed);
     const u32 outputUpscale = ::ares::Nintendo64::vulkan.outputUpscale.load(std::memory_order_relaxed);
     if(::ares::Nintendo64::vi.screen) ::ares::Nintendo64::vi.applyOutputUpscale(outputUpscale, appliedSupersample);
-    LOGI("N64 live settings applied: internal=%ux output=%ux supersample=%d disableVI=%d weave=%d viOverclock=%d%% countPerOp=%d cpuOverclock=%d fasterSync=%d skipCaches=%d rspTaskMode=%d asyncRdp=%d",
+    LOGI("N64 live settings applied: internal=%ux output=%ux supersample=%d disableVI=%d weave=%d viOverclock=%d%% countPerOp=%d cpuOverclock=%d fasterSync=%d skipCaches=%d rspTaskMode=%d asyncRdp=%d rspOverclock=%dx",
          (unsigned)appliedInternal, (unsigned)outputUpscale, (int)appliedSupersample,
          (int)n64DisableVIProcessing.load(std::memory_order_relaxed),
          (int)n64WeaveDeinterlacing.load(std::memory_order_relaxed),
@@ -2097,7 +2130,8 @@ namespace ares {
          (int)n64FasterSync.load(std::memory_order_relaxed),
          (int)n64SkipCaches.load(std::memory_order_relaxed),
          (int)n64RspTaskMode.load(std::memory_order_relaxed),
-         (int)n64AsyncRdp.load(std::memory_order_relaxed));
+         (int)n64AsyncRdp.load(std::memory_order_relaxed),
+         (int)effectiveRspOverclock);
 
     // Player 1 pak hot-swap (Rumble Pak / Controller Pak / None).
     if (root && root->name() == "Nintendo 64" && cachedPlayer1) {
@@ -2280,6 +2314,12 @@ namespace ares {
     u64 statPrevRdpPrimsUpscaled = ::RDP::phobosRendererPerf.primsUpscaled.load(std::memory_order_relaxed);
     u64 statPrevRdpPixels1x = ::RDP::phobosRendererPerf.pixels1x.load(std::memory_order_relaxed);
     u64 statPrevRdpPixelsUpscaled = ::RDP::phobosRendererPerf.pixelsUpscaled.load(std::memory_order_relaxed);
+    // RSP profile counters are reset by power(); DP SyncFull is a host-only
+    // counter. Keep baselines here so a reset does not look like a huge delta.
+    s64 statPrevRspCycles = ::ares::Nintendo64::rsp.profile.cycles;
+    s64 statPrevRspHaltedCycles = ::ares::Nintendo64::rsp.profile.haltedCycles;
+    u64 statPrevSyncFullCount = ::ares::Nintendo64::rdp.statSyncFullCount.load(std::memory_order_relaxed);
+    n64StatsResetRequested.store(false, std::memory_order_relaxed);
     #endif
 
     // Absolute frame deadline for pacing (see below). Persists across the
@@ -2384,6 +2424,12 @@ namespace ares {
             // power(true) = soft reset. Node::System::power() defaults to
             // reset=false, which would take the N64 cold-boot path and
             // destroy/recreate the Vulkan device (poisoning it on Turnip).
+            #if defined(CORE_N64)
+            if (isN64Session()) {
+              ::ares::Nintendo64::rsp.overclockFactor = effectiveN64RspOverclock();
+              n64StatsResetRequested.store(true, std::memory_order_relaxed);
+            }
+            #endif
             localRoot->power(true);
             addLog(LogLevel::Info, "System reset (async)");
             LOGI("System reset complete (async)");
@@ -2744,6 +2790,24 @@ namespace ares {
               const u64 rdpPrimsUpscaledNow = ::RDP::phobosRendererPerf.primsUpscaled.load(std::memory_order_relaxed);
               const u64 rdpPixels1xNow = ::RDP::phobosRendererPerf.pixels1x.load(std::memory_order_relaxed);
               const u64 rdpPixelsUpscaledNow = ::RDP::phobosRendererPerf.pixelsUpscaled.load(std::memory_order_relaxed);
+              const s64 rspCyclesNow = ::ares::Nintendo64::rsp.profile.cycles;
+              const s64 rspHaltedCyclesNow = ::ares::Nintendo64::rsp.profile.haltedCycles;
+              const u64 syncFullNow = ::ares::Nintendo64::rdp.statSyncFullCount.load(std::memory_order_relaxed);
+              if (n64StatsResetRequested.exchange(false, std::memory_order_acq_rel)) {
+                statPrevRspCycles = rspCyclesNow;
+                statPrevRspHaltedCycles = rspHaltedCyclesNow;
+                statPrevSyncFullCount = syncFullNow;
+              }
+              // Use deltas, not cumulative counters: RSP::power() clears its
+              // profile, and a reset must not produce a negative/huge sample.
+              const s64 rspCyclesDelta = rspCyclesNow >= statPrevRspCycles ? rspCyclesNow - statPrevRspCycles : rspCyclesNow;
+              const s64 rspHaltedDelta = rspHaltedCyclesNow >= statPrevRspHaltedCycles ? rspHaltedCyclesNow - statPrevRspHaltedCycles : rspHaltedCyclesNow;
+              const s64 rspActiveDelta = std::max<s64>(0, rspCyclesDelta - rspHaltedDelta);
+              const u64 syncFullDelta = syncFullNow >= statPrevSyncFullCount ? syncFullNow - statPrevSyncFullCount : syncFullNow;
+              const double dpSync = (double)syncFullDelta * 1000.0 / (double)elapsed;
+              const double rspBusy = rspCyclesDelta > 0
+                  ? std::min(100.0, 100.0 * (double)rspActiveDelta / (double)rspCyclesDelta)
+                  : 0.0;
               const double syncMs = (syncNow - statPrevSyncNs) / nf / 1e6;
               const double scanWaitMs = (scanWaitNow - statPrevScanWaitNs) / nf / 1e6;
               const double scanTotalMs = (scanTotalNow - statPrevScanTotalNs) / nf / 1e6;
@@ -2766,7 +2830,7 @@ namespace ares {
               const double rdpPixelsUpscaled = (rdpPixelsUpscaledNow - statPrevRdpPixelsUpscaled) / nf;
               u32 scanW = 0, scanH = 0;
               vk.scanoutSize(scanW, scanH);
-              LOGI("Emulation Stats: FPS=%.1f, AvgFrameTime=%.2fms LongestFrame=%.1fms Over20ms=%u Target=%.3f linkTaken=%llu cand=%llu miss=%llu budget=%llu irq=%llu dirty=%llu p50=%.1fms p95=%.1fms p99=%.1fms scan=%ux%u run=%.2fms cpu=%.2fms syncWait=%.2fms scanWait=%.2fms scanTotal=%.2fms lockWait=%.2fms frameWait=%.2fms readWait=%.2fms readTotal=%.2fms present=%.2fms copy=%.2fms rdp1x=%.1fp/%.0ft/%.0fpx rdp4x=%.1fp/%.0ft/%.0fpx barrier=%.2f/%.2f/%.2fms",
+              LOGI("Emulation Stats: FPS=%.1f, AvgFrameTime=%.2fms LongestFrame=%.1fms Over20ms=%u Target=%.3f linkTaken=%llu cand=%llu miss=%llu budget=%llu irq=%llu dirty=%llu p50=%.1fms p95=%.1fms p99=%.1fms scan=%ux%u run=%.2fms cpu=%.2fms syncWait=%.2fms scanWait=%.2fms scanTotal=%.2fms lockWait=%.2fms frameWait=%.2fms readWait=%.2fms readTotal=%.2fms present=%.2fms copy=%.2fms rdp1x=%.1fp/%.0ft/%.0fpx rdp4x=%.1fp/%.0ft/%.0fpx barrier=%.2f/%.2f/%.2fms dpSync=%.1f/s rspBusy=%.1f%%",
                 (f64)currentFps, (f64)avgFrameTime / 1000.0,
                 (f64)longestFrameIntervalUs / 1000.0, slowFrames, refreshRate,
                 (unsigned long long)rc.linkTaken, (unsigned long long)rc.linkCandidates,
@@ -2777,7 +2841,7 @@ namespace ares {
                 syncMs, scanWaitMs, scanTotalMs, lockWaitMs, frameWaitMs,
                 readWaitMs, readTotalMs, presentMs, copyMs,
                 rdpPasses1x, rdpPrims1x, rdpPixels1x, rdpPassesUpscaled, rdpPrimsUpscaled, rdpPixelsUpscaled,
-                barrierRd, barrierWr, barrierDrainMs);
+                barrierRd, barrierWr, barrierDrainMs, dpSync, rspBusy);
               statPrevSyncNs = syncNow;
               statPrevScanWaitNs = scanWaitNow;
               statPrevScanTotalNs = scanTotalNow;
@@ -2796,6 +2860,9 @@ namespace ares {
               statPrevRdpPrimsUpscaled = rdpPrimsUpscaledNow;
               statPrevRdpPixels1x = rdpPixels1xNow;
               statPrevRdpPixelsUpscaled = rdpPixelsUpscaledNow;
+              statPrevRspCycles = rspCyclesNow;
+              statPrevRspHaltedCycles = rspHaltedCyclesNow;
+              statPrevSyncFullCount = syncFullNow;
               statFrameTimeCount = 0;
               statRunNs = 0;
               statWindowFrames = 0;
@@ -5159,8 +5226,9 @@ else if (port->type() == "Keyboard") {
         LOGI("N64: Pipeline cache path: %s", (const char*)::ares::Nintendo64::vulkan.pipelineCachePath);
       }
       n64UpscaleFactor = normalizeN64Upscale(n64UpscaleFactor.load());
-      ::ares::Nintendo64::vulkan.internalUpscale = (u32)n64UpscaleFactor.load();
-      ::ares::Nintendo64::vulkan.outputUpscale = n64SupersampleScanout.load() ? 1 : (u32)n64UpscaleFactor.load();
+      const s32 effectiveUpscale = effectiveN64Upscale();
+      ::ares::Nintendo64::vulkan.internalUpscale = (u32)effectiveUpscale;
+      ::ares::Nintendo64::vulkan.outputUpscale = n64SupersampleScanout.load() ? 1 : (u32)effectiveUpscale;
       ::ares::Nintendo64::vulkan.disableVideoInterfaceProcessing = n64DisableVIProcessing.load();
       ::ares::Nintendo64::vulkan.weaveDeinterlacing = n64WeaveDeinterlacing.load();
       ::ares::Nintendo64::vulkan.supersampleScanout = n64SupersampleScanout.load();
@@ -5172,7 +5240,10 @@ else if (port->type() == "Keyboard") {
       ::ares::Nintendo64::cpu.recompiler.enabled = n64Recompiler.load();
       ::ares::Nintendo64::rsp.recompiler.enabled = n64Recompiler.load();
       ::ares::Nintendo64::rsp.taskMode = n64RspTaskMode.load();
+      const s32 effectiveRspOverclock = effectiveN64RspOverclock();
+      ::ares::Nintendo64::rsp.overclockFactor = effectiveRspOverclock;
       ::ares::Nintendo64::vulkan.asynchronousRdp = n64AsyncRdp.load();
+      LOGI("N64 boot settings applied: internal=%ux output=%ux supersample=%d rspOverclock=%dx countPerOp=%d cpuOverclock=%d fasterSync=%d skipCaches=%d rspTaskMode=%d asyncRdp=%d", (unsigned)effectiveUpscale, (unsigned)(n64SupersampleScanout.load() ? 1 : effectiveUpscale), (int)n64SupersampleScanout.load(), (int)effectiveRspOverclock, (int)n64CountPerOp.load(), (int)n64CpuOverclock.load(), (int)n64FasterSync.load(), (int)n64SkipCaches.load(), (int)n64RspTaskMode.load(), (int)n64AsyncRdp.load());
       // video() below presents the Vulkan scanout directly (see VI::refresh).
       ::ares::Nintendo64::vulkan.frontendPresentsScanout = true;
       bool is64DD = (identifiedSystem == "Nintendo 64DD" || extension == "ndd" || extension == "d64" || secondaryMedium != nullptr);
@@ -5197,8 +5268,9 @@ else if (port->type() == "Keyboard") {
           ::ares::Nintendo64::vulkan.pipelineCachePath = string{cacheDir, "/n64_vulkan_pipeline_cache.bin"};
         }
         n64UpscaleFactor = normalizeN64Upscale(n64UpscaleFactor.load());
-        ::ares::Nintendo64::vulkan.internalUpscale = (u32)n64UpscaleFactor.load();
-        ::ares::Nintendo64::vulkan.outputUpscale = n64SupersampleScanout.load() ? 1 : (u32)n64UpscaleFactor.load();
+        const s32 effectiveUpscale = effectiveN64Upscale();
+        ::ares::Nintendo64::vulkan.internalUpscale = (u32)effectiveUpscale;
+        ::ares::Nintendo64::vulkan.outputUpscale = n64SupersampleScanout.load() ? 1 : (u32)effectiveUpscale;
         ::ares::Nintendo64::vulkan.disableVideoInterfaceProcessing = n64DisableVIProcessing.load();
         ::ares::Nintendo64::vulkan.weaveDeinterlacing = n64WeaveDeinterlacing.load();
         ::ares::Nintendo64::vulkan.supersampleScanout = n64SupersampleScanout.load();
@@ -5210,7 +5282,10 @@ else if (port->type() == "Keyboard") {
         ::ares::Nintendo64::cpu.recompiler.enabled = n64Recompiler.load();
         ::ares::Nintendo64::rsp.recompiler.enabled = n64Recompiler.load();
         ::ares::Nintendo64::rsp.taskMode = n64RspTaskMode.load();
+        const s32 effectiveRspOverclock = effectiveN64RspOverclock();
+        ::ares::Nintendo64::rsp.overclockFactor = effectiveRspOverclock;
         ::ares::Nintendo64::vulkan.asynchronousRdp = n64AsyncRdp.load();
+        LOGI("N64 boot settings applied: internal=%ux output=%ux supersample=%d rspOverclock=%dx countPerOp=%d cpuOverclock=%d fasterSync=%d skipCaches=%d rspTaskMode=%d asyncRdp=%d", (unsigned)effectiveUpscale, (unsigned)(n64SupersampleScanout.load() ? 1 : effectiveUpscale), (int)n64SupersampleScanout.load(), (int)effectiveRspOverclock, (int)n64CountPerOp.load(), (int)n64CpuOverclock.load(), (int)n64FasterSync.load(), (int)n64SkipCaches.load(), (int)n64RspTaskMode.load(), (int)n64AsyncRdp.load());
         ::ares::Nintendo64::vulkan.frontendPresentsScanout = true;
         success = ::ares::Nintendo64::load(root, "[SETA] Aleck 64");
       } else if (board == "sega/sg1000a") {
@@ -5703,6 +5778,12 @@ else if (port->type() == "Keyboard") {
         }
       }
 
+      #if defined(CORE_N64)
+      if (isN64Session()) {
+        ::ares::Nintendo64::rsp.overclockFactor = effectiveN64RspOverclock();
+        n64StatsResetRequested.store(true, std::memory_order_relaxed);
+      }
+      #endif
       root->power();
 
       if (root && root->name() == "PlayStation") {
@@ -6226,6 +6307,12 @@ else if (port->type() == "Keyboard") {
     n64RspTaskMode = enabled;
     n64SettingsDirty = true;
     LOGI("N64 RSP task mode %s (applies immediately)", enabled ? "enabled" : "disabled");
+  }
+  auto setN64RspOverclock(s32 factor) -> void {
+    factor = ::ares::Nintendo64::normalizeRspOverclock(factor);
+    n64RspOverclock.store(factor, std::memory_order_relaxed);
+    n64SettingsDirty.store(true, std::memory_order_relaxed);
+    LOGI("N64 RSP overclock set to %dx (applies immediately)", (int)factor);
   }
   auto setPinFastestCore(bool enabled) -> void {
     pinFastestCore = enabled;
@@ -6921,8 +7008,15 @@ else if (port->type() == "Keyboard") {
             }
             return "[Nintendo] Nintendo 64DD (NTSC-U)";
         }();
+        const s32 effectiveUpscale = effectiveN64Upscale();
+        ::ares::Nintendo64::vulkan.internalUpscale = (u32)effectiveUpscale;
+        ::ares::Nintendo64::vulkan.outputUpscale = n64SupersampleScanout.load() ? 1 : (u32)effectiveUpscale;
+        const s32 effectiveRspOverclock = effectiveN64RspOverclock();
         bool ok = ::ares::Nintendo64::load(root, regionString);
         if (ok && root) {
+            ::ares::Nintendo64::rsp.overclockFactor = effectiveRspOverclock;
+            n64StatsResetRequested.store(true, std::memory_order_relaxed);
+            LOGI("N64 boot settings applied: internal=%ux output=%ux supersample=%d rspOverclock=%dx countPerOp=%d cpuOverclock=%d fasterSync=%d skipCaches=%d rspTaskMode=%d asyncRdp=%d", (unsigned)effectiveUpscale, (unsigned)(n64SupersampleScanout.load() ? 1 : effectiveUpscale), (int)n64SupersampleScanout.load(), (int)effectiveRspOverclock, (int)n64CountPerOp.load(), (int)n64CpuOverclock.load(), (int)n64FasterSync.load(), (int)n64SkipCaches.load(), (int)n64RspTaskMode.load(), (int)n64AsyncRdp.load());
             ::ares::Nintendo64::option("Recompiler", n64Recompiler ? "true" : "false");
             // Re-import the cartridge + disk + RTC saves for the fresh 64DD
             // node. Per-ROM dir (same key as flushSavesToDisk). Must run

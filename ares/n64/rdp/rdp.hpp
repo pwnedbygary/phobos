@@ -90,6 +90,9 @@ struct RDP : Thread, Memory::RCP<RDP> {
     n1  ready = 1;
   } command;
 
+  // Unserialized DP SyncFull counter for host statistics.
+  std::atomic<u64> statSyncFullCount{0};
+
   struct Point {
     n16 i;  //integer
     n16 f;  //fraction

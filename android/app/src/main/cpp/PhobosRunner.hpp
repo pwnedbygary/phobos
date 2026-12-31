@@ -115,6 +115,7 @@ namespace ares {
   auto setN64FasterSync(bool enabled) -> void;
   auto setN64SkipCaches(bool enabled) -> void;
   auto setN64RspTaskMode(bool enabled) -> void;
+  auto setN64RspOverclock(s32 factor) -> void;
   auto setPinFastestCore(bool enabled) -> void;
   auto setBusyWaitPacing(bool enabled) -> void;
   auto setVideoSettings(bool overscan, bool colorEmulation, bool interframeBlending) -> void;
