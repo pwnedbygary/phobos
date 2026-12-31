@@ -666,6 +666,13 @@ else()
     set_target_properties(n64-scissor-clamp PROPERTIES
       COMPILE_OPTIONS "-Wall;-Wextra;-Werror"
       INCLUDE_DIRECTORIES ${CMAKE_CURRENT_SOURCE_DIR}/ares/n64/rdp)
+    # tests/n64-vi-coincidence: VI coincidence IRQ policy (vi/coincidence.hpp):
+    # progressive NTSC/PAL firing, interlaced even/odd coincidences across
+    # both fields, and the simulated libdragon vi_wait_vblank() state machine.
+    add_executable(n64-vi-coincidence tests/n64-vi-coincidence/n64-vi-coincidence.cpp)
+    set_target_properties(n64-vi-coincidence PROPERTIES
+      COMPILE_OPTIONS "-Wall;-Wextra;-Werror"
+      INCLUDE_DIRECTORIES ${CMAKE_CURRENT_SOURCE_DIR}/ares/n64/vi)
     # tests/n64-tmem-update: the N64 parallel-rdp tmem_update GPU differential
     # (native vs upstream slangmosh on GPU + independent CPU reference, standalone Vulkan via volk; no phobos_core).
     add_executable(n64-tmem-update tests/n64-tmem-update/n64-tmem-update.cpp thirdparty/volk/volk.c)
@@ -712,6 +719,9 @@ else()
       target_compile_options(n64-scissor-clamp PRIVATE -fsanitize=address,undefined -fno-sanitize-recover=undefined
                              -fno-omit-frame-pointer)
       target_link_options(n64-scissor-clamp PRIVATE -fsanitize=address,undefined)
+      target_compile_options(n64-vi-coincidence PRIVATE -fsanitize=address,undefined -fno-sanitize-recover=undefined
+                             -fno-omit-frame-pointer)
+      target_link_options(n64-vi-coincidence PRIVATE -fsanitize=address,undefined)
     endif()
     # sgb-cores loads a Game Boy game through mia, as the runner does, and mia's objects reach the PSP core's, which
     # decode with FFmpeg's two libraries: linked as the program links them (on Windows it finds their DLLs where the
@@ -746,9 +756,10 @@ else()
     add_test(NAME n64-gpu-busy COMMAND n64-gpu-busy)
     add_test(NAME n64-rsp-overclock COMMAND n64-rsp-overclock)
     add_test(NAME n64-scissor-clamp COMMAND n64-scissor-clamp)
+    add_test(NAME n64-vi-coincidence COMMAND n64-vi-coincidence)
     add_test(NAME n64-tmem-update COMMAND n64-tmem-update)
     set_tests_properties(gb-boot-rom s3511a-rtc scheduler-threads gb-save-state sgb-smoke sgb-owner-files
-      ps1-recompiler ps1-gpu ps1-runahead ps1-controller video-screen vfs-cdrom host-vk-presenter save-import n64-gpu-busy n64-rsp-overclock n64-scissor-clamp n64-tmem-update
+      ps1-recompiler ps1-gpu ps1-runahead ps1-controller video-screen vfs-cdrom host-vk-presenter save-import n64-gpu-busy n64-rsp-overclock n64-scissor-clamp n64-vi-coincidence n64-tmem-update
       PROPERTIES TIMEOUT 120)
     set_tests_properties(sgb-owner-files PROPERTIES SKIP_RETURN_CODE 77)
   endif()
