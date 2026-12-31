@@ -96,50 +96,59 @@ void main()
     if (coarse_binned == 0u)
         return;
 
-    init_tile(gl_GlobalInvocationID.xy,
-              registers.fb_width, registers.fb_height,
-              registers.fb_addr_index, registers.fb_depth_addr_index);
+    bool in_bounds = all(lessThan(gl_GlobalInvocationID.xy,
+                                  uvec2(registers.fb_width, registers.fb_height)));
 
-    while (coarse_binned != 0u)
+    init_tile_lazy(gl_GlobalInvocationID.xy,
+                   registers.fb_width, registers.fb_height,
+                   registers.fb_addr_index, registers.fb_depth_addr_index);
+
+    if (!in_bounds && !RDRAM_SCALED_WRITE_MASK)
+        return;
+
+    if (in_bounds)
     {
-        int mask_index = findLSB(coarse_binned);
-        coarse_binned &= ~uint(1 << mask_index);
-
-        uint tile_instance = tile_instance_offsets.elems[linear_tile_base + mask_index];
-        uint binned = tile_binning.elems[linear_tile_base + mask_index];
-
-        while (binned != 0u)
+        while (coarse_binned != 0u)
         {
-            int i = findLSB(binned);
-            binned &= ~uint(1 << i);
-            uint primitive_index = uint(i + 32 * mask_index);
+            int mask_index = findLSB(coarse_binned);
+            coarse_binned &= ~uint(1 << mask_index);
 
-            uint index = tile_instance * (gl_WorkGroupSize.x * gl_WorkGroupSize.y) + gl_LocalInvocationIndex;
-            int coverage = int(coverage.elems[index]);
+            uint tile_instance = tile_instance_offsets.elems[linear_tile_base + mask_index];
+            uint binned = tile_binning.elems[linear_tile_base + mask_index];
 
-            if (coverage >= 0)
+            while (binned != 0u)
             {
-                if ((coverage & COVERAGE_FILL_BIT) != 0)
-                {
-                    fill_color(derived_setup.elems[primitive_index].fill_color);
-                }
-                else if ((coverage & COVERAGE_COPY_BIT) != 0)
-                {
-                    uint word = raw_color.elems[index];
-                    copy_pipeline(word, primitive_index);
-                }
-                else
-                {
-                    ShadedData shaded;
-                    shaded.combined = u8x4(color.elems[index]);
-                    shaded.z_dith = depth.elems[index];
-                    shaded.shade_alpha = u8(shade_alpha.elems[index]);
-                    shaded.coverage_count = u8(coverage);
-                    depth_blend(x, y, primitive_index, shaded);
-                }
-            }
+                int i = findLSB(binned);
+                binned &= ~uint(1 << i);
+                uint primitive_index = uint(i + 32 * mask_index);
 
-            tile_instance++;
+                uint index = tile_instance * (gl_WorkGroupSize.x * gl_WorkGroupSize.y) + gl_LocalInvocationIndex;
+                int coverage = int(coverage.elems[index]);
+
+                if (coverage >= 0)
+                {
+                    if ((coverage & COVERAGE_FILL_BIT) != 0)
+                    {
+                        fill_color(derived_setup.elems[primitive_index].fill_color);
+                    }
+                    else if ((coverage & COVERAGE_COPY_BIT) != 0)
+                    {
+                        uint word = raw_color.elems[index];
+                        copy_pipeline(word, primitive_index);
+                    }
+                    else
+                    {
+                        ShadedData shaded;
+                        shaded.combined = u8x4(color.elems[index]);
+                        shaded.z_dith = depth.elems[index];
+                        shaded.shade_alpha = u8(shade_alpha.elems[index]);
+                        shaded.coverage_count = u8(coverage);
+                        depth_blend(x, y, primitive_index, shaded);
+                    }
+                }
+
+                tile_instance++;
+            }
         }
     }
 

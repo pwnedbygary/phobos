@@ -110,6 +110,7 @@ struct Vulkan {
   std::atomic<u64> statBarrierRdHits{0};
   std::atomic<u64> statBarrierWrHits{0};
   std::atomic<u64> statBarrierDrainNs{0};
+  auto retireCompletedBusyBanksLocked() -> void;
   auto drainRdp() -> void;
   // Written by the JNI thread (PhobosRunner::resetSystem) and read by the
   // emulation thread (scanoutAsync) every frame, so these must be atomic.

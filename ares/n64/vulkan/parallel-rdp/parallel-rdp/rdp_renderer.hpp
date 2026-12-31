@@ -30,6 +30,7 @@
 #include <unordered_set>
 #include <unordered_map>
 #include <atomic>
+#include "phobos_gpu_busy.hpp"
 
 namespace RDP
 {
@@ -43,18 +44,11 @@ struct PhobosRendererPerf {
 };
 extern PhobosRendererPerf phobosRendererPerf;
 
-// Deferred-SyncFull hazard tracking: 16-byte line masks for the RDRAM and
-// hidden-RDRAM regions that pending GPU work may read or write. Busy marks are
-// grouped into generations sealed with the timeline signal that covers the
-// submitted work, so completed generations retire independently instead of
-// leaving stale marks armed until a full drain.
-enum class PhobosBusyMap : uint32_t
-{
-	WriteRdram = 0,
-	WriteHidden = 1,
-	ReadRdram = 2,
-	ReadHidden = 3,
-};
+// Deferred-SyncFull hazard tracking: 16-byte line masks for the RDRAM regions
+// that pending GPU work may read or write. Busy marks are grouped into
+// generations sealed with the timeline signal that covers the submitted work,
+// so completed generations retire independently instead of leaving stale marks
+// armed until a full drain.
 // Incremented whenever a busy range is marked.
 extern std::atomic<uint64_t> phobosGpuBusyEpoch;
 void phobosClearGpuBusy();

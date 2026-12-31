@@ -35,6 +35,44 @@ const int SCALING_FACTOR = 1 << SCALING_LOG2;
 #include "dither.h"
 #include "combiner.h"
 
+u16x4 load_span_xleft(uint index)
+{
+#if SMALL_TYPES
+	return span_setups.elems[index].xleft;
+#else
+	return u16x4(uvec4(span_setups.elems[index].xleft));
+#endif
+}
+
+u16x4 load_span_xright(uint index)
+{
+#if SMALL_TYPES
+	return span_setups.elems[index].xright;
+#else
+	return u16x4(uvec4(span_setups.elems[index].xright));
+#endif
+}
+
+#if SMALL_TYPES
+#define LOAD_DERIVED_U8X4(field) derived_setup.elems[primitive_index].field
+#else
+#define LOAD_DERIVED_U8X4(field) u8x4(derived_setup.elems[primitive_index].field)
+#endif
+
+i16x4 load_derived_factors(uint primitive_index)
+{
+#if SMALL_TYPES
+	return derived_setup.elems[primitive_index].factors;
+#else
+	return i16x4(derived_setup.elems[primitive_index].factors);
+#endif
+}
+
+bool any_component_equals_four(u8x4 v)
+{
+	return int(v.x) == 4 || int(v.y) == 4 || int(v.z) == 4 || int(v.w) == 4;
+}
+
 bool shade_pixel(int x, int y, uint primitive_index, out ShadedData shaded)
 {
 	SpanInfoOffsets span_offsets = load_span_offsets(primitive_index);
@@ -51,8 +89,8 @@ bool shade_pixel(int x, int y, uint primitive_index, out ShadedData shaded)
 		}
 	}
 
-	SpanSetup span_setup = load_span_setup(SCALING_FACTOR * span_offsets.offset + (y - SCALING_FACTOR * span_offsets.ylo));
-	if (span_setup.valid_line == U16_C(0))
+	uint span_index = uint(SCALING_FACTOR * span_offsets.offset + (y - SCALING_FACTOR * span_offsets.ylo));
+	if (int(span_setups.elems[span_index].valid_line) == 0)
 		return false;
 
 	uint static_state_flags;
@@ -119,18 +157,21 @@ bool shade_pixel(int x, int y, uint primitive_index, out ShadedData shaded)
 
 	if (copy_en)
 	{
-		bool valid = x >= span_setup.start_x && x <= span_setup.end_x;
+		int start_x = span_setups.elems[span_index].start_x;
+		int end_x = span_setups.elems[span_index].end_x;
+		bool valid = x >= start_x && x <= end_x;
 		if (!valid)
 			return false;
 
-		AttributeSetup attr = load_attribute_setup(primitive_index);
+		ivec3 stzw_xyw = span_setups.elems[span_index].stzw.xyw;
+		ivec3 dstzw_dx_xyw = attribute_setup.elems[primitive_index].dstzw_dx.xyw;
 		uvec4 states = uvec4(state_indices.elems[primitive_index].static_depth_tmem);
 		uint tmem_instance_index = states.z | (states.w << 8);
 		uint setup_tile = uint(triangle_setup.elems[primitive_index].tile);
 
 		ivec2 st;
 		int s_offset;
-		interpolate_st_copy(span_setup, attr.dstzw_dx, x, perspective, flip, st, s_offset);
+		interpolate_st_copy_fields(stzw_xyw, dstzw_dx_xyw, start_x, end_x, x, perspective, flip, st, s_offset);
 
 		uint tile0 = uint(setup_tile) & 7u;
 		uint tile_info_index0 = uint(state_indices.elems[primitive_index].tile_infos[tile0]);
@@ -154,10 +195,10 @@ bool shade_pixel(int x, int y, uint primitive_index, out ShadedData shaded)
 	else if (fill_en)
 	{
 		shaded.coverage_count = U8_C(COVERAGE_FILL_BIT);
-		return x >= span_setup.start_x && x <= span_setup.end_x;
+		return x >= span_setups.elems[span_index].start_x && x <= span_setups.elems[span_index].end_x;
 	}
 
-	int coverage = compute_coverage(span_setup.xleft, span_setup.xright, x);
+	int coverage = compute_coverage(load_span_xleft(span_index), load_span_xright(span_index), x);
 
 	// There is no way we can gain coverage here.
 	// Reject work as fast as possible.
@@ -174,40 +215,81 @@ bool shade_pixel(int x, int y, uint primitive_index, out ShadedData shaded)
 		reseed_noise(x, y, primitive_index + global_constants.fb_info.base_primitive_index);
 
 	uint setup_tile = uint(triangle_setup.elems[primitive_index].tile);
-	AttributeSetup attr = load_attribute_setup(primitive_index);
 	uvec4 states = uvec4(state_indices.elems[primitive_index].static_depth_tmem);
 	uint tmem_instance_index = states.z | (states.w << 8);
-	DerivedSetup derived = load_derived_setup(primitive_index);
 
-	int dx = x - span_setup.interpolation_base_x;
+	int interpolation_base_x = span_setups.elems[span_index].interpolation_base_x;
+	int dx = x - interpolation_base_x;
 	int interpolation_direction = flip ? 1 : -1;
 
+	int first_coverage = findLSB(coverage);
+	int yoff = first_coverage >> 1;
+	int xoff = ((first_coverage & 1) << 1) + (yoff & I16_C(1));
+
+	bool uses_shade_rgb = any_component_equals_four(combiner_inputs_rgb1) ||
+	                      (multi_cycle && any_component_equals_four(combiner_inputs_rgb0));
+
 	// Interpolate attributes.
-	u8x4 shade = interpolate_rgba(span_setup.rgba, attr.drgba_dx, attr.drgba_dy, dx, coverage);
+	u8x4 shade;
+	if (uses_shade_rgb)
+	{
+		ivec4 rgba = span_setups.elems[span_index].rgba;
+		ivec4 drgba_dx = attribute_setup.elems[primitive_index].drgba_dx;
+		ivec4 drgba_dy = attribute_setup.elems[primitive_index].drgba_dy;
+		shade = interpolate_rgba_with_offset(rgba, drgba_dx, drgba_dy, dx, yoff, xoff);
+	}
+	else
+	{
+		int shade_a = interpolate_alpha_with_offset(
+				span_setups.elems[span_index].rgba.a,
+				attribute_setup.elems[primitive_index].drgba_dx.a,
+				attribute_setup.elems[primitive_index].drgba_dy.a,
+				dx, yoff, xoff);
+		shade = u8x4(u8(0), u8(0), u8(0), u8(shade_a));
+	}
 
 	ivec2 st, st_dx, st_dy;
-	int z;
 	bool perspective_overflow = false;
+	bool need_st = uses_texel0 || uses_texel1 || uses_pipelined_texel1 || uses_lod;
+	ivec3 stzw_xyw = ivec3(0);
+	ivec3 dstzw_dx_xyw = ivec3(0);
+	if (need_st)
+	{
+		stzw_xyw = span_setups.elems[span_index].stzw.xyw;
+		dstzw_dx_xyw = attribute_setup.elems[primitive_index].dstzw_dx.xyw;
+		ivec3 dstzw_dy_xyw = ivec3(0);
+		if (uses_lod)
+			dstzw_dy_xyw = attribute_setup.elems[primitive_index].dstzw_dy.xyw;
 
-	int tex_interpolation_direction = interpolation_direction;
-	if (SCALING_FACTOR > 1 && uses_lod)
-		if ((setup_flags & TRIANGLE_SETUP_NATIVE_LOD_BIT) != 0)
-			tex_interpolation_direction *= SCALING_FACTOR;
+		int tex_interpolation_direction = interpolation_direction;
+		if (SCALING_FACTOR > 1 && uses_lod)
+			if ((setup_flags & TRIANGLE_SETUP_NATIVE_LOD_BIT) != 0)
+				tex_interpolation_direction *= SCALING_FACTOR;
 
-	interpolate_stz(span_setup.stzw, attr.dstzw_dx, attr.dstzw_dy, dx, coverage, perspective, uses_lod,
-	                tex_interpolation_direction, st, st_dx, st_dy, z, perspective_overflow);
+		interpolate_st_only(stzw_xyw, dstzw_dx_xyw, dstzw_dy_xyw, dx, perspective, uses_lod,
+		                    tex_interpolation_direction, st, st_dx, st_dy, perspective_overflow);
+	}
+
+	int z = interpolate_z_with_offset(
+			span_setups.elems[span_index].stzw.z,
+			attribute_setup.elems[primitive_index].dstzw_dx.z,
+			attribute_setup.elems[primitive_index].dstzw_dy.z,
+			dx, yoff, xoff);
 
 	// Sample textures.
 	uint tile0 = uint(setup_tile) & 7u;
 	uint tile1 = (tile0 + 1) & 7u;
 	uint max_level = uint(setup_tile) >> 3u;
-	int min_lod = derived.min_lod;
+	i16x4 derived_factors = i16x4(0);
+	if (uses_texel0 || uses_texel1 || uses_pipelined_texel1)
+		derived_factors = load_derived_factors(primitive_index);
 
 	i16 lod_frac;
 	if (uses_lod)
 	{
-		compute_lod_2cycle(tile0, tile1, lod_frac, max_level, min_lod, st, st_dx, st_dy, perspective_overflow,
-		                   tex_lod_en, sharpen_lod_en, detail_lod_en);
+		int min_lod = int(derived_setup.elems[primitive_index].min_lod);
+		compute_lod_2cycle(tile0, tile1, lod_frac, max_level, min_lod, st, st_dx, st_dy,
+		                   perspective_overflow, tex_lod_en, sharpen_lod_en, detail_lod_en);
 	}
 
 	i16x4 texel0, texel1;
@@ -224,19 +306,22 @@ bool shade_pixel(int x, int y, uint primitive_index, out ShadedData shaded)
 		}
 #endif
 		texel0 = sample_texture(tile_info0, tmem_instance_index, st, tlut, tlut_type,
-		                        sample_quad, mid_texel, false, bilerp0, derived.factors, i16x4(0));
+		                        sample_quad, mid_texel, false, bilerp0, derived_factors, i16x4(0));
 	}
 
 	// A very awkward mechanism where we peek into the next pixel, or in some cases, the next scanline's first pixel.
 	if (uses_pipelined_texel1)
 	{
-		bool valid_line = uint(span_setups.elems[SCALING_FACTOR * span_offsets.offset + (y - SCALING_FACTOR * span_offsets.ylo + 1)].valid_line) != 0u;
-		bool long_span = span_setup.lodlength >= 8;
-		bool end_span = x == (flip ? span_setup.end_x : span_setup.start_x);
+		uint next_span_index = uint(SCALING_FACTOR * span_offsets.offset +
+		                            (y - SCALING_FACTOR * span_offsets.ylo + 1));
+		bool valid_line = int(span_setups.elems[next_span_index].valid_line) != 0;
+		bool long_span = int(span_setups.elems[span_index].lodlength) >= 8;
+		bool end_span = x == (flip ? span_setups.elems[span_index].end_x
+		                           : span_setups.elems[span_index].start_x);
 
 		if (end_span && long_span && valid_line)
 		{
-			ivec3 stw = span_setups.elems[SCALING_FACTOR * span_offsets.offset + (y - SCALING_FACTOR * span_offsets.ylo + 1)].stzw.xyw >> 16;
+			ivec3 stw = span_setups.elems[next_span_index].stzw.xyw >> 16;
 			if (perspective)
 			{
 				bool st_overflow;
@@ -246,7 +331,8 @@ bool shade_pixel(int x, int y, uint primitive_index, out ShadedData shaded)
 				st = no_perspective_divide(stw);
 		}
 		else
-			st = interpolate_st_single(span_setup.stzw, attr.dstzw_dx, dx + interpolation_direction * SCALING_FACTOR, perspective);
+			st = interpolate_st_single_fields(stzw_xyw, dstzw_dx_xyw,
+			                                  dx + interpolation_direction * SCALING_FACTOR, perspective);
 
 		tile1 = tile0;
 		uses_texel1 = true;
@@ -256,7 +342,7 @@ bool shade_pixel(int x, int y, uint primitive_index, out ShadedData shaded)
 	{
 		if (convert_one && !bilerp1)
 		{
-			texel1 = texture_convert_factors(texel0, derived.factors);
+			texel1 = texture_convert_factors(texel0, derived_factors);
 		}
 		else
 		{
@@ -270,7 +356,7 @@ bool shade_pixel(int x, int y, uint primitive_index, out ShadedData shaded)
 			}
 #endif
 			texel1 = sample_texture(tile_info1, tmem_instance_index, st, tlut, tlut_type, sample_quad, mid_texel,
-			                        convert_one, bilerp1, derived.factors, texel0);
+			                        convert_one, bilerp1, derived_factors, texel0);
 		}
 	}
 
@@ -280,10 +366,18 @@ bool shade_pixel(int x, int y, uint primitive_index, out ShadedData shaded)
 	// Run combiner.
 	u8x4 combined;
 	u8 alpha_reference;
+	u8x4 derived_muladd1 = LOAD_DERIVED_U8X4(constant_muladd1);
+	u8x4 derived_mulsub1 = LOAD_DERIVED_U8X4(constant_mulsub1);
+	u8x4 derived_mul1 = LOAD_DERIVED_U8X4(constant_mul1);
+	u8x4 derived_add1 = LOAD_DERIVED_U8X4(constant_add1);
 	if (multi_cycle)
 	{
+		u8x4 derived_muladd0 = LOAD_DERIVED_U8X4(constant_muladd0);
+		u8x4 derived_mulsub0 = LOAD_DERIVED_U8X4(constant_mulsub0);
+		u8x4 derived_mul0 = LOAD_DERIVED_U8X4(constant_mul0);
+		u8x4 derived_add0 = LOAD_DERIVED_U8X4(constant_add0);
 		CombinerInputs combined_inputs =
-				CombinerInputs(derived.constant_muladd0, derived.constant_mulsub0, derived.constant_mul0, derived.constant_add0,
+				CombinerInputs(derived_muladd0, derived_mulsub0, derived_mul0, derived_add0,
 				               shade, u8x4(0), texel0, texel1, lod_frac, noise_get_combiner());
 
 		combined_inputs.combined = combiner_cycle0(combined_inputs,
@@ -292,10 +386,10 @@ bool shade_pixel(int x, int y, uint primitive_index, out ShadedData shaded)
 		                                           alpha_dith, coverage_count, cvg_times_alpha, alpha_cvg_select,
 		                                           alpha_test, alpha_reference);
 
-		combined_inputs.constant_muladd = derived.constant_muladd1;
-		combined_inputs.constant_mulsub = derived.constant_mulsub1;
-		combined_inputs.constant_mul = derived.constant_mul1;
-		combined_inputs.constant_add = derived.constant_add1;
+		combined_inputs.constant_muladd = derived_muladd1;
+		combined_inputs.constant_mulsub = derived_mulsub1;
+		combined_inputs.constant_mul = derived_mul1;
+		combined_inputs.constant_add = derived_add1;
 
 		// Pipelining, texel1 is promoted to texel0 in cycle1.
 		// I don't think hardware ever intended for you to access texels in second cycle due to this nature.
@@ -321,7 +415,7 @@ bool shade_pixel(int x, int y, uint primitive_index, out ShadedData shaded)
 	else
 	{
 		CombinerInputs combined_inputs =
-				CombinerInputs(derived.constant_muladd1, derived.constant_mulsub1, derived.constant_mul1, derived.constant_add1,
+				CombinerInputs(derived_muladd1, derived_mulsub1, derived_mul1, derived_add1,
 				               shade, u8x4(0), texel0, texel1, lod_frac, noise_get_combiner());
 
 		combined = u8x4(combiner_cycle1(combined_inputs,
@@ -343,7 +437,7 @@ bool shade_pixel(int x, int y, uint primitive_index, out ShadedData shaded)
 		if (alpha_test_dither)
 			alpha_threshold = noise_get_blend_threshold();
 		else
-			alpha_threshold = derived.blend_color.a;
+			alpha_threshold = u8(derived_setup.elems[primitive_index].blend_color.a);
 
 		if (alpha_reference < alpha_threshold)
 			return false;
@@ -356,5 +450,7 @@ bool shade_pixel(int x, int y, uint primitive_index, out ShadedData shaded)
 	shaded.shade_alpha = u8(min(shade.a + alpha_dith, 0xff));
 	return true;
 }
+
+#undef LOAD_DERIVED_U8X4
 
 #endif

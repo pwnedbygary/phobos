@@ -55,6 +55,7 @@ const int RDRAM_MASK_16 = RDRAM_MASK_8 >> 1;
 const int RDRAM_MASK_32 = RDRAM_MASK_16 >> 1;
 layout(constant_id = 2) const int SCALING_LOG2 = 0;
 const int SCALING_FACTOR = 1 << SCALING_LOG2;
+const int SCALING_SAMPLE_SHIFT = SCALING_LOG2 * 2;
 
 #include "vi_status.h"
 
@@ -67,19 +68,21 @@ uvec4 fetch_color(ivec2 coord)
 	uvec4 color;
 	if (FMT_RGBA8888)
 	{
-		int linear_coord = coord.y * registers.fb_width + coord.x + registers.fb_offset;
-		linear_coord &= RDRAM_MASK_32;
-		linear_coord += slice * (RDRAM_SIZE >> 2);
-		uint word = uint(vram32.elems[linear_coord]);
+		uint linear_coord = uint(coord.y * registers.fb_width + coord.x + registers.fb_offset) &
+		                    uint(RDRAM_MASK_32);
+		uint index = (linear_coord << SCALING_SAMPLE_SHIFT) | uint(slice);
+		uint word = uint(vram32.elems[index]);
 		color = (uvec4(word) >> uvec4(24, 16, 8, 5)) & uvec4(0xff, 0xff, 0xff, 7);
 	}
 	else if (FMT_RGBA5551)
 	{
-		int linear_coord = coord.y * registers.fb_width + coord.x + registers.fb_offset;
-		linear_coord &= RDRAM_MASK_16;
-		linear_coord += slice * (RDRAM_SIZE >> 1);
-		uint word = uint(vram16.elems[linear_coord ^ 1]);
-		uint hidden_word = uint(hidden_vram.elems[linear_coord]);
+		uint linear_coord = uint(coord.y * registers.fb_width + coord.x + registers.fb_offset) &
+		                    uint(RDRAM_MASK_16);
+		uint raw_idx16 = linear_coord ^ 1u;
+		uint index16 = (((raw_idx16 >> 1u) << SCALING_SAMPLE_SHIFT) | uint(slice)) * 2u +
+		               (raw_idx16 & 1u);
+		uint word = uint(vram16.elems[index16]);
+		uint hidden_word = uint(hidden_vram.elems[(linear_coord << SCALING_SAMPLE_SHIFT) | uint(slice)]);
 
 		uint r = (word >> 8u) & 0xf8u;
 		uint g = (word >> 3u) & 0xf8u;

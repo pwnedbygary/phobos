@@ -290,32 +290,35 @@ auto Vulkan::unload() -> void {
   }
 }
 
+auto Vulkan::retireCompletedBusyBanksLocked() -> void {
+  // Retire busy-mark generations whose GPU timeline has completed. Each
+  // generation is sealed when its work is submitted, so completed frames stop
+  // triggering drains while newer open/submitted work keeps its own marks.
+  if(!implementation || !implementation->processor) return;
+  const u32 banks = ::RDP::phobosGpuBusyBankCount();
+  for(u32 bank = 0; bank < banks; bank++) {
+    const u64 timeline = ::RDP::phobosGpuBusyBankTimeline(bank);
+    if(timeline && implementation->processor->is_timeline_complete(timeline))
+      ::RDP::phobosGpuBusyRetireBank(bank);
+  }
+  if(!::RDP::phobosGpuBusyAny()) {
+    rdpPendingTimeline.store(0, std::memory_order_relaxed);
+    rdpPendingEpoch.store(0, std::memory_order_relaxed);
+    rdpWorkPending.store(false, std::memory_order_release);
+    // A concurrent command-ring mark may have published a new generation
+    // between the emptiness check and the flag clear; re-check so its
+    // pending flag is never lost.
+    if(::RDP::phobosGpuBusyAny())
+      rdpWorkPending.store(true, std::memory_order_release);
+  }
+}
+
 auto Vulkan::render() -> bool {
   const u64 lockStart = n64NowNs();
   std::unique_lock<std::recursive_mutex> lock(mutex);
   statLockWaitNs.fetch_add(n64NowNs() - lockStart, std::memory_order_relaxed);
   if(!implementation || !implementation->processor) return false;
-  // Retire busy-mark generations whose GPU timeline has completed. Each
-  // generation is sealed when its work is submitted, so completed frames stop
-  // triggering drains while newer open/submitted work keeps its own marks.
-  {
-    const u32 banks = ::RDP::phobosGpuBusyBankCount();
-    for(u32 bank = 0; bank < banks; bank++) {
-      const u64 timeline = ::RDP::phobosGpuBusyBankTimeline(bank);
-      if(timeline && implementation->processor->is_timeline_complete(timeline))
-        ::RDP::phobosGpuBusyRetireBank(bank);
-    }
-    if(!::RDP::phobosGpuBusyAny()) {
-      rdpPendingTimeline.store(0, std::memory_order_relaxed);
-      rdpPendingEpoch.store(0, std::memory_order_relaxed);
-      rdpWorkPending.store(false, std::memory_order_release);
-      // A concurrent command-ring mark may have published a new generation
-      // between the emptiness check and the flag clear; re-check so its
-      // pending flag is never lost.
-      if(::RDP::phobosGpuBusyAny())
-        rdpWorkPending.store(true, std::memory_order_release);
-    }
-  }
+  retireCompletedBusyBanksLocked();
 
   static constexpr u32 commandLength[64] = {
     1, 1, 1, 1, 1, 1, 1, 1, 4, 6,12,14,12,14,20,22,
@@ -619,31 +622,29 @@ auto Vulkan::hostRdramAccessBarrier(u32 address, u32 size, bool write) -> void {
   if(!rdpWorkPending.load(std::memory_order_acquire)) return;
   u32 total = (u32)rdram.ram.size;
   if(!total) return;
-  int map = 0;
-  if(::RDP::phobosGpuBusyRangeHit(::RDP::PhobosBusyMap::WriteRdram, address, size, total)) map = 1;
-  else if(write && ::RDP::phobosGpuBusyRangeHit(::RDP::PhobosBusyMap::ReadRdram, address, size, total)) map = 2;
-  else if(total >= 2048u) {
-    u32 hstart = address >> 1;
-    u32 hend = (address + size - 1u) >> 1;
-    u32 hsize = hend - hstart + 1u;
-    if(::RDP::phobosGpuBusyRangeHit(::RDP::PhobosBusyMap::WriteHidden, hstart, hsize, total >> 1)) map = 3;
-    else if(write && ::RDP::phobosGpuBusyRangeHit(::RDP::PhobosBusyMap::ReadHidden, hstart, hsize, total >> 1)) map = 4;
-  }
-  const bool hit = map != 0;
-  if(hit) {
-    if(write) statBarrierWrHits.fetch_add(1, std::memory_order_relaxed);
-    else statBarrierRdHits.fetch_add(1, std::memory_order_relaxed);
-    const u64 waitStart = n64NowNs();
-    drainRdp();
-    const u64 waitNs = n64NowNs() - waitStart;
-    statBarrierDrainNs.fetch_add(waitNs, std::memory_order_relaxed);
-    if(::ares::n64DebugLoggingEnabled()) {
-      static u32 barrierLogCount = 0;
-      if((barrierLogCount++ % 30u) == 0u) {
-        __android_log_print(ANDROID_LOG_DEBUG, "PhobosVulkan",
-            "hostRdramAccessBarrier hit: write=%d map=%d addr=0x%08x size=%u drainUs=%.1f",
-            write ? 1 : 0, map, address, size, double(waitNs) / 1000.0);
-      }
+  auto detectMap = [&]() -> int {
+    if(::RDP::phobosGpuBusyRangeHit(::RDP::PhobosBusyMap::WriteRdram, address, size, total)) return 1;
+    if(write && ::RDP::phobosGpuBusyRangeHit(::RDP::PhobosBusyMap::ReadRdram, address, size, total)) return 2;
+    return 0;
+  };
+  int map = detectMap();
+  if(!map) return;
+  std::lock_guard<std::recursive_mutex> lock(mutex);
+  retireCompletedBusyBanksLocked();
+  map = detectMap();
+  if(!map) return;
+  if(write) statBarrierWrHits.fetch_add(1, std::memory_order_relaxed);
+  else statBarrierRdHits.fetch_add(1, std::memory_order_relaxed);
+  const u64 waitStart = n64NowNs();
+  drainRdp();
+  const u64 waitNs = n64NowNs() - waitStart;
+  statBarrierDrainNs.fetch_add(waitNs, std::memory_order_relaxed);
+  if(::ares::n64DebugLoggingEnabled()) {
+    static u32 barrierLogCount = 0;
+    if((barrierLogCount++ % 30u) == 0u) {
+      __android_log_print(ANDROID_LOG_DEBUG, "PhobosVulkan",
+          "hostRdramAccessBarrier hit: write=%d map=%d addr=0x%08x size=%u drainUs=%.1f",
+          write ? 1 : 0, map, address, size, double(waitNs) / 1000.0);
     }
   }
 }

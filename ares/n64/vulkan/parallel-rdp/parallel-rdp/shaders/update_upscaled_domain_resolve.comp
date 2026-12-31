@@ -94,13 +94,16 @@ layout(set = 0, binding = 4) readonly buffer RDRAMHiddenUpscaling
 void copy_rdram_8(uint index)
 {
     uint r = 0u;
+    uint samples = uint(NUM_SAMPLES);
     for (int i = 0; i < NUM_SAMPLES; i++)
     {
-        uint real_word = uint(vram_upscaled8.elems[index]);
+        uint rsample = uint(i);
+        uint upscaled_index = (((index >> 2u) * samples + rsample) * 4u) + (index & 3u);
+        uint real_word = uint(vram_upscaled8.elems[upscaled_index]);
         r += real_word;
     }
 
-    r = (r + (NUM_SAMPLES >> 1)) / NUM_SAMPLES;
+    r = (r + (samples >> 1u)) / samples;
     vram_reference8.elems[index] = uint8_t(r);
     vram8.elems[index] = uint8_t(r);
 }
@@ -124,20 +127,23 @@ const uint bayer_dither_lut[16] = uint[](
 void copy_rdram_16(uint index, uint x, uint y)
 {
     uvec4 rgba = uvec4(0u);
+    uint samples = uint(NUM_SAMPLES);
     for (int i = 0; i < NUM_SAMPLES; i++)
     {
-        uint real_word = uint(vram_upscaled16.elems[index + i * (RDRAM_SIZE >> 1)]);
+        uint rsample = uint(i);
+        uint upscaled_index = (((index >> 1u) * samples + rsample) * 2u) + (index & 1u);
+        uint real_word = uint(vram_upscaled16.elems[upscaled_index]);
         rgba += decode_rgba5551(real_word);
     }
 
     if (DITHER)
     {
-        uint dither_value = bayer_dither_lut[(y & 3u) * 4u + (x & 3u)] * NUM_SAMPLES;
-        rgba = (8u * rgba + dither_value) / (8 * NUM_SAMPLES);
+        uint dither_value = bayer_dither_lut[(y & 3u) * 4u + (x & 3u)] * samples;
+        rgba = (8u * rgba + dither_value) / (8u * samples);
     }
     else
     {
-        rgba = (rgba + (NUM_SAMPLES >> 1)) / NUM_SAMPLES;
+        rgba = (rgba + (samples >> 1u)) / samples;
     }
 
     uint encoded = encode_rgba5551(rgba);
@@ -150,7 +156,8 @@ void copy_rdram_16_single_sample(uint index)
     // Copies the first sample. We cannot meaningfully filter depth samples.
     // The first sample should overlap exactly with the single-sampled version.
     // Coverage clipping might slightly change the result, but shouldn't be different enough to break things.
-    uint upscaled_word = uint(vram_upscaled16.elems[index]);
+    uint upscaled_index = ((index >> 1u) * uint(NUM_SAMPLES)) * 2u + (index & 1u);
+    uint upscaled_word = uint(vram_upscaled16.elems[upscaled_index]);
     vram16.elems[index] = uint16_t(upscaled_word);
     vram_reference16.elems[index] = uint16_t(upscaled_word);
 }
@@ -168,13 +175,14 @@ uint encode_rgba8(uvec4 color)
 void copy_rdram_32(uint index)
 {
     uvec4 rgba = uvec4(0u);
+    uint samples = uint(NUM_SAMPLES);
     for (int i = 0; i < NUM_SAMPLES; i++)
     {
-        uint real_word = vram_upscaled32.elems[index + i * (RDRAM_SIZE >> 2)];
+        uint real_word = vram_upscaled32.elems[index * samples + uint(i)];
         rgba += decode_rgba8(real_word);
     }
 
-    rgba = (rgba + (NUM_SAMPLES >> 1)) / NUM_SAMPLES;
+    rgba = (rgba + (samples >> 1u)) / samples;
     uint encoded = encode_rgba8(rgba);
     vram32.elems[index] = encoded;
     vram_reference32.elems[index] = encoded;
