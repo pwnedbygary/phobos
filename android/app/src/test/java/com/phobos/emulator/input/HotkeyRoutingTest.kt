@@ -84,7 +84,7 @@ class HotkeyRoutingTest {
     fun start() {
         GameInputState.reset()
         coreInput = GameInputState.coreInput
-        GameInputState.coreInput = GameInputState.CoreInput { _, _, _, _, _ -> }
+        GameInputState.coreInput = GameInputState.CoreInput { _, _, _, _, _, _ -> }
         GameInputState.onHotkeyKeysChanged = { gameKeys.onHatChanged() }
     }
 

@@ -23,6 +23,8 @@
 namespace phobos::host {
 
 static ANativeWindow* window = nullptr;
+static std::int64_t windowGeneration = 0;
+static WindowOwner owner = WindowOwner::None;
 // Geometry last requested from the window; 0 x 0 forces the next lockFrame() to set it again.
 static std::uint32_t geometryWidth = 0;
 static std::uint32_t geometryHeight = 0;
@@ -43,18 +45,34 @@ static std::atomic<std::int32_t> audioPrimeSilenceFrames{0};
 static std::atomic<bool> audioReconnectRequested{false};
 static std::int64_t lastUnderruns = 0;
 
-auto setWindow(ANativeWindow* next) -> void {
+auto setWindow(ANativeWindow* next, std::int64_t generation) -> void {
+  const bool fresh = !next || !window || next != window || generation != windowGeneration;
   if (window) ANativeWindow_release(window);
   window = next;
+  windowGeneration = generation;
   geometryWidth = 0;
   geometryHeight = 0;
   held = false;
+  locked = false;
+  if (fresh) owner = WindowOwner::None;
 }
+
+auto setWindowOwner(WindowOwner next) -> void {
+  if (owner == next) return;
+  owner = next;
+  geometryWidth = 0;
+  geometryHeight = 0;
+  held = false;
+  locked = false;
+}
+
+auto windowOwner() -> WindowOwner { return owner; }
 
 auto surfaceReady() -> bool { return window != nullptr; }
 
 auto lockFrame(std::uint32_t width, std::uint32_t height, Frame& frame) -> LockResult {
   if (!window) return LockResult::NoSurface;
+  if (owner == WindowOwner::Vulkan) return LockResult::NoSurface;
   if (width != geometryWidth || height != geometryHeight) {
     ANativeWindow_setBuffersGeometry(window, (int32_t)width, (int32_t)height, WINDOW_FORMAT_RGBA_8888);
     geometryWidth = width;
@@ -66,6 +84,7 @@ auto lockFrame(std::uint32_t width, std::uint32_t height, Frame& frame) -> LockR
     geometryWidth = 0;
     geometryHeight = 0;
     held = false;
+    owner = WindowOwner::None;
     return LockResult::NoSurface;
   }
   if (!held) {
@@ -87,12 +106,19 @@ auto lockFrame(std::uint32_t width, std::uint32_t height, Frame& frame) -> LockR
   frame.pixels = (std::uint32_t*)buffer.bits;
   frame.stride = (std::uint32_t)buffer.stride;
   locked = true;
+  owner = WindowOwner::Cpu;
   return LockResult::Locked;
 }
 
 auto unlockFrame() -> void {
   if (locked && window) ANativeWindow_unlockAndPost(window);
   locked = false;
+}
+
+auto forgetWindowGeometry() -> void {
+  geometryWidth = 0;
+  geometryHeight = 0;
+  held = false;
 }
 
 // Ask the compositor for a display mode near the game's rate. Looked up at run time

@@ -44,6 +44,14 @@ object PhobosCore {
     external fun setPs1Recompiler(enabled: Boolean)
     /** PlayStation Run-Ahead: 0 off, 1 or 2 look-ahead frames. Applies at the next frame. */
     external fun setPs1RunAhead(frames: Int)
+    /** PlayStation renderer ("Software" or "Vulkan"). Applies live at the next frame boundary. */
+    external fun setPs1Renderer(renderer: String)
+    /** PlayStation Vulkan internal resolution: 1 (Native) through 4. Applies live at the next frame boundary. */
+    external fun setPs1InternalResolution(scale: Int)
+    /** PlayStation optional texture filtering: 0 Nearest (exact), 1 Bilinear, 2 Bilinear (3D Only). Applies live. */
+    external fun setPs1TextureFilter(mode: Int)
+    /** PlayStation anisotropic filtering cap: 0 Off, 2, 4, 8 or 16. Applies live at the next frame boundary. */
+    external fun setPs1Anisotropy(aniso: Int)
     external fun setCustomDriverPath(path: String)
     external fun setPs1AnalogMode(enabled: Boolean)
     /** PS1 DualShock controller feel: sensitivity 100..150%, deadzone 0..30%, stick in digital mode. */
@@ -76,6 +84,8 @@ object PhobosCore {
     external fun setPixelAccuracy(enabled: Boolean)
     external fun setN64Pak(pakName: String)
     external fun getRumbleState(): Boolean
+    /** Packed rumble motor intensities: strong (large) in the high 16 bits, weak (small) in the low 16 bits. */
+    external fun getRumbleMotors(): Int
     external fun resetSystem()
     external fun frameAdvance()
     external fun dumpNgGfx(dir: String)
@@ -143,6 +153,8 @@ object PhobosCore {
     external fun setPspFastFileIo(fast: Boolean)
     /** What the PSP's core has to tell the user, once (its Vulkan renderer didn't start, or stopped); "" if none. */
     external fun takePspNotice(): String
+    /** What the PS1's core has to tell the user, once (its Vulkan renderer stopped or fell back); "" if none. */
+    external fun takePs1Notice(): String
     /** The number of the PSP's system dialog waiting for the player (util/PspDialogs.kt); 0 for none. */
     external fun pspDialogId(): Int
     /** That dialog's request in the core's byte form ([com.phobos.emulator.util.parsePspDialog]); null for none. */
@@ -161,35 +173,40 @@ object PhobosCore {
     external fun getLaserdiscSides(): List<String>
     /** Puts [side] of the LaserActive disc in the tray, or takes the disc out for ""; false without one. */
     external fun setLaserdiscSide(side: String): Boolean
-    external fun setSurface(surface: Any?)
+    /** [generation] is the logical surface token (surfaceEpoch); a changed token is a fresh Surface. */
+    external fun setSurface(surface: Any?, generation: Int)
 
     // The surface the core draws to. A game screen can replace another (a frontend starting a game over the
     // running one), and the old screen can lose its surface after the new screen attached its own.
     private var attachedSurface: Surface? = null
 
-    fun attachSurface(surface: Surface) {
+    fun attachSurface(surface: Surface, generation: Int) {
         attachedSurface = surface
-        setSurface(surface)
+        setSurface(surface, generation)
     }
 
     /** Whether the core draws to [surface], rather than to a screen's that replaced it. */
     fun drawsTo(surface: Surface): Boolean = attachedSurface === surface
 
     /** Sends [surface] again after a size change, if the core still draws to it. */
-    fun refreshSurface(surface: Surface) {
-        if (drawsTo(surface)) setSurface(surface)
+    fun refreshSurface(surface: Surface, generation: Int) {
+        if (drawsTo(surface)) setSurface(surface, generation)
     }
 
-    fun detachSurface(surface: Surface) {
+    fun detachSurface(surface: Surface, generation: Int) {
         if (!drawsTo(surface)) return
         attachedSurface = null
-        setSurface(null)
+        setSurface(null, generation)
     }
 
     external fun isFirstFrameRendered(): Boolean
     external fun getBlacklistedPipelineCount(): Int
     external fun getNewLogs(): List<LogEntry>
     external fun setInput(lx: Float, ly: Float, rx: Float, ry: Float, buttons: Int)
+    /** Opt-in input-latency probe: attach Android's eventTime (uptime ms) to the state pushed to the core. */
+    external fun setInputWithEventTime(lx: Float, ly: Float, rx: Float, ry: Float, buttons: Int, eventTimeMs: Long)
+    /** Whether debug.phobos.ps1.input_latency_log is enabled for the loaded game. */
+    external fun ps1InputLatencyEnabled(): Boolean
     external fun setKeyboardKey(label: String, pressed: Boolean)
     /** Lets go of every key the on-screen keyboards and touch controls hold in the core, and a ZX gamepad scheme's. */
     external fun clearOnScreenKeys()

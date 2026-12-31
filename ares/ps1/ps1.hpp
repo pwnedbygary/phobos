@@ -26,6 +26,34 @@ auto enumerate() -> std::vector<string>;
   // deadzone 0..30% (0% default), and the left stick acting as the D-pad while the pad is in
   // Digital mode (on by default). Axis mapping is per-axis with no circular clamp, so square-gate
   // corners stay reachable; neutral is always exactly 128.
+  // Opt-in 1x byte-exact Vulkan GPU renderer (Task 64 Tier 2 Phase 2a): "Software" (default) or "Vulkan".
+  // Applied when the GPU powers on (the core API and runner set it before load()/power()).
+  auto option(string name, string value) -> bool;
+  auto setRunAhead(u32 frames) -> void;
+  // Opt-in Vulkan internal resolution 1x-4x (clamped to what the GPU supports; 1x is exact).
+  auto setInternalResolution(u32 scale) -> void;
+  // PS1 optional display-space texture filtering: mode 0 Nearest, 1 Bilinear, 2 Bilinear (3D only);
+  // aniso cap 1/2/4/8/16 (0 means 1/Off). Canonical 1x VRAM/save states are unaffected.
+  auto setTextureFiltering(u32 mode, u32 aniso) -> void;
+  // The host's vkGetInstanceProcAddr (a custom libadrenotools driver on Android included); none for the
+  // system loader. Set before power.
+  auto vulkanLoader(void* getInstanceProcAddr) -> void;
+  // Direct Android presentation: the host's ANativeWindow (the core holds its own reference while it has it;
+  // nullptr to take it back). presenting(): the core's Vulkan renderer is showing frames on it, so the host
+  // must not lock/copy the window. settle() drains the GPU for a paused screenshot; shot() returns the last
+  // presented frame as 0xAABBGGRR pixels (RGBA byte order: R in the low byte, PNG-ready) at the screen's view
+  // size. Any thread.
+  auto window(void* window, u64 generation = 0) -> void;
+  auto presenting() -> bool;
+  auto settle() -> void;
+  auto shot(std::vector<u32>& pixels, u32& width, u32& height) -> bool;
+  auto rendererActive() -> bool;
+  // Whether the Vulkan renderer wants/owns the Android window (active or pending, not suspended
+  // by Run-Ahead/surface failure), and one-shot runtime notices for the front end.
+  auto rendererVulkanWantsWindow() -> bool;
+  auto rendererOwnsWindow() -> bool;
+  auto rendererPollNotice() -> string;
+  auto rendererNotice() -> string;
   auto configureDualShock(s32 sensitivityPercent, s32 deadzonePercent, bool analogInDigitalMode) -> void;
   auto dualShockSensitivity() -> s32;
   auto dualShockDeadzone() -> s32;

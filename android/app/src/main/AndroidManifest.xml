@@ -18,6 +18,8 @@
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
         android:enableOnBackInvokedCallback="false"
+        android:appCategory="game"
+        android:isGame="true"
         android:theme="@style/Theme.Phobos">
         <profileable android:shell="true" />
         <!-- singleTask: one instance, so a game a frontend starts while Phobos runs arrives in onNewIntent. -->

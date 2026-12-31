@@ -76,8 +76,16 @@ alwaysinline auto GPU::Scanout::readRGB24(u32 sourceX) -> u32 {
 
 auto GPU::Scanout::queue() -> void {
   self.refreshed = true;
+  syncedThisFrame = false;
 
-  self.renderer.synchronize();
+  const bool directPresent = self.vulkan && !self.pixelAccuracySetting->value() && self.vulkanCanPresent();
+  if(directPresent) self.vulkanPresentSynchronize();
+  else self.renderer.synchronize();
+  if(directPresent) {
+    compactEligible = false;
+    compactDivider = 0;
+    compactMaxY = 0;
+  }
 
   if(self.io.interlace)
     self.screen->refreshRateHint(system.gpuFrequency() * self.htotalDenominator() * 2, self.htotalNumerator(), self.io.videoMode ? 625 : 525);
@@ -119,15 +127,32 @@ auto GPU::Scanout::queue() -> void {
   self.screen->setSize(viewWidth, viewHeight);
   self.screen->setViewport(viewportX, viewportY, viewWidth, viewHeight);
   self.screen->setDirtyBounds(dirtyWidth, dirtyHeight);
+  bool presentedDirectly = false;
+  if(directPresent) presentedDirectly = self.vulkanPresentScanoutFrame();
+  //Only tell Screen the frame went straight to the swapchain when presentation actually succeeded; a failed
+  //present leaves passthrough false so this frame's CPU scanout is shown instead.
+  self.screen->setPassthrough(presentedDirectly);
   self.screen->frame();
 
-  compactEligible = !self.pixelAccuracySetting->value() && (!pal || !self.screen->overscan());
+  compactEligible = directPresent ? false : (!self.pixelAccuracySetting->value() && (!pal || !self.screen->overscan()));
   compactDivider = 0;
   compactMaxY = 0;
   scheduler.exit(Event::Frame);
 }
 
 auto GPU::Scanout::lineStart() -> void {
+  directScanout = self.vulkan && self.rendererVulkanPresenting() && !self.pixelAccuracySetting->value();
+  if(directScanout) {
+    compactEligible = false;
+    compactDivider = 0;
+    compactMaxY = 0;
+  } else if(self.vulkan && self.rendererVulkanActive() && !syncedThisFrame) {
+    //At most one GPU->host sync per frame for the legitimate CPU scanout path (accurate scanout or
+    //a fallback); never per scanline. The direct-Vulkan path above never reaches this branch.
+    syncedThisFrame = true;
+    self.scanoutSyncCount++;
+    self.vramSyncToHostIfDirty();
+  }
   accurate = self.pixelAccuracySetting->value();
   if(accurate && compactEligible) {
     expandCompactToFull();
@@ -240,6 +265,7 @@ auto GPU::Scanout::expandCompactToFull() -> void {
   compactEligible = false;
   compactDivider = 0;
   compactMaxY = 0;
+  directScanout = false;
 }
 
 auto GPU::Scanout::renderLine() -> void {
@@ -463,6 +489,12 @@ alwaysinline auto GPU::Scanout::pixel(u32 hclock) -> void {
 
 auto GPU::Scanout::lineEnd() -> void {
   if(!lineVisible) return;
+  if(directScanout) {
+    hasPrevPixel = false;
+    displayOutputActive = false;
+    displayPixelsRemaining = 0;
+    return;
+  }
   if(accurate) flushPixel(pal ? 3300 : 3288);
   else renderLine();
 
@@ -498,4 +530,6 @@ auto GPU::Scanout::power() -> void {
   compactEligible = !self.pixelAccuracySetting->value();
   compactDivider = 0;
   compactMaxY = 0;
+  directScanout = false;
+  syncedThisFrame = false;
 }

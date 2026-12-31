@@ -2,10 +2,13 @@ package com.phobos.emulator.ui.touch
 
 import android.os.Build
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.Looper
 import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import android.view.HapticFeedbackConstants
 import android.view.View
 import androidx.compose.animation.core.animateFloatAsState
@@ -92,6 +95,9 @@ fun TouchControlsOverlay(
             if (currentOwnsInput()) sink.publish(engine)
             sink.flushPendingReleases()
         }
+    }
+    DisposableEffect(haptics) {
+        onDispose { haptics.close() }
     }
     DisposableEffect(probe, engine) {
         probe?.engine = engine
@@ -264,20 +270,61 @@ private class TouchInputSink {
     }
 }
 
-/** Short press confirmations, rate-limited so sliding across buttons doesn't buzz continuously. */
+/**
+ * Short press confirmations, rate-limited so sliding across buttons doesn't buzz continuously.
+ * Vibrator binder IPC runs on a dedicated background HandlerThread so the Compose pointer loop
+ * never blocks on it; repeated triggers are coalesced to the latest pending level.
+ */
 private class TouchHaptics(private val view: View) {
     private val vibrator: Vibrator? = view.context.getSystemService(Vibrator::class.java)
-    private var lastNanos = 0L
+    private val thread = HandlerThread("PhobosTouchHaptics").apply { start() }
+    private val handler = Handler(thread.looper)
+    private val pendingLevel = AtomicReference(HapticLevel.OFF)
+    private val pressScheduled = AtomicBoolean(false)
+    @Volatile private var lastPostNanos = 0L
+    @Volatile private var closed = false
+
+    private val pressRunnable = Runnable {
+        pressScheduled.set(false)
+        if (closed) return@Runnable
+        val level = pendingLevel.getAndSet(HapticLevel.OFF)
+        if (level != HapticLevel.OFF) vibratePress(level)
+    }
 
     fun press(level: HapticLevel) {
-        if (level == HapticLevel.OFF) return
+        if (closed || level == HapticLevel.OFF) return
         val now = System.nanoTime()
-        if (now - lastNanos < MIN_INTERVAL_NANOS) return
-        lastNanos = now
+        if (now - lastPostNanos < MIN_INTERVAL_NANOS) return
+        lastPostNanos = now
+        pendingLevel.set(level)
+        if (pressScheduled.compareAndSet(false, true)) {
+            if (closed || !handler.post(pressRunnable)) {
+                pressScheduled.set(false)
+                pendingLevel.set(HapticLevel.OFF)
+            }
+        }
+    }
 
+    /** Double pulse confirming that auto-hold latched a button. */
+    fun hold(level: HapticLevel) {
+        if (closed || level == HapticLevel.OFF) return
+        lastPostNanos = System.nanoTime()
+        handler.post { if (!closed) vibrateHold(level) }
+    }
+
+    fun close() {
+        if (closed) return
+        closed = true
+        pendingLevel.set(HapticLevel.OFF)
+        pressScheduled.set(false)
+        handler.removeCallbacksAndMessages(null)
+        thread.quitSafely()
+    }
+
+    private fun vibratePress(level: HapticLevel) {
         val v = vibrator
         if (v == null || !v.hasVibrator()) {
-            view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+            view.post { view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP) }
             return
         }
         val effect = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -295,21 +342,22 @@ private class TouchHaptics(private val view: View) {
                 else -> VibrationEffect.createOneShot(22L, 255)
             }
         }
-        v.vibrate(effect)
+        try {
+            v.vibrate(effect)
+        } catch (_: Exception) {}
     }
 
-    /** Double pulse confirming that auto-hold latched a button. */
-    fun hold(level: HapticLevel) {
-        if (level == HapticLevel.OFF) return
+    private fun vibrateHold(level: HapticLevel) {
         val v = vibrator ?: return
         if (!v.hasVibrator()) return
-        lastNanos = System.nanoTime()
         val effect = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             VibrationEffect.createPredefined(VibrationEffect.EFFECT_DOUBLE_CLICK)
         } else {
             VibrationEffect.createWaveform(longArrayOf(0L, 12L, 60L, 12L), -1)
         }
-        v.vibrate(effect)
+        try {
+            v.vibrate(effect)
+        } catch (_: Exception) {}
     }
 
     private companion object {

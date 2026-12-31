@@ -1,0 +1,29 @@
+//Raw 16-bit VRAM -> RGBA8 colour target unpack compute shader (host uploads / software-resume sync).
+//Writes exact 5-bit RGB levels (c5/31) and the PS1 mask bit in alpha, upscaled N-times by pixel
+//replication for the selected internal resolution. Compute dispatches avoid render-pass overhead on
+//hand-off frames while keeping the same colour-format semantics as unpack.frag.
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 0) uniform usampler2D rawImage;
+layout(rgba8, set = 0, binding = 1) uniform writeonly image2D colorImage;
+
+layout(push_constant) uniform UnpackPush {
+  uint targetScale;
+  uint rowBase;
+  uint rows;
+  uint width;
+} pc;
+
+void main() {
+  ivec2 p = ivec2(int(gl_GlobalInvocationID.x), int(pc.rowBase + gl_GlobalInvocationID.y));
+  if(p.x < 0 || p.y < int(pc.rowBase) || p.x >= int(pc.width) || p.y >= int(pc.rowBase + pc.rows)) return;
+  int scale = int(max(pc.targetScale, 1u));
+  ivec2 source = ivec2(p.x / scale, p.y / scale);
+  source = clamp(source, ivec2(0, 0), ivec2(1023, 511));
+  uint word = texelFetch(rawImage, source, 0).r & 0xffffu;
+  uint r5 = word & 31u;
+  uint g5 = (word >> 5u) & 31u;
+  uint b5 = (word >> 10u) & 31u;
+  float mask = ((word >> 15u) & 1u) != 0u ? 1.0 : 0.0;
+  imageStore(colorImage, p, vec4(float(r5) / 31.0, float(g5) / 31.0, float(b5) / 31.0, mask));
+}

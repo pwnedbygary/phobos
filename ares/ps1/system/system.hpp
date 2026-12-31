@@ -31,6 +31,18 @@ struct System {
   // Run-ahead restores its own mid-run snapshot every frame and keeps the compiled-code cache
   // instead of dropping it on every restore; full save-state loads still reset the recompiler.
   bool preserveRecompilerCacheOnUnserialize = false;
+  // Opt-in Vulkan renderer selection and debug knobs (option "Renderer", "Renderer Check").
+  bool rendererVulkan = false;
+  bool rendererCheckFail = false;
+  u32 runAheadFrames = 0;
+  void* vulkanLoader = nullptr;
+  string pipelineCache;
+  std::mutex windowMutex;
+  void* hostWindow = nullptr;
+  u64 windowGeneration = 0;
+  static auto hold(void* window, bool held) -> void;
+  auto syncHostWindow() -> void;
+  ~System();
 
 private:
   struct Information {

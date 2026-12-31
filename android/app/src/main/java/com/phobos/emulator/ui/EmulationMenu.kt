@@ -90,6 +90,9 @@ import com.phobos.emulator.ui.theme.neonGlow
 import com.phobos.emulator.ui.theme.pillShape
 import com.phobos.emulator.util.N64SaveFormat
 import com.phobos.emulator.util.Ps1ControllerFeel
+import com.phobos.emulator.util.Ps1InternalResolution
+import com.phobos.emulator.util.Ps1Renderer
+import com.phobos.emulator.util.Ps1TextureFilter
 import com.phobos.emulator.util.PspStartSettings
 import com.phobos.emulator.util.ZX_SCHEMES
 import com.phobos.emulator.util.romTitle
@@ -243,13 +246,45 @@ fun EmulationMenu(
                             item { N64Section(viewModel, settings, onOpenExperimental = { experimentalOpen = true }) }
                             saveTransfer?.let { transfer -> item { SaveDataSection(transfer) } }
                         }
-                        if (showPs1ControllerFeel(systemName)) {
+                        if (showPs1VideoSettings(systemName)) {
                             item {
                                 MenuSection("PlayStation Settings") {
+                                    val ps1Renderer = Ps1Renderer.normalize(settings.ps1Renderer)
+                                    val ps1Filter = Ps1TextureFilter.normalize(settings.ps1TextureFilter)
+                                    SettingsDropdownItem(
+                                        title = "Renderer",
+                                        description = Ps1Renderer.description(ps1Renderer),
+                                        current = ps1Renderer,
+                                        options = Ps1Renderer.choices,
+                                        label = Ps1Renderer::label,
+                                        onSelect = { viewModel.setPs1Renderer(it) },
+                                    )
+                                    SettingsDropdownItem(
+                                        title = "Internal Resolution",
+                                        description = Ps1InternalResolution.description(ps1Renderer, live = true),
+                                        current = Ps1InternalResolution.clamp(settings.ps1InternalResolution),
+                                        options = Ps1InternalResolution.choices,
+                                        label = Ps1InternalResolution::label,
+                                        onSelect = { viewModel.setPs1InternalResolution(it) },
+                                        enabled = ps1Renderer == Ps1Renderer.VULKAN,
+                                    )
+                                    Ps1TextureFilterItem(
+                                        current = ps1Filter,
+                                        renderer = ps1Renderer,
+                                        enabled = ps1Renderer == Ps1Renderer.VULKAN,
+                                        live = true,
+                                    ) { viewModel.setPs1TextureFilter(it) }
+                                    Ps1AnisotropyItem(
+                                        current = settings.ps1Anisotropy,
+                                        renderer = ps1Renderer,
+                                        filter = ps1Filter,
+                                        live = true,
+                                    ) { viewModel.setPs1Anisotropy(it) }
                                     SettingsSwitchItem("CPU Recompiler", "Use the JIT recompiler instead of the interpreter. Takes effect after Reset System or reloading the game.", settings.ps1Recompiler) { viewModel.setPs1Recompiler(it) }
                                     SettingsDropdownItem(
                                         title = "Run-Ahead",
-                                        description = "Reduces input lag by simulating ahead; best with CPU Recompiler on.",
+                                        description = "Reduces input lag by simulating ahead; best with CPU Recompiler on." +
+                                            if (ps1Renderer == Ps1Renderer.VULKAN) " Uses the Software renderer while on." else "",
                                         current = settings.ps1RunAhead.coerceIn(0, 2),
                                         options = listOf(0, 1, 2),
                                         label = { when (it) { 0 -> "Off"; 1 -> "1 Frame"; else -> "2 Frames" } },
@@ -321,6 +356,9 @@ fun EmulationMenu(
  * any other system.
  */
 internal fun showPs1ControllerFeel(systemName: String): Boolean = systemName == "PlayStation"
+
+/** Whether the PS1-only renderer and internal-resolution settings are shown for [systemName]. */
+internal fun showPs1VideoSettings(systemName: String): Boolean = systemName == "PlayStation"
 
 /** ares supports Fast Boot only on GB/GBC, NGP/NGPC and PS1. */
 internal fun supportsFastBoot(systemName: String): Boolean =

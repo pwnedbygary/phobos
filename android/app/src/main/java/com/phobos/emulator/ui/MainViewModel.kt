@@ -7,8 +7,6 @@ import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Environment
 import android.os.ParcelFileDescriptor
-import android.os.VibrationEffect
-import android.os.Vibrator
 import android.provider.DocumentsContract
 import android.util.Log
 import android.widget.Toast
@@ -22,6 +20,7 @@ import com.phobos.emulator.PerformanceStats
 import com.phobos.emulator.PhobosCore
 import com.phobos.emulator.PspDiscInfo
 import com.phobos.emulator.input.ActiveControls
+import com.phobos.emulator.input.AndroidRumbleController
 import com.phobos.emulator.input.ControlCapture
 import com.phobos.emulator.input.ControlLevel
 import com.phobos.emulator.input.Controls
@@ -137,6 +136,11 @@ import com.phobos.emulator.util.N64SaveKind
 import com.phobos.emulator.util.N64SaveRead
 import com.phobos.emulator.util.N64SaveTransfer
 import com.phobos.emulator.util.Ps1ControllerFeel
+import com.phobos.emulator.util.Ps1Anisotropy
+import com.phobos.emulator.util.Ps1InternalResolution
+import com.phobos.emulator.util.Ps1Renderer
+import com.phobos.emulator.util.Ps1SurfaceEpochController
+import com.phobos.emulator.util.Ps1TextureFilter
 import com.phobos.emulator.util.PspDialogAnswer
 import com.phobos.emulator.util.PspDialogRequest
 import com.phobos.emulator.util.PspDrawingThreads
@@ -947,6 +951,7 @@ class MainViewModel(
         // unload (the 64DD quit -> reload crash). Clearing the flag first
         // makes the new screen show "Initializing..." until the load lands.
         _isLoaded.value = false
+        ps1SurfaceController.setLoaded(false, "")
         _isPaused.value = false
         _frameStepping.value = false
         _loadedGame.value = null
@@ -2180,6 +2185,14 @@ class MainViewModel(
     private val _videoGeometry = MutableStateFlow<VideoGeometry?>(null)
     val videoGeometry: StateFlow<VideoGeometry?> = _videoGeometry
 
+    // PS1 surface epoch: keyed on the Android SurfaceView so a live CPU <-> Vulkan presentation
+    // transition gets a brand-new unconnected native Surface (old one detached/destroyed first).
+    // The controller keeps the latest requested (renderer, Run-Ahead) under one lock and runs the
+    // native setter before the epoch update, so rapid toggles never read a stale settings peer.
+    private val _surfaceEpoch = MutableStateFlow(0)
+    val surfaceEpoch: StateFlow<Int> = _surfaceEpoch
+    private val ps1SurfaceController = Ps1SurfaceEpochController { epoch -> _surfaceEpoch.value = epoch }
+
     private val _currentSlot = MutableStateFlow(0)
     val currentSlot: StateFlow<Int> = _currentSlot
 
@@ -2238,8 +2251,38 @@ class MainViewModel(
 
     fun setPs1RunAhead(frames: Int) = viewModelScope.launch(Dispatchers.IO) {
         val clamped = frames.coerceIn(0, 2)
+        // Native, epoch and requested-peer update are serialized under one lock; native runs first
+        // so any surface the new epoch creates already sees the new presentation API in video().
+        ps1SurfaceController.updateRunAhead(clamped) { value -> PhobosCore.setPs1RunAhead(value) }
         settingsStore.setPs1RunAhead(clamped)
-        PhobosCore.setPs1RunAhead(clamped)
+    }
+
+    /** PlayStation renderer choice ("Software" or "Vulkan"); applies live at the next frame boundary. */
+    fun setPs1Renderer(renderer: String) = viewModelScope.launch(Dispatchers.IO) {
+        val normalized = Ps1Renderer.normalize(renderer)
+        ps1SurfaceController.updateRenderer(normalized) { value -> PhobosCore.setPs1Renderer(value) }
+        settingsStore.setPs1Renderer(normalized)
+    }
+
+    /** PlayStation Vulkan internal resolution 1x-4x; applies live at the next frame boundary. */
+    fun setPs1InternalResolution(scale: Int) = viewModelScope.launch(Dispatchers.IO) {
+        val clamped = Ps1InternalResolution.clamp(scale)
+        settingsStore.setPs1InternalResolution(clamped)
+        PhobosCore.setPs1InternalResolution(clamped)
+    }
+
+    /** PlayStation optional texture filtering; applies live at the next frame boundary (no Surface recreate). */
+    fun setPs1TextureFilter(filter: String) = viewModelScope.launch(Dispatchers.IO) {
+        val normalized = Ps1TextureFilter.normalize(filter)
+        settingsStore.setPs1TextureFilter(normalized)
+        PhobosCore.setPs1TextureFilter(Ps1TextureFilter.coreValue(normalized))
+    }
+
+    /** PlayStation anisotropic filtering cap; applies live at the next frame boundary (no Surface recreate). */
+    fun setPs1Anisotropy(aniso: Int) = viewModelScope.launch(Dispatchers.IO) {
+        val normalized = Ps1Anisotropy.normalize(aniso)
+        settingsStore.setPs1Anisotropy(normalized)
+        PhobosCore.setPs1Anisotropy(normalized)
     }
 
     fun setSkipBootRom(enabled: Boolean) = viewModelScope.launch {
@@ -2307,6 +2350,11 @@ class MainViewModel(
             PhobosCore.setPspThreadPlacement(settings.value.pspThreadPlacement)
             PhobosCore.setPspGeTiming(settings.value.pspGeTiming)
             PhobosCore.setPspFastFileIo(settings.value.pspFastFileIo)
+            PhobosCore.setPs1Renderer(Ps1Renderer.normalize(settings.value.ps1Renderer))
+            PhobosCore.setPs1InternalResolution(Ps1InternalResolution.clamp(settings.value.ps1InternalResolution))
+            PhobosCore.setPs1TextureFilter(Ps1TextureFilter.coreValue(settings.value.ps1TextureFilter))
+            PhobosCore.setPs1Anisotropy(Ps1Anisotropy.normalize(settings.value.ps1Anisotropy))
+            ps1SurfaceController.syncRequested(settings.value.ps1Renderer, settings.value.ps1RunAhead)
             PhobosCore.setZxTapeAuto(settings.value.zxTapeAuto)
             PhobosCore.setN64DebugLogging(settings.value.n64DebugLogging)
             PhobosCore.setN64CountPerOp(if (settings.value.n64UseDefaultCountPerOp) 2 else settings.value.n64CountPerOp)
@@ -2369,6 +2417,10 @@ class MainViewModel(
                         if (pspNotice.isNotEmpty()) {
                             withContext(Dispatchers.Main) { Toast.makeText(context, pspNotice, Toast.LENGTH_LONG).show() }
                         }
+                        val ps1Notice = PhobosCore.takePs1Notice()
+                        if (ps1Notice.isNotEmpty()) {
+                            withContext(Dispatchers.Main) { Toast.makeText(context, ps1Notice, Toast.LENGTH_LONG).show() }
+                        }
                     }
 
                     if (_isLoaded.value && !_isPaused.value) {
@@ -2391,51 +2443,28 @@ class MainViewModel(
                 }
             }
 
-            // Rumble (N64 Rumble Pak + PS1 DualShock): poll the native motor state
-            // at ~30 Hz and drive the device vibrator. Binary motor — a continuous
-            // waveform while on, cancelled on the falling edge. Also cancelled
-            // whenever the rumble source isn't active (pause, quit, pak change).
+            // Rumble (N64 Rumble Pak + PS1 DualShock): poll the packed native motor
+            // strengths at ~60 Hz while a rumble-capable game runs. Sustained
+            // vibration continues while either motor is nonzero and is cancelled
+            // immediately on pause, quit, unload, or zero motors. PS1 rumble is not
+            // gated on analog mode: DualShock hardware supports it in both modes
+            // once configured (matching DuckStation).
             launch(Dispatchers.Default) {
-                val vibrator = context.getSystemService(Vibrator::class.java)
-                var rumbleActive = false
-                while (true) {
-                    // Which systems can rumble:
-                    //  - Nintendo 64: only when a Rumble Pak is attached (n64Pak setting)
-                    //  - PlayStation: whenever a DualShock is connected (analog mode on;
-                    //    the ares core exposes its Rumble node and the native side already
-                    //    feeds it into rumbleState)
-                    val rumbleSupported = when (currentSystemName) {
-                        "Nintendo 64" -> settings.value.n64Pak == "Rumble Pak"
-                        "PlayStation" -> settings.value.ps1AnalogMode
-                        else -> false
+                val rumble = AndroidRumbleController(context)
+                try {
+                    while (true) {
+                        val rumbleSupported = when (currentSystemName) {
+                            "Nintendo 64" -> settings.value.n64Pak == "Rumble Pak"
+                            "PlayStation" -> true
+                            else -> false
+                        }
+                        val active = _isLoaded.value && !_isPaused.value && rumbleSupported
+                        val packed = if (active) PhobosCore.getRumbleMotors() else 0
+                        rumble.update(packed, active)
+                        delay(if (active) 16 else 100)
                     }
-                    val rumbleOn = _isLoaded.value && !_isPaused.value &&
-                        rumbleSupported &&
-                        PhobosCore.getRumbleState()
-                    if (rumbleOn && !rumbleActive) {
-                        rumbleActive = true
-                        try {
-                            // Decaying hit envelope: a strong initial pulse that
-                            // ramps quickly to zero. Games like Mario Tennis write
-                            // the rumble bit continuously during a rally (correct
-                            // emulation), but a sustained buzz is unpleasant. This
-                            // makes each rally period feel like a single "hit" —
-                            // strong impact, quick decay — instead of an endless
-                            // buzz. Waveform timesteps (ms) with per-step amplitude
-                            // (0-255): 100ms full, then decaying steps to 0.
-                            val timings = longArrayOf(
-                                0, 100, 80, 80, 80, 80, 80, 100, 100
-                            )
-                            val amps = intArrayOf(
-                                0, 255, 200, 150, 100, 60, 30, 10, 0
-                            )
-                            vibrator?.vibrate(VibrationEffect.createWaveform(timings, amps, -1))
-                        } catch (_: Exception) {}
-                    } else if (!rumbleOn && rumbleActive) {
-                        rumbleActive = false
-                        try { vibrator?.cancel() } catch (_: Exception) {}
-                    }
-                    delay(33)
+                } finally {
+                    rumble.stop()
                 }
             }
         }
@@ -3368,6 +3397,11 @@ class MainViewModel(
             PhobosCore.setN64Recompiler(currentSettings.n64Recompiler)
             PhobosCore.setPs1Recompiler(currentSettings.ps1Recompiler)
             PhobosCore.setPs1RunAhead(currentSettings.ps1RunAhead)
+            PhobosCore.setPs1Renderer(Ps1Renderer.normalize(currentSettings.ps1Renderer))
+            PhobosCore.setPs1InternalResolution(Ps1InternalResolution.clamp(currentSettings.ps1InternalResolution))
+            PhobosCore.setPs1TextureFilter(Ps1TextureFilter.coreValue(currentSettings.ps1TextureFilter))
+            PhobosCore.setPs1Anisotropy(Ps1Anisotropy.normalize(currentSettings.ps1Anisotropy))
+            ps1SurfaceController.syncRequested(currentSettings.ps1Renderer, currentSettings.ps1RunAhead)
             PhobosCore.setN64Upscale(currentSettings.n64Upscale)
             PhobosCore.setRegion(currentSettings.regionPreference.ordinal)
             PhobosCore.setFastForwardSpeed(currentSettings.fastForwardSpeed)
@@ -3462,6 +3496,7 @@ class MainViewModel(
             _isPaused.value = false
             _frameStepping.value = false
             _isLoaded.value = false
+            ps1SurfaceController.setLoaded(false, "")
             _loadedGame.value = null
             _loadedTitle.value = null
             PhobosCore.setPause(false)
@@ -3578,6 +3613,7 @@ class MainViewModel(
                         _perfStats.value = _perfStats.value.copy(renderWidth = 0, renderHeight = 0)
                         _isLoaded.value = true
                         currentSystemName = effectiveSystem
+                        ps1SurfaceController.setLoaded(true, effectiveSystem)
                         currentRomName = rom.name
                         _loadedGame.value = ControlLevel.Game(effectiveSystem, rom.name)
                         _loadedTitle.value = gameTitle(rom.name, rom.title, settings.value.gameTitleDisplay)

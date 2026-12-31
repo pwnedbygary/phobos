@@ -79,4 +79,27 @@ class DisplayRefreshTest {
         assertEquals(1, DisplayRefresh.selectMode(modes, 59.94, false)?.modeId)
         assertNull(DisplayRefresh.selectMode(listOf(mode(3, 120.0)), 50.0, false))
     }
+
+    @Test
+    fun surfaceFrameRateClearsConflicting60HzVoteOnHighRefreshMultiple() {
+        val m60 = mode(1, 60.000004)
+        val m120 = mode(2, 120.00001)
+        // High-refresh integer multiple (120 Hz for ~60 Hz PS1): clear surface vote (0.0) so
+        // Qualcomm Penguin doesn't stall vkQueuePresentKHR while preferredDisplayModeId holds 120 Hz.
+        assertEquals(0.0, DisplayRefresh.surfaceFrameRate(m120, 59.826098, preferHighRefresh = true), 0.0)
+        assertEquals(0.0, DisplayRefresh.surfaceFrameRate(m120, 59.940052, preferHighRefresh = true), 0.0)
+        // 60 Hz mode, PAL 50 Hz fallback, or preferHighRefresh=false: keep exact contentHz vote.
+        assertEquals(59.826098, DisplayRefresh.surfaceFrameRate(m60, 59.826098, preferHighRefresh = true), 0.0)
+        assertEquals(59.826098, DisplayRefresh.surfaceFrameRate(m60, 59.826098, preferHighRefresh = false), 0.0)
+        assertEquals(50.003429, DisplayRefresh.surfaceFrameRate(m60, 50.003429, preferHighRefresh = true), 0.0)
+        assertEquals(59.826098, DisplayRefresh.surfaceFrameRate(null, 59.826098, preferHighRefresh = true), 0.0)
+        assertEquals(0.0, DisplayRefresh.surfaceFrameRate(m60, 0.0, preferHighRefresh = false), 0.0)
+        // A mode above 1.5x that is NOT a clean integer multiple (e.g. 90 Hz picked for ~50 Hz PAL) must
+        // not clear the surface vote; only clean k >= 2 multiples within MULTIPLE_TOLERANCE do.
+        val m90 = mode(3, 90.0)
+        assertEquals(50.003429, DisplayRefresh.surfaceFrameRate(m90, 50.003429, preferHighRefresh = true), 0.0)
+        assertEquals(59.94, DisplayRefresh.surfaceFrameRate(mode(4, 144.0), 59.94, preferHighRefresh = true), 0.0)
+        // A clean integer multiple (90 Hz for 45 Hz) still clears the vote.
+        assertEquals(0.0, DisplayRefresh.surfaceFrameRate(m90, 45.0, preferHighRefresh = true), 0.0)
+    }
 }

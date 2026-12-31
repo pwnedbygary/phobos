@@ -18,6 +18,8 @@ namespace ares {
     bool select = false, start = false, l3 = false, r3 = false;
     bool l1 = false, l2 = false, r1 = false, r2 = false;
     bool cross = false, circle = false, square = false, triangle = false;
+    bool mode = false;
+    u16 strongRumble = 0, weakRumble = 0;
 
     auto resetInputs() -> void {
       lx = ly = rx = ry = 0;
@@ -25,6 +27,8 @@ namespace ares {
       select = start = l3 = r3 = false;
       l1 = l2 = r1 = r2 = false;
       cross = circle = square = triangle = false;
+      mode = false;
+      strongRumble = weakRumble = 0;
     }
 
     auto pak(Node::Object) -> std::shared_ptr<vfs::directory> override { return {}; }
@@ -54,7 +58,11 @@ namespace ares {
         else if(name == "Circle") value = circle;
         else if(name == "Square") value = square;
         else if(name == "Triangle") value = triangle;
+        else if(name == "Mode") value = mode;
         button->setValue(value);
+      } else if(auto rumble = input->cast<Node::Input::Rumble>()) {
+        strongRumble = rumble->strongValue();
+        weakRumble = rumble->weakValue();
       }
     }
   };
@@ -270,6 +278,68 @@ void testAnalogModeAndNoGhostDpad() {
         bytes.empty() ? 0 : bytes[0]);
 }
 
+void testDualShockConfigAndRumbleProtocol() {
+  testPlatform.resetInputs();
+  configureDualShock(133, 0, true);
+  Pad pad;
+
+  auto xfer = [&](std::initializer_list<u8> tx) -> std::vector<u8> {
+    pad.device->selectChanged(true);
+    std::vector<u8> rx;
+    for(u8 b : tx) rx.push_back(pad.device->bus(b));
+    pad.device->selectChanged(false);
+    return rx;
+  };
+
+  // Fresh DualShock starts in Digital mode (0x41) and survives CS deselects cleanly.
+  auto poll0 = xfer({0x01, 0x42, 0x00, 0x00, 0x00});
+  CHECK(poll0.size() == 5 && poll0[1] == 0x41 && poll0[2] == 0x5a,
+        "initial poll returns digital ID 0x41 0x5a, got 0x%02x 0x%02x", poll0[1], poll0[2]);
+
+  // Enter config mode (0x43 0x01): payload byte 0x01 must NOT abort the transfer,
+  // and configMode must persist across CS deselect (selectChanged/reset).
+  auto enterCfg = xfer({0x01, 0x43, 0x00, 0x01, 0x00});
+  CHECK(enterCfg[1] == 0x41 && enterCfg[2] == 0x5a, "0x43 enter reply header valid");
+  CHECK(pad.device->configMode == 1, "configMode persists after CS deselect");
+
+  // Query status (0x45) in config mode returns ID 0xF3 and analogMode == 0.
+  auto q45 = xfer({0x01, 0x45, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00});
+  CHECK(q45[1] == 0xf3 && q45[2] == 0x5a && q45[3] == 0x01 && q45[4] == 0x02 && q45[5] == 0x00,
+        "0x45 query returns 0xF3/0x5A/0x01/0x02/analog=0");
+
+  // Enable Analog Mode + Lock (0x44 0x01 0x03) — includes 0x01 payload byte!
+  auto setAnalog = xfer({0x01, 0x44, 0x00, 0x01, 0x03, 0x00, 0x00, 0x00, 0x00});
+  CHECK(setAnalog[1] == 0xf3 && setAnalog[2] == 0x5a, "0x44 header valid");
+  CHECK(pad.device->analogMode == 1 && pad.device->modeLocked, "0x44 set analog=1 + locked");
+
+  // Variable response A (0x46 with param 0x00 and 0x01) and B (0x4C with param 0x00 and 0x01).
+  auto q46_0 = xfer({0x01, 0x46, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00});
+  auto q46_1 = xfer({0x01, 0x46, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00});
+  CHECK(q46_0[5] == 0x01 && q46_0[6] == 0x02 && q46_0[8] == 0x0a, "0x46(0) reply matches psx-spx");
+  CHECK(q46_1[5] == 0x01 && q46_1[6] == 0x01 && q46_1[8] == 0x14, "0x46(1) reply matches psx-spx");
+  auto q4c_0 = xfer({0x01, 0x4c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00});
+  auto q4c_1 = xfer({0x01, 0x4c, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00});
+  CHECK(q4c_0[6] == 0x04 && q4c_1[6] == 0x07, "0x4C(0/1) returns 0x04 / 0x07, got 0x%02x / 0x%02x", q4c_0[6], q4c_1[6]);
+
+  // Configure DualShock rumble (0x4D: byte 0 = small motor 0x00, byte 1 = large motor 0x01).
+  auto setRumble = xfer({0x01, 0x4d, 0x00, 0x00, 0x01, 0xff, 0xff, 0xff, 0xff});
+  CHECK(setRumble[1] == 0xf3 && setRumble[3] == 0xff && setRumble[4] == 0xff, "0x4D returns previous mapping");
+  CHECK(pad.device->rumbleConfig[0] == 0x00 && pad.device->rumbleConfig[1] == 0x01, "0x4D stored small=0 large=1");
+
+  // Exit config mode (0x43 0x00) and verify Analog Mode 0x73 + dual-motor rumble with 0x01 small motor byte!
+  auto exitCfg = xfer({0x01, 0x43, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00});
+  CHECK(exitCfg[1] == 0xf3 && pad.device->configMode == 0 && pad.device->analogMode == 1, "exited config in analog mode");
+
+  testPlatform.cross = true;
+  auto pollRumble = xfer({0x01, 0x42, 0x00, 0x01, 0x80, 0x00, 0x00, 0x00, 0x00});
+  CHECK(pollRumble[1] == 0x73 && pollRumble[2] == 0x5a, "analog poll returns 0x73 0x5A even with 0x01 rumble byte");
+  CHECK((pollRumble[4] & 0x40) == 0, "Cross button intact during 0x01 small-motor rumble, byte4=0x%02x", pollRumble[4]);
+  CHECK(pollRumble[5] == 128 && pollRumble[6] == 128 && pollRumble[7] == 128 && pollRumble[8] == 128,
+        "all 4 stick axes intact after 0x01 small-motor byte");
+  CHECK(testPlatform.weakRumble == 0xffff && testPlatform.strongRumble > 30000,
+        "both motors driven: weak=%u strong=%u", testPlatform.weakRumble, testPlatform.strongRumble);
+}
+
 } // namespace
 
 int main() {
@@ -277,6 +347,7 @@ int main() {
   testAxisMapping();
   testDigitalModeStickDpad();
   testAnalogModeAndNoGhostDpad();
+  testDualShockConfigAndRumbleProtocol();
   configureDualShock(133, 0, true);
   std::printf("ps1-controller: %u checks, %u failures\n", checks, failures);
   return failures ? 1 : 0;

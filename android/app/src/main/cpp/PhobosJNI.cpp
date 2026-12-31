@@ -364,6 +364,28 @@ Java_com_phobos_emulator_PhobosCore_setPs1RunAhead(JNIEnv* env, jobject, jint fr
 }
 
 extern "C" JNIEXPORT void JNICALL
+Java_com_phobos_emulator_PhobosCore_setPs1Renderer(JNIEnv* env, jobject, jstring renderer) {
+    const char* nativeRenderer = renderer ? env->GetStringUTFChars(renderer, nullptr) : nullptr;
+    ares::setPs1Renderer(nativeRenderer);
+    if (renderer) env->ReleaseStringUTFChars(renderer, nativeRenderer);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_phobos_emulator_PhobosCore_setPs1InternalResolution(JNIEnv* env, jobject, jint scale) {
+    ares::setPs1InternalResolution((s32)scale);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_phobos_emulator_PhobosCore_setPs1TextureFilter(JNIEnv* env, jobject, jint mode) {
+    ares::setPs1TextureFilter((s32)mode);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_phobos_emulator_PhobosCore_setPs1Anisotropy(JNIEnv* env, jobject, jint aniso) {
+    ares::setPs1Anisotropy((s32)aniso);
+}
+
+extern "C" JNIEXPORT void JNICALL
 Java_com_phobos_emulator_PhobosCore_setLogLevel(JNIEnv* env, jobject, jint level) {
     ares::setLogLevel((s32)level);
 }
@@ -591,6 +613,11 @@ Java_com_phobos_emulator_PhobosCore_getRumbleState(JNIEnv* env, jobject) {
     return ares::getRumbleState() ? JNI_TRUE : JNI_FALSE;
 }
 
+extern "C" JNIEXPORT jint JNICALL
+Java_com_phobos_emulator_PhobosCore_getRumbleMotors(JNIEnv* env, jobject) {
+    return (jint)ares::getRumbleMotors();
+}
+
 extern "C" JNIEXPORT void JNICALL
 Java_com_phobos_emulator_PhobosCore_setRomFd(JNIEnv* env, jobject, jint fd) {
     ares::setRomFd((s32)fd);
@@ -616,8 +643,8 @@ Java_com_phobos_emulator_PhobosCore_setSecondaryRomPath(JNIEnv* env, jobject, js
 }
 
 extern "C" JNIEXPORT void JNICALL
-Java_com_phobos_emulator_PhobosCore_setSurface(JNIEnv* env, jobject, jobject surface) {
-    ares::setSurface(env, surface);
+Java_com_phobos_emulator_PhobosCore_setSurface(JNIEnv* env, jobject, jobject surface, jint generation) {
+    ares::setSurface(env, surface, generation);
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -769,6 +796,11 @@ Java_com_phobos_emulator_PhobosCore_takePspNotice(JNIEnv* env, jobject) {
     return env->NewStringUTF(ares::takePspNotice().c_str());
 }
 
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_phobos_emulator_PhobosCore_takePs1Notice(JNIEnv* env, jobject) {
+    return env->NewStringUTF(ares::takePs1Notice().c_str());
+}
+
 extern "C" JNIEXPORT jint JNICALL
 Java_com_phobos_emulator_PhobosCore_pspDialogId(JNIEnv* env, jobject) {
     return (jint)ares::pspDialogId();
@@ -877,6 +909,17 @@ Java_com_phobos_emulator_PhobosCore_setLaserdiscSide(JNIEnv* env, jobject, jstri
 extern "C" JNIEXPORT void JNICALL
 Java_com_phobos_emulator_PhobosCore_setInput(JNIEnv* env, jobject, jfloat lx, jfloat ly, jfloat rx, jfloat ry, jint buttons) {
     ares::setInput((f32)lx, (f32)ly, (f32)rx, (f32)ry, (s32)buttons);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_phobos_emulator_PhobosCore_setInputWithEventTime(JNIEnv* env, jobject, jfloat lx, jfloat ly, jfloat rx, jfloat ry,
+                                                          jint buttons, jlong eventTimeMs) {
+    ares::setInputWithEventTime((f32)lx, (f32)ly, (f32)rx, (f32)ry, (s32)buttons, (s64)eventTimeMs);
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_phobos_emulator_PhobosCore_ps1InputLatencyEnabled(JNIEnv* env, jobject) {
+    return ares::ps1InputLatencyEnabled() ? JNI_TRUE : JNI_FALSE;
 }
 
 extern "C" JNIEXPORT jobject JNICALL

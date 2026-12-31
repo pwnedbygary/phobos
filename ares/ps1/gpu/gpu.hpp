@@ -1,5 +1,91 @@
 //Graphics Processing Unit
 
+struct GPUVulkan;
+
+struct VulkanStats {
+  u64 submits = 0;
+  u64 renderPasses = 0;
+  u64 draws = 0;
+  u64 barriers = 0;
+  u64 fenceWaitUs = 0;
+  u64 presentWaitUs = 0;
+  u64 acquireUs = 0;
+  u64 hostSyncs = 0;
+  u64 hostSyncUs = 0;
+  u64 hostSyncKB = 0;
+  u64 fullUploads = 0;
+  u64 rowUploads = 0;
+  u64 uploadKB = 0;
+  u64 alphaFlushes = 0;
+  u64 swFallbacks = 0;
+  u64 tryExecUs = 0;
+  u64 recordUs = 0;
+  u64 submitUs = 0;
+  u64 presentSubmitUs = 0;
+  u64 queueSubmitUs = 0;
+  u64 queuePresentUs = 0;
+  u64 maxQueueSubmitUs = 0;
+  u64 maxQueuePresentUs = 0;
+  u64 presentSubmits = 0;
+  u64 syncWaitUs = 0;
+  u64 scanoutSkip = 0;
+  u64 presentSkip = 0;
+  u64 swapRebuilds = 0;
+};
+
+struct VulkanPresentGeometry {
+  u32 srcX = 0, srcY = 0, srcWidth = 0, srcHeight = 0;
+  u32 dstX = 0, dstY = 0, dstWidth = 0, dstHeight = 0;
+  u32 extentWidth = 0, extentHeight = 0;
+  u32 stretch = 0;
+};
+
+//Pure swapchain staleness / suboptimal-rebuild policy (shared by the Android presentation path and
+//host tests): a transform-only difference is never stale; only extent or format changes are.
+struct Ps1SwapchainStaleInfo {
+  bool swapchainValid = false;
+  bool surfaceValid = false;
+  bool capabilitiesValid = false;
+  u32 currentExtentWidth = 0, currentExtentHeight = 0;
+  u32 swapExtentWidth = 0, swapExtentHeight = 0;
+  bool singleUndefinedFormat = false;
+  bool formatMatches = false;
+  //Informational only: a surface transform change alone is not staleness (the swapchain uses
+  //preTransform IDENTITY where allowed; Turnip reports every such present as suboptimal).
+  u32 currentTransform = 0, supportedTransforms = 0;
+};
+auto ps1SwapchainIsStale(const Ps1SwapchainStaleInfo& info) -> bool;
+auto ps1SuboptimalSwapchainRebuild(bool stale, u32 rebuilds, u32 limit = 8) -> bool;
+
+//Pure VK_GOOGLE_display_timing present-time policy (shared by the Android presentation path and
+//host tests). The timestamp is active unless the env value is 0/off/false (case-insensitive):
+//desiredPresentTime = CLOCK_MONOTONIC now + 0.5 ms, a future time that bypasses Qualcomm's
+//Penguin frame pacer.
+constexpr u64 Ps1DisplayTimingMinLookaheadNs = 500'000ull;
+auto ps1DisplayTimingModeFromEnv(const char* value) -> u32;
+auto ps1DisplayTimingDesiredPresentTimeNs(u64 nowNs, bool enabled) -> u64;
+auto ps1NextDisplayTimingPresentId(u32& current) -> u32;
+
+//Suboptimal-present rebuild policy: a transform-only VK_SUBOPTIMAL_KHR latches transformOnly so
+//later frames skip surface capability/format queries (zero Vulkan IPC and heap allocations) until
+//the swapchain, window or presentation state changes; stale extent/format rebuilds stay bounded.
+struct Ps1SuboptimalPolicy {
+  u32 rebuilds = 0;
+  bool transformOnly = false;
+
+  auto needsStaleQuery(u32 limit = 8) const -> bool { return !transformOnly && rebuilds < limit; }
+  auto observe(bool stale, u32 limit = 8) -> bool {
+    if(!needsStaleQuery(limit)) return false;
+    if(stale) { rebuilds++; return true; }
+    transformOnly = true;
+    return false;
+  }
+  auto onSuccess() -> void { rebuilds = 0; transformOnly = false; }
+  auto onWindowChange() -> void { rebuilds = 0; transformOnly = false; }
+  auto onSwapchainChange() -> void { transformOnly = false; }
+  auto onOutOfDate() -> void { transformOnly = false; }
+};
+
 struct GPU : Thread, Memory::Interface {
   Node::Object node;
   Node::Video::Screen screen;
@@ -45,11 +131,100 @@ struct GPU : Thread, Memory::Interface {
   //gpu.cpp
   auto load(Node::Object) -> void;
   auto unload() -> void;
+  ~GPU();
+
+  //vulkan.cpp
+  GPUVulkan* vulkan = nullptr;
+  bool vulkanCapturing = false;
+  bool vulkanCapturingHi = false;
+  u32 vulkanCaptureScale = 1;
+  u32 internalScale = 1;
+  bool rendererRequestVulkan = false;
+  bool rendererInitTried = false;
+  string rendererLastNotice;
+  //Diagnostic counters (not serialized): scanout VRAM syncs per frame, save-state Vulkan hooks
+  //that actually ran (non-suspended), and so on, for host tests.
+  u64 scanoutSyncCount = 0;
+  u64 vulkanBeforeSerializeCount = 0;
+  u64 vulkanAfterRestoreCount = 0;
+  auto initializeVulkan() -> bool;
+  auto shutdownVulkan() -> void;
+  auto rendererVulkanActive() const -> bool;
+  auto rendererVulkanPresenting() const -> bool;
+  auto rendererVulkanWantsWindow() const -> bool;
+  auto rendererVulkanOwnsWindow() const -> bool;
+  auto rendererVulkanLost() const -> bool;
+  auto rendererVulkanNotice() -> string;
+  auto rendererVulkanPollNotice() -> string;
+  auto vulkanBeginCapture() -> void;
+  auto vulkanBeginGroup() -> void;
+  auto vulkanCaptureSpan(u32 flags, s32 x, s32 y, s32 width, s32 drx, s32 dgx, s32 dbx,
+                         s32 dux, s32 dvx, s32 rPoint, s32 gPoint, s32 bPoint, s32 uPoint, s32 vPoint) -> void;
+  auto vulkanCaptureHiSpan(u32 flags, s32 x, s32 y, s32 width, s32 drx, s32 dgx, s32 dbx,
+                           s32 dux, s32 dvx, s32 rPoint, s32 gPoint, s32 bPoint, s32 uPoint, s32 vPoint) -> void;
+  auto vulkanCaptureFail() -> void;
+  auto vulkanVramCopy(u16 sourceX, u16 sourceY, u16 targetX, u16 targetY, u16 width, u16 height) -> bool;
+  auto vulkanRunAhead(u32 frames) -> void;
+  auto vulkanFlushWorker() -> void;
+  auto vulkanHasOpenBatch() -> bool;
+  auto vramSyncToHostIfDirty() -> void;
+  auto vulkanCaptureCachesBeforeReset() -> void;
+  auto vulkanBeforeSerialize() -> void;
+  auto vulkanAfterRestore() -> void;
+  auto vulkanPrepareFillStart(s32 x, s32 y, u32 width, u32 height) -> void;
+  auto vulkanFillFinished() -> void;
+  auto vulkanCollectBlend(u32 sequence) -> u32;
+  auto vulkanStats() const -> VulkanStats;
+  auto vulkanResetStats() -> void;
+  auto vulkanWaitAllSubmitted() -> void;
+  auto vulkanPresentGeometry(u32 extentWidth, u32 extentHeight) const -> VulkanPresentGeometry;
+  auto vulkanDualSrcBlendActive() const -> bool;
+  auto vulkanPresentOffscreenPixels(std::vector<u32>& pixels, u32 extentWidth, u32 extentHeight) const -> bool;
+  auto vulkanSimulateDeviceLost() -> void;
+  auto vulkanSimulateRecordFailure() -> void;
+  auto vulkanTestRecordFailureCount() const -> u32;
+  auto vulkanCanPresent() const -> bool;
+  auto vulkanPresentScanoutFrame() -> bool;
+  auto vulkanPresentSynchronize() -> void;
+  auto vulkanRenderScanoutOffscreen() -> bool;
+  auto vulkanClearScanout(u32 rawColor) -> bool;
+  auto vulkanReadScanoutPixels(std::vector<u32>& pixels) -> bool;
+  auto vulkanSuspendForSoftware() -> void;
+  auto vulkanResumeForRenderer() -> void;
+  auto vulkanSetWindow(void* window, u64 generation = 0) -> void;
+  auto vulkanPipelineCacheLoadedBytes() const -> u64;
+  auto vulkanSettle() -> void;
+  auto vulkanShot(std::vector<u32>& pixels, u32& width, u32& height) -> bool;
+  auto vulkanSetInternalResolution(u32 scale) -> void;
+  auto vulkanInternalScale() const -> u32;
+  auto vulkanMaxInternalScale() const -> u32;
+  auto vulkanScanoutExtent(u32& width, u32& height) const -> void;
+  auto vulkanHiResOwnedAny() const -> bool;
+  auto vulkanHiResOwnedCount() const -> u32;
+  auto vulkanHiResTargetActive() const -> bool;
+  auto vulkanFilterTargetActive() const -> bool;
+  auto setTextureFiltering(u32 mode, u32 aniso) -> void;
+  auto vulkanMaxInternalScaleForLimits(u32 maxImageDim2D, u32 maxFbWidth, u32 maxFbHeight,
+                                        u32 maxViewportWidth, u32 maxViewportHeight) const -> u32;
+  auto vulkanSimulateScanExtentFailure() -> void;
+  auto vulkanReadHiResPixels(std::vector<u32>& pixels) const -> bool;
+  //Test hook: reads the display colour attachment (filtered target when active, else canonical
+  //colour) as packed r | g<<8 | b<<16 | a<<24 at target resolution.
+  auto vulkanReadFilterPixels(std::vector<u32>& pixels) const -> bool;
+  auto vramSyncToHost() -> void;
+  auto vramSyncToHostLocked() -> void;
+  auto vramHostPrepareWrite() -> void;
+  auto vramHostPrepareWrite(s32 x, s32 y, u32 width, u32 height) -> bool;
+  auto vramHostModified() -> void;
+  auto vramHostModifiedRect(s32 x, s32 y, u32 width, u32 height) -> void;
+  auto vulkanMaterialiseCachesLocked() -> void;
+  auto vulkanNoteHostStateDirty() -> void;
 
   auto main() -> void;
   auto nextHtotal() -> u32;
   auto frame() -> void;
   auto step(u32 clocks) -> void;
+  auto statsAdvance(u64 clocks) -> void;
   auto advanceDivider() -> void;
   auto power(bool reset) -> void;
 
@@ -148,6 +323,7 @@ struct GPU : Thread, Memory::Interface {
       n16 py;
       u16 row[1024] = {};
       bool pendingHalf = false;
+      bool vulkanSynced = false;
     } copy;
 
     //GP0(e1): draw mode
@@ -463,6 +639,7 @@ struct GPU : Thread, Memory::Interface {
   };
 
   auto drawCycles(const Render& render) const -> u32;
+  auto executeRender(Render& render) -> void;
   auto drawBusy() const -> bool { return io.pcounter > 0 || pendingTextureTiming; }
   auto finishPendingRender() -> void;
 
@@ -472,7 +649,7 @@ struct GPU : Thread, Memory::Interface {
   u32 textureBlendPixelsAtQueue = 0;
 
   struct Stats {
-    bool enabled = false;
+    std::atomic<bool> enabled{false};
     std::atomic<u64> finishWaitCount{0};
     std::atomic<u64> finishWaitNs{0};
     std::atomic<u64> syncWaitCount{0};
@@ -487,7 +664,8 @@ struct GPU : Thread, Memory::Interface {
     std::atomic<u64> threadSyncRounds{0};
     std::atomic<u64> dmaCanSkipWaitCalls{0};
     std::atomic<u64> queueFullWaits{0};
-    std::atomic<u64> lastReportClock{0};
+    std::atomic<u64> periodicReports{0};
+    u64 elapsedClocks = 0;
 
     auto reset() -> void;
     auto report(const char* reason = nullptr) -> void;
@@ -502,6 +680,9 @@ struct GPU : Thread, Memory::Interface {
     auto queue(Render& render) -> u32;
     auto synchronize() -> void;
     auto synchronize(u32 target) -> void;
+    auto synchronizePending() -> void;
+    auto synchronizeCompleted(u32 target) -> void;
+    auto requestFlush(u32 target) -> void;
     auto main(uintptr_t) -> void;
     auto kill() -> void;
     auto power(bool resetStats = false) -> void;
@@ -510,6 +691,9 @@ struct GPU : Thread, Memory::Interface {
     queue_spsc<Render[4096]> fifo;
     std::atomic<u32> workSequence = 0;
     std::atomic<u32> completedSequence = 0;
+    std::atomic<u32> flushedSequence = 0;
+    std::atomic<u32> flushRequest = 0;
+    std::atomic<u32> wakeCounter = 0;
     std::atomic<u32> waiters = 0;
     std::atomic<bool> sleeping = false;
     u32 textureCycles = 0;
@@ -575,11 +759,18 @@ struct GPU : Thread, Memory::Interface {
     bool  compactEligible = false;
     u32   compactDivider = 0;
     u32   compactMaxY = 0;
+    bool  directScanout = false;
+    bool  syncedThisFrame = false;
 
   } scanout{*this};
 
   Node::Setting::Boolean pixelAccuracySetting;
   bool pixelAccuracy = false;
+  //PS1 optional display-space texture filtering (Track 7): 0 Nearest (default), 1 Bilinear,
+  //2 Bilinear (3D only); anisotropy cap 1/2/4/8/16. Desired across Software/Vulkan switches;
+  //the Vulkan backend activates its lazy filter target only when mode != 0.
+  u32 textureFilterMode = 0;
+  u32 anisotropyCap = 1;
 
   u16* vram2D[512];
   u8   ditherTable[4][4][256];

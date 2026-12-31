@@ -7,6 +7,7 @@ auto GPU::serialize(serializer& s) -> void {
   if(s.writing()) {
     finishPendingRender();
     renderer.synchronize();
+    if(gpu.vulkan) gpu.vulkanBeforeSerialize();
   } else {
     renderer.synchronize();
   }
@@ -166,4 +167,5 @@ auto GPU::serialize(serializer& s) -> void {
   s(clutCacheTag8);
 
   if(fullState) renderer.power();
+  if(s.reading() && gpu.vulkan) gpu.vulkanAfterRestore();
 }

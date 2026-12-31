@@ -42,9 +42,11 @@ import com.phobos.emulator.data.SettingsStore
 import com.phobos.emulator.data.UiEffects
 import com.phobos.emulator.data.XmbBackdropScene
 import com.phobos.emulator.data.XmbToneMotion
+import com.phobos.emulator.input.AndroidUnbufferedDispatch
 import com.phobos.emulator.input.FallbackKeys
 import com.phobos.emulator.input.GameInputState
 import com.phobos.emulator.input.HotkeyAction
+import com.phobos.emulator.input.InputLatencyLog
 import com.phobos.emulator.input.InputLog
 import com.phobos.emulator.input.KeyHandler
 import com.phobos.emulator.input.ScreensaverKeys
@@ -97,6 +99,8 @@ class MainActivity : ComponentActivity() {
 
     private lateinit var settingsStore: SettingsStore
     private lateinit var viewModel: MainViewModel
+    private var unbufferedDispatch: AndroidUnbufferedDispatch? = null
+    private var isActivityResumed = false
 
     // Debug/test harness scope for the adb-driven ROM loader (intent extras).
     private val debugScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
@@ -180,6 +184,8 @@ class MainActivity : ComponentActivity() {
         })[MainViewModel::class.java]
 
         lifecycle.addObserver(viewModel)
+        unbufferedDispatch = AndroidUnbufferedDispatch(window.decorView)
+        lifecycleScope.launch { viewModel.emulatorScreenVisible.collect { refreshUnbufferedDispatch() } }
 
         setContent {
             // viewModel.settings starts from defaults if the startup read timed out; waiting for the
@@ -231,6 +237,9 @@ class MainActivity : ComponentActivity() {
         window.callback = object : android.view.Window.Callback by originalCallback {
             override fun dispatchKeyEvent(event: KeyEvent): Boolean {
                 InputLog.key("window", event)
+                // Opt-in PS1 input-latency probe: only while it is on, carry Android's eventTime (read no clock or
+                // system property per event when off; WindowKeys/GameInputState then take the un-timed path).
+                val latencyEventTime = if (InputLatencyLog.enabled) event.eventTime else 0L
                 // Two keys Android makes up aren't a controller's. A fallback (the Back an unhandled B gives, say,
                 // marked or not: FallbackKeys) follows a key the capture and the hotkeys have had already, and goes to
                 // neither; the navigation bar's or gesture's Back cancels a capture and goes to no hotkey. With no
@@ -249,7 +258,7 @@ class MainActivity : ComponentActivity() {
                 val down = event.action == KeyEvent.ACTION_DOWN
                 val repeatOrRelease = event.action == KeyEvent.ACTION_UP || (down && event.repeatCount > 0)
                 if (repeatOrRelease && !fallback && !systemBack && windowKeys.holds(event.keyCode)) {
-                    windowKeys.onKey(event.keyCode, down, event.repeatCount)
+                    windowKeys.onKey(event.keyCode, down, event.repeatCount, latencyEventTime)
                     val replay = windowKeys.takeReplay() == event.keyCode && !event.isCanceled
                     if (replay && !viewModel.screensaverActive.value) {
                         InputLog.note { "window gives back ${event.keyCode}" }
@@ -283,7 +292,8 @@ class MainActivity : ComponentActivity() {
                 // navigation bar's Back): a key they took and hold isn't pressed alone.
                 if ((fallback || systemBack) && down && event.repeatCount == 0) windowKeys.pressedBeside()
                 if (event.action != KeyEvent.ACTION_MULTIPLE && !fallback && !systemBack &&
-                    windowKeys.onKey(event.keyCode, event.action == KeyEvent.ACTION_DOWN, event.repeatCount)
+                    windowKeys.onKey(event.keyCode, event.action == KeyEvent.ACTION_DOWN, event.repeatCount,
+                        latencyEventTime)
                 ) return true
                 return toPages(event)
             }
@@ -333,14 +343,42 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        unbufferedDispatch?.setEnabled(false)
         getSystemService(InputManager::class.java).unregisterInputDeviceListener(inputDeviceListener)
         debugScope.cancel()
         super.onDestroy()
     }
 
+    override fun onResume() {
+        super.onResume()
+        isActivityResumed = true
+        refreshUnbufferedDispatch()
+    }
+
+    override fun onPause() {
+        isActivityResumed = false
+        unbufferedDispatch?.setEnabled(false)
+        super.onPause()
+    }
+
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         InputLog.note { "window focus $hasFocus" }
+        refreshUnbufferedDispatch()
+    }
+
+    /** Requests unbuffered input dispatch only while the emulator screen is active and focused. */
+    private fun refreshUnbufferedDispatch() {
+        val active = viewModel.emulatorScreenVisible.value &&
+            isActivityResumed &&
+            window.decorView.hasWindowFocus()
+        unbufferedDispatch?.setEnabled(active)
+    }
+
+    /** API 26–29 touch dispatch: request unbuffered dispatch for emulation touch events. */
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        unbufferedDispatch?.onTouchEvent(event)
+        return super.dispatchTouchEvent(event)
     }
 
     private fun isDebugLoad(intent: android.content.Intent?): Boolean = intent?.getStringExtra("load_uri") != null

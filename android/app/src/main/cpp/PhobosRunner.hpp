@@ -97,6 +97,13 @@ namespace ares {
   auto setPs1Recompiler(bool enabled) -> void;
   // PlayStation Run-Ahead: 0 off, 1 or 2 look-ahead frames; applied live at the next frame boundary.
   auto setPs1RunAhead(s32 frames) -> void;
+  // PlayStation renderer ("Software" default or "Vulkan") and Vulkan internal resolution 1x-4x.
+  // Applied live at the next frame boundary when the core permission allows it.
+  auto setPs1Renderer(const char* renderer) -> void;
+  auto setPs1InternalResolution(s32 scale) -> void;
+  // PS1 optional texture filtering: mode 0 Nearest, 1 Bilinear, 2 Bilinear (3D only); aniso 0/2/4/8/16.
+  auto setPs1TextureFilter(s32 mode) -> void;
+  auto setPs1Anisotropy(s32 aniso) -> void;
   auto setN64ExpansionPak(bool enabled) -> void;
   auto setN64DisableVIProcessing(bool enabled) -> void;
   auto setN64WeaveDeinterlacing(bool enabled) -> void;
@@ -116,6 +123,8 @@ namespace ares {
   auto setPixelAccuracy(bool enabled) -> void;
   auto setN64Pak(const char* pakName) -> void;
   auto getRumbleState() -> bool;
+  // Packed motor intensities: strong in the high 16 bits, weak in the low 16 bits.
+  auto getRumbleMotors() -> u32;
   auto setPs1AnalogMode(bool enabled) -> void;
   auto togglePs1AnalogMode() -> bool;
   // DualShock controller feel (percent values clamped 100..150 / 0..30), applied live at the next poll.
@@ -190,11 +199,15 @@ namespace ares {
   // Puts [side] of the LaserActive disc in the tray, or takes the disc out for ""; false without one.
   auto setLaserdiscSide(const char* side) -> bool;
 #if defined(__ANDROID__)
-  auto setSurface(JNIEnv* env, jobject surface) -> void;
+  auto setSurface(JNIEnv* env, jobject surface, jint generation) -> void;
+  auto takePs1Notice() -> std::string;
 #endif
   auto getNewLogs() -> std::vector<LogEntry>;
   auto isFirstFrameRendered() -> bool;
   auto setInput(f32 lx, f32 ly, f32 rx, f32 ry, s32 buttons) -> void;
+  auto setInputWithEventTime(f32 lx, f32 ly, f32 rx, f32 ry, s32 buttons, s64 eventTimeMs) -> void;
+  /** Whether debug.phobos.ps1.input_latency_log is on for the loaded game (read-only UI gate). */
+  auto ps1InputLatencyEnabled() -> bool;
   auto setKeyboardKey(const char* label, bool pressed) -> void;
   // Lets go of every key setKeyboardKey() holds and every ZX gamepad scheme key, as unloading a game does.
   auto clearOnScreenKeys() -> void;

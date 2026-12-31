@@ -44,6 +44,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -81,6 +82,7 @@ import com.phobos.emulator.data.EmulatorSettings
 import com.phobos.emulator.input.GameInputState
 import com.phobos.emulator.input.GameKeys
 import com.phobos.emulator.input.HotkeyAction
+import com.phobos.emulator.input.InputLatencyLog
 import com.phobos.emulator.input.InputLog
 import com.phobos.emulator.input.KeyHandler
 import com.phobos.emulator.input.VOLUME_KEYS
@@ -144,6 +146,7 @@ fun EmulatorScreen(viewModel: MainViewModel, systemName: String, romName: String
     val perfStats by viewModel.perfStats.collectAsState()
     val currentSlot by viewModel.currentSlot.collectAsState()
     val videoGeometry by viewModel.videoGeometry.collectAsState()
+    val surfaceEpoch by viewModel.surfaceEpoch.collectAsState()
     val pspDialog by viewModel.pspDialog.collectAsState()
 
     var showQuitDialog by remember { mutableStateOf(false) }
@@ -330,13 +333,14 @@ fun EmulatorScreen(viewModel: MainViewModel, systemName: String, romName: String
     // preferredDisplayModeId is what switches the mode there. Read the live native
     // hint (not polled perfStats), which unload resets and the core updates ASAP.
     val activity = view.context as? Activity
-    var contentHz by remember { mutableStateOf(60.0) }
+    var surfaceFrameRateHz by remember(systemName) {
+        mutableStateOf(if (systemName == "PlayStation") 0.0 else 60.0)
+    }
     LaunchedEffect(isLoaded) {
         if (!isLoaded || activity == null || viewModel.emulatorScreenReplaced(screen)) return@LaunchedEffect
         while (true) {
             val hz = PhobosCore.getRefreshRateHint()
             if (hz > 1.0) {
-                contentHz = hz
                 // PS1 defaults to the high-refresh integer-multiple path (120 Hz for 60 Hz);
                 // debug.phobos.display.prefer_high_refresh=0|1 overrides for A/B benchmarks.
                 val override = PhobosCore.getDisplayPreferHighRefreshOverride()
@@ -345,7 +349,8 @@ fun EmulatorScreen(viewModel: MainViewModel, systemName: String, romName: String
                     1 -> true
                     else -> systemName == "PlayStation"
                 }
-                DisplayRefresh.preferContentRate(activity, hz, preferHighRefresh)
+                val selected = DisplayRefresh.preferContentRate(activity, hz, preferHighRefresh)
+                surfaceFrameRateHz = DisplayRefresh.surfaceFrameRate(selected, hz, preferHighRefresh)
             }
             delay(200)
         }
@@ -362,6 +367,7 @@ fun EmulatorScreen(viewModel: MainViewModel, systemName: String, romName: String
     LaunchedEffect(isLoaded) {
         if (isLoaded && !viewModel.emulatorScreenReplaced(screen)) {
             InputLog.refresh()
+            InputLatencyLog.refresh()
             InputLog.note { "$systemName game, bindings ${controls.mappings}, hotkeys ${controls.hotkeys}" }
             viewModel.setPause(false)
             PhobosCore.setEmulationRunning(true)
@@ -507,7 +513,8 @@ fun EmulatorScreen(viewModel: MainViewModel, systemName: String, romName: String
             settings = settings,
             geometry = videoGeometry,
             systemName = systemName,
-            contentHz = contentHz,
+            surfaceFrameRateHz = surfaceFrameRateHz,
+            surfaceEpoch = surfaceEpoch,
             alignTop = settings.showTouchControls,
             bottomReserve = if (isLoaded && showKeyboard && hasKeyboard) keyboardHeight else 0.dp,
             bounds = pictureBounds,
@@ -671,14 +678,16 @@ private fun GamePicture(
     settings: EmulatorSettings,
     geometry: VideoGeometry?,
     systemName: String,
-    contentHz: Double,
+    surfaceFrameRateHz: Double,
+    surfaceEpoch: Int,
     alignTop: Boolean,
     bottomReserve: Dp,
     bounds: PictureBounds,
     onTap: () -> Unit,
 ) {
     val currentOnTap by rememberUpdatedState(onTap)
-    val currentContentHz by rememberUpdatedState(contentHz)
+    val currentSurfaceFrameRateHz by rememberUpdatedState(surfaceFrameRateHz)
+    val currentSurfaceEpoch by rememberUpdatedState(surfaceEpoch)
     val density = LocalDensity.current
     // In full screen the status bar is hidden, so keep the picture clear of the camera cutout.
     val cutoutTop: Dp = if (settings.fullScreenMode) with(density) { WindowInsets.displayCutout.getTop(density).toDp() } else 0.dp
@@ -713,44 +722,49 @@ private fun GamePicture(
         } else 1
         LaunchedEffect(multiple) { PhobosCore.setPictureMultiple(multiple) }
 
-        AndroidView(
-            factory = { ctx ->
-                SurfaceView(ctx).apply {
-                    setZOrderMediaOverlay(true)
-                    isFocusable = false
-                    setOnGenericMotionListener { _, event ->
-                        GameInputState.handleMotionEvent(
-                            event, viewModel.activeControls.value.mappings, systemName, viewModel.settings.value.pspRightStick,
-                        )
-                    }
-                    holder.addCallback(object : SurfaceHolder.Callback {
-                        override fun surfaceCreated(h: SurfaceHolder) {
-                            DisplayRefresh.setSurfaceFrameRate(h.surface, currentContentHz)
-                            PhobosCore.attachSurface(h.surface)
+        key(surfaceEpoch) {
+            AndroidView(
+                factory = { ctx ->
+                    val creationEpoch = surfaceEpoch
+                    SurfaceView(ctx).apply {
+                        setZOrderMediaOverlay(true)
+                        isFocusable = false
+                        setOnGenericMotionListener { _, event ->
+                            GameInputState.handleMotionEvent(
+                                event, viewModel.activeControls.value.mappings, systemName, viewModel.settings.value.pspRightStick,
+                            )
                         }
-                        override fun surfaceChanged(h: SurfaceHolder, f: Int, w: Int, h2: Int) {
-                            DisplayRefresh.setSurfaceFrameRate(h.surface, currentContentHz)
-                            PhobosCore.refreshSurface(h.surface)
-                        }
-                        override fun surfaceDestroyed(h: SurfaceHolder) {
-                            if (PhobosCore.drawsTo(h.surface)) {
-                                DisplayRefresh.clearSurfaceFrameRate(h.surface)
-                                viewModel.setPause(true)
-                                PhobosCore.detachSurface(h.surface)
+                        holder.addCallback(object : SurfaceHolder.Callback {
+                            override fun surfaceCreated(h: SurfaceHolder) {
+                                DisplayRefresh.applySurfaceFrameRate(h.surface, currentSurfaceFrameRateHz)
+                                PhobosCore.attachSurface(h.surface, creationEpoch)
                             }
-                        }
-                    })
-                }
-            },
-            update = { view ->
-                view.holder.surface?.takeIf { it.isValid }?.let { DisplayRefresh.setSurfaceFrameRate(it, contentHz) }
-            },
-            modifier = Modifier
-                .align(if (atTop) Alignment.TopCenter else Alignment.Center)
-                .padding(top = topInset)
-                .size(width, height)
-                .onPlaced { bounds.picture = it },
-        )
+                            override fun surfaceChanged(h: SurfaceHolder, f: Int, w: Int, h2: Int) {
+                                DisplayRefresh.applySurfaceFrameRate(h.surface, currentSurfaceFrameRateHz)
+                                PhobosCore.refreshSurface(h.surface, creationEpoch)
+                            }
+                            override fun surfaceDestroyed(h: SurfaceHolder) {
+                                if (PhobosCore.drawsTo(h.surface)) {
+                                    DisplayRefresh.clearSurfaceFrameRate(h.surface)
+                                    // An epoch change tears this view down on purpose: don't pause the game
+                                    // (the new SurfaceView carries on); a real destruction still pauses.
+                                    if (creationEpoch == currentSurfaceEpoch) viewModel.setPause(true)
+                                    PhobosCore.detachSurface(h.surface, creationEpoch)
+                                }
+                            }
+                        })
+                    }
+                },
+                update = { view ->
+                    view.holder.surface?.takeIf { it.isValid }?.let { DisplayRefresh.applySurfaceFrameRate(it, surfaceFrameRateHz) }
+                },
+                modifier = Modifier
+                    .align(if (atTop) Alignment.TopCenter else Alignment.Center)
+                    .padding(top = topInset)
+                    .size(width, height)
+                    .onPlaced { bounds.picture = it },
+            )
+        }
     }
 }
 

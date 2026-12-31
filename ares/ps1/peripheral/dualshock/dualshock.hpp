@@ -31,7 +31,6 @@ struct DualShock : PeripheralDevice {
   auto invalid(u8 data) -> void;
   auto active() -> bool override;
   auto toggleAnalogMode() -> bool override;
-  auto popResponse() -> s32 override;
   auto setAnalogMode(bool enabled) -> void {
     analogMode = enabled;
     state = State::Idle;

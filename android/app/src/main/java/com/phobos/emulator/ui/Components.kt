@@ -48,6 +48,10 @@ import com.phobos.emulator.LogLevel
 import com.phobos.emulator.data.GlassEffects
 import com.phobos.emulator.data.RegionPreference
 import com.phobos.emulator.input.PspRightStick
+import com.phobos.emulator.util.Ps1Anisotropy
+import com.phobos.emulator.util.Ps1InternalResolution
+import com.phobos.emulator.util.Ps1Renderer
+import com.phobos.emulator.util.Ps1TextureFilter
 import com.phobos.emulator.util.PspDrawingThreads
 import com.phobos.emulator.util.PspGraphicsOverlap
 import com.phobos.emulator.util.PspRenderer
@@ -576,6 +580,80 @@ fun PspResolutionItem(current: Int, onSelect: (Int) -> Unit) {
         options = PspResolution.choices,
         label = PspResolution::label,
         onSelect = onSelect,
+    )
+}
+
+/** Pre-launch PlayStation renderer choice, sharing the persisted settings with the pause menu. */
+@Composable
+fun Ps1RendererItem(current: String, onSelect: (String) -> Unit) {
+    val normalized = Ps1Renderer.normalize(current)
+    SettingsDropdownItem(
+        title = "PlayStation Renderer",
+        description = Ps1Renderer.description(normalized),
+        current = normalized,
+        options = Ps1Renderer.choices,
+        label = Ps1Renderer::label,
+        onSelect = onSelect,
+    )
+}
+
+/** Whether PlayStation Internal Resolution applies for [renderer] (Vulkan only). */
+internal fun ps1PreLaunchResolutionEnabled(renderer: String): Boolean =
+    Ps1Renderer.normalize(renderer) == Ps1Renderer.VULKAN
+
+/** Pre-launch PlayStation internal resolution, enabled only while Vulkan is selected. */
+@Composable
+fun Ps1InternalResolutionItem(current: Int, enabled: Boolean, onSelect: (Int) -> Unit) {
+    SettingsDropdownItem(
+        title = "PlayStation Internal Resolution",
+        description = if (enabled) {
+            Ps1InternalResolution.description(Ps1Renderer.VULKAN)
+        } else {
+            Ps1InternalResolution.description(Ps1Renderer.SOFTWARE)
+        },
+        current = Ps1InternalResolution.clamp(current),
+        options = Ps1InternalResolution.choices,
+        label = Ps1InternalResolution::label,
+        onSelect = onSelect,
+        enabled = enabled,
+    )
+}
+
+/** Whether PlayStation optional texture filtering applies for [renderer] (Vulkan only). */
+internal fun ps1PreLaunchFilteringEnabled(renderer: String): Boolean =
+    Ps1Renderer.normalize(renderer) == Ps1Renderer.VULKAN
+
+/** Whether PlayStation anisotropic filtering applies for [renderer] and [filter]. */
+internal fun ps1PreLaunchAnisotropyEnabled(renderer: String, filter: String): Boolean =
+    Ps1Anisotropy.enabled(renderer, filter)
+
+/** Pre-launch PlayStation texture filtering, enabled only while Vulkan is selected. */
+@Composable
+fun Ps1TextureFilterItem(current: String, renderer: String, enabled: Boolean, live: Boolean = false,
+                         onSelect: (String) -> Unit) {
+    SettingsDropdownItem(
+        title = "PlayStation Texture Filtering",
+        description = Ps1TextureFilter.description(renderer, live),
+        current = Ps1TextureFilter.normalize(current),
+        options = Ps1TextureFilter.choices,
+        label = Ps1TextureFilter::label,
+        onSelect = onSelect,
+        enabled = enabled,
+    )
+}
+
+/** Pre-launch PlayStation anisotropic filtering; enabled only for Vulkan + non-Nearest filtering. */
+@Composable
+fun Ps1AnisotropyItem(current: Int, renderer: String, filter: String, live: Boolean = false,
+                      onSelect: (Int) -> Unit) {
+    SettingsDropdownItem(
+        title = "PlayStation Anisotropic Filtering",
+        description = Ps1Anisotropy.description(renderer, filter, live),
+        current = Ps1Anisotropy.normalize(current),
+        options = Ps1Anisotropy.choices,
+        label = Ps1Anisotropy::label,
+        onSelect = onSelect,
+        enabled = Ps1Anisotropy.enabled(renderer, filter),
     )
 }
 

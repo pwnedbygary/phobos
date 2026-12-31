@@ -8,6 +8,9 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.phobos.emulator.launch.LaunchSystems
+import com.phobos.emulator.util.Ps1InternalResolution
+import com.phobos.emulator.util.Ps1Renderer
+import com.phobos.emulator.util.Ps1TextureFilter
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -72,6 +75,27 @@ fun EmulationSettingsScreen(
                     ZxLoadSpeedItem(settings.zxLoadSpeed) { viewModel.setZxLoadSpeed(it) }
                     ZxTapeControlItem(settings.zxTapeAuto) { viewModel.setZxTapeAuto(it) }
                     MsxLoadSpeedItem(settings.msxLoadSpeed) { viewModel.setMsxLoadSpeed(it) }
+                }
+            }
+            item {
+                SettingsCategory("PlayStation") {
+                    val ps1Renderer = Ps1Renderer.normalize(settings.ps1Renderer)
+                    val ps1Filter = Ps1TextureFilter.normalize(settings.ps1TextureFilter)
+                    Ps1RendererItem(ps1Renderer) { viewModel.setPs1Renderer(it) }
+                    Ps1InternalResolutionItem(
+                        current = settings.ps1InternalResolution,
+                        enabled = ps1PreLaunchResolutionEnabled(ps1Renderer),
+                    ) { viewModel.setPs1InternalResolution(it) }
+                    Ps1TextureFilterItem(
+                        current = ps1Filter,
+                        renderer = ps1Renderer,
+                        enabled = ps1PreLaunchFilteringEnabled(ps1Renderer),
+                    ) { viewModel.setPs1TextureFilter(it) }
+                    Ps1AnisotropyItem(
+                        current = settings.ps1Anisotropy,
+                        renderer = ps1Renderer,
+                        filter = ps1Filter,
+                    ) { viewModel.setPs1Anisotropy(it) }
                 }
             }
             item {

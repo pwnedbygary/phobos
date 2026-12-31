@@ -906,13 +906,17 @@ namespace ares {
           else if (nodeName == "View")   b = VirtualGamepad::Start;
           else if (nodeName == "Escape") b = VirtualGamepad::Select;
       } else if (systemName == "PlayStation") {
-          // DualShock uses L1, R1, L2, R2, L3, R3 explicitly
+          // DualShock uses L1, R1, L2, R2, L3, R3 explicitly.
+          // Clear the generic Genesis "Mode" -> Select fallback: on DualShock, "Mode" is the
+          // physical red Analog LED button, so binding it to Select would flip analog mode and
+          // wipe rumbleConfig every time Select is pressed (e.g. MGS Codec).
           if      (nodeName == "L1") b = VirtualGamepad::L1;
           else if (nodeName == "R1") b = VirtualGamepad::R1;
           else if (nodeName == "L2") b = VirtualGamepad::L2;
           else if (nodeName == "R2") b = VirtualGamepad::R2;
           else if (nodeName == "L3") b = VirtualGamepad::L3;
           else if (nodeName == "R3") b = VirtualGamepad::R3;
+          else if (nodeName == "Mode") b = 0;
       } else if (systemName.beginsWith("Neo Geo") && !systemName.beginsWith("Neo Geo Pocket")) {
           // Neo Geo / Neo Geo CD 4-button default (Xbox-layout reference):
           // X=A, Y=B, A=C, B=D — and the shoulders/stick-click carry the
@@ -1100,10 +1104,34 @@ namespace ares {
   // and is changed live at the next frame boundary by setPs1RunAhead().
   static std::atomic<s32> ps1RunAheadSetting{0};
   static std::atomic<s32> ps1RunAheadAtomic{0};
+  static s32 ps1RunAheadCoreApplied{-1};
   // PS1 DualShock controller feel settings synced from Kotlin, applied live to the core.
   static std::atomic<s32> ps1AnalogSensitivitySetting{133};
   static std::atomic<s32> ps1AnalogDeadzoneSetting{0};
   static std::atomic<bool> ps1AnalogInDigitalSetting{true};
+  // PS1 renderer ("Software"/"Vulkan") and Vulkan internal resolution (1x-4x). Synced from Kotlin;
+  // debug.phobos.ps1.renderer/internal_resolution override when explicitly present and are preserved across
+  // live changes of other settings until unload (re-read at the next PlayStation load).
+  static std::atomic<bool> ps1RendererSetting{false};
+  static std::atomic<s32> ps1InternalResolutionSetting{1};
+  static std::atomic<bool> ps1RendererOverridden{false};
+  static std::atomic<bool> ps1RendererOverrideValue{false};
+  static std::atomic<bool> ps1ResolutionOverridden{false};
+  static std::atomic<s32> ps1ResolutionOverrideValue{1};
+  // PS1 optional texture filtering: mode 0 Nearest (exact default), 1 Bilinear, 2 Bilinear (3D only);
+  // anisotropy cap 0 Off/1x, 2/4/8/16. debug.phobos.ps1.texture_filter / .anisotropy override at load.
+  static std::atomic<s32> ps1TextureFilterSetting{0};
+  static std::atomic<s32> ps1AnisotropySetting{0};
+  static std::atomic<bool> ps1TextureFilterOverridden{false};
+  static std::atomic<s32> ps1TextureFilterOverrideValue{0};
+  static std::atomic<bool> ps1AnisotropyOverridden{false};
+  static std::atomic<s32> ps1AnisotropyOverrideValue{0};
+  static std::atomic<bool> ps1GraphicsDirty{false};
+  // What the running core currently has applied, so live switches only touch changed fields.
+  static std::atomic<bool> ps1CoreRendererVulkanApplied{false};
+  static s32 ps1CoreResolutionApplied{1};
+  static s32 ps1CoreTextureFilterApplied{0};
+  static s32 ps1CoreAnisotropyApplied{0};
   // Load-time debug.phobos.ps1.analog_* override presence per field: preserved when another feel
   // control changes live, cleared on unload and re-read at the next PlayStation load.
   static std::atomic<bool> ps1AnalogSensitivityOverridden{false};
@@ -1250,6 +1278,7 @@ namespace ares {
     u64 seq = 0;
     s64 arrivalUs = 0;
     s64 pollUs = 0;
+    s64 eventAgeUs = -1;
     u32 buttons = 0;
     f32 lx = 0, ly = 0, rx = 0, ry = 0;
   };
@@ -1282,13 +1311,17 @@ namespace ares {
     ps1InputLatencyNextSeq = 1;
   }
 
-  static auto onPs1InputArrived(f32 lx, f32 ly, f32 rx, f32 ry, s32 buttons) -> void {
+  static auto onPs1InputArrived(f32 lx, f32 ly, f32 rx, f32 ry, s32 buttons, s64 eventTimeMs) -> void {
     if (!ps1InputLatencyLog.load(std::memory_order_acquire)) return;
     const s64 nowUs = monotonicUs();
     std::lock_guard<std::mutex> lock(ps1InputLatencyMutex);
     Ps1InputLatencyEdge edge;
     edge.seq = ps1InputLatencyNextSeq++;
     edge.arrivalUs = nowUs;
+    if (eventTimeMs > 0) {
+      const s64 ageUs = nowUs - eventTimeMs * 1000;
+      edge.eventAgeUs = ageUs > 0 ? ageUs : 0;
+    }
     edge.buttons = (u32)buttons;
     edge.lx = lx; edge.ly = ly; edge.rx = rx; edge.ry = ry;
     pushPs1InputLatencyEdge(ps1InputLatencyPendingPoll, edge);
@@ -1318,9 +1351,9 @@ namespace ares {
       const auto edge = pending.edges[(pending.head + i) % Ps1InputLatencyCapacity];
       const s64 pollUs = std::max<s64>(0, edge.pollUs - edge.arrivalUs);
       const s64 presentUs = std::max<s64>(0, nowUs - edge.arrivalUs);
-      LOGI("PS1 InputLatency: seq=%llu buttons=0x%x axes=%.2f,%.2f,%.2f,%.2f input->poll_us=%lld input->present_us=%lld",
+      LOGI("PS1 InputLatency: seq=%llu buttons=0x%x axes=%.2f,%.2f,%.2f,%.2f eventAgeUs=%lld input->poll_us=%lld input->present_us=%lld",
            (unsigned long long)edge.seq, (unsigned)edge.buttons, (f64)edge.lx, (f64)edge.ly, (f64)edge.rx, (f64)edge.ry,
-           (long long)pollUs, (long long)presentUs);
+           (long long)edge.eventAgeUs, (long long)pollUs, (long long)presentUs);
     }
     if (pending.dropped) LOGI("PS1 InputLatency: dropped %u pending edges", pending.dropped);
     pending.head = pending.count = pending.dropped = 0;
@@ -1426,6 +1459,110 @@ namespace ares {
   static std::atomic<bool> pspDrawingThreadsDirty{false};
   static std::atomic<bool> pspGraphicsOverlapDirty{false};
   static std::atomic<bool> pspFastFileIoDirty{false};
+
+  // Whether the UI's PS1 renderer selection is Vulkan with Run-Ahead off (direct Vulkan present requested).
+  static auto ps1SettingsWantVulkanSurface() -> bool {
+    const bool wantVulkan = ps1RendererOverridden.load(std::memory_order_acquire)
+      ? ps1RendererOverrideValue.load(std::memory_order_relaxed)
+      : ps1RendererSetting.load(std::memory_order_relaxed);
+    if (!wantVulkan) return false;
+    if (ps1RunAheadAtomic.load(std::memory_order_relaxed) > 0) return false;
+    return true;
+  }
+
+  // Whether PS1 Vulkan owns (or is about to own) the Android window this frame: the CPU present
+  // path must not call ANativeWindow_lock() then. Includes pending activation before the live
+  // switch is applied, a live Run-Ahead resume, and a fresh surfaceEpoch window waiting for the
+  // swapchain; excludes Software, Run-Ahead>0, CPU-scanout Pixel Accuracy, and a clean fallback.
+  static auto ps1PresentationWantsVulkanSurface() -> bool {
+    if (!root || root->name() != "PlayStation") return false;
+    if (!ps1SettingsWantVulkanSurface()) return false;
+    const bool appliedVulkan = ps1CoreRendererVulkanApplied.load(std::memory_order_relaxed);
+    if (!appliedVulkan) return true;  // pending Software -> Vulkan switch
+    if (::ares::PlayStation::rendererVulkanWantsWindow()) return true;
+    // Core still has Run-Ahead applied while the setting just turned it off: pending resume.
+    if (ps1RunAheadCoreApplied > 0 && ps1RunAheadAtomic.load(std::memory_order_relaxed) == 0) return true;
+    return false;
+  }
+
+  // If the CPU currently owns the Android window, detach it from the PS1 core before Vulkan is
+  // resumed so Vulkan waits for the fresh surfaceEpoch window instead of trying to connect to a
+  // CPU-connected BufferQueue; optionally claim the window for Vulkan so CPU present is skipped.
+  static auto ps1DetachCoreWindowForVulkanLocked(bool claimWindow) -> void {
+    #if defined(__ANDROID__)
+    if (phobos::host::windowOwner() == phobos::host::WindowOwner::Cpu) {
+      ::ares::PlayStation::window(nullptr, 0);
+      if (claimWindow) phobos::host::setWindowOwner(phobos::host::WindowOwner::Vulkan);
+    }
+    #else
+    (void)claimWindow;
+    #endif
+  }
+
+  // Applies pending live PlayStation renderer/internal-resolution changes at a frame boundary on the emulation
+  // thread (runMutex held) and between frames of the CPU video path (windowMutex): switching Vulkan -> Software
+  // syncs VRAM and destroys the swapchain/surface before any ANativeWindow_lock; Software -> Vulkan initializes or
+  // resumes the backend on the retained window and syncs canonical VRAM to it.
+  static auto applyPendingPs1GraphicsSettings() -> void {
+    if (!root || root->name() != "PlayStation") return;
+    const bool wantVulkan = ps1RendererOverridden.load(std::memory_order_acquire)
+      ? ps1RendererOverrideValue.load(std::memory_order_relaxed)
+      : ps1RendererSetting.load(std::memory_order_relaxed);
+    const s32 wantResolution = std::clamp(ps1ResolutionOverridden.load(std::memory_order_acquire)
+      ? ps1ResolutionOverrideValue.load(std::memory_order_relaxed)
+      : ps1InternalResolutionSetting.load(std::memory_order_relaxed), 1, 4);
+    const s32 wantFilter = std::clamp(ps1TextureFilterOverridden.load(std::memory_order_acquire)
+      ? ps1TextureFilterOverrideValue.load(std::memory_order_relaxed)
+      : ps1TextureFilterSetting.load(std::memory_order_relaxed), 0, 2);
+    s32 wantAniso = ps1AnisotropyOverridden.load(std::memory_order_acquire)
+      ? ps1AnisotropyOverrideValue.load(std::memory_order_relaxed)
+      : ps1AnisotropySetting.load(std::memory_order_relaxed);
+    if (wantAniso != 2 && wantAniso != 4 && wantAniso != 8 && wantAniso != 16) wantAniso = 0;
+    // Effective anisotropy is Off when Nearest/Off; the persisted cap is kept for later toggles.
+    const s32 effectiveAniso = wantFilter == 0 ? 0 : wantAniso;
+    const bool appliedVulkan = ps1CoreRendererVulkanApplied.load(std::memory_order_relaxed);
+    const bool rendererChanged = wantVulkan != appliedVulkan;
+    const s32 appliedResolution = ps1CoreResolutionApplied;
+    const bool resolutionChanged = wantResolution != appliedResolution;
+    const bool filterChanged = wantFilter != ps1CoreTextureFilterApplied || effectiveAniso != ps1CoreAnisotropyApplied;
+    if (!rendererChanged && !resolutionChanged && !filterChanged &&
+        !ps1GraphicsDirty.exchange(false, std::memory_order_acq_rel))
+      return;
+    ps1GraphicsDirty.store(false, std::memory_order_release);
+    {
+      std::lock_guard<std::mutex> windowLock(windowMutex);
+      if (rendererChanged) {
+        if (wantVulkan) {
+          ps1DetachCoreWindowForVulkanLocked(true);
+          phobos::host::forgetWindowGeometry();
+          ::ares::PlayStation::option("Renderer", "Vulkan");
+        } else {
+          ::ares::PlayStation::option("Renderer", "Software");
+          phobos::host::setWindowOwner(phobos::host::WindowOwner::None);
+          phobos::host::forgetWindowGeometry();
+        }
+        ps1CoreRendererVulkanApplied.store(wantVulkan, std::memory_order_relaxed);
+      }
+      if (resolutionChanged || rendererChanged) {
+        ::ares::PlayStation::option("Internal Resolution", nall::string{wantResolution});
+        ps1CoreResolutionApplied = wantResolution;
+      }
+      if (filterChanged || rendererChanged) {
+        ::ares::PlayStation::setTextureFiltering((u32)wantFilter, (u32)effectiveAniso);
+        ps1CoreTextureFilterApplied = wantFilter;
+        ps1CoreAnisotropyApplied = effectiveAniso;
+      }
+    }
+    if (rendererChanged)
+      LOGI("PlayStation: renderer switched live to %s", wantVulkan ? "Vulkan" : "Software");
+    if (resolutionChanged)
+      LOGI("PlayStation: internal resolution switched live to %dx", (int)wantResolution);
+    if (filterChanged)
+      LOGI("PlayStation: texture filtering switched live to %s (anisotropy %s)",
+           wantFilter == 0 ? "Nearest" : (wantFilter == 1 ? "Bilinear" : "Bilinear (3D Only)"),
+           effectiveAniso == 0 ? "Off" : (effectiveAniso == 2 ? "2x" : (effectiveAniso == 4 ? "4x" :
+             (effectiveAniso == 8 ? "8x" : "16x"))));
+  }
 
   // Applies pending live PSP graphics changes at a frame boundary, on the emulation thread (runMutex held), only
   // with a PSP loaded: overlap first (the GE thread settled before threads or resolution change), then the drawing
@@ -1571,8 +1708,9 @@ namespace ares {
   // Pak's save.pak (created on demand in pak() when a Controller Pak attaches).
   static string n64Pak = "None";
   static std::mutex n64PakMutex;
-  static std::atomic<bool> rumbleState{false};
-  static std::chrono::steady_clock::time_point lastRumbleOnTime{};
+  // Packed rumble motor intensities: strong (large motor) in the high 16 bits,
+  // weak (small motor) in the low 16 bits. Zero means both motors are stopped.
+  static std::atomic<u32> rumbleMotors{0};
   static std::shared_ptr<vfs::directory> player1PakDir;
 
   // PS1 memory cards. ares leaves a card's storage to the frontend, as desktop ares keeps a card file
@@ -2167,6 +2305,7 @@ namespace ares {
               LOGI("PlayStation: CPU recompiler on reset: %s", ps1Recompiler ? "JIT" : "interpreter");
             }
             if (localRoot->name() == "PlayStation Portable") applyPendingPspGraphicsSettings();
+            if (localRoot->name() == "PlayStation") applyPendingPs1GraphicsSettings();
             // power(true) = soft reset. Node::System::power() defaults to
             // reset=false, which would take the N64 cold-boot path and
             // destroy/recreate the Vulkan device (poisoning it on Turnip).
@@ -2253,6 +2392,17 @@ namespace ares {
         emuThreadCore.store((s32)sched_getcpu(), std::memory_order_relaxed);
         #endif
         s32 ps1RunAheadFrames = ps1Session ? ps1RunAheadAtomic.load(std::memory_order_relaxed) : 0;
+        if(ps1Session && ps1RunAheadCoreApplied != ps1RunAheadFrames) {
+          std::lock_guard<std::mutex> windowLock(windowMutex);
+          if (ps1RunAheadFrames == 0 && ps1SettingsWantVulkanSurface()) {
+            ps1DetachCoreWindowForVulkanLocked(true);
+          }
+          ps1RunAheadCoreApplied = ps1RunAheadFrames;
+          ::ares::PlayStation::setRunAhead((u32)ps1RunAheadFrames);
+          #if defined(__ANDROID__)
+          if (ps1RunAheadFrames > 0) phobos::host::setWindowOwner(phobos::host::WindowOwner::None);
+          #endif
+        }
         bool ps1UseRunAhead = ps1Session && ps1RunAheadFrames > 0 && !resetRequestedThisFrame &&
                               !fastForwardAtomic.load(std::memory_order_relaxed) && slowSpeed == 1.0 &&
                               !isPausedAtomic.load(std::memory_order_relaxed) && loadBoostFrames == 0;
@@ -2272,6 +2422,7 @@ namespace ares {
                 applyPendingVideoSettings();
                 if (isN64Session()) applyPendingN64Settings();
                 if (localRoot->name() == "PlayStation Portable") applyPendingPspGraphicsSettings();
+            if (localRoot->name() == "PlayStation") applyPendingPs1GraphicsSettings();
                 const auto runStart = std::chrono::steady_clock::now();
                 if (ps1UseRunAhead) {
                   // Real frame: video suppressed via runAhead(), audio still produced once (the
@@ -3038,18 +3189,14 @@ namespace ares {
               axis->setValue(value);
           }
       } else if (auto rumble = input->cast<Node::Input::Rumble>()) {
-          // N64 Rumble Pak + PS1 DualShock: binary motor state. Stored in an
-          // atomic for the Kotlin side to poll — no JNI attach needed on the
-          // emulation thread.
-          //
-          // Trust the game's bit exactly: the N64 controller is polled every
-          // frame, so a 0-hold means rumbleState mirrors the game's write each
-          // poll. This lets the Kotlin side see every hit's rising edge (the
-          // game writes 1 on a racket hit, 0 between) so the decaying-hit
-          // envelope re-triggers on EVERY hit, not just the first. If the game
-          // writes 1 continuously with no 0 gaps (no edge), this can't help —
-          // but MT's per-hit rumble implies it writes 0 between hits.
-          rumbleState.store(rumble->enable());
+          // N64 Rumble Pak (binary: both motors at full when on) and PS1 DualShock
+          // (independent small/weak and large/strong intensities). Stored packed
+          // in one atomic for the Kotlin side to poll — no JNI attach needed on
+          // the emulation thread. The Kotlin rumble controller drives sustained
+          // vibration while any motor is nonzero and cancels on zero/pause.
+          const u32 strong = rumble->strongValue();
+          const u32 weak = rumble->weakValue();
+          rumbleMotors.store((strong << 16) | weak, std::memory_order_relaxed);
       }
     }
 
@@ -3116,11 +3263,16 @@ namespace ares {
       u32 targetH = rotate ? width : (scale2x ? height * 2 : height * multiple);
 
       // Ask for a display rate that fits the game (e.g. 60 Hz rather than 120 for a 60 Hz
-      // game). On a 120 Hz panel a frame that finishes a little early or late in its period
-      // stays up for one refresh or three; at 60 Hz each frame gets one whole refresh.
+      // game). On PlayStation, Kotlin's DisplayRefresh owns the Surface.setFrameRate vote because
+      // it inspects display.supportedModes (on 120 Hz integer-multiple panels it clears the 60 Hz
+      // vote so Qualcomm's Penguin pacer doesn't stall vkQueuePresentKHR; on 60 Hz / PAL panels
+      // it still votes the exact content rate).
       static double hintedFrameRate = 0.0;
       double contentRate = refreshRateAtomic.load();
-      if (windowChanged || std::abs(contentRate - hintedFrameRate) > 0.5) {
+      bool ps1Session = root && root->name() == "PlayStation";
+      if (ps1Session) {
+          hintedFrameRate = 0.0;
+      } else if (windowChanged || std::abs(contentRate - hintedFrameRate) > 0.5) {
           phobos::host::hintFrameRate(contentRate);
           hintedFrameRate = contentRate;
       }
@@ -3131,6 +3283,34 @@ namespace ares {
           windowChanged = false, bufferWidth = 0;
           return;
       }
+      // A PS1 game whose Vulkan renderer presents directly on its own swapchain: nothing to draw or lock here;
+      // the present-completion hook still feeds the input-latency probe.
+      #if defined(__ANDROID__)
+      if (root && root->name() == "PlayStation") {
+          if (ps1PresentationWantsVulkanSurface()) {
+              phobos::host::setWindowOwner(phobos::host::WindowOwner::Vulkan);
+              windowChanged = false, bufferWidth = 0;
+              if (::ares::PlayStation::presenting() && ps1InputLatencyLog.load(std::memory_order_acquire))
+                  onPs1FramePresented();
+              return;
+          }
+          // Vulkan no longer wants the window (fallback/teardown): wait until it has released its
+          // surface/VkSurfaceKHR before letting the CPU connect to the window.
+          if (phobos::host::windowOwner() == phobos::host::WindowOwner::Vulkan) {
+              if (::ares::PlayStation::rendererOwnsWindow()) {
+                  windowChanged = false, bufferWidth = 0;
+                  return;
+              }
+              phobos::host::setWindowOwner(phobos::host::WindowOwner::None);
+          }
+      }
+      #else
+      if (root && root->name() == "PlayStation" && ::ares::PlayStation::presenting()) {
+          windowChanged = false, bufferWidth = 0;
+          if (ps1InputLatencyLog.load(std::memory_order_acquire)) onPs1FramePresented();
+          return;
+      }
+      #endif
 
       if (windowChanged || targetW != bufferWidth || targetH != bufferHeight) {
           bufferWidth = targetW;
@@ -3957,8 +4137,7 @@ namespace ares {
       msxGameTapePosition = 0;
       ::ares::MSX::tapeDeck.recordArmed = false;
       player1PakDir.reset();
-      rumbleState.store(false);
-      lastRumbleOnTime = {};
+      rumbleMotors.store(0, std::memory_order_relaxed);
       {
         std::lock_guard<std::mutex> lock(audioStreamsMutex);
         audioStreams.clear();
@@ -4023,8 +4202,19 @@ namespace ares {
             LOGI("Saves: exported bios.rom (64KB) for %s", (const char*)root->name());
           }
         }
+        ::ares::PlayStation::window(nullptr);
         root->unload();
         root.reset();
+        ps1RunAheadCoreApplied = -1;
+        ps1RendererOverridden.store(false, std::memory_order_release);
+        ps1ResolutionOverridden.store(false, std::memory_order_release);
+        ps1TextureFilterOverridden.store(false, std::memory_order_release);
+        ps1AnisotropyOverridden.store(false, std::memory_order_release);
+        ps1GraphicsDirty.store(false, std::memory_order_release);
+        ps1CoreRendererVulkanApplied.store(false, std::memory_order_relaxed);
+        ps1CoreResolutionApplied = 1;
+        ps1CoreTextureFilterApplied = 0;
+        ps1CoreAnisotropyApplied = 0;
         // Its threads leave the scheduler with it, not at the next load: at exit a core's threads take themselves out
         // of the scheduler's list as they're destroyed, and the scheduler (android_globals.cpp) may be destroyed
         // first, as the order of globals across files allows: with libstdc++ its list is freed without being emptied.
@@ -4047,8 +4237,7 @@ namespace ares {
         // Gamepad::save() (Controller Pak RAM) into player1PakDir.
         exportControllerPak();
         player1PakDir.reset();
-        rumbleState.store(false);
-        lastRumbleOnTime = {};
+        rumbleMotors.store(0, std::memory_order_relaxed);
     }
     // Join the PS1 card writer after flushSavesToDisk() wrote the live cards synchronously.
     ps1CardWriter().stopAndJoin();
@@ -4312,6 +4501,14 @@ else if (port->type() == "Keyboard") {
     bool ps1Recompiler = ps1RecompilerSetting.load(std::memory_order_relaxed);
     s32 ps1RunAhead = ps1RunAheadSetting.load(std::memory_order_relaxed);
     bool ps1SyncVideo = true;
+    bool ps1RendererVulkan = ps1RendererSetting.load(std::memory_order_relaxed);
+    s32 ps1InternalResolution = ps1InternalResolutionSetting.load(std::memory_order_relaxed);
+    bool ps1RendererByProperty = false;
+    bool ps1ResolutionByProperty = false;
+    s32 ps1TextureFilter = ps1TextureFilterSetting.load(std::memory_order_relaxed);
+    s32 ps1Anisotropy = ps1AnisotropySetting.load(std::memory_order_relaxed);
+    bool ps1TextureFilterByProperty = false;
+    bool ps1AnisotropyByProperty = false;
     s32 ps1AnalogSensitivity = ps1AnalogSensitivitySetting.load(std::memory_order_relaxed);
     s32 ps1AnalogDeadzone = ps1AnalogDeadzoneSetting.load(std::memory_order_relaxed);
     bool ps1AnalogInDigital = ps1AnalogInDigitalSetting.load(std::memory_order_relaxed);
@@ -4353,6 +4550,55 @@ else if (port->type() == "Keyboard") {
                                                    ps1AnalogDeadzone, ps1AnalogDeadzoneByProperty);
     ps1AnalogInDigital = propertyBoolWithPresence("debug.phobos.ps1.analog_in_digital",
                                                   ps1AnalogInDigital, ps1AnalogInDigitalByProperty);
+    // PS1 renderer/internal-resolution overrides: debug.phobos.ps1.renderer=vulkan|software and
+    // debug.phobos.ps1.internal_resolution=1..4 override when explicitly set.
+    {
+      char rendererProp[PROP_VALUE_MAX] = {};
+      if (__system_property_get("debug.phobos.ps1.renderer", rendererProp) > 0 && rendererProp[0]) {
+        if (!strcmp(rendererProp, "vulkan") || !strcmp(rendererProp, "Vulkan") || !strcmp(rendererProp, "1")) {
+          ps1RendererVulkan = true;
+          ps1RendererByProperty = true;
+        } else if (!strcmp(rendererProp, "software") || !strcmp(rendererProp, "Software") || !strcmp(rendererProp, "0")) {
+          ps1RendererVulkan = false;
+          ps1RendererByProperty = true;
+        }
+      }
+      ps1InternalResolution = propertyNumberWithPresence("debug.phobos.ps1.internal_resolution", 1, 4,
+                                                          ps1InternalResolution, ps1ResolutionByProperty);
+      char filterProp[PROP_VALUE_MAX] = {};
+      if (__system_property_get("debug.phobos.ps1.texture_filter", filterProp) > 0 && filterProp[0]) {
+        if (!strcmp(filterProp, "nearest") || !strcmp(filterProp, "Nearest") || !strcmp(filterProp, "0")) {
+          ps1TextureFilter = 0;
+          ps1TextureFilterByProperty = true;
+        } else if (!strcmp(filterProp, "bilinear") || !strcmp(filterProp, "Bilinear") || !strcmp(filterProp, "1")) {
+          ps1TextureFilter = 1;
+          ps1TextureFilterByProperty = true;
+        } else if (!strcmp(filterProp, "bilinear3d") || !strcmp(filterProp, "Bilinear (3D Only)") ||
+                   !strcmp(filterProp, "2")) {
+          ps1TextureFilter = 2;
+          ps1TextureFilterByProperty = true;
+        }
+      }
+      char anisoProp[PROP_VALUE_MAX] = {};
+      if (__system_property_get("debug.phobos.ps1.anisotropy", anisoProp) > 0 && anisoProp[0]) {
+        if (!strcmp(anisoProp, "off") || !strcmp(anisoProp, "Off") || !strcmp(anisoProp, "0")) {
+          ps1Anisotropy = 0;
+          ps1AnisotropyByProperty = true;
+        } else if (!strcmp(anisoProp, "2") || !strcmp(anisoProp, "2x")) {
+          ps1Anisotropy = 2;
+          ps1AnisotropyByProperty = true;
+        } else if (!strcmp(anisoProp, "4") || !strcmp(anisoProp, "4x")) {
+          ps1Anisotropy = 4;
+          ps1AnisotropyByProperty = true;
+        } else if (!strcmp(anisoProp, "8") || !strcmp(anisoProp, "8x")) {
+          ps1Anisotropy = 8;
+          ps1AnisotropyByProperty = true;
+        } else if (!strcmp(anisoProp, "16") || !strcmp(anisoProp, "16x")) {
+          ps1Anisotropy = 16;
+          ps1AnisotropyByProperty = true;
+        }
+      }
+    }
     // PS1 opt-in pacing/latency probes, default off.
     ps1HybridWait = propertyNumber("debug.phobos.ps1.hybrid_wait_us", 0, 2000, 0);
     ps1InputLatency = propertyOn("debug.phobos.ps1.input_latency_log");
@@ -4874,6 +5120,50 @@ else if (port->type() == "Keyboard") {
     } else if (identifiedSystem == "PlayStation") {
       ::ares::PlayStation::option("Recompiler", ps1Recompiler ? "true" : "false");
       LOGI("PlayStation: CPU recompiler %s", ps1Recompiler ? "enabled" : "disabled");
+      bool ps1RendererFailCheck = false;
+      #if defined(__ANDROID__)
+      ps1RendererFailCheck = propertyOn("debug.phobos.ps1.failcheck");
+      #endif
+      const s32 ps1EffectiveAniso = ps1TextureFilter == 0 ? 0 : ps1Anisotropy;
+      ps1RendererOverrideValue.store(ps1RendererVulkan, std::memory_order_relaxed);
+      ps1ResolutionOverrideValue.store(ps1InternalResolution, std::memory_order_relaxed);
+      ps1TextureFilterOverrideValue.store(ps1TextureFilter, std::memory_order_relaxed);
+      ps1AnisotropyOverrideValue.store(ps1Anisotropy, std::memory_order_relaxed);
+      ps1RendererOverridden.store(ps1RendererByProperty, std::memory_order_release);
+      ps1ResolutionOverridden.store(ps1ResolutionByProperty, std::memory_order_release);
+      ps1TextureFilterOverridden.store(ps1TextureFilterByProperty, std::memory_order_release);
+      ps1AnisotropyOverridden.store(ps1AnisotropyByProperty, std::memory_order_release);
+      ps1CoreRendererVulkanApplied.store(ps1RendererVulkan, std::memory_order_relaxed);
+      ps1CoreResolutionApplied = ps1InternalResolution;
+      ps1CoreTextureFilterApplied = ps1TextureFilter;
+      ps1CoreAnisotropyApplied = ps1EffectiveAniso;
+      ps1GraphicsDirty.store(false, std::memory_order_release);
+      LOGI("PlayStation: renderer %s%s, internal resolution %dx%s, texture filtering %s%s anisotropy %s%s",
+           ps1RendererVulkan ? "Vulkan (1x byte-exact base, opt-in)" : "Software (exact)",
+           ps1RendererByProperty ? " (debug.phobos.ps1.renderer)" : "", (int)ps1InternalResolution,
+           ps1ResolutionByProperty ? " (debug.phobos.ps1.internal_resolution)" : "",
+           ps1TextureFilter == 0 ? "Nearest" : (ps1TextureFilter == 1 ? "Bilinear" : "Bilinear (3D Only)"),
+           ps1TextureFilterByProperty ? " (debug.phobos.ps1.texture_filter)" : "",
+           ps1EffectiveAniso == 0 ? "Off" : (ps1EffectiveAniso == 2 ? "2x" : (ps1EffectiveAniso == 4 ? "4x" :
+             (ps1EffectiveAniso == 8 ? "8x" : "16x"))),
+           ps1AnisotropyByProperty ? " (debug.phobos.ps1.anisotropy)" : "");
+      ::ares::PlayStation::option("Renderer", ps1RendererVulkan ? "Vulkan" : "Software");
+      {
+        string ps1CacheDir = vulkanCachePath;
+        if (!ps1CacheDir) ps1CacheDir = savesPath;
+        string ps1PipelineCache = ps1CacheDir ? string{ps1CacheDir, "/ps1_vulkan_pipeline_cache.bin"} : string{};
+        ::ares::PlayStation::option("Pipeline Cache", ps1PipelineCache);
+        if (ps1PipelineCache) LOGI("PlayStation: Pipeline cache path: %s", (const char*)ps1PipelineCache);
+      }
+      if(ps1RendererFailCheck) LOGI("PlayStation: the Vulkan renderer's start-up check made to fail (debug.phobos.ps1.failcheck)");
+      ::ares::PlayStation::option("Renderer Check", ps1RendererFailCheck ? "Fail" : "Pass");
+      ::ares::PlayStation::option("Run-Ahead", string{ps1RunAhead});
+      ::ares::PlayStation::option("Internal Resolution", string{ps1InternalResolution});
+      ::ares::PlayStation::option("Texture Filtering", string{ps1TextureFilter});
+      ::ares::PlayStation::option("Anisotropic Filtering", string{ps1EffectiveAniso});
+      // Always supply the host loader: a live Software -> Vulkan switch later needs it too.
+      ::ares::PlayStation::vulkanLoader(phobos::host::vulkanLoader());
+      ps1RunAheadCoreApplied = ps1RunAhead;
       ps1StatsEnabled.store(ps1Stats, std::memory_order_relaxed);
       resetPs1StatsPrev();
       #if defined(__ANDROID__)
@@ -4887,6 +5177,34 @@ else if (port->type() == "Keyboard") {
       } else {
         // A subsequent PlayStation load must not inherit a prior run's stats environment.
         unsetenv("PHOBOS_PS1_GPU_STATS");
+      }
+      if(__system_property_get("debug.phobos.ps1.vk_stats", setting) > 0 && setting[0] && setting[0] != '0') {
+        setenv("PHOBOS_PS1_VK_STATS", "1", 1);
+        LOGI("PS1: the Vulkan renderer's 1-second statistics on (debug.phobos.ps1.vk_stats)");
+      } else {
+        unsetenv("PHOBOS_PS1_VK_STATS");
+      }
+      // A/B gate for the VK_GOOGLE_display_timing present path: unset, 1/on/true and unknown
+      // values keep the default future timestamp (enabled when the extension is advertised);
+      // 0/off/false disables chaining VkPresentTimesInfoGOOGLE (leaves presentInfo.pNext null).
+      {
+        char timingSetting[PROP_VALUE_MAX] = {};
+        if(__system_property_get("debug.phobos.ps1.vk_display_timing", timingSetting) > 0 && timingSetting[0]) {
+          if(!strcmp(timingSetting, "0") || equalsIgnoreCase(timingSetting, "off") ||
+             equalsIgnoreCase(timingSetting, "false")) {
+            setenv("PHOBOS_PS1_VK_DISPLAY_TIMING", "0", 1);
+            LOGI("PS1: Vulkan display-timing timestamp off (debug.phobos.ps1.vk_display_timing)");
+          } else if(!strcmp(timingSetting, "1") || equalsIgnoreCase(timingSetting, "on") ||
+                    equalsIgnoreCase(timingSetting, "true")) {
+            setenv("PHOBOS_PS1_VK_DISPLAY_TIMING", "1", 1);
+            LOGI("PS1: Vulkan display-timing timestamp on (debug.phobos.ps1.vk_display_timing)");
+          } else {
+            unsetenv("PHOBOS_PS1_VK_DISPLAY_TIMING");
+            LOGI("PS1: Vulkan display-timing timestamp default on (debug.phobos.ps1.vk_display_timing)");
+          }
+        } else {
+          unsetenv("PHOBOS_PS1_VK_DISPLAY_TIMING");
+        }
       }
       #endif
       success = ::ares::PlayStation::load(root, getRegion("[Sony] PlayStation (NTSC-U)", "[Sony] PlayStation (NTSC-J)", "[Sony] PlayStation (PAL)"));
@@ -5160,12 +5478,12 @@ else if (port->type() == "Keyboard") {
         // the default asynchronous screen thread. The A/B property is read once per load.
         for (auto& screen : root->find<Node::Video::Screen>()) screen->setSyncPresent(ps1SyncVideo);
         ps1RunAheadAtomic.store(ps1RunAhead, std::memory_order_relaxed);
-        ps1AnalogSensitivityOverridden.store(ps1AnalogSensitivityByProperty, std::memory_order_release);
         ps1AnalogSensitivityOverrideValue.store(ps1AnalogSensitivity, std::memory_order_relaxed);
-        ps1AnalogDeadzoneOverridden.store(ps1AnalogDeadzoneByProperty, std::memory_order_release);
+        ps1AnalogSensitivityOverridden.store(ps1AnalogSensitivityByProperty, std::memory_order_release);
         ps1AnalogDeadzoneOverrideValue.store(ps1AnalogDeadzone, std::memory_order_relaxed);
-        ps1AnalogInDigitalOverridden.store(ps1AnalogInDigitalByProperty, std::memory_order_release);
+        ps1AnalogDeadzoneOverridden.store(ps1AnalogDeadzoneByProperty, std::memory_order_release);
         ps1AnalogInDigitalOverrideValue.store(ps1AnalogInDigital, std::memory_order_relaxed);
+        ps1AnalogInDigitalOverridden.store(ps1AnalogInDigitalByProperty, std::memory_order_release);
         ::ares::PlayStation::configureDualShock(ps1AnalogSensitivity, ps1AnalogDeadzone, ps1AnalogInDigital);
         ps1HybridWaitUs.store(ps1HybridWait, std::memory_order_relaxed);
         resetPs1InputLatencyState();
@@ -5228,6 +5546,12 @@ else if (port->type() == "Keyboard") {
       }
 
       root->power();
+
+      if (root && root->name() == "PlayStation") {
+        LOGI("PlayStation: GPU renderer %s", ::ares::PlayStation::rendererActive() ? "Vulkan active" : "Software");
+        string ps1Notice = ::ares::PlayStation::rendererNotice();
+        if (ps1Notice.size() > 0) LOGI("PlayStation: %s", (const char*)ps1Notice);
+      }
 
       if (skipBootRom) {
           if (identifiedSystem == "Game Boy" || identifiedSystem == "Game Boy Color"
@@ -5385,6 +5709,9 @@ else if (port->type() == "Keyboard") {
 
   auto setPause(bool paused) -> void {
     isPausedAtomic = paused;
+    // Stop any active rumble at once (the Kotlin poll also cancels on pause;
+    // clearing the packed motor word keeps a stale value from resurfacing).
+    if (paused) rumbleMotors.store(0, std::memory_order_relaxed);
     pausedFramesToDraw = 0;
     steppedSincePause = false;
     // Flush saves when PAUSING (leaving gameplay): the user may back out or
@@ -5433,6 +5760,7 @@ else if (port->type() == "Keyboard") {
   auto setZxTapeAuto(bool enabled) -> void { zxTapeAuto = enabled; LOGI("ZX Spectrum tape: automatic control %s", enabled ? "on" : "off"); }
   auto setN64DebugLogging(bool enabled) -> void { n64DebugLoggingAtomic = enabled; LOGI("N64 debug logging %s", enabled ? "enabled" : "disabled"); }
   auto resetSystem() -> void {
+    rumbleMotors.store(0, std::memory_order_relaxed);
     resetRequestedAtomic.store(true);
     #if defined(CORE_N64)
     // Soft reset: keep the Vulkan device alive. Destroying the device and
@@ -5471,6 +5799,7 @@ else if (port->type() == "Keyboard") {
       applyPendingPspGraphicsSettings();
       ::ares::PlayStationPortable::system.exactFrame = true;
     }
+    if (root->name() == "PlayStation") applyPendingPs1GraphicsSettings();
     root->run();
     if (psp) ::ares::PlayStationPortable::system.exactFrame = false;
   }
@@ -5649,6 +5978,32 @@ else if (port->type() == "Keyboard") {
     ps1RunAheadAtomic.store(frames, std::memory_order_relaxed);
     LOGI("PlayStation: Run-Ahead %d frame(s) (applies at the next frame)", frames);
   }
+  auto setPs1Renderer(const char* renderer) -> void {
+    bool vulkan = renderer && (!strcmp(renderer, "Vulkan") || !strcmp(renderer, "vulkan"));
+    ps1RendererSetting.store(vulkan, std::memory_order_relaxed);
+    ps1GraphicsDirty.store(true, std::memory_order_release);
+    LOGI("PlayStation: renderer setting %s (applies at the next frame boundary)", vulkan ? "Vulkan" : "Software");
+  }
+  auto setPs1InternalResolution(s32 scale) -> void {
+    scale = std::clamp(scale, 1, 4);
+    ps1InternalResolutionSetting.store(scale, std::memory_order_relaxed);
+    ps1GraphicsDirty.store(true, std::memory_order_release);
+    LOGI("PlayStation: internal resolution setting %dx (applies at the next frame boundary)", (int)scale);
+  }
+  auto setPs1TextureFilter(s32 mode) -> void {
+    if (mode < 0 || mode > 2) mode = 0;
+    ps1TextureFilterSetting.store(mode, std::memory_order_relaxed);
+    ps1GraphicsDirty.store(true, std::memory_order_release);
+    LOGI("PlayStation: texture filtering setting %s (applies at the next frame boundary)",
+         mode == 0 ? "Nearest" : (mode == 1 ? "Bilinear" : "Bilinear (3D Only)"));
+  }
+  auto setPs1Anisotropy(s32 aniso) -> void {
+    if (aniso != 2 && aniso != 4 && aniso != 8 && aniso != 16) aniso = 0;
+    ps1AnisotropySetting.store(aniso, std::memory_order_relaxed);
+    ps1GraphicsDirty.store(true, std::memory_order_release);
+    LOGI("PlayStation: anisotropy setting %s (applies at the next frame boundary)",
+         aniso == 0 ? "Off" : (aniso == 2 ? "2x" : (aniso == 4 ? "4x" : (aniso == 8 ? "8x" : "16x"))));
+  }
   auto setSkipBootRom(bool enabled) -> void { skipBootRom = enabled; LOGI("Skip Boot ROM set to %s (applies on next load)", enabled ? "enabled" : "disabled"); }
   // VI/deinterlace/supersample settings are read by scanoutAsync each frame; the setters
   // flag them for applyPendingN64Settings() at the next frame boundary under runMutex.
@@ -5776,7 +6131,10 @@ else if (port->type() == "Keyboard") {
   }
 
   auto getRumbleState() -> bool {
-    return rumbleState.load();
+    return rumbleMotors.load(std::memory_order_relaxed) != 0;
+  }
+  auto getRumbleMotors() -> u32 {
+    return rumbleMotors.load(std::memory_order_relaxed);
   }
   auto setPs1AnalogMode(bool enabled) -> void {
     if (ps1AnalogMode == enabled) return;
@@ -5788,13 +6146,13 @@ else if (port->type() == "Keyboard") {
     }
   }
   static auto applyPs1ControllerFeel() -> void {
-    const s32 sensitivity = ps1AnalogSensitivityOverridden.load(std::memory_order_relaxed)
+    const s32 sensitivity = ps1AnalogSensitivityOverridden.load(std::memory_order_acquire)
       ? ps1AnalogSensitivityOverrideValue.load(std::memory_order_relaxed)
       : ps1AnalogSensitivitySetting.load(std::memory_order_relaxed);
-    const s32 deadzone = ps1AnalogDeadzoneOverridden.load(std::memory_order_relaxed)
+    const s32 deadzone = ps1AnalogDeadzoneOverridden.load(std::memory_order_acquire)
       ? ps1AnalogDeadzoneOverrideValue.load(std::memory_order_relaxed)
       : ps1AnalogDeadzoneSetting.load(std::memory_order_relaxed);
-    const bool analogInDigital = ps1AnalogInDigitalOverridden.load(std::memory_order_relaxed)
+    const bool analogInDigital = ps1AnalogInDigitalOverridden.load(std::memory_order_acquire)
       ? ps1AnalogInDigitalOverrideValue.load(std::memory_order_relaxed)
       : ps1AnalogInDigitalSetting.load(std::memory_order_relaxed);
     ::ares::PlayStation::configureDualShock(sensitivity, deadzone, analogInDigital);
@@ -5866,7 +6224,21 @@ else if (port->type() == "Keyboard") {
   }
   auto setLoadDiskImageToRam(bool enabled) -> void { /* Deprecated */ }
 
+  static auto setInputImpl(f32 lx, f32 ly, f32 rx, f32 ry, s32 buttons, s64 eventTimeMs) -> void;
+
   auto setInput(f32 lx, f32 ly, f32 rx, f32 ry, s32 buttons) -> void {
+    setInputImpl(lx, ly, rx, ry, buttons, 0);
+  }
+
+  auto setInputWithEventTime(f32 lx, f32 ly, f32 rx, f32 ry, s32 buttons, s64 eventTimeMs) -> void {
+    setInputImpl(lx, ly, rx, ry, buttons, eventTimeMs);
+  }
+
+  auto ps1InputLatencyEnabled() -> bool {
+    return ps1InputLatencyLog.load(std::memory_order_acquire);
+  }
+
+  static auto setInputImpl(f32 lx, f32 ly, f32 rx, f32 ry, s32 buttons, s64 eventTimeMs) -> void {
       const f32 previousLx = inputState.lx.load(std::memory_order_relaxed);
       const f32 previousLy = inputState.ly.load(std::memory_order_relaxed);
       const f32 previousRx = inputState.rx.load(std::memory_order_relaxed);
@@ -5879,7 +6251,7 @@ else if (port->type() == "Keyboard") {
       const bool inputChanged = (u32)buttons != previous || lx != previousLx || ly != previousLy ||
                                 rx != previousRx || ry != previousRy;
       if (inputChanged && ps1InputLatencyLog.load(std::memory_order_acquire)) {
-          onPs1InputArrived(lx, ly, rx, ry, buttons);
+          onPs1InputArrived(lx, ly, rx, ry, buttons, eventTimeMs);
       }
       u32 rising = (u32)buttons & ~previous;
       if (rising && !isPausedAtomic.load(std::memory_order_relaxed)) {
@@ -6236,6 +6608,12 @@ else if (port->type() == "Keyboard") {
     if (!text.empty()) addLog(LogLevel::Warn, {"PSP: ", text.c_str()});
     return text;
   }
+  auto takePs1Notice() -> std::string {
+    if (!root || root->name() != "PlayStation") return {};
+    std::string text = (const char*)::ares::PlayStation::rendererPollNotice();
+    if (!text.empty()) addLog(LogLevel::Warn, {"PlayStation: ", text.c_str()});
+    return text;
+  }
   auto pspDialogId() -> u32 { return ::ares::PlayStationPortable::dialogID(); }
   auto pspDialog() -> std::vector<u8> { return ::ares::PlayStationPortable::dialogBytes(); }
   auto answerPspDialog(const std::vector<u8>& answer) -> bool { return ::ares::PlayStationPortable::answer(answer); }
@@ -6518,13 +6896,14 @@ else if (port->type() == "Keyboard") {
   }
 
 #if defined(__ANDROID__)
-  auto setSurface(JNIEnv* env, jobject surface) -> void {
+  auto setSurface(JNIEnv* env, jobject surface, jint generation) -> void {
     lock_guard<std::mutex> lock(windowMutex);
     ANativeWindow* window = surface ? ANativeWindow_fromSurface(env, surface) : nullptr;
-    LOGI("PhobosSurface: setSurface called. New=%p", window);
-    phobos::host::setWindow(window);
-    // (and to the PSP's core, whose Vulkan renderer presents on it itself: it keeps a reference of its own)
+    LOGI("PhobosSurface: setSurface called. New=%p generation=%d", window, (int)generation);
+    phobos::host::setWindow(window, (std::int64_t)generation);
+    // (and to the PSP's and PS1's cores, whose Vulkan renderers present on it themselves: each keeps its own reference)
     ::ares::PlayStationPortable::window(window);
+    ::ares::PlayStation::window(window, (u64)(u32)generation);
     windowChanged = true;
   }
 #endif
@@ -6593,6 +6972,22 @@ else if (port->type() == "Keyboard") {
       if (!::ares::PlayStationPortable::shot(picture.pixels, picture.width, picture.height)) return false;
       for (auto& p : picture.pixels) p = 0xFF000000 | ((p >> 16) & 0x000000FF) | (p & 0x0000FF00) | ((p << 16) & 0x00FF0000);
       return true;
+    }
+    // A PS1 game presented by its Vulkan renderer: read the scanout canvas at the view size (PNG RGBA bytes).
+    // Hold runMutex across presenting()/settle()/shot() so the emulation thread cannot present a newer frame
+    // between the GPU settle and the shot copy.
+    if (root && root->name() == "PlayStation") {
+      bool attempted = false;
+      bool captured = false;
+      {
+        lock_guard<recursive_mutex> frame(*runMutex);
+        if (::ares::PlayStation::presenting()) {
+          attempted = true;
+          ::ares::PlayStation::settle();
+          captured = ::ares::PlayStation::shot(picture.pixels, picture.width, picture.height);
+        }
+      }
+      if (attempted) return captured;
     }
     // The last frame is copied under windowMutex, which video() takes for every frame, and converted after it's let
     // go, so a screenshot never holds up the picture.

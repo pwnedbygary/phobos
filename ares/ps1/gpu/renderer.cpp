@@ -31,14 +31,17 @@ auto GPU::Render::weight(Point a, Point b, Point c) const -> s32 {
 auto GPU::Render::drawableArea(Point a, Point b, Point c) const -> s32 {
   Point vmin{min(a.x, b.x, c.x), min(a.y, b.y, c.y)};
   Point vmax{max(a.x, b.x, c.x), max(a.y, b.y, c.y)};
-  if(vmax.x - vmin.x >= 1024 || vmax.y - vmin.y >= 512) return 0;
+  s32 limitX = gpu.vulkanCapturingHi ? 1024 * gpu.vulkanCaptureScale : 1024;
+  s32 limitY = gpu.vulkanCapturingHi ? 512 * gpu.vulkanCaptureScale : 512;
+  if(vmax.x - vmin.x >= limitX || vmax.y - vmin.y >= limitY) return 0;
   return weight(a, b, c);
 }
 
 auto GPU::Render::delta(Point a, Point b, Point c, s32 d[3], s32 area) const -> Delta {
   s64 x = s64(b.y - c.y) * d[0] + s64(c.y - a.y) * d[1] + s64(a.y - b.y) * d[2];
   s64 y = s64(c.x - b.x) * d[0] + s64(a.x - c.x) * d[1] + s64(b.x - a.x) * d[2];
-  return {s32((x << 12) / area), s32((y << 12) / area)};
+  int shift = gpu.vulkanCapturingHi ? 16 : 12;
+  return {s32((x << shift) / area), s32((y << shift) / area)};
 }
 
 auto GPU::invalidateTextureCache() -> void {
@@ -736,16 +739,33 @@ static auto drawTexturedRectangleSpan(GPU::Render& render, const TriangleSpanSta
 
 template<u32 Flags>
 auto GPU::Render::line() -> void {
+  if(gpu.vulkanCapturing) gpu.vulkanBeginGroup();
+  const bool hi = gpu.vulkanCapturingHi;
+  const s32 hiScale = hi ? gpu.vulkanCaptureScale : 1;
   if(v0.x > v1.x || (v0.x == v1.x && v0.y != v1.y)) swap(v0, v1);
 
   Point d = {v1.x - v0.x, v1.y - v0.y};
-  if(abs(d.x) >= 1024 || abs(d.y) >= 512) return;
+  if(abs(d.x) >= 1024 * hiScale || abs(d.y) >= 512 * hiScale) return;
 
   s32 steps = abs(d.x) > abs(d.y) ? abs(d.x) : abs(d.y);
   if(steps == 0) {
-    Point point{i11(v0.x + drawingAreaOffsetX), i11(v0.y + drawingAreaOffsetY)};
+    Point point{(hi ? (s32)(v0.x + drawingAreaOffsetX) : (s32)i11(v0.x + drawingAreaOffsetX)),
+                (hi ? (s32)(v0.y + drawingAreaOffsetY) : (s32)i11(v0.y + drawingAreaOffsetY))};
     if(point.x >= drawingAreaOriginX1 && point.x <= drawingAreaOriginX2
     && point.y >= drawingAreaOriginY1 && point.y <= drawingAreaOriginY2) {
+      if(gpu.vulkanCapturing) {
+        s32 yParity = hi ? point.y / hiScale : point.y;
+        if(!(interlacedRendering && (yParity & 1) == activeLineLSB)) {
+          if(hi) {
+            gpu.vulkanCaptureHiSpan(0, point.x, point.y, 1, 0, 0, 0, 0, 0,
+                                    (s32)v0.r << 16, (s32)v0.g << 16, (s32)v0.b << 16, 0, 0);
+          } else {
+            gpu.vulkanCaptureSpan(0, point.x, point.y, 1, 0, 0, 0, 0, 0,
+                                  (s32)v0.r << 12, (s32)v0.g << 12, (s32)v0.b << 12, 0, 0);
+          }
+        }
+        return;
+      }
       return pixel<Flags | Dither>(point, v0);
     }
     return;
@@ -774,19 +794,22 @@ auto GPU::Render::line() -> void {
     if(value & VertexFixedSign) value |= ~VertexFixedMask;
     return value;
   };
-  x = clipFixed(x);
-  y = clipFixed(y);
+  if(!hi) {
+    x = clipFixed(x);
+    y = clipFixed(y);
+  }
 
-  s32 r = (v0.r << 12) | (1 << 11);
-  s32 g = (v0.g << 12) | (1 << 11);
-  s32 b = (v0.b << 12) | (1 << 11);
+  int shift = hi ? 16 : 12;
+  s32 r = (v0.r << shift) | (1 << (shift - 1));
+  s32 g = (v0.g << shift) | (1 << (shift - 1));
+  s32 b = (v0.b << shift) | (1 << (shift - 1));
   s32 dr = 0;
   s32 dg = 0;
   s32 db = 0;
   if constexpr(Flags & Shade) {
-    dr = ((v1.r - v0.r) << 12) / steps;
-    dg = ((v1.g - v0.g) << 12) / steps;
-    db = ((v1.b - v0.b) << 12) / steps;
+    dr = ((v1.r - v0.r) << shift) / steps;
+    dg = ((v1.g - v0.g) << shift) / steps;
+    db = ((v1.b - v0.b) << shift) / steps;
   }
 
   u32 pixels = 0;
@@ -794,7 +817,15 @@ auto GPU::Render::line() -> void {
     Point point{s32(x >> VertexBits), s32(y >> VertexBits)};
     if(point.x >= drawingAreaOriginX1 && point.x <= drawingAreaOriginX2
     && point.y >= drawingAreaOriginY1 && point.y <= drawingAreaOriginY2) {
-      pixel<Flags | Dither>(point, Color::fromRGB(r >> 12, g >> 12, b >> 12));
+      if(gpu.vulkanCapturing) {
+        s32 yParity = hi ? point.y / hiScale : point.y;
+        if(!(interlacedRendering && (yParity & 1) == activeLineLSB)) {
+          if(hi) gpu.vulkanCaptureHiSpan(0, point.x, point.y, 1, 0, 0, 0, 0, 0, r, g, b, 0, 0);
+          else gpu.vulkanCaptureSpan(0, point.x, point.y, 1, 0, 0, 0, 0, 0, r, g, b, 0, 0);
+        }
+      } else {
+        pixel<Flags | Dither>(point, Color::fromRGB(r >> shift, g >> shift, b >> shift));
+      }
     }
     x += dx, y += dy;
     if constexpr(Flags & Shade) r += dr, g += dg, b += db;
@@ -806,6 +837,7 @@ auto GPU::Render::line() -> void {
 
 template<u32 Flags>
 auto GPU::Render::triangle() -> void {
+  if(gpu.vulkanCapturing) gpu.vulkanBeginGroup();
   static constexpr u32 Dithering = ((
     ((Flags & Shade) && !((Flags & Texture) && (Flags & Raw)))
     || ((Flags & Texture) && !(Flags & Raw))
@@ -814,8 +846,12 @@ auto GPU::Render::triangle() -> void {
   static constexpr s32 EdgeBits = 20;
   static constexpr s64 EdgeFraction = (1ll << EdgeBits) - 1;
 
-  if constexpr(Flags & Texture) loadCLUTCache();
+  if constexpr(Flags & Texture) if(!gpu.vulkanCapturing) loadCLUTCache();
 
+  const bool hi = gpu.vulkanCapturingHi;
+  const s32 hiScale = hi ? gpu.vulkanCaptureScale : 1;
+  const int shift = hi ? 16 : 12;
+  const s64 half = 1ll << (shift - 1);
   auto g0 = v0;
   auto g1 = v1;
   auto g2 = v2;
@@ -826,9 +862,9 @@ auto GPU::Render::triangle() -> void {
   if(area < 0) swap(g1, g2), area = -area;
 
   Delta dr{}, dg{}, db{}, du{}, dv{};
-  s64 rBase = s64(g0.r) << 12;
-  s64 gBase = s64(g0.g) << 12;
-  s64 bBase = s64(g0.b) << 12;
+  s64 rBase = s64(g0.r) << shift;
+  s64 gBase = s64(g0.g) << shift;
+  s64 bBase = s64(g0.b) << shift;
   s64 uBase = 0;
   s64 vBase = 0;
 
@@ -858,13 +894,13 @@ auto GPU::Render::triangle() -> void {
   if(xs1.x < xs0.x) swap(xs0, xs1);
 
   if constexpr(Flags & Shade) {
-    rBase = (s64(xs0.r) << 12) + (1 << 11);
-    gBase = (s64(xs0.g) << 12) + (1 << 11);
-    bBase = (s64(xs0.b) << 12) + (1 << 11);
+    rBase = (s64(xs0.r) << shift) + half;
+    gBase = (s64(xs0.g) << shift) + half;
+    bBase = (s64(xs0.b) << shift) + half;
   }
   if constexpr(Flags & Texture) {
-    uBase = (s64(xs0.u) << 12) + (1 << 11);
-    vBase = (s64(xs0.v) << 12) + (1 << 11);
+    uBase = (s64(xs0.u) << shift) + half;
+    vBase = (s64(xs0.v) << shift) + half;
   }
 
   struct Edge {
@@ -895,10 +931,11 @@ auto GPU::Render::triangle() -> void {
 
   auto drawSpan = [&](s32 y, s32 xStart, s32 xEnd) -> u32 {
     if(xEnd <= xStart) return 0;
-    s32 screenX = i11(xStart + drawingAreaOffsetX);
-    s32 screenY = i11(xs0.y + drawingAreaOffsetY) + (y - xs0.y);
-    s32 baseX = i11(xs0.x + drawingAreaOffsetX);
-    s32 baseY = i11(xs0.y + drawingAreaOffsetY);
+    s32 screenX = hi ? (s32)(xStart + drawingAreaOffsetX) : (s32)i11(xStart + drawingAreaOffsetX);
+    s32 screenY = hi ? xs0.y + drawingAreaOffsetY + (y - xs0.y)
+                     : i11(xs0.y + drawingAreaOffsetY) + (y - xs0.y);
+    s32 baseX = hi ? (s32)(xs0.x + drawingAreaOffsetX) : (s32)i11(xs0.x + drawingAreaOffsetX);
+    s32 baseY = hi ? (s32)(xs0.y + drawingAreaOffsetY) : (s32)i11(xs0.y + drawingAreaOffsetY);
     s64 rPoint = rBase + s64(dr.x) * (screenX - baseX) + s64(dr.y) * (screenY - baseY);
     s64 gPoint = gBase + s64(dg.x) * (screenX - baseX) + s64(dg.y) * (screenY - baseY);
     s64 bPoint = bBase + s64(db.x) * (screenX - baseX) + s64(db.y) * (screenY - baseY);
@@ -915,7 +952,24 @@ auto GPU::Render::triangle() -> void {
     if constexpr(Flags & Texture) {
       uPoint += s64(du.x) * skip, vPoint += s64(dv.x) * skip;
     }
-    if(interlacedRendering && (screenY & 1) == activeLineLSB) return 0;
+    s32 yParity = hi ? screenY / hiScale : screenY;
+    if(interlacedRendering && (yParity & 1) == activeLineLSB) return 0;
+
+    if(gpu.vulkanCapturing) {
+      auto fitsS32 = [](s64 value) -> bool {
+        return value >= (s64)(-2147483648ll) && value <= (s64)2147483647ll;
+      };
+      if(!fitsS32(rPoint) || !fitsS32(gPoint) || !fitsS32(bPoint) ||
+         !fitsS32(uPoint) || !fitsS32(vPoint)) gpu.vulkanCaptureFail();
+      if(hi) {
+        gpu.vulkanCaptureHiSpan(0, screenX, screenY, width, dr.x, dg.x, db.x, du.x, dv.x,
+                                (s32)rPoint, (s32)gPoint, (s32)bPoint, (s32)uPoint, (s32)vPoint);
+      } else {
+        gpu.vulkanCaptureSpan(0, screenX, screenY, width, dr.x, dg.x, db.x, du.x, dv.x,
+                              (s32)rPoint, (s32)gPoint, (s32)bPoint, (s32)uPoint, (s32)vPoint);
+      }
+      return (u32)width;
+    }
 
     TriangleSpanState span;
     span.drx = dr.x;
@@ -998,10 +1052,13 @@ auto GPU::Render::quadrilateral() -> void {
 
 template<u32 Flags>
 auto GPU::Render::rectangle() -> void {
-  if constexpr(Flags & Texture) loadCLUTCache();
+  if(gpu.vulkanCapturing) gpu.vulkanBeginGroup();
+  if constexpr(Flags & Texture) if(!gpu.vulkanCapturing) loadCLUTCache();
 
-  s32 x0 = i11(v0.x + drawingAreaOffsetX);
-  s32 y0 = i11(v0.y + drawingAreaOffsetY);
+  const bool hi = gpu.vulkanCapturingHi;
+  const s32 hiScale = hi ? gpu.vulkanCaptureScale : 1;
+  s32 x0 = (hi ? (s32)(v0.x + drawingAreaOffsetX) : (s32)i11(v0.x + drawingAreaOffsetX));
+  s32 y0 = (hi ? (s32)(v0.y + drawingAreaOffsetY) : (s32)i11(v0.y + drawingAreaOffsetY));
   s32 x1 = x0 + size.w;
   s32 y1 = y0 + size.h;
   if(size.w == 0 || size.h == 0) return;
@@ -1029,13 +1086,42 @@ auto GPU::Render::rectangle() -> void {
   s32 xEnd = min(x1, drawingAreaOriginX2 + 1);
   s32 yEnd = min(y1, drawingAreaOriginY2 + 1);
   if constexpr(Flags & Texture) {
-    u += (xStart - x0) * uinc;
-    v += (yStart - y0) * vinc;
+    if(hi) {
+      u += ((xStart - x0) / hiScale) * uinc;
+      v += ((yStart - y0) / hiScale) * vinc;
+    } else {
+      u += (xStart - x0) * uinc;
+      v += (yStart - y0) * vinc;
+    }
+  }
+
+  if(hi) {
+    s32 sourceYStart = yStart / hiScale;
+    for(s32 y = yStart; y < yEnd; y++) {
+      s32 sourceRow = y / hiScale;
+      if(interlacedRendering && (sourceRow & 1) == activeLineLSB) continue;
+      s32 rowV = 0;
+      if constexpr(Flags & Texture) rowV = v + (sourceRow - sourceYStart) * vinc;
+      gpu.vulkanCaptureHiSpan(0, xStart, y, xEnd - xStart, 0, 0, 0,
+                              (Flags & Texture) ? uinc : 0, 0, 0, 0, 0,
+                              (Flags & Texture) ? u : 0, (Flags & Texture) ? rowV : 0);
+    }
+    if constexpr(Flags & Texture) texelErrorMask = 0;
+    return;
   }
 
   const Color flatColor = Color::fromRGB(v0.r, v0.g, v0.b);
   for(s32 y : range(yStart, yEnd)) {
     if(interlacedRendering && (y & 1) == activeLineLSB) {
+      if constexpr(Flags & Texture) v += vinc;
+      continue;
+    }
+    if(gpu.vulkanCapturing) {
+      s32 dux = (Flags & Texture) ? (uinc << 12) : 0;
+      s32 uPoint = (Flags & Texture) ? s32(s64(u8(u)) << 12) : 0;
+      s32 vPoint = (Flags & Texture) ? s32(s64(u8(v)) << 12) : 0;
+      gpu.vulkanCaptureSpan(0, xStart, y, xEnd - xStart, 0, 0, 0, dux, 0,
+                            0, 0, 0, uPoint, vPoint);
       if constexpr(Flags & Texture) v += vinc;
       continue;
     }
@@ -1274,11 +1360,14 @@ static auto completedAtLeast(u32 completed, u32 target) -> bool {
 auto GPU::Renderer::queue(Render& render) -> u32 {
   if constexpr(Accuracy::GPU::Threaded) {
     if(unlikely(!fifo.write(render))) {
-      if(unlikely(self.stats.enabled)) self.stats.queueFullWaits.fetch_add(1, std::memory_order_relaxed);
+      if(unlikely(self.stats.enabled.load(std::memory_order_relaxed))) self.stats.queueFullWaits.fetch_add(1, std::memory_order_relaxed);
       do { std::this_thread::yield(); } while(!fifo.write(render));
     }
     u32 sequence = workSequence.fetch_add(1, std::memory_order_seq_cst) + 1;
-    if(sleeping.load(std::memory_order_seq_cst)) workSequence.notify_one();
+    if(sleeping.load(std::memory_order_seq_cst)) {
+      wakeCounter.fetch_add(1, std::memory_order_seq_cst);
+      wakeCounter.notify_one();
+    }
     return sequence;
   } else if constexpr(true) {
     render.execute();
@@ -1287,14 +1376,65 @@ auto GPU::Renderer::queue(Render& render) -> u32 {
   return 0;
 }
 
+auto GPU::Renderer::requestFlush(u32 target) -> void {
+  if constexpr(Accuracy::GPU::Threaded) {
+    u32 current = flushRequest.load(std::memory_order_seq_cst);
+    while(s32(target - current) > 0 &&
+          !flushRequest.compare_exchange_weak(current, target, std::memory_order_seq_cst,
+                                              std::memory_order_seq_cst)) {}
+    if(sleeping.load(std::memory_order_seq_cst)) {
+      wakeCounter.fetch_add(1, std::memory_order_seq_cst);
+      wakeCounter.notify_one();
+    }
+  }
+}
+
 auto GPU::Renderer::synchronize() -> void {
   synchronize(workSequence.load(std::memory_order_acquire));
 }
 
-auto GPU::Renderer::synchronize(u32 target) -> void {
+auto GPU::Renderer::synchronizePending() -> void {
+  //Wait for the worker to finish recording queued ops into the open batch, without flushing it:
+  //the caller (direct presentation) records the batch and present pass into one submission itself.
+  if constexpr(Accuracy::GPU::Threaded) {
+    u32 target = workSequence.load(std::memory_order_acquire);
+    static constexpr u32 SpinLimit = 128;
+    for(u32 spins = 0; spins < SpinLimit; spins++) {
+      if(completedAtLeast(completedSequence.load(std::memory_order_acquire), target)) return;
+      spinloop();
+    }
+    waiters.fetch_add(1, std::memory_order_seq_cst);
+    while(true) {
+      u32 current = completedSequence.load(std::memory_order_seq_cst);
+      if(completedAtLeast(current, target)) break;
+      completedSequence.wait(current, std::memory_order_seq_cst);
+    }
+    waiters.fetch_sub(1, std::memory_order_release);
+  }
+}
+
+auto GPU::Renderer::synchronizeCompleted(u32 target) -> void {
   if constexpr(Accuracy::GPU::Threaded) {
     static constexpr u32 SpinLimit = 128;
-    const bool statsEnabled = self.stats.enabled;
+    for(u32 spins = 0; spins < SpinLimit; spins++) {
+      if(completedAtLeast(completedSequence.load(std::memory_order_acquire), target)) return;
+      spinloop();
+    }
+    waiters.fetch_add(1, std::memory_order_seq_cst);
+    while(true) {
+      u32 current = completedSequence.load(std::memory_order_seq_cst);
+      if(completedAtLeast(current, target)) break;
+      completedSequence.wait(current, std::memory_order_seq_cst);
+    }
+    waiters.fetch_sub(1, std::memory_order_release);
+  }
+}
+
+auto GPU::Renderer::synchronize(u32 target) -> void {
+  if constexpr(Accuracy::GPU::Threaded) {
+    if(self.rendererVulkanActive()) requestFlush(target);
+    static constexpr u32 SpinLimit = 128;
+    const bool statsEnabled = self.stats.enabled.load(std::memory_order_relaxed);
     std::chrono::steady_clock::time_point started;
     if(unlikely(statsEnabled)) started = std::chrono::steady_clock::now();
     auto recordStats = [&](u32 spins) -> void {
@@ -1307,40 +1447,65 @@ auto GPU::Renderer::synchronize(u32 target) -> void {
         std::memory_order_relaxed);
     };
 
+    bool complete = false;
     for(u32 spins = 0; spins < SpinLimit; spins++) {
       if(completedAtLeast(completedSequence.load(std::memory_order_acquire), target)) {
         recordStats(spins);
-        return;
+        complete = true;
+        break;
       }
       spinloop();
     }
-
-    waiters.fetch_add(1, std::memory_order_seq_cst);
-    while(true) {
-      u32 current = completedSequence.load(std::memory_order_seq_cst);
-      if(completedAtLeast(current, target)) break;
-      if(unlikely(statsEnabled)) self.stats.syncSleeps.fetch_add(1, std::memory_order_relaxed);
-      completedSequence.wait(current, std::memory_order_seq_cst);
+    if(!complete) {
+      waiters.fetch_add(1, std::memory_order_seq_cst);
+      while(true) {
+        u32 current = completedSequence.load(std::memory_order_seq_cst);
+        if(completedAtLeast(current, target)) break;
+        if(unlikely(statsEnabled)) self.stats.syncSleeps.fetch_add(1, std::memory_order_relaxed);
+        completedSequence.wait(current, std::memory_order_seq_cst);
+      }
+      waiters.fetch_sub(1, std::memory_order_release);
+      recordStats(SpinLimit);
     }
-    waiters.fetch_sub(1, std::memory_order_release);
-    recordStats(SpinLimit);
+  }
+  //Even when the completion fast path was taken, wait for the worker's active batch flush to finish so callers
+  //(scanout/presentation, readback, save states) never read VRAM before pending GPU ops were submitted.
+  if(self.vulkan && self.rendererVulkanActive()) {
+    u32 spins = 0;
+    for(; spins < 128; spins++) {
+      if(completedAtLeast(flushedSequence.load(std::memory_order_acquire), target)) return;
+      std::this_thread::yield();
+    }
+    while(true) {
+      u32 current = flushedSequence.load(std::memory_order_acquire);
+      if(completedAtLeast(current, target)) break;
+      flushedSequence.wait(current, std::memory_order_acquire);
+    }
   }
 }
 
 auto GPU::Renderer::main(uintptr_t) -> void {
   thread::setName("ps1-gpu-render");
   static constexpr u32 IdleSpinLimit = 128;
-  const bool statsEnabled = self.stats.enabled;
+  const bool statsEnabled = self.stats.enabled.load(std::memory_order_relaxed);
+  auto flushPending = [&]() -> bool {
+    if(s32(flushRequest.load(std::memory_order_seq_cst) -
+           flushedSequence.load(std::memory_order_seq_cst)) <= 0) return false;
+    return self.vulkanHasOpenBatch();
+  };
+  auto hasWork = [&]() -> bool {
+    return !fifo.empty() || flushPending();
+  };
   while(true) {
     u32 spins = 0;
-    for(; spins < IdleSpinLimit && fifo.empty(); spins++) spinloop();
+    for(; spins < IdleSpinLimit && !hasWork(); spins++) spinloop();
     if(unlikely(statsEnabled)) self.stats.rendererIdleSpins.fetch_add(spins, std::memory_order_relaxed);
-    while(fifo.empty()) {
-      u32 sequence = workSequence.load(std::memory_order_acquire);
+    while(!hasWork()) {
+      u32 wake = wakeCounter.load(std::memory_order_seq_cst);
       sleeping.store(true, std::memory_order_seq_cst);
-      if(fifo.empty()) {
+      if(!hasWork() && wakeCounter.load(std::memory_order_seq_cst) == wake) {
         if(unlikely(statsEnabled)) self.stats.rendererIdleSleeps.fetch_add(1, std::memory_order_relaxed);
-        workSequence.wait(sequence, std::memory_order_acquire);
+        wakeCounter.wait(wake, std::memory_order_seq_cst);
       }
       sleeping.store(false, std::memory_order_relaxed);
     }
@@ -1348,6 +1513,7 @@ auto GPU::Renderer::main(uintptr_t) -> void {
     u32 processed = 0;
     bool terminate = false;
     do {
+      if(fifo.empty()) break;
       auto render = fifo.await_read();
       if(render.command == 0x100) {
         terminate = true;
@@ -1357,13 +1523,33 @@ auto GPU::Renderer::main(uintptr_t) -> void {
         if(waiters.load(std::memory_order_relaxed) != 0) completedSequence.notify_all();
         break;
       }
-      render.execute();
+      self.executeRender(render);
       processed++;
       completedSequence.fetch_add(1, std::memory_order_release);
       std::atomic_thread_fence(std::memory_order_seq_cst);
       if(waiters.load(std::memory_order_relaxed) != 0) completedSequence.notify_all();
-    } while(processed < 64 && !fifo.empty());
-    self.vram.mutex.unlock();
+    } while(processed < (self.rendererVulkanActive() ? 4096u : 64u) && !fifo.empty());
+    //Recorded GPU work is submitted while the VRAM lock is still held (uploads read the host mirror).
+    //Batches stay open across a frame and are only flushed when a synchronizer asks for a target sequence,
+    //when the batch nears capacity, or when the renderer shuts down.
+    bool shouldFlush = terminate ||
+      (fifo.empty() && s32(flushRequest.load(std::memory_order_seq_cst) -
+                           flushedSequence.load(std::memory_order_seq_cst)) > 0);
+    //With no open GPU batch every completed op is already submitted (or was handled synchronously), so
+    //flushedSequence can advance; this also covers commands that fell back to Software without opening a batch.
+    bool flushedNow = !self.vulkan || !self.vulkanHasOpenBatch();
+    if(shouldFlush && self.vulkan) {
+      self.vulkanFlushWorker();
+      flushedNow = !self.vulkanHasOpenBatch();
+    }
+    if(flushedNow) {
+      u32 flushed = completedSequence.load(std::memory_order_acquire);
+      self.vram.mutex.unlock();
+      flushedSequence.store(flushed, std::memory_order_release);
+      flushedSequence.notify_all();
+    } else {
+      self.vram.mutex.unlock();
+    }
     if(terminate) return;
   }
 }
@@ -1382,12 +1568,15 @@ auto GPU::Renderer::power(bool resetStats) -> void {
     kill();
     if(resetStats) {
       const char* statsSetting = std::getenv("PHOBOS_PS1_GPU_STATS");
-      self.stats.enabled = statsSetting && statsSetting[0] && statsSetting[0] != '0';
+      self.stats.enabled.store(statsSetting && statsSetting[0] && statsSetting[0] != '0', std::memory_order_relaxed);
       self.stats.reset();
     }
     fifo.flush();
     workSequence = 0;
     completedSequence = 0;
+    flushedSequence = 0;
+    flushRequest = 0;
+    wakeCounter = 0;
     waiters = 0;
     sleeping = false;
     handle = thread::create(std::bind_front(&GPU::Renderer::main, &self.renderer));

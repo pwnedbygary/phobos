@@ -7,10 +7,41 @@
 #if defined(__aarch64__)
   #include <arm_neon.h>
 #endif
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <dlfcn.h>
+#include <filesystem>
+#include <fstream>
+#include <span>
+#include <mutex>
+#include <string>
+#include <vector>
+#if !defined(VK_NO_PROTOTYPES)
+  #define VK_NO_PROTOTYPES
+#endif
+#include <vulkan/vulkan.h>
+#if defined(__ANDROID__)
+  #include <vulkan/vulkan_android.h>
+  #include <android/native_window.h>
+  #include <android/log.h>
+  #include <time.h>
+#endif
+#include "shaders/shaders.hpp"
 
 namespace ares::PlayStation {
 
 GPU gpu;
+
+GPU::~GPU() {
+  shutdownVulkan();
+}
 
 auto GPU::Stats::reset() -> void {
   finishWaitCount.store(0, std::memory_order_relaxed);
@@ -27,7 +58,8 @@ auto GPU::Stats::reset() -> void {
   threadSyncRounds.store(0, std::memory_order_relaxed);
   dmaCanSkipWaitCalls.store(0, std::memory_order_relaxed);
   queueFullWaits.store(0, std::memory_order_relaxed);
-  lastReportClock.store(0, std::memory_order_relaxed);
+  periodicReports.store(0, std::memory_order_relaxed);
+  elapsedClocks = 0;
 }
 
 auto GPU::Stats::report(const char* reason) -> void {
@@ -60,6 +92,7 @@ auto GPU::Stats::report(const char* reason) -> void {
 #include "gp0.cpp"
 #include "gp1.cpp"
 #include "renderer.cpp"
+#include "vulkan.cpp"
 #include "scanout.cpp"
 #include "debugger.cpp"
 #include "serialization.cpp"
@@ -93,12 +126,19 @@ auto GPU::load(Node::Object parent) -> void {
 
   debugger.load(node);
 
+  rendererRequestVulkan = system.rendererVulkan;
+  rendererInitTried = false;
+
   generateTables();
 }
 
 auto GPU::unload() -> void {
-  if(stats.enabled) stats.report("final");
+  if(stats.enabled.load(std::memory_order_relaxed)) stats.report("final");
   renderer.kill();
+  vulkanSetWindow(nullptr);
+  shutdownVulkan();
+  rendererRequestVulkan = false;
+  rendererInitTried = false;
   debugger = {};
   vram.reset();
   node->remove(screen);
@@ -172,19 +212,23 @@ auto GPU::frame() -> void {
   }
 }
 
+auto GPU::statsAdvance(u64 clocks) -> void {
+  if(!stats.enabled.load(std::memory_order_relaxed)) return;
+  //One real second is one second of GPU dot clocks (~53,693,175 Hz NTSC), not the scheduler's
+  //infinite sentinel Thread::Second. Guard a missing/zero frequency with the NTSC nominal clock.
+  const u64 gpuFrequency = system.gpuFrequency() ? system.gpuFrequency() : 53'693'175u;
+  stats.elapsedClocks += clocks;
+  if(stats.elapsedClocks >= gpuFrequency) {
+    stats.elapsedClocks -= gpuFrequency;
+    stats.periodicReports.fetch_add(1, std::memory_order_relaxed);
+    stats.report("periodic");
+  }
+}
+
 auto GPU::step(u32 clocks) -> void {
   static constexpr u32 SyncQuantum = 128;
-  const bool statsEnabled = stats.enabled;
-  if(unlikely(statsEnabled)) {
-    const u64 now = clock();
-    const u64 last = stats.lastReportClock.load(std::memory_order_relaxed);
-    if(now < last) {
-      stats.lastReportClock.store(now, std::memory_order_relaxed);
-    } else if(now - last >= Thread::Second) {
-      stats.lastReportClock.store(now, std::memory_order_relaxed);
-      stats.report("periodic");
-    }
-  }
+  const bool statsEnabled = stats.enabled.load(std::memory_order_relaxed);
+  if(unlikely(statsEnabled)) statsAdvance(clocks);
 
   bool timerDotclock = timer.timers[0].clock == 1;
   const bool needsPixelStepping = timerDotclock || scanout.lineVisible || io.dividerClocks;
@@ -368,6 +412,7 @@ auto GPU::power(bool reset) -> void {
   Thread::create(system.gpuFrequency(), std::bind_front(&GPU::main, this));
   screen->power();
   refreshed = false;
+  scanoutSyncCount = 0;
 
   random.array({vram.data, vram.size});
   display.dotclock = 10;
@@ -390,8 +435,11 @@ auto GPU::power(bool reset) -> void {
 
   frame();
   renderer.power(true);
+  if(vulkan) vulkanCaptureCachesBeforeReset();
   invalidateCache();
   scanout.power();
+  if(!vulkan && rendererRequestVulkan && !rendererInitTried) initializeVulkan();
+  if(vulkan) vulkan->resetFromCpu();
 }
 
 auto GPU::advanceDivider() -> void {
