@@ -1,6 +1,7 @@
 #pragma once
 
 #include <bit>
+#include <cstring>
 #include <span>
 
 //serializer: a class designed to save and restore the state of classes.
@@ -14,7 +15,9 @@
 //- only plain-old-data can be stored. complex classes must provide serialize(serializer&);
 //- floating-point usage is not portable across different implementations
 
+#include <nall/platform.hpp>
 #include <nall/array.hpp>
+#include <nall/memory.hpp>
 #include <nall/bit.hpp>
 #include <nall/range.hpp>
 #include <nall/stdint.hpp>
@@ -78,7 +81,7 @@ struct serializer {
   }
 
   auto capacity() const -> u32 {
-    return _capacity;
+    return _source ? _sourceSize : _capacity;
   }
 
   auto reserve(u32 size) -> void {
@@ -169,7 +172,7 @@ struct serializer {
     _data = new u8[capacity]();
     _size = 0;
     _capacity = capacity;
-    memory::copy(_data, data, capacity);
+    if(capacity) memory::copy(_data, data, capacity);
   }
 
   ~serializer() {
@@ -191,22 +194,20 @@ private:
     u32 size = (u32)byteCount;
     if(writing()) {
       reserve(_size + size);
-      memory::copy(_data + _size, values, size);
+      std::memcpy(_data + _size, values, size);
       _size += size;
     } else if(reading()) {
-      if(_source) {
-        if((u64)_size + size <= _sourceSize) {
-          memory::copy(values, _source + _size, size);
-        } else {
-          // Match integer()'s per-element truncation contract: any element straddling or past
-          // _sourceSize is zeroed in full rather than keeping a partial low-byte prefix.
-          u32 avail = _size < _sourceSize ? _sourceSize - _size : 0;
-          u32 wholeBytes = (avail / elemSize) * elemSize;
-          if(wholeBytes) memory::copy(values, _source + _size, wholeBytes);
-          memory::fill<u8>((u8*)values + wholeBytes, size - wholeBytes, 0);
-        }
+      const u8* src = _source ? _source : _data;
+      u32 srcSize = _source ? _sourceSize : (_data ? _capacity : 0);
+      if((u64)_size + size <= srcSize) {
+        std::memcpy(values, src + _size, size);
       } else {
-        memory::copy(values, _data + _size, size);
+        // Match integer()'s per-element truncation contract: any element straddling or past
+        // srcSize is zeroed in full rather than keeping a partial low-byte prefix.
+        u32 avail = (_size < srcSize && srcSize - _size < size) ? (srcSize - _size) : 0;
+        u32 wholeBytes = (avail / elemSize) * elemSize;
+        if(wholeBytes) std::memcpy(values, src + _size, wholeBytes);
+        std::memset((u8*)values + wholeBytes, 0, size - wholeBytes);
       }
       _size += size;
     }
@@ -220,14 +221,12 @@ private:
       for(u32 n : range(size)) _data[_size++] = value >> (n << 3);
     } else if(reading()) {
       value = 0;
-      if(_source) {
-        if(_size + size <= _sourceSize) {
-          for(u32 n : range(size)) value |= (T)_source[_size++] << (n << 3);
-        } else {
-          _size += size;  //truncated input: leave the field zeroed
-        }
+      const u8* src = _source ? _source : _data;
+      u32 srcSize = _source ? _sourceSize : (_data ? _capacity : 0);
+      if((u64)_size + size <= srcSize) {
+        for(u32 n : range(size)) value |= (T)src[_size++] << (n << 3);
       } else {
-        for(u32 n : range(size)) value |= (T)_data[_size++] << (n << 3);
+        _size += size;  //truncated input: leave the field zeroed
       }
     }
     return *this;
@@ -242,15 +241,13 @@ private:
       reserve(_size + size);
       for(u32 n : range(size)) _data[_size++] = p[n];
     } else if(reading()) {
-      if(_source) {
-        if(_size + size <= _sourceSize) {
-          for(u32 n : range(size)) p[n] = _source[_size++];
-        } else {
-          _size += size;  //truncated input: leave the field zeroed
-          for(u32 n : range(size)) p[n] = 0;
-        }
+      const u8* src = _source ? _source : _data;
+      u32 srcSize = _source ? _sourceSize : (_data ? _capacity : 0);
+      if((u64)_size + size <= srcSize) {
+        for(u32 n : range(size)) p[n] = src[_size++];
       } else {
-        for(u32 n : range(size)) p[n] = _data[_size++];
+        _size += size;  //truncated input: leave the field zeroed
+        for(u32 n : range(size)) p[n] = 0;
       }
     }
     return *this;
