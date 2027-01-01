@@ -1,5 +1,5 @@
 {
-  "as_of": "17 October 2026",
+  "as_of": "17 October 2026 (releases updated through v2.5.0, 31 December 2026)",
   "intro": "How Phobos and its PlayStation Portable core came to be: the eras, the firsts, the measured progress, the releases, and the setbacks with what changed after them, measured as the work went on a Retroid Pocket 6 (Snapdragon 8 Gen 2) and a PSP-1000.",
   "readme_intro": "The PSP core's progress, measured as the work went on a Retroid Pocket 6 (Snapdragon 8 Gen 2) and a PSP-1000.",
   "headline": [
@@ -9,7 +9,7 @@
     { "value": "232 of 266", "label": "games average 59+ fps at 5x internal resolution in two-minute runs from launch with presses on still screens, so mostly logos, intros and menus (nightly-215681, Vulkan fast, Turnip); the other 34 ran 2.9 to 58.9 fps" }
   ],
   "readme_charts": ["library-runs", "slow-games", "prs-per-day"],
-  "readme_releases": ["v2.4.0", "v2.3.0", "v2.2.0", "v2.1.0", "v2.0.0"],
+  "readme_releases": ["v2.5.0", "v2.4.0", "v2.3.0", "v2.2.0", "v2.1.0", "v2.0.0"],
   "readme_timeline": [
     { "period": "2004 to Sep 2026", "events": ["the ares lineage", "Phobos on Android, v1.0.0 and v1.1.0"] },
     { "period": "3 to 6 Oct", "events": ["PSP core from a clean room", "first games at full speed on the RP6"] },
@@ -159,6 +159,7 @@
     { "date": "16 Oct", "what": "First GE timing of games' own display lists on a real PSP" }
   ],
   "releases": [
+    { "tag": "v2.5.0", "date": "31 Dec 2026", "prs": "#264-#392", "highlights": "PS1 R3000A SLJIT recompiler, 1x-4x hardware Vulkan PS1 GPU and Run-Ahead, Global Low-Latency 120 Hz and shared Android Vulkan blit presenter, N64 4x RDRAM/busy-ring perf and compatibility fixes (TMEM OpUndef + RSP Overclock, bounded save import, opt-in Clamp RDP Scissor to VI, interlaced even VI coincidence), PSP Vulkan/GE/perf passes, Cartouche UI, Windows desktop build fixes" },
     { "tag": "v2.4.0", "date": "16 Oct 2026", "prs": "16", "highlights": "Polling loops, Vulkan depth and stencil, GE rounds 3 and 4A, CPU round 3, the runner on Android, LittleBigPlanet, Kurohyou, Kingdom Hearts' install, EDATA and PGD on the memory stick, new backdrops" },
     { "tag": "v2.3.0", "date": "14 Oct 2026", "prs": "15", "highlights": "Savedata, sceFont, God Eater 2, ATRAC and sceVaudio, CPU round 2, the test plan's CI lanes, a faster GE front end" },
     { "tag": "v2.2.0", "date": "13 Oct 2026", "prs": "6", "highlights": "The slow games' first rounds, Vulkan without waiting for its own pixels, Colin McRae's save, anti-aliased lines" },
