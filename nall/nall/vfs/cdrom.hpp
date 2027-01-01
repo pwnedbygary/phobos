@@ -28,16 +28,25 @@ struct cdrom : file {
     _thread.join();
   }
 
+  static auto normalizeLocation(const string& location) -> string {
+    string normalized = location;
+    #if defined(_WIN32)
+    normalized.transform("\\", "/");
+    #endif
+    return normalized;
+  }
+
   static auto open(const string& location, const string& pathWithinArchive) -> std::shared_ptr<cdrom> {
     struct enable_make_shared : cdrom { using cdrom::cdrom; };
     auto instance = std::make_shared<enable_make_shared>();
+    auto normalized = normalizeLocation(location);
 
-    if (location.iendsWith(".mmi")) {
+    if (normalized.iendsWith(".mmi")) {
       instance->_archive = std::make_unique<Decode::ZIP>();
-      if (!instance->_archive->open(location)) return {};
+      if (!instance->_archive->open(normalized)) return {};
 
       maybe<Decode::ZIP::File> compressedFile = instance->_archive->findFile(pathWithinArchive);
-      if (compressedFile && instance->loadCue(location, instance->_archive.get(), &compressedFile.get())) return instance;
+      if (compressedFile && instance->loadCue(normalized, instance->_archive.get(), &compressedFile.get())) return instance;
     }
 
     return {};
@@ -46,9 +55,10 @@ struct cdrom : file {
   static auto open(const string& location) -> std::shared_ptr<cdrom> {
     struct enable_make_shared : cdrom { using cdrom::cdrom; };
     auto instance = std::make_shared<enable_make_shared>();
-    if(location.iendsWith(".cue") && instance->loadCue(location, nullptr, nullptr)) return instance;
+    auto normalized = normalizeLocation(location);
+    if(normalized.iendsWith(".cue") && instance->loadCue(normalized, nullptr, nullptr)) return instance;
 #if defined(ARES_ENABLE_CHD)
-    if(location.iendsWith(".chd") && instance->loadChd(location)) return instance;
+    if(normalized.iendsWith(".chd") && instance->loadChd(normalized)) return instance;
 #endif
     return {};
   }

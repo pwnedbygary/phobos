@@ -5586,8 +5586,25 @@ auto testVulkanHazardBarriersAndUnifiedPass() -> void {
   setPs1Scale(1);
 }
 
+auto setTestEnv(const char* name, const char* value) -> void {
+#if defined(_WIN32)
+  _putenv_s(name, value ? value : "");
+#else
+  if(value) setenv(name, value, 1);
+  else unsetenv(name);
+#endif
+}
+
+auto unsetTestEnv(const char* name) -> void {
+#if defined(_WIN32)
+  _putenv_s(name, "");
+#else
+  unsetenv(name);
+#endif
+}
+
 auto testVulkanNoDualSrcBlendFallback() -> void {
-  setenv("PHOBOS_PS1_VK_NO_DUAL_SRC", "1", 1);
+  setTestEnv("PHOBOS_PS1_VK_NO_DUAL_SRC", "1");
   ares::PlayStation::option("Renderer", "Vulkan");
   ares::PlayStation::option("Renderer Check", "Pass");
   ares::PlayStation::random.entropy(ares::Random::Entropy::None);
@@ -5626,12 +5643,12 @@ auto testVulkanNoDualSrcBlendFallback() -> void {
         (unsigned long long)vk, (unsigned long long)sw);
   gpu.unload();
   root.reset();
-  unsetenv("PHOBOS_PS1_VK_NO_DUAL_SRC");
+  unsetTestEnv("PHOBOS_PS1_VK_NO_DUAL_SRC");
   ares::PlayStation::option("Renderer", "Vulkan");
 }
 
 auto testVulkanFilterNoDualSrcSTP() -> void {
-  setenv("PHOBOS_PS1_VK_NO_DUAL_SRC", "1", 1);
+  setTestEnv("PHOBOS_PS1_VK_NO_DUAL_SRC", "1");
   ares::PlayStation::option("Renderer", "Vulkan");
   ares::PlayStation::option("Renderer Check", "Pass");
   ares::PlayStation::random.entropy(ares::Random::Entropy::None);
@@ -5669,7 +5686,7 @@ auto testVulkanFilterNoDualSrcSTP() -> void {
   CHECK(!gpu.vulkanFilterTargetActive(), "NO_DUAL_SRC Nearest switch frees the filter target");
   gpu.unload();
   root.reset();
-  unsetenv("PHOBOS_PS1_VK_NO_DUAL_SRC");
+  unsetTestEnv("PHOBOS_PS1_VK_NO_DUAL_SRC");
   ares::PlayStation::option("Renderer", "Vulkan");
 }
 

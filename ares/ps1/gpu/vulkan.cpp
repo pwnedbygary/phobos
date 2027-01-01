@@ -2097,8 +2097,11 @@ auto GPUVulkan::create(void* getInstanceProcAddr, std::string& errorOut) -> bool
   }
   stats.windowStart = std::chrono::steady_clock::now();
   if(!getInstanceProcAddr) {
+    #if !defined(_WIN32)
     const char* names[] = {
-      #if defined(__ANDROID__)
+      #if defined(__APPLE__)
+      "libvulkan.1.dylib", "libvulkan.dylib", "libMoltenVK.dylib",
+      #elif defined(__ANDROID__)
       "libvulkan.so",
       #else
       "libvulkan.so.1", "libvulkan.so",
@@ -2107,6 +2110,7 @@ auto GPUVulkan::create(void* getInstanceProcAddr, std::string& errorOut) -> bool
     };
     for(u32 index = 0; names[index] && !library; index++) library = dlopen(names[index], RTLD_NOW | RTLD_LOCAL);
     if(library) getInstanceProcAddr = (void*)dlsym(library, "vkGetInstanceProcAddr");
+    #endif
     if(!getInstanceProcAddr) { errorOut = "no Vulkan loader"; return false; }
   }
   loader = (PFN_vkGetInstanceProcAddr)getInstanceProcAddr;
@@ -2472,7 +2476,11 @@ auto GPUVulkan::destroy() -> void {
     if(vk.vkDestroyInstance) vk.vkDestroyInstance(instance, nullptr);
     instance = VK_NULL_HANDLE;
   }
+  #if !defined(_WIN32)
   if(library) { dlclose(library); library = nullptr; }
+  #else
+  library = nullptr;
+  #endif
   queue = VK_NULL_HANDLE;
   physical = VK_NULL_HANDLE;
   loader = nullptr;

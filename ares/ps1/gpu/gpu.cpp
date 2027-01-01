@@ -16,7 +16,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <dlfcn.h>
+#if !defined(_WIN32)
+  #include <dlfcn.h>
+#endif
 #include <filesystem>
 #include <fstream>
 #include <span>
