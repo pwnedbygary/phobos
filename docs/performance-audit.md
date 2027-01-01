@@ -10,7 +10,7 @@ committed at `ee332a831` (base `240b12c12`), RP6-validated at `versionCode 21642
 post-commit `versionCode 216428`; PS1 Vulkan Wave 1 baseline `216428` (`ee332a831` + docs
 `940d723ce`) vs Wave 1 `216429` (`2.4.0-718-g940d723ce`, pre-M1 run), M1/m1/m3 fixes committed at
 `61bd2325f`; PS1 Vulkan Wave 2/2b committed at `76d2b5917`, RP6-validated at
-`versionCode 216430`; `AGENTS.md` orchestrator rules committed separately at `801d61c7f`, with low-quota/lead-dispatch updates at `f56aa2069` / `dcd738ead`; N64 TMEM OpUndef fix + opt-in RSP Overclock (1x–4x) committed at `40440157f`, RP6-validated at `versionCode 216433`; N64 bounded save-import fix (*Mischief Makers* menu-selection freeze) committed at `c05aa32b3`, RP6-validated at `versionCode 216434`; N64 opt-in Clamp RDP Scissor to VI (*F-Zero ZX Overdrive* race-start/attract deadlock fix) committed at `2b0e5740f` (base `c05aa32b3`), RP6-validated at `versionCode 216435`; N64 VI interlaced even-coincidence fix (*Junkrunner 64* `cfg_pending == 0`) committed at `e73bda3e4` (PR #391, merged to `master` at `2c26781ab`), RP6-validated at `versionCode 216436`; PS1 Windows desktop build fix pending commit on `2c26781ab` (branch `fix/ps1-windows-desktop-build`)).** This document carries the measurement
+`versionCode 216430`; `AGENTS.md` orchestrator rules committed separately at `801d61c7f`, with low-quota/lead-dispatch updates at `f56aa2069` / `dcd738ead`; N64 TMEM OpUndef fix + opt-in RSP Overclock (1x–4x) committed at `40440157f`, RP6-validated at `versionCode 216433`; N64 bounded save-import fix (*Mischief Makers* menu-selection freeze) committed at `c05aa32b3`, RP6-validated at `versionCode 216434`; N64 opt-in Clamp RDP Scissor to VI (*F-Zero ZX Overdrive* race-start/attract deadlock fix) committed at `2b0e5740f` (base `c05aa32b3`), RP6-validated at `versionCode 216435`; N64 VI interlaced even-coincidence fix (*Junkrunner 64* `cfg_pending == 0`) committed at `e73bda3e4` (PR #391, merged to `master` at `2c26781ab`), RP6-validated at `versionCode 216436`; PS1 Windows desktop build fix committed at `0a792bfdf` (PR #392), plus `nall/nall/vfs/cdrom.hpp` Windows backslash-path follow-up pending commit on `0a792bfdf` (branch `fix/ps1-windows-desktop-build`)).** This document carries the measurement
 methodology, the accuracy-vs-speed defaults Phobos inherits, the N64 performance history in
 summary, and the open performance items. The superseded September 2026 drafts ("no speedup
 established", the pre-measurement investigation backlog, the per-day follow-up essays) are
@@ -1170,12 +1170,13 @@ Branch `feat/global-low-latency-present`, base `240b12c12`, committed `ee332a831
 
 ### 2026-12-31 PS1 Windows desktop build fix
 
-Branch `fix/ps1-windows-desktop-build`; **pending commit on `2c26781ab`** (master at `2c26781ab`, PRs #382-#391 merged, including the *Junkrunner 64* VI interlaced even-coincidence fix committed at `e73bda3e4`).
+Branch `fix/ps1-windows-desktop-build`; **committed at `0a792bfdf` (PR #392), plus `nall/nall/vfs/cdrom.hpp` Windows backslash-path follow-up pending commit on `0a792bfdf`** (master at `2c26781ab`, PRs #382-#391 merged, including the *Junkrunner 64* VI interlaced even-coincidence fix committed at `e73bda3e4`).
 
-- Files: `ares/ps1/gpu/gpu.cpp`, `ares/ps1/gpu/vulkan.cpp`, `tests/ps1-gpu/ps1-gpu.cpp`.
+- Files: `ares/ps1/gpu/gpu.cpp`, `ares/ps1/gpu/vulkan.cpp`, `tests/ps1-gpu/ps1-gpu.cpp`, `nall/nall/vfs/cdrom.hpp`.
+- `nall/nall/vfs/cdrom.hpp`: `#if defined(_WIN32)` `\` -> `/` path normalization in `cdrom::open()` (both overloads) so `nall::Location::path()` resolves sibling `.bin`/`.sub`/`.sbi` files for Windows backslash `.cue`/`.chd`/`.mmi` paths, fixing the Windows CI `vfs-cdrom` failures (`FAIL: CUE opens` and `FAIL: stress CUE opens (pass 0)`).
 - `#if !defined(_WIN32)` around `<dlfcn.h>`/`dlopen`/`dlsym`/`dlclose`, plus macOS dylib fallback names matching `ares/psp/ge/gpu/{gpu,vulkan}.cpp`.
 - `_putenv_s`-based `setTestEnv`/`unsetTestEnv` helpers in `tests/ps1-gpu/ps1-gpu.cpp`.
-- Verification: `cmake --build build/linux-x64 -j4` rc 0; `ctest` 20 tests: 19 passed, 1 skipped (`sgb-owner-files`), 0 failed; `ps1-gpu` 5335 checks, 0 failed; Windows MinGW-w64 syntax checks rc 0 for both `ares/ps1/ps1.cpp` and `tests/ps1-gpu/ps1-gpu.cpp`; `git diff --check` rc 0; `python3 tools/progress/render.py --check` rc 0.
+- Verification: `cmake --build build/linux-x64 -j4` rc 0; `ctest` 20 tests: 19 passed, 1 skipped (`sgb-owner-files`), 0 failed; `ps1-gpu` 5335 checks, 0 failed; Windows MinGW-w64 syntax checks rc 0 for both `ares/ps1/ps1.cpp` and `tests/ps1-gpu/ps1-gpu.cpp`; Linux build rc 0, `ctest` 20 tests: 19 passed, 1 skipped (`sgb-owner-files`), 0 failed, `vfs-cdrom` 0 failures, native Windows MinGW-w64 syntax check for `tests/cdrom/cdrom.cpp` rc 0, `git diff --check` rc 0, `python3 tools/progress/render.py --check` rc 0.
 
 ### 2026-12-31 N64 VI interlaced even-coincidence fix (Junkrunner 64 `cfg_pending == 0`)
 
