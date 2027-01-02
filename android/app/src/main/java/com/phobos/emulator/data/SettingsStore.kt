@@ -332,7 +332,7 @@ data class EmulatorSettings(
     /** The ZX Spectrum tape plays while a loader reads it and stops once the game moves on. */
     val zxTapeAuto: Boolean = true,
     val busyWaitPacing: Boolean = false,
-    val n64Pak: String = "None",
+    val n64Pak: String = "Auto",
     val n64DebugLogging: Boolean = false,
     val orientationVertical: Boolean = false,
     val firmwarePath: String = "",
@@ -777,7 +777,7 @@ class SettingsStore(private val dataStore: DataStore<Preferences>) {
             msxLoadSpeed = safeGet(MSX_LOAD_SPEED, 1),
             zxTapeAuto = safeGet(ZX_TAPE_AUTO, true),
             busyWaitPacing = safeGet(BUSY_WAIT_PACING, false),
-            n64Pak = safeGetString(N64_PAK, "None"),
+            n64Pak = safeGetString(N64_PAK, "Auto"),
             n64DebugLogging = safeGet(N64_DEBUG_LOGGING, false),
             orientationVertical = safeGet(ORIENTATION_VERTICAL, false),
             firmwarePath = safeGetString(FIRMWARE_PATH, ""),

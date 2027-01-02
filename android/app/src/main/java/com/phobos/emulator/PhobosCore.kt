@@ -86,6 +86,7 @@ object PhobosCore {
     /** Settings > Video "Pixel Accuracy"; SNES, GBA and WonderSwan render dot-accurate instead of by scanline. Applies on next game load. */
     external fun setPixelAccuracy(enabled: Boolean)
     external fun setN64Pak(pakName: String)
+    external fun getActiveN64Pak(): String
     external fun getRumbleState(): Boolean
     /** Packed rumble motor intensities: strong (large) in the high 16 bits, weak (small) in the low 16 bits. */
     external fun getRumbleMotors(): Int

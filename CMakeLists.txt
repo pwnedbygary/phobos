@@ -646,6 +646,14 @@ else()
     set_target_properties(save-import PROPERTIES
       COMPILE_OPTIONS "-Wall;-Wextra;-Werror"
       INCLUDE_DIRECTORIES ${CMAKE_CURRENT_SOURCE_DIR}/android/app/src/main/cpp)
+    # tests/n64-pak-policy: the N64 Player 1 controller pak "Auto" policy
+    # (N64PakPolicy.hpp): the 16-row capability truth table under Auto, explicit
+    # overrides and their aliases, unrecognized strings, and the Controller Pak
+    # note-table scan.
+    add_executable(n64-pak-policy tests/n64-pak-policy/n64-pak-policy.cpp)
+    set_target_properties(n64-pak-policy PROPERTIES
+      COMPILE_OPTIONS "-Wall;-Wextra;-Werror"
+      INCLUDE_DIRECTORIES ${CMAKE_CURRENT_SOURCE_DIR}/android/app/src/main/cpp)
     # tests/n64-gpu-busy: the N64 parallel-rdp deferred-SyncFull RDRAM hazard
     # ring (phobos_gpu_busy.hpp): 16-byte line boundaries, wrap-around, and
     # generation sealing/retirement.
@@ -716,6 +724,9 @@ else()
       target_compile_options(save-import PRIVATE -fsanitize=address,undefined -fno-sanitize-recover=undefined
                              -fno-omit-frame-pointer)
       target_link_options(save-import PRIVATE -fsanitize=address,undefined)
+      target_compile_options(n64-pak-policy PRIVATE -fsanitize=address,undefined -fno-sanitize-recover=undefined
+                             -fno-omit-frame-pointer)
+      target_link_options(n64-pak-policy PRIVATE -fsanitize=address,undefined)
       target_compile_options(n64-gpu-busy PRIVATE -fsanitize=address,undefined -fno-sanitize-recover=undefined
                              -fno-omit-frame-pointer)
       target_link_options(n64-gpu-busy PRIVATE -fsanitize=address,undefined)
@@ -762,6 +773,7 @@ else()
     add_test(NAME vfs-cdrom COMMAND vfs-cdrom)
     add_test(NAME host-vk-presenter COMMAND host-vk-presenter)
     add_test(NAME save-import COMMAND save-import)
+    add_test(NAME n64-pak-policy COMMAND n64-pak-policy)
     add_test(NAME n64-gpu-busy COMMAND n64-gpu-busy)
     add_test(NAME n64-rsp-overclock COMMAND n64-rsp-overclock)
     add_test(NAME n64-scissor-clamp COMMAND n64-scissor-clamp)
@@ -769,7 +781,7 @@ else()
     add_test(NAME nall-serializer COMMAND nall-serializer)
     add_test(NAME n64-tmem-update COMMAND n64-tmem-update)
     set_tests_properties(gb-boot-rom s3511a-rtc scheduler-threads gb-save-state sgb-smoke sgb-owner-files
-      ps1-recompiler ps1-gpu ps1-runahead ps1-controller video-screen vfs-cdrom host-vk-presenter save-import n64-gpu-busy n64-rsp-overclock n64-scissor-clamp n64-vi-coincidence nall-serializer n64-tmem-update
+      ps1-recompiler ps1-gpu ps1-runahead ps1-controller video-screen vfs-cdrom host-vk-presenter save-import n64-pak-policy n64-gpu-busy n64-rsp-overclock n64-scissor-clamp n64-vi-coincidence nall-serializer n64-tmem-update
       PROPERTIES TIMEOUT 120)
     set_tests_properties(sgb-owner-files PROPERTIES SKIP_RETURN_CODE 77)
   endif()

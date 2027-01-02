@@ -124,6 +124,9 @@ namespace ares {
   // scanline. Applies on the next game load (the cores read it as their system loads).
   auto setPixelAccuracy(bool enabled) -> void;
   auto setN64Pak(const char* pakName) -> void;
+  // Resolved Player 1 N64 pak for the currently loaded N64 game:
+  // "None", "Rumble Pak", "Controller Pak", or "" when no N64 game is loaded.
+  auto getActiveN64Pak() -> const char*;
   auto getRumbleState() -> bool;
   // Packed motor intensities: strong in the high 16 bits, weak in the low 16 bits.
   auto getRumbleMotors() -> u32;

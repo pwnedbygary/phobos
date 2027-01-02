@@ -455,7 +455,7 @@ auto Shell::applySettings() -> void {
   ares::setN64Recompiler(settings.flag("n64.recompiler", true));
   ares::setN64ExpansionPak(settings.flag("n64.expansionPak", true));
   ares::setN64AsyncRdp(settings.flag("n64.asyncRdp", false));
-  ares::setN64Pak(settings.text("n64.pak", "None").c_str());
+  ares::setN64Pak(settings.text("n64.pak", "Auto").c_str());
   ares::setPs1AnalogMode(settings.flag("ps1.analog", true));
   ares::setVideoSettings(settings.flag("video.overscan", false), settings.flag("video.colorEmulation", true),
                          settings.flag("video.interframeBlending", true));
@@ -731,14 +731,19 @@ auto Shell::changeDisc(int direction) -> void {
   }
 }
 
-// The N64's controller pak, the next or the previous of the three; returns it.
+// The N64's controller pak, the next or the previous of the four; returns it.
 auto Shell::cycleN64Pak(int direction) -> std::string {
-  static const std::vector<std::string> paks = {"None", "Rumble Pak", "Controller Pak"};
-  auto it = std::find(paks.begin(), paks.end(), settings.text("n64.pak", "None"));
+  static const std::vector<std::string> paks = {"Auto", "None", "Rumble Pak", "Controller Pak"};
+  auto it = std::find(paks.begin(), paks.end(), settings.text("n64.pak", "Auto"));
   int index = it == paks.end() ? 0 : (int)(it - paks.begin());
-  auto pak = paks[(index + (direction < 0 ? 2 : 1)) % 3];
+  int step = direction < 0 ? (int)paks.size() - 1 : 1;
+  auto pak = paks[(index + step) % paks.size()];
   settings.setText("n64.pak", pak);
   ares::setN64Pak(pak.c_str());
+  if (pak == "Auto") {
+    std::string active = ares::getActiveN64Pak();
+    return active.empty() ? pak : "Auto (" + active + ")";
+  }
   return pak;
 }
 
@@ -1158,7 +1163,12 @@ auto Shell::menuItems() -> std::vector<MenuItem> {
       settings.setFlag("n64.asyncRdp", on);
       ares::setN64AsyncRdp(on);
     }});
-    items.push_back({"Controller pak: " + settings.text("n64.pak", "None"), [this](int d) { cycleN64Pak(d); }});
+    auto pak = settings.text("n64.pak", "Auto");
+    if (pak == "Auto") {
+      std::string active = ares::getActiveN64Pak();
+      if (!active.empty()) pak += " (" + active + ")";
+    }
+    items.push_back({"Controller pak: " + pak, [this](int d) { cycleN64Pak(d); }});
   }
   if (game->system == "PlayStation") {
     items.push_back({"Analog controller: " + onOff(settings.flag("ps1.analog", true)), [this](int) { togglePs1Analog(); }});

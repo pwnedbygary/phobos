@@ -108,6 +108,7 @@ auto Nintendo64::load(string location) -> LoadResult {
     pak->setAttribute(string{"port", i + 1, "/rpak"}, (bool)document[{"game/controllers/port", i+1, "/rpak"}]);
     pak->setAttribute(string{"port", i + 1, "/tpak"}, (bool)document[{"game/controllers/port", i+1, "/tpak"}]);
   }
+  pak->setAttribute("cpak",   (bool)document["game/controllerpak"]);
   pak->setAttribute("rpak",   (bool)document["game/rumblepak"]);
   pak->setAttribute("tpak",   (bool)document["game/transferpak"]);
   pak->setAttribute("cic",    document["game/board/cic"].string());
@@ -853,6 +854,9 @@ auto Nintendo64::analyze(std::vector<u8>& data) -> string {
   if(revision < 4) {
   s +={"  revision: 1.", revision, "\n"};
   }
+  if(cpak || cpaks[0] || cpaks[1] || cpaks[2] || cpaks[3]) s += "  controllerpak\n";
+  if(rpak || rpaks[0] || rpaks[1] || rpaks[2] || rpaks[3]) s += "  rumblepak\n";
+  if(tpak || tpaks[0] || tpaks[1] || tpaks[2] || tpaks[3]) s += "  transferpak\n";
   s += "  controllers\n";
   for (int i=0; i<4; i++) {
     s += {"    port", i+1, "\n"};
