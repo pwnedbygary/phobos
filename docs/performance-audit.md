@@ -1,6 +1,6 @@
 # Phobos performance audit — current
 
-**Reconciled 2026-12-31 against master `2c26781ab` (PRs #382-#391 merged) plus branch `feat/ps1-gpu-vulkan` at
+**Reconciled 2027-01-01 against master `407f73830` (`v2.5.0`, PR #392 merged) plus branch `fix/serializer-bounds-and-psp-ci` committed at `1a9bde565` (pending PR/merge; see the newest entry below) plus branch `feat/ps1-gpu-vulkan` at
 `99c8e8b00` and branch `feat/global-low-latency-present` (Global Low-Latency Phase 1 committed
 at `2b18540a1` / `78831fbc2`, RP6-validated at `versionCode 216421`; Milestone A polish/fixes
 and Stage 1 Mario Tennis 4× RP6 profiling committed at `d45559d71` / `2327fb472`, RP6-validated
@@ -10,7 +10,7 @@ committed at `ee332a831` (base `240b12c12`), RP6-validated at `versionCode 21642
 post-commit `versionCode 216428`; PS1 Vulkan Wave 1 baseline `216428` (`ee332a831` + docs
 `940d723ce`) vs Wave 1 `216429` (`2.4.0-718-g940d723ce`, pre-M1 run), M1/m1/m3 fixes committed at
 `61bd2325f`; PS1 Vulkan Wave 2/2b committed at `76d2b5917`, RP6-validated at
-`versionCode 216430`; `AGENTS.md` orchestrator rules committed separately at `801d61c7f`, with low-quota/lead-dispatch updates at `f56aa2069` / `dcd738ead`; N64 TMEM OpUndef fix + opt-in RSP Overclock (1x–4x) committed at `40440157f`, RP6-validated at `versionCode 216433`; N64 bounded save-import fix (*Mischief Makers* menu-selection freeze) committed at `c05aa32b3`, RP6-validated at `versionCode 216434`; N64 opt-in Clamp RDP Scissor to VI (*F-Zero ZX Overdrive* race-start/attract deadlock fix) committed at `2b0e5740f` (base `c05aa32b3`), RP6-validated at `versionCode 216435`; N64 VI interlaced even-coincidence fix (*Junkrunner 64* `cfg_pending == 0`) committed at `e73bda3e4` (PR #391, merged to `master` at `2c26781ab`), RP6-validated at `versionCode 216436`; PS1 Windows desktop build fix committed at `0a792bfdf` (PR #392), plus `nall/nall/vfs/cdrom.hpp` Windows backslash-path follow-up pending commit on `0a792bfdf` (branch `fix/ps1-windows-desktop-build`)).** This document carries the measurement
+`versionCode 216430`; `AGENTS.md` orchestrator rules committed separately at `801d61c7f`, with low-quota/lead-dispatch updates at `f56aa2069` / `dcd738ead`; N64 TMEM OpUndef fix + opt-in RSP Overclock (1x–4x) committed at `40440157f`, RP6-validated at `versionCode 216433`; N64 bounded save-import fix (*Mischief Makers* menu-selection freeze) committed at `c05aa32b3`, RP6-validated at `versionCode 216434`; N64 opt-in Clamp RDP Scissor to VI (*F-Zero ZX Overdrive* race-start/attract deadlock fix) committed at `2b0e5740f` (base `c05aa32b3`), RP6-validated at `versionCode 216435`; N64 VI interlaced even-coincidence fix (*Junkrunner 64* `cfg_pending == 0`) committed at `e73bda3e4` (PR #391, merged to `master` at `2c26781ab`), RP6-validated at `versionCode 216436`; PS1 Windows desktop build fix committed at `0a792bfdf` + `0f5789219` (PR #392, merged to master at `407f73830`, tagged `v2.5.0`)).** This document carries the measurement
 methodology, the accuracy-vs-speed defaults Phobos inherits, the N64 performance history in
 summary, and the open performance items. The superseded September 2026 drafts ("no speedup
 established", the pre-measurement investigation backlog, the per-day follow-up essays) are
@@ -219,6 +219,15 @@ figures. Summary of the current state (November–December 2026):
   (#375) landed; the emulation's frames are smooth, so device unevenness was its presentation
   path, measurable with the now-honoured `debug.phobos.psp.*` properties.
 - Still slow: the God of War games in the software renderer; no network play.
+
+### 2027-01-01 PSP Core Tests CI fix (branch `fix/serializer-bounds-and-psp-ci`, committed at `1a9bde565`)
+
+Two root causes behind red CI run `53065053872` on master `407f73830` (`v2.5.0`, PR #392):
+
+- **Bug 1 — owned-reader OOB (sanitized lane).** `kernelStates` (`tests/psp/states.cpp:95`) ASan `heap-buffer-overflow`: owned reader (`_source == nullptr`) in `nall::serializer::integer<unsigned int>()` read past `_capacity` 17348 B. Prior fix `6023be73f` bounds-checked only the borrowed (`_source != nullptr`) branch and removed `reserve()`. Fix: unify `rawBytes()`/`integer()`/`real()` on `const u8* src = _source ? _source : _data;` / `u32 srcSize = _source ? _sourceSize : (_data ? _capacity : 0);` with `(u64)_size + size <= srcSize`; `capacity()` returns `_source ? _sourceSize : _capacity`; truncated reads zero straddling/past-end values whole-element; constructor skips `memory::copy` when `capacity == 0`.
+- **Bug 2 — GCC `-O3 -Werror=stringop-overflow=` (release lane).** `nall::memory::copy` byte loop inlined from `rawBytes()` via `ares/psp/ge/ge.hpp:119-120` (`returnAddress[2]`/`returnOffset[2]`) and `ares/psp/kernel/serialization.cpp:843` (`u8[7]`): `writing 1 byte into a region of size 0` (`adaca5699` bulk-copy context). Fix: writing path `reserve` + `std::memcpy`; reading path `std::memcpy`/`std::memset`. Also `ares/psp/kernel/serialization.cpp:1148`: `end - std::min(end, s.size())` guard (as at lines 23 and 101) instead of `s.capacity() - s.size()`, avoiding unsigned underflow.
+- **Files:** `nall/nall/serializer.hpp`, `ares/psp/kernel/serialization.cpp`, `CMakeLists.txt`, new `tests/nall-serializer/nall-serializer.cpp` (scalar/array/span round-trips, exact-boundary, straddling and past-end truncation, `capacity()` parity, zero-length, moved-from), plus these 3 docs.
+- **Verification (verbatim):** `cmake --build build/linux-x64 -j4` rc 0, 0 new warnings; `./build/linux-x64/nall-serializer` — `nall-serializer: 103 checks, 0 failures`, rc 0; `ctest --test-dir build/linux-x64 --output-on-failure` — 21 tests, 20 passed, 1 skipped (`sgb-owner-files`), 0 failed, rc 0; `./build/linux-x64/ps1-runahead` — `ps1-runahead: 238 checks, 0 failed`, state `4,421,117` B, rc 0; standalone `-O3 -ftree-vectorize -funroll-loops -Wall -Wextra -Werror` build+run rc 0, 103 checks; `PHOBOS_JOBS=4 tests/psp/run-tests.sh` (sanitized) — `687 groups, 0 failures`, rc 0; `PHOBOS_JOBS=4 PHOBOS_TESTS_MODE=release tests/psp/run-tests.sh` — `687 groups, 0 failures`, rc 0.
 
 ## Where Phobos trades accuracy for speed today
 
@@ -1170,7 +1179,7 @@ Branch `feat/global-low-latency-present`, base `240b12c12`, committed `ee332a831
 
 ### 2026-12-31 PS1 Windows desktop build fix
 
-Branch `fix/ps1-windows-desktop-build`; **committed at `0a792bfdf` (PR #392), plus `nall/nall/vfs/cdrom.hpp` Windows backslash-path follow-up pending commit on `0a792bfdf`** (master at `2c26781ab`, PRs #382-#391 merged, including the *Junkrunner 64* VI interlaced even-coincidence fix committed at `e73bda3e4`).
+Branch `fix/ps1-windows-desktop-build`; **committed at `0a792bfdf` + `0f5789219` (PR #392, merged to master at `407f73830`, tagged `v2.5.0`)** (master at `2c26781ab`, PRs #382-#391 merged, including the *Junkrunner 64* VI interlaced even-coincidence fix committed at `e73bda3e4`).
 
 - Files: `ares/ps1/gpu/gpu.cpp`, `ares/ps1/gpu/vulkan.cpp`, `tests/ps1-gpu/ps1-gpu.cpp`, `nall/nall/vfs/cdrom.hpp`.
 - `nall/nall/vfs/cdrom.hpp`: `#if defined(_WIN32)` `\` -> `/` path normalization in `cdrom::open()` (both overloads) so `nall::Location::path()` resolves sibling `.bin`/`.sub`/`.sbi` files for Windows backslash `.cue`/`.chd`/`.mmi` paths, fixing the Windows CI `vfs-cdrom` failures (`FAIL: CUE opens` and `FAIL: stress CUE opens (pass 0)`).
