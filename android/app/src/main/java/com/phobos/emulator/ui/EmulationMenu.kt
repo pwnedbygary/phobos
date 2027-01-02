@@ -517,15 +517,19 @@ private fun StateSlotPreviewRow(preview: StateSlotPreview?) {
 
 @Composable
 private fun N64Section(viewModel: MainViewModel, settings: EmulatorSettings, onOpenExperimental: () -> Unit) {
+    val activePak by viewModel.activeN64Pak.collectAsState()
     MenuSection("N64 Settings") {
         SettingsSwitchItem("Expansion Pak", "Increase RDRAM to 8MB. Takes effect the next time the game is loaded.", settings.n64ExpansionPak) { viewModel.setN64ExpansionPak(it) }
         SettingsSwitchItem("CPU Recompiler", "Use the JIT recompiler instead of the slow interpreter. Takes effect after Reset System or reloading the game.", settings.n64Recompiler) { viewModel.setN64Recompiler(it) }
         SettingsDropdownItem(
             title = "Controller Pak",
-            description = "Peripheral for Player 1 (hot-swappable). Applies immediately.",
+            description = if (settings.n64Pak == "Auto" && activePak.isNotEmpty())
+                "Peripheral for Player 1 (hot-swappable). Auto resolved: $activePak."
+            else
+                "Peripheral for Player 1 (hot-swappable). Auto picks per game; applies immediately.",
             current = settings.n64Pak,
-            options = listOf("None", "Rumble Pak", "Controller Pak"),
-            label = { it },
+            options = listOf("Auto", "None", "Rumble Pak", "Controller Pak"),
+            label = { if (it == "Auto" && settings.n64Pak == "Auto" && activePak.isNotEmpty()) "Auto ($activePak)" else it },
             onSelect = { viewModel.setN64Pak(it) },
         )
         ListItem(

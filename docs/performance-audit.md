@@ -1,6 +1,6 @@
 # Phobos performance audit — current
 
-**Reconciled 2027-01-01 against master `407f73830` (`v2.5.0`, PR #392 merged) plus branch `fix/serializer-bounds-and-psp-ci` committed at `1a9bde565` (pending PR/merge; see the newest entry below) plus branch `feat/ps1-gpu-vulkan` at
+**Reconciled 2027-01-01 against master `812fde1c6` (PR #393 merged: PSP Core Tests CI fix `1a9bde565` + v2.5.0 docs `84ba16bf3`; v2.5.0 tagged at `407f73830`) plus branch `feat/n64-controller-pak-auto` (N64 Player 1 Controller Pak Auto mode, pending commit after review; RP6-validated at versionCode 216450; see the newest entry below) plus branch `feat/ps1-gpu-vulkan` at
 `99c8e8b00` and branch `feat/global-low-latency-present` (Global Low-Latency Phase 1 committed
 at `2b18540a1` / `78831fbc2`, RP6-validated at `versionCode 216421`; Milestone A polish/fixes
 and Stage 1 Mario Tennis 4× RP6 profiling committed at `d45559d71` / `2327fb472`, RP6-validated
@@ -220,7 +220,7 @@ figures. Summary of the current state (November–December 2026):
   path, measurable with the now-honoured `debug.phobos.psp.*` properties.
 - Still slow: the God of War games in the software renderer; no network play.
 
-### 2027-01-01 PSP Core Tests CI fix (branch `fix/serializer-bounds-and-psp-ci`, committed at `1a9bde565`)
+### 2027-01-01 PSP Core Tests CI fix (branch `fix/serializer-bounds-and-psp-ci`, committed at `1a9bde565`; merged to `master` at `812fde1c6`, PR #393)
 
 Two root causes behind red CI run `53065053872` on master `407f73830` (`v2.5.0`, PR #392):
 
@@ -921,7 +921,7 @@ forced a GPU→CPU readback (`27.9 hostSyncs/s`, ~50 ms/s host+fence wait on hos
 
 Branch `feat/ps1-gpu-vulkan`, base `a278f6e7e`, committed `f82a96604`; **RP6 hardware validated
 at `versionCode 216414`** (periodic GPU stats fixed in Track 7 below). Findings from the
-read-only RP6 audit (`ses_d4a475da3ffe9EBcGWKAUPuK4U`):
+read-only RP6 audit:
 - **MGS 16–33 ms `vkQueuePresentKHR` stalls (`Over20ms = 110–153`):** stack samples pointed at
   `/system_ext/lib64/libpenguin_impl.so` (`penguinQueueBuffer` -> `usleep`), not Turnip. Duplicate
   frame `presentSkip` reduced 30 FPS games like MGS to ~30 presents/s, where
@@ -1177,6 +1177,30 @@ Branch `feat/global-low-latency-present`, base `240b12c12`, committed `ee332a831
   - **M6 (invariants):** `s_dedup[32]` (`rasterizer.comp:158`) lacks a `static_assert` for the 16×8 workgroup (exact fit at 2x), and `phobos_gpu_busy.hpp` assumes `total_size` is a power of two `<= 8 MiB`.
   - **M7 (test coverage):** `tests/n64-gpu-busy` lacks `bytes >= total_size` full-sweep and concurrency test cases.
 
+### 2027-01-01 N64 Player 1 Controller Pak Auto mode (branch `feat/n64-controller-pak-auto`; RP6-validated at versionCode 216450)
+
+Branch `feat/n64-controller-pak-auto`, base `812fde1c6` (`master`, PR #393 merged); pending commit after independent review. RP6-validated at `versionCode 216450`, `versionName 2.5.0` — APK `c3cbbf73e29edb0e38fe33fc8eb19dc26a2f8d9cf8990ba94df3f2df9adf8267`, `41,783,469` B — built from the identical N64/Android sources on base `407f73830`. This resolves the Controller Pak auto-selection follow-up deferred in the 2026-12-31 library sweep (*Blast Corps (USA) (Rev 1)* "CONTROLLER PAK IS DEFECTIVE. POWER OFF AND REMOVE." halt under global Rumble Pak + 6 Batch 1 prompts; see the follow-ups recorded under the 2026-12-31 entries below).
+
+- **Scope:** 13 modified (12 code/test + `CMakeLists.txt`) + 2 untracked (`android/app/src/main/cpp/N64PakPolicy.hpp`, `tests/n64-pak-policy/n64-pak-policy.cpp`), plus the 3 living docs. `mia/medium/nintendo-64.cpp`: the top-level `controllerpak`/`rumblepak`/`transferpak` flags are OR'd across `cpaks[0..3]`/`rpaks[0..3]`/`tpaks[0..3]`, fixing `tpak` masking `rpak` on *Mario Tennis* (`NM8`) and the port-split `cpak&&rpak`. New pure C++20 `android/app/src/main/cpp/N64PakPolicy.hpp`: the 16-row `Auto` capability truth table, explicit overrides and their aliases, and a `[0x300, 0x500)` note-table check mirroring `N64SaveTransfer.isBlankPak()` so a blank 32 KiB `save.pak` does not count as user notes. `PhobosRunner.{hpp,cpp}` + `PhobosJNI.cpp`: `getActiveN64Pak()`, the `debug.phobos.n64.pak` Android override, default `"Auto"`, live hot-swap. Kotlin/Compose UI: `PhobosCore.kt`, `SettingsStore.kt` (default `"Auto"`, preserving existing DataStore prefs), `MainViewModel.kt` (synchronous `_activeN64Pak` refresh; rumble loop gated on `getActiveN64Pak() == "Rumble Pak"`), `EmulationMenu.kt` (`"Auto ($activePak)"` chip + `"Auto resolved: $activePak."` subtitle), `EmulatorScreen.kt`; `desktop/main.cpp` parity. Tests: new `tests/n64-pak-policy` host suite registered in `CMakeLists.txt`, `EmulationSettingsTest.kt`, `GameUiLogicTest.kt`.
+- **RP6 9/9 resolution matrix (C1–C9), 0 `N64 STALL`/`FATAL`/`SIGSEGV`:**
+
+  | case | game / condition | resolved |
+  |---|---|---|
+  | C1 | *Blast Corps*, setting `auto` | `Controller Pak` |
+  | C2 | *Blast Corps*, `rumble` override | `Rumble Pak` |
+  | C3 | *Army Men - Sarge's Heroes* (`cpak=1 rpak=1 cartSave=0`) | `Controller Pak` |
+  | C4 | *Bomberman 64: The Second Attack!* (`cpak=1 rpak=1 cartSave=1`) | `Rumble Pak` |
+  | C5 | *Mario Tennis* (`tpak=1` + existing blank `save.pak`) | `Rumble Pak` |
+  | C6 | *Mario Kart 64 - Amped Up [v3.21]* (EverDrive `NEDE` header, `0x3f=0x20` → 2 KiB EEPROM + default `rpaks[0]=true`) | `Rumble Pak` |
+  | C7 | *Ocarina of Time* | `Rumble Pak` |
+  | C8 | *Conker's Bad Fur Day* | `Rumble Pak` |
+  | C9 | *Mischief Makers* | `None` |
+
+- **Direct post-Start visual A/B proof:** *Blast Corps* under the G6B START/A input cadence reproduced `"CONTROLLER PAK IS DEFECTIVE. POWER OFF AND REMOVE."` with `rumble` and cleared cleanly into file select (`1–4: NEW GAME / ERASE GAME`, 59.9 FPS) with `auto`; *Aidyn Chronicles* (`cpak=1 rpak=0 cartSave=0`) and *40 Winks* (`cpak=1 rpak=1 cartSave=0`) reached their title screens at 59.9 FPS with zero Controller Pak prompts.
+- **Live pause-menu UI proof:** two-tap menu reveal → `N64 Settings` → `Controller Pak` showed the persisted `Rumble Pak`, hot-swapped live to `Auto` (`N64 controller pak set to Auto (resolved active: Controller Pak)`, subtitle `Auto resolved: Controller Pak.`), and restored cleanly to `Rumble Pak`.
+- **Restore:** 85/85 N64 saves/states SHA-256 identical (0 diffs/missing/extras), `debug.phobos.n64.pak` cleared, Argosy focused.
+- **Host + Android verification on the `812fde1c6` base:** `cmake --build build/linux-x64 -j4` rc 0; `./build/linux-x64/n64-pak-policy` — `n64-pak-policy: 211 checks, 0 failures`, rc 0; `./build/linux-x64/nall-serializer` — `nall-serializer: 103 checks, 0 failures`, rc 0; `ctest --test-dir build/linux-x64 --output-on-failure` — **22 tests: 21 passed, 1 skipped (`sgb-owner-files`), 0 failed**, rc 0; Android JVM `:app:testLegacyDebugUnitTest` + `:app:testModernDebugUnitTest --continue` rc 0 — **120 XML suites / 912 tests each flavor, 0 failures, 0 errors, 0 skipped**; `:app:assembleModernRelease` rc 0; `apksigner verify --print-certs` rc 0 (signer `CN=Phobos Emulator, OU=Emulation, O=Phobos, L=OpenSource, ST=NA, C=US`); post-rebase `ModernRelease` APK `41,780,781` B, SHA-256 `0434ab131de45afc83f51e0ae276a849ae62f863161996339f13c74dbd45c650`, `versionCode 216453`, `versionName 2.5.0-3-g812fde1c6` — rebuilt but **not installed** (the RP6 validation above is the `c3cbbf73…8267` build); Gradle/Kotlin daemons stopped, none left.
+
 ### 2026-12-31 PS1 Windows desktop build fix
 
 Branch `fix/ps1-windows-desktop-build`; **committed at `0a792bfdf` + `0f5789219` (PR #392, merged to master at `407f73830`, tagged `v2.5.0`)** (master at `2c26781ab`, PRs #382-#391 merged, including the *Junkrunner 64* VI interlaced even-coincidence fix committed at `e73bda3e4`).
@@ -1207,7 +1231,7 @@ Branch `feat/global-low-latency-present`; **committed at `e73bda3e4` (PR #391, m
   | V5 | *Star Wars - Rogue Squadron (USA) (Rev 1)* (interlaced menu guard) | PASS | 0 `cfg_pending`, last 60.0 FPS, dpSync 30.0/s, full-screen interlaced Hoth / Death Star, no squish |
 
 - **Restore:** 85/85 exact N64 save/state manifest (one extra Junk Runner `save.ram` removed, 0 diffs/extras/missing), all `debug.phobos.*` empty, baseline UI restored (Recompiler ON, Debug OFF, default cpo ON), Argosy focused.
-- **Library sweep status & post-push follow-ups:** Phase 1 installed sweep (15/15: 13 GREEN, 1 slow-boot WARN *SM64 B3313 Hotfix 3*, 1 FAIL *Junkrunner 64* — now fixed at 216436) and Phase 2 Argosy Batch 1 (20/20 downloaded & kept; 39 ROMs on device). Deferred post-push on a fresh branch: (1) Controller Pak auto-selection (*Blast Corps (USA) (Rev 1)* "CONTROLLER PAK IS DEFECTIVE. POWER OFF AND REMOVE." halt under global Rumble Pak + 6 Batch 1 prompts), (2) minor random errant triangle flicker observed after "I can't let Samson die" in *Junkrunner 64*, (3) remaining ~171 Argosy N64 catalog titles, and (4) harmless OoT stale-save observation.
+- **Library sweep status & post-push follow-ups:** Phase 1 installed sweep (15/15: 13 GREEN, 1 slow-boot WARN *SM64 B3313 Hotfix 3*, 1 FAIL *Junkrunner 64* — now fixed at 216436) and Phase 2 Argosy Batch 1 (20/20 downloaded & kept; 39 ROMs on device). Deferred post-push on a fresh branch: (1) minor random errant triangle flicker observed after "I can't let Samson die" in *Junkrunner 64*, (2) remaining ~171 Argosy N64 catalog titles, and (3) harmless OoT stale-save observation. The former Controller Pak auto-selection follow-up (*Blast Corps (USA) (Rev 1)* "CONTROLLER PAK IS DEFECTIVE. POWER OFF AND REMOVE." halt under global Rumble Pak + 6 Batch 1 prompts) is resolved by the N64 Player 1 Controller Pak Auto mode (RP6-validated at versionCode 216450; see the 2027-01-01 entry above).
 
 ### 2026-12-31 N64 opt-in Clamp RDP Scissor to VI (F-Zero ZX Overdrive fix)
 

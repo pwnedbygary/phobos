@@ -131,8 +131,9 @@ internal fun directSlotHotkey(action: String): SlotHotkey? {
 
 /** The N64 controller pak the hotkey cycles to after [current]. */
 internal fun nextN64Pak(current: String): String {
-    val paks = listOf("None", "Rumble Pak", "Controller Pak")
-    return paks[(paks.indexOf(current).coerceAtLeast(0) + 1) % paks.size]
+    val paks = listOf("Auto", "None", "Rumble Pak", "Controller Pak")
+    val index = paks.indexOf(current)
+    return if (index < 0) paks[0] else paks[(index + 1) % paks.size]
 }
 
 /** The slow-motion speed while [held], or normal speed when released. */
@@ -246,7 +247,9 @@ fun EmulatorScreen(viewModel: MainViewModel, systemName: String, romName: String
                 if (!systemName.contains("Nintendo 64", ignoreCase = true)) return false
                 val next = nextN64Pak(settings.n64Pak)
                 viewModel.setN64Pak(next)
-                Toast.makeText(view.context, "Controller Pak: $next", Toast.LENGTH_SHORT).show()
+                val active = viewModel.activeN64Pak.value
+                val label = if (next == "Auto" && active.isNotEmpty()) "Auto ($active)" else next
+                Toast.makeText(view.context, "Controller Pak: $label", Toast.LENGTH_SHORT).show()
             }
             HotkeyAction.MUTE -> viewModel.setMuteAudio(!settings.muteAudio)
             HotkeyAction.SCREENSHOT -> viewModel.takeScreenshot(systemName, romName)

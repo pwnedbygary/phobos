@@ -618,6 +618,11 @@ Java_com_phobos_emulator_PhobosCore_setN64Pak(JNIEnv* env, jobject, jstring pakN
     env->ReleaseStringUTFChars(pakName, nativePakName);
 }
 
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_phobos_emulator_PhobosCore_getActiveN64Pak(JNIEnv* env, jobject) {
+    return env->NewStringUTF(ares::getActiveN64Pak());
+}
+
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_phobos_emulator_PhobosCore_getRumbleState(JNIEnv* env, jobject) {
     return ares::getRumbleState() ? JNI_TRUE : JNI_FALSE;

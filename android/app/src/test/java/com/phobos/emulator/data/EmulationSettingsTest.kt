@@ -98,7 +98,7 @@ class EmulationSettingsTest {
             assertEquals("msxLoadSpeed", 1, s.msxLoadSpeed)
             assertEquals("zxTapeAuto", true, s.zxTapeAuto)
             assertEquals("busyWaitPacing", false, s.busyWaitPacing)
-            assertEquals("n64Pak", "None", s.n64Pak)
+            assertEquals("n64Pak", "Auto", s.n64Pak)
             assertEquals("n64DebugLogging", false, s.n64DebugLogging)
 
             assertEquals("pspGeTiming", true, s.pspGeTiming)
@@ -348,6 +348,18 @@ class EmulationSettingsTest {
             assertEquals(true, store.settings.first().n64ClampScissorToVi)
             store.setN64ClampScissorToVi(false)
             assertEquals(false, store.settings.first().n64ClampScissorToVi)
+        }
+    }
+
+    @Test
+    fun n64PakRoundTripsEverySelectableValue() {
+        withStore { store, _ ->
+            // The default is "Auto"; the stored value round-trips for every option.
+            assertEquals("Auto", store.settings.first().n64Pak)
+            for (pak in listOf("Auto", "None", "Rumble Pak", "Controller Pak")) {
+                store.setN64Pak(pak)
+                assertEquals(pak, store.settings.first().n64Pak)
+            }
         }
     }
 

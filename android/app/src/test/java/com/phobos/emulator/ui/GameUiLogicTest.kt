@@ -109,11 +109,12 @@ class GameUiLogicTest {
     }
 
     @Test
-    fun n64PakHotkeyCyclesNoneRumbleControllerAndFallsBackFromUnknown() {
+    fun n64PakHotkeyCyclesAutoNoneRumbleControllerAndFallsBackFromUnknown() {
+        assertEquals("None", nextN64Pak("Auto"))
         assertEquals("Rumble Pak", nextN64Pak("None"))
         assertEquals("Controller Pak", nextN64Pak("Rumble Pak"))
-        assertEquals("None", nextN64Pak("Controller Pak"))
-        assertEquals("an unknown stored pak moves to the first pak as before", "Rumble Pak", nextN64Pak("A_FUTURE_PAK"))
+        assertEquals("Auto", nextN64Pak("Controller Pak"))
+        assertEquals("an unknown stored pak moves to the first pak", "Auto", nextN64Pak("A_FUTURE_PAK"))
     }
 
     @Test

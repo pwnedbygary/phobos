@@ -2,6 +2,7 @@
 #include "PhobosHost.hpp"
 #include "GeThreadPlacement.hpp"
 #include "SaveImportPolicy.hpp"
+#include "N64PakPolicy.hpp"
 #include <mia/mia.hpp>
 #include <android/log.h>
 #if defined(__ANDROID__)
@@ -1814,11 +1815,57 @@ namespace ares {
     return saved;
   }
 
-  // N64 Player 1 controller pak ("None" | "Rumble Pak" | "Controller Pak").
+  // N64 Player 1 controller pak ("Auto" | "None" | "Rumble Pak" | "Controller Pak").
   // Rumble state is polled from Kotlin; player1PakDir backs the Controller
   // Pak's save.pak (created on demand in pak() when a Controller Pak attaches).
-  static string n64Pak = "None";
+  static string n64Pak = "Auto";
+  static bool n64CartLoaded = false;
+  static phobos::n64::CartPakCapabilities n64CartCaps{};
+  static phobos::n64::PakChoice n64ActivePak = phobos::n64::PakChoice::None;
   static std::mutex n64PakMutex;
+
+  // The requested Player 1 pak setting, with the debug.phobos.n64.pak property
+  // (Android only) overriding it when the property names a valid pak. Caller
+  // holds n64PakMutex.
+  static auto effectiveRequestedN64PakLocked() -> string {
+    string val = n64Pak;
+    #if defined(__ANDROID__)
+    char prop[PROP_VALUE_MAX] = {};
+    if (__system_property_get("debug.phobos.n64.pak", prop) > 0 && prop[0]) {
+      const auto norm = phobos::n64::normalizeRequestedPak(prop);
+      if (!norm.empty()) val = string{norm.data()};
+    }
+    #endif
+    return val;
+  }
+
+  // Reads the loaded N64 cartridge's pak capabilities from mia's manifest flags
+  // and the persisted Controller Pak's note table, for "Auto" resolution.
+  static auto detectN64CartPakCapabilities() -> phobos::n64::CartPakCapabilities {
+    phobos::n64::CartPakCapabilities caps{};
+    if (!currentMedium || !currentMedium->pak) return caps;
+    auto pak = currentMedium->pak;
+    caps.hasCpak = pak->attribute("cpak").boolean();
+    caps.hasRpak = pak->attribute("rpak").boolean();
+    for (int i = 1; i <= 4; i++) {
+      if (!caps.hasCpak) caps.hasCpak = pak->attribute(string{"port", i, "/cpak"}).boolean();
+      if (!caps.hasRpak) caps.hasRpak = pak->attribute(string{"port", i, "/rpak"}).boolean();
+    }
+    // An RTC alone is the 64DD's clock, not game progress: not a cart save.
+    caps.hasCartSave = (bool)pak->read("save.eeprom") || (bool)pak->read("save.ram")
+                    || (bool)pak->read("save.flash") || (bool)pak->read("save.cartrom");
+    if (savesPath) {
+      // Same per-ROM key as exportControllerPak()/platform->pak().
+      string romKey = currentRomBase;
+      romKey.replace("/", "_"); romKey.replace("\\", "_"); romKey.replace(":", "_");
+      if (romKey.size() == 0) romKey = "rom";
+      string savePath = string{savesPath, "/Nintendo 64/", romKey, "/save.pak"};
+      auto data = nall::file::read(savePath);
+      caps.hasNonEmptySavePak = phobos::n64::hasControllerPakNotes(
+        std::span<const std::uint8_t>{data.data(), data.size()});
+    }
+    return caps;
+  }
   // Packed rumble motor intensities: strong (large motor) in the high 16 bits,
   // weak (small motor) in the low 16 bits. Zero means both motors are stopped.
   static std::atomic<u32> rumbleMotors{0};
@@ -2153,22 +2200,30 @@ namespace ares {
          (int)effectiveRspOverclock,
          (int)effectiveClampScissor);
 
-    // Player 1 pak hot-swap (Rumble Pak / Controller Pak / None).
+    // Player 1 pak hot-swap (Auto-resolved Rumble Pak / Controller Pak / None).
     if (root && root->name() == "Nintendo 64" && cachedPlayer1) {
-      string desired;
+      string req;
+      phobos::n64::PakChoice choice = phobos::n64::PakChoice::None;
       {
         std::lock_guard<std::mutex> pakLock(n64PakMutex);
-        desired = n64Pak;
+        req = effectiveRequestedN64PakLocked();
+        choice = phobos::n64::resolvePak(std::string_view{(const char*)req, req.size()}, n64CartCaps);
+        n64ActivePak = choice;
       }
+      string desired = phobos::n64::pakChoiceName(choice);
       for (auto& pakPort : cachedPlayer1->find<Node::Port>()) {
         if (pakPort->type() != "Pak") continue;
         auto current = pakPort->connected();
-        if ((desired == "None" && !current) || (current && current->name() == desired)) break;
+        if ((choice == phobos::n64::PakChoice::None && !current)
+            || (current && current->name() == desired)) break;
         // allocate() disconnects the old pak first; Gamepad::disconnect() flushes Controller Pak RAM
         // into player1PakDir — export it, then connect the newly allocated slot.
         pakPort->allocate(desired);
         exportControllerPak();
-        if (desired != "None" && pakPort->connected()) {
+        if (choice != phobos::n64::PakChoice::RumblePak) {
+          rumbleMotors.store(0, std::memory_order_relaxed);
+        }
+        if (choice != phobos::n64::PakChoice::None && pakPort->connected()) {
           pakPort->connect();
           LOGI("VFS: Attached %s to Player 1 (N64)", (const char*)desired);
         }
@@ -4434,6 +4489,12 @@ namespace ares {
         exportControllerPak();
         player1PakDir.reset();
         rumbleMotors.store(0, std::memory_order_relaxed);
+        {
+          std::lock_guard<std::mutex> lock(n64PakMutex);
+          n64CartLoaded = false;
+          n64CartCaps = {};
+          n64ActivePak = phobos::n64::PakChoice::None;
+        }
     }
     // Join the PS1 card writer after flushSavesToDisk() wrote the live cards synchronously.
     ps1CardWriter().stopAndJoin();
@@ -4633,17 +4694,27 @@ namespace ares {
                 // to Player 1's Gamepad. The Pak sub-port is hot-swappable, so a
                 // later setN64Pak() call can swap it without a reload.
                 if (root && root->name() == "Nintendo 64") {
-                    string desired;
+                    auto caps = detectN64CartPakCapabilities();
+                    string req;
+                    phobos::n64::PakChoice choice = phobos::n64::PakChoice::None;
                     {
                         std::lock_guard<std::mutex> pakLock(n64PakMutex);
-                        desired = n64Pak;
+                        n64CartLoaded = true;
+                        n64CartCaps = caps;
+                        req = effectiveRequestedN64PakLocked();
+                        choice = phobos::n64::resolvePak(std::string_view{(const char*)req, req.size()}, caps);
+                        n64ActivePak = choice;
                     }
-                    if (desired != "None") {
+                    const char* desired = phobos::n64::pakChoiceName(choice);
+                    LOGI("VFS: N64 Player 1 pak resolved: requested=%s active=%s (cpak=%d rpak=%d cartSave=%d savePakNotes=%d)",
+                         (const char*)req, desired, (int)caps.hasCpak, (int)caps.hasRpak,
+                         (int)caps.hasCartSave, (int)caps.hasNonEmptySavePak);
+                    if (choice != phobos::n64::PakChoice::None) {
                         for (auto& pakPort : pNode->find<Node::Port>()) {
                             if (pakPort->type() != "Pak") continue;
                             if (auto slot = pakPort->allocate(desired)) {
                                 pakPort->connect();
-                                LOGI("VFS: Attached %s to Player 1 (N64)", (const char*)desired);
+                                LOGI("VFS: Attached %s to Player 1 (N64)", desired);
                             }
                             break;
                         }
@@ -6407,18 +6478,36 @@ else if (port->type() == "Keyboard") {
       directory::create(saveDir);
       file::write({saveDir, "save.pak"}, {buf.data(), size});
       LOGI("Saves: exported save.pak (%zu bytes) for Nintendo 64 [%s]", size, (const char*)romKey);
+      // A freshly written note table must be visible to "Auto" resolution when
+      // the user hot-swaps back to it without a reload.
+      if (phobos::n64::hasControllerPakNotes(std::span<const std::uint8_t>{buf.data(), buf.size()})) {
+        std::lock_guard<std::mutex> lock(n64PakMutex);
+        n64CartCaps.hasNonEmptySavePak = true;
+      }
     }
   }
 
   auto setN64Pak(const char* pakName) -> void {
-    string desired = pakName ? pakName : "None";
+    string desired = pakName ? pakName : "Auto";
     {
       std::lock_guard<std::mutex> lock(n64PakMutex);
       if (n64Pak == desired) return;
       n64Pak = desired;
+      if (n64CartLoaded) {
+        auto req = effectiveRequestedN64PakLocked();
+        n64ActivePak = phobos::n64::resolvePak(std::string_view{(const char*)req, req.size()}, n64CartCaps);
+        LOGI("N64 controller pak set to %s (resolved active: %s)", (const char*)desired,
+             phobos::n64::pakChoiceName(n64ActivePak));
+      } else {
+        LOGI("N64 controller pak set to %s (applies immediately)", (const char*)desired);
+      }
     }
     n64SettingsDirty = true;
-    LOGI("N64 controller pak set to %s (applies immediately)", (const char*)desired);
+  }
+
+  auto getActiveN64Pak() -> const char* {
+    std::lock_guard<std::mutex> lock(n64PakMutex);
+    return n64CartLoaded ? phobos::n64::pakChoiceName(n64ActivePak) : "";
   }
 
   auto getRumbleState() -> bool {

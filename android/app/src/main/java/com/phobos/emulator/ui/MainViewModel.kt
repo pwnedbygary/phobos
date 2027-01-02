@@ -90,6 +90,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
@@ -662,9 +663,12 @@ class MainViewModel(
         settingsStore.setN64UseDefaultCpuOverclock(false)
         PhobosCore.setN64CpuOverclock(factor)
     }
-    fun setN64Pak(pak: String) = viewModelScope.launch(Dispatchers.IO) {
-        settingsStore.setN64Pak(pak)
+    fun setN64Pak(pak: String) {
+        // Push to native and read the resolved pak back synchronously, so the
+        // Pause Menu and the hotkey toast show it with zero race; persist after.
         PhobosCore.setN64Pak(pak)
+        _activeN64Pak.value = PhobosCore.getActiveN64Pak()
+        viewModelScope.launch(Dispatchers.IO) { settingsStore.setN64Pak(pak) }
     }
     fun setFastForwardSpeed(speed: Float) = viewModelScope.launch {
         settingsStore.setFastForwardSpeed(speed)
@@ -962,6 +966,7 @@ class MainViewModel(
         // unload (the 64DD quit -> reload crash). Clearing the flag first
         // makes the new screen show "Initializing..." until the load lands.
         _isLoaded.value = false
+        _activeN64Pak.value = ""
         ps1SurfaceController.setLoaded(false, "")
         _isPaused.value = false
         _frameStepping.value = false
@@ -1810,6 +1815,10 @@ class MainViewModel(
     private val _isLoaded = MutableStateFlow(false)
     val isLoaded: StateFlow<Boolean> = _isLoaded
 
+    /** The N64 Player 1 pak "Auto" resolved to for the loaded game; "" when no N64 game is loaded. */
+    private val _activeN64Pak = MutableStateFlow("")
+    val activeN64Pak: StateFlow<String> = _activeN64Pak.asStateFlow()
+
     // True while the EmulatorScreen composable is on screen. Lets the activity's
     // window keys (WindowKeys) decide whether keys go to the game's hotkeys
     // (emulator visible) or are watched for the Library hotkey that swaps back
@@ -2466,7 +2475,7 @@ class MainViewModel(
                 try {
                     while (true) {
                         val rumbleSupported = when (currentSystemName) {
-                            "Nintendo 64" -> settings.value.n64Pak == "Rumble Pak"
+                            "Nintendo 64" -> PhobosCore.getActiveN64Pak() == "Rumble Pak"
                             "PlayStation" -> true
                             else -> false
                         }
@@ -3626,6 +3635,7 @@ class MainViewModel(
                         loadedRom = rom
                         _perfStats.value = _perfStats.value.copy(renderWidth = 0, renderHeight = 0)
                         _isLoaded.value = true
+                        _activeN64Pak.value = PhobosCore.getActiveN64Pak()
                         currentSystemName = effectiveSystem
                         ps1SurfaceController.setLoaded(true, effectiveSystem)
                         currentRomName = rom.name
